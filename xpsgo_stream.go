@@ -60,7 +60,7 @@ const (
 // StreamTicketPolicy 控制前向流交付页面前对打印票据及关系部件的等待策略
 type StreamTicketPolicy uint8
 
-// StreamReadOptions 设置前向流读取的存储、预算、票据等待策略与回调，MaxInputBytes与MaxMemoryBytes零值沿用MaxPackageBytes（默认1GiB）
+// StreamReadOptions 设置前向流读取的存储、预算、票据等待策略、核心属性选项与回调，MaxInputBytes与MaxMemoryBytes零值沿用MaxPackageBytes（默认1GiB）
 // Storage为nil使用有界内存并在Reader.Close或ConsumeStream结束时释放，外部Storage不由库关闭；MaxCacheBytes默认16MiB，MaxXMLStreams默认16
 // TicketPolicy零值为StreamTicketsStrict，Windows交错假脱机流推荐使用StreamTicketsInterleaved
 // OnPart、OnPage、OnDiscard、OnXML、OnCoreProperties、OnDocumentStructure、OnStoryFragments、OnJobPrintTicket、OnDocumentStart与OnDocumentEnd回调交付临时视图，Read或ConsumeStream成功返回后方确认整包完整有效
@@ -71,6 +71,7 @@ type StreamReadOptions struct {
 	MaxCacheBytes       int64
 	MaxXMLStreams       int
 	TicketPolicy        StreamTicketPolicy
+	CoreProperties      CorePropertiesOptions
 	Storage             StreamStorage
 	OnPart              func(context.Context, PartInfo, io.Reader) error
 	OnPage              func(context.Context, *StreamPage) error

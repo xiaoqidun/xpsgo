@@ -31,7 +31,7 @@ import (
 )
 
 // StreamPage 表示前向流读取中资源已就绪的临时页面视图，Index为零基全局页号，DocumentPart为所属文档URI
-// Page、PageHeader、Walk、WalkPrint、Font、Image、ImageInfo、DecodeImageRows、ReadPart、ColorProfile、ColorProfileFrom、StoryFragments、Resources、Relationships、ThumbnailParts、Thumbnail、ResolveColor、ResolveColorFrom、ResolveGradientStops、NewColorResolver、PrintTicketHierarchy、PrintSettings、PrintColorPlan、PrintLayout、CoreProperties、DocumentStructure、Render、RenderDevice、RenderElement、RenderElementMapped、RenderBrushTile与RenderBrushTileWithState仅在OnPage回调期间可用
+// Page、PageHeader、Walk、WalkPrint、Font、Image、ImageInfo、DecodeImageRows、ReadPart、ColorProfile、ColorProfileFrom、StoryFragments、Resources、Relationships、ThumbnailParts、Thumbnail、ResolveColor、ResolveColorFrom、ResolveGradientStops、NewColorResolver、PrintTicketHierarchy、PrintSettings、PrintColorPlan、PrintLayout、CoreProperties、CorePropertiesWithOptions、DocumentStructure、Render、RenderDevice、RenderElement、RenderElementMapped、RenderBrushTile与RenderBrushTileWithState仅在OnPage回调期间可用
 // 回调结束后视图自动关闭，返回的页面数据、资源及图像独立于视图；Read或ConsumeStream成功前均为临时结果
 type StreamPage struct {
 	Index        int
@@ -850,15 +850,32 @@ func (p *StreamPage) PrintLayout(ctx context.Context, options *PrintLayoutOption
 // 入参: ctx 取消Context，nil沿用流读取Context
 // 返回: *CoreProperties 独立核心属性或nil, error 关系、格式、预算、取消或关闭错误
 func (p *StreamPage) CoreProperties(ctx context.Context) (*CoreProperties, error) {
+	return p.CorePropertiesWithOptions(ctx, nil)
+}
+
+// CorePropertiesWithOptions 按可选容错策略返回已到达的包级核心属性独立副本，未关联或尚未到达时返回nil，回调完成后返回ErrClosed
+// 入参: ctx 取消Context，nil沿用流读取Context, options 读取选项，nil沿用流读取选项或严格默认行为
+// 返回: *CoreProperties 独立核心属性或nil, error 关系、格式、预算、取消或关闭错误
+func (p *StreamPage) CorePropertiesWithOptions(ctx context.Context, options *CorePropertiesOptions) (*CoreProperties, error) {
 	r, propsCtx, release, err := p.lockReader(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	if p.view.owner != nil && p.view.owner.corePropsCached != nil {
+	relaxDates := false
+	if options != nil {
+		relaxDates = options.RelaxInvalidDates
+	} else if p.view.owner != nil {
+		relaxDates = p.view.owner.options.CoreProperties.RelaxInvalidDates
+	}
+	if p.view.owner != nil && p.view.owner.corePropsCached != nil && p.view.owner.options.CoreProperties.RelaxInvalidDates == relaxDates {
 		return cloneCoreProperties(p.view.owner.corePropsCached), nil
 	}
-	props, _, err := r.streamReadCorePropertiesIfPresent(propsCtx)
+	if p.view.owner != nil && p.view.owner.corePropsTarget != "" {
+		props, _, err := r.streamReadCorePropertiesPart(propsCtx, p.view.owner.corePropsTarget, relaxDates)
+		return props, err
+	}
+	props, _, err := r.streamReadCorePropertiesIfPresent(propsCtx, relaxDates)
 	return props, err
 }
 
@@ -2019,9 +2036,9 @@ func (p *streamPackage) evictDocumentTicketCache() {
 }
 
 // streamReadCorePropertiesPart 直接按已确定的核心属性部件URI读取并校验核心属性，支持根关系已回收的后置到达场景
-// 入参: ctx 取消Context, part 核心属性部件URI
+// 入参: ctx 取消Context, part 核心属性部件URI, relaxDates 是否跳过无效日期声明
 // 返回: *CoreProperties 独立核心属性或nil, bool 是否已到达, error 类型、解析、预算或取消错误
-func (r *Reader) streamReadCorePropertiesPart(ctx context.Context, part string) (*CoreProperties, bool, error) {
+func (r *Reader) streamReadCorePropertiesPart(ctx context.Context, part string, relaxDates bool) (*CoreProperties, bool, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, false, err
 	}
@@ -2043,7 +2060,7 @@ func (r *Reader) streamReadCorePropertiesPart(ctx context.Context, part string) 
 	root, content, err := decodeXMLContent(data, r.limits, ctx)
 	if err == nil {
 		var result *CoreProperties
-		result, err = parseCorePropertiesContent(root, content)
+		result, err = parseCorePropertiesWithOptions(root, content, part, relaxDates)
 		if err == nil {
 			if err := checkContext(ctx); err != nil {
 				return nil, false, err
@@ -2080,9 +2097,9 @@ func streamCorePropertiesTarget(relations []Relationship) (string, error) {
 }
 
 // streamReadCorePropertiesIfPresent 若包级核心属性已关联且目标部件已到达则解析返回，尚未到达时返回nil
-// 入参: ctx 取消Context
+// 入参: ctx 取消Context, relaxDates 是否跳过无效日期声明
 // 返回: *CoreProperties 独立核心属性或nil, bool 是否命中已到达核心属性, error 关系、类型、解析、预算或取消错误
-func (r *Reader) streamReadCorePropertiesIfPresent(ctx context.Context) (*CoreProperties, bool, error) {
+func (r *Reader) streamReadCorePropertiesIfPresent(ctx context.Context, relaxDates bool) (*CoreProperties, bool, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, false, err
 	}
@@ -2094,7 +2111,7 @@ func (r *Reader) streamReadCorePropertiesIfPresent(ctx context.Context) (*CorePr
 	if err != nil || part == "" {
 		return nil, false, err
 	}
-	return r.streamReadCorePropertiesPart(ctx, part)
+	return r.streamReadCorePropertiesPart(ctx, part, relaxDates)
 }
 
 // streamReadStoryFragmentsTarget 解析页面关系中的StoryFragments目标部件URI，未关联返回空字符串
@@ -2406,6 +2423,9 @@ func cloneCoreProperties(src *CoreProperties) *CoreProperties {
 	if len(src.Languages) != 0 {
 		dst.Languages = maps.Clone(src.Languages)
 	}
+	if len(src.Diagnostics) != 0 {
+		dst.Diagnostics = slices.Clone(src.Diagnostics)
+	}
 	return dst
 }
 
@@ -2524,9 +2544,9 @@ func (p *streamPackage) emitMetadataCallbacks() error {
 		var arrived bool
 		var err error
 		if p.corePropsTarget != "" {
-			props, arrived, err = probe.streamReadCorePropertiesPart(p.context, p.corePropsTarget)
+			props, arrived, err = probe.streamReadCorePropertiesPart(p.context, p.corePropsTarget, p.options.CoreProperties.RelaxInvalidDates)
 		} else {
-			props, arrived, err = probe.streamReadCorePropertiesIfPresent(p.context)
+			props, arrived, err = probe.streamReadCorePropertiesIfPresent(p.context, p.options.CoreProperties.RelaxInvalidDates)
 		}
 		if err != nil {
 			return err
@@ -2703,7 +2723,7 @@ func (p *streamPackage) finishMetadataCallbacks(r *Reader) error {
 		if err := checkContext(p.context); err != nil {
 			return err
 		}
-		props, err := r.CoreProperties(p.context)
+		props, err := r.CorePropertiesWithOptions(p.context, &p.options.CoreProperties)
 		if err != nil {
 			return err
 		}

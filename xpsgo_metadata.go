@@ -55,7 +55,7 @@ type CoreKeyword struct {
 
 // CoreProperties 保存OPC核心属性，nil字段表示省略，非nil空字符串表示显式空值
 // Languages映射允许xml:lang的元素本地名到语言标签，KeywordValues保存cp:keywords中的混合cp:value结构
-// 日期保留已校验的声明精度与时区，不补入当前用户、软件名称或时间
+// 日期保留已校验的声明精度与时区，不补入当前用户、软件名称或时间；启用宽松日期选项时Diagnostics记录跳过的无效日期声明
 type CoreProperties struct {
 	Part           string
 	Category       *string
@@ -76,6 +76,12 @@ type CoreProperties struct {
 	Subject        *string
 	Title          *string
 	Version        *string
+	Diagnostics    []Diagnostic
+}
+
+// CorePropertiesOptions 设置读取核心属性时的容错选项
+type CorePropertiesOptions struct {
+	RelaxInvalidDates bool
 }
 
 // DiscardHint 保存资源释放提示，SentinelPage为首次不再需要Target的固定页面，仅作流式消费提示
@@ -343,10 +349,23 @@ func (p *Package) SetCoreProperties(props CoreProperties) error {
 	return nil
 }
 
+// DefaultCorePropertiesOptions 返回默认核心属性读取选项
+// 返回: CorePropertiesOptions 核心属性读取选项
+func DefaultCorePropertiesOptions() CorePropertiesOptions {
+	return CorePropertiesOptions{}
+}
+
 // CoreProperties 读取包级关系指向的核心属性，未关联时返回nil，不访问外部Schema或属性扩展
 // 入参: ctx 取消Context，nil采用Background
 // 返回: *CoreProperties 独立属性数据, error 关系、模式、日期、取消或资源错误
 func (r *Reader) CoreProperties(ctx context.Context) (*CoreProperties, error) {
+	return r.CorePropertiesWithOptions(ctx, nil)
+}
+
+// CorePropertiesWithOptions 按可选容错策略读取包级关系指向的核心属性，未关联时返回nil，不访问外部Schema或属性扩展
+// 入参: ctx 取消Context，nil采用Background, options 读取选项，nil采用严格默认行为
+// 返回: *CoreProperties 独立属性数据, error 关系、模式、日期、取消或资源错误
+func (r *Reader) CorePropertiesWithOptions(ctx context.Context, options *CorePropertiesOptions) (*CoreProperties, error) {
 	ctx = normalizeContext(ctx)
 	if err := r.readLock(); err != nil {
 		return nil, err
@@ -355,6 +374,7 @@ func (r *Reader) CoreProperties(ctx context.Context) (*CoreProperties, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
+	relaxDates := options != nil && options.RelaxInvalidDates
 	relations, err := r.pkg.relationshipsContext(ctx, "/")
 	if err != nil {
 		return nil, &PartError{Part: "/", Err: err}
@@ -392,7 +412,7 @@ func (r *Reader) CoreProperties(ctx context.Context) (*CoreProperties, error) {
 	root, content, err := decodeXMLContent(data, r.limits, ctx)
 	if err == nil {
 		var result *CoreProperties
-		result, err = parseCorePropertiesContent(root, content)
+		result, err = parseCorePropertiesWithOptions(root, content, part, relaxDates)
 		if err == nil {
 			if err := checkContext(ctx); err != nil {
 				return nil, err
@@ -408,6 +428,13 @@ func (r *Reader) CoreProperties(ctx context.Context) (*CoreProperties, error) {
 // 入参: root 部件根节点, content 可选有序内容索引
 // 返回: *CoreProperties 独立核心属性, error 根节点、属性、语言、重复或日期错误
 func parseCorePropertiesContent(root *xmlElement, content *xmlContentReader) (*CoreProperties, error) {
+	return parseCorePropertiesWithOptions(root, content, "", false)
+}
+
+// parseCorePropertiesWithOptions 按OPC模式及可选日期容错策略解析核心属性，跳过无效日期时写入诊断信息
+// 入参: root 部件根节点, content 可选有序内容索引, part 部件URI, relaxDates 是否跳过无效日期声明
+// 返回: *CoreProperties 独立核心属性, error 根节点、属性、语言、重复或日期错误
+func parseCorePropertiesWithOptions(root *xmlElement, content *xmlContentReader, part string, relaxDates bool) (*CoreProperties, error) {
 	if root == nil || root.Name != (xml.Name{Space: opcCoreNS, Local: "coreProperties"}) || !xmlWhitespace(root.Text) {
 		return nil, fmt.Errorf("%w: core properties root or text", ErrInvalid)
 	}
@@ -415,27 +442,33 @@ func parseCorePropertiesContent(root *xmlElement, content *xmlContentReader) (*C
 		return nil, err
 	}
 	result := &CoreProperties{}
+	seen := make(map[xml.Name]bool, len(root.Children))
 	for _, child := range root.Children {
 		field := corePropertyField(result, child.Name)
 		isKeywords := child.Name == (xml.Name{Space: opcCoreNS, Local: "keywords"})
-		if field == nil || *field != nil || !isKeywords && len(child.Children) != 0 {
+		if field == nil || seen[child.Name] || !isKeywords && len(child.Children) != 0 {
 			return nil, fmt.Errorf("%w: unknown, repeated or nested core property {%s}%s", ErrInvalid, child.Name.Space, child.Name.Local)
 		}
+		seen[child.Name] = true
 		date := child.Name.Space == dcTermsNS && (child.Name.Local == "created" || child.Name.Local == "modified")
-		lang, err := corePropertyAttributes(child, date, corePropertyAllowsLanguage(child.Name))
+		lang, typeErr, err := corePropertyAttributesWithMode(child, date, corePropertyAllowsLanguage(child.Name), relaxDates)
 		if err != nil {
 			return nil, err
 		}
-		if lang != nil {
-			if result.Languages == nil {
-				result.Languages = make(map[string]string)
-			}
-			result.Languages[child.Name.Local] = *lang
+		if typeErr != "" {
+			result.Diagnostics = append(result.Diagnostics, Diagnostic{Part: part, Element: child.Name.Local, Attribute: "xsi:type", Message: typeErr})
+			continue
 		}
 		if isKeywords && len(child.Children) != 0 {
 			combined, values, err := parseCoreKeywords(child, content)
 			if err != nil {
 				return nil, err
+			}
+			if lang != nil {
+				if result.Languages == nil {
+					result.Languages = make(map[string]string)
+				}
+				result.Languages[child.Name.Local] = *lang
 			}
 			*field = &combined
 			result.KeywordValues = values
@@ -446,8 +479,18 @@ func parseCorePropertiesContent(root *xmlElement, content *xmlContentReader) (*C
 		if date || printed {
 			value = strings.Trim(value, " \t\r\n")
 			if !xmlDateValue(value, printed) {
+				if relaxDates {
+					result.Diagnostics = append(result.Diagnostics, Diagnostic{Part: part, Element: child.Name.Local, Message: fmt.Sprintf("core property %s date declaration", child.Name.Local)})
+					continue
+				}
 				return nil, fmt.Errorf("%w: core property %s date declaration", ErrInvalid, child.Name.Local)
 			}
+		}
+		if lang != nil {
+			if result.Languages == nil {
+				result.Languages = make(map[string]string)
+			}
+			result.Languages[child.Name.Local] = *lang
 		}
 		*field = &value
 	}
@@ -586,7 +629,16 @@ func corePropertyField(properties *CoreProperties, name xml.Name) **string {
 // 入参: node 属性节点, date 是否为创建或修改日期, allowLanguage 是否允许xml:lang
 // 返回: *string 可选语言标签, error 属性、语言或类型声明错误
 func corePropertyAttributes(node *xmlElement, date, allowLanguage bool) (*string, error) {
+	lang, _, err := corePropertyAttributesWithMode(node, date, allowLanguage, false)
+	return lang, err
+}
+
+// corePropertyAttributesWithMode 校验核心属性节点属性，在宽松日期模式下将缺失或非法的xsi:type作为诊断文本返回
+// 入参: node 属性节点, date 是否为创建或修改日期, allowLanguage 是否允许xml:lang, relaxDateType 是否放宽日期类型错误
+// 返回: *string 可选语言标签, string 宽松模式下跳过的日期类型诊断, error 致命属性或语言错误
+func corePropertyAttributesWithMode(node *xmlElement, date, allowLanguage, relaxDateType bool) (*string, string, error) {
 	typed := false
+	dateTypeErr := ""
 	var language *string
 	for _, attribute := range node.Attr {
 		if attribute.Name.Space == xmlnsNamespace || attribute.Name == (xml.Name{Local: "xmlns"}) {
@@ -594,35 +646,45 @@ func corePropertyAttributes(node *xmlElement, date, allowLanguage bool) (*string
 		}
 		if attribute.Name == (xml.Name{Space: xmlNamespace, Local: "lang"}) {
 			if !allowLanguage {
-				return nil, fmt.Errorf("%w: xml:lang not allowed on core property %s", ErrInvalid, node.Name.Local)
+				return nil, "", fmt.Errorf("%w: xml:lang not allowed on core property %s", ErrInvalid, node.Name.Local)
 			}
 			lang, err := corePropertyLanguage(attribute.Value)
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
 			language = &lang
 			continue
 		}
 		if attribute.Name.Space != xsiNamespace {
-			return nil, fmt.Errorf("%w: core property attribute {%s}%s", ErrInvalid, attribute.Name.Space, attribute.Name.Local)
+			return nil, "", fmt.Errorf("%w: core property attribute {%s}%s", ErrInvalid, attribute.Name.Space, attribute.Name.Local)
 		}
 		switch attribute.Name.Local {
 		case "type":
 			if !date || !coreDateType(node, attribute.Value) {
-				return nil, fmt.Errorf("%w: core property date type", ErrInvalid)
+				if date && relaxDateType {
+					dateTypeErr = "core property date type"
+					continue
+				}
+				return nil, "", fmt.Errorf("%w: core property date type", ErrInvalid)
 			}
 			typed = true
 		case "nil":
-			return nil, fmt.Errorf("%w: xsi:nil on a non-nillable core property", ErrInvalid)
+			return nil, "", fmt.Errorf("%w: xsi:nil on a non-nillable core property", ErrInvalid)
 		case "schemaLocation", "noNamespaceSchemaLocation":
 		default:
-			return nil, fmt.Errorf("%w: core property schema attribute %s", ErrInvalid, attribute.Name.Local)
+			return nil, "", fmt.Errorf("%w: core property schema attribute %s", ErrInvalid, attribute.Name.Local)
 		}
 	}
 	if date && !typed {
-		return nil, fmt.Errorf("%w: missing core property date type", ErrInvalid)
+		if relaxDateType {
+			if dateTypeErr == "" {
+				dateTypeErr = "missing core property date type"
+			}
+			return language, dateTypeErr, nil
+		}
+		return nil, "", fmt.Errorf("%w: missing core property date type", ErrInvalid)
 	}
-	return language, nil
+	return language, dateTypeErr, nil
 }
 
 // coreDateType 按节点的命名空间作用域解析日期类型，不固定dcterms前缀名称
