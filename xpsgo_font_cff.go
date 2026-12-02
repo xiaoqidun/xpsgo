@@ -1328,7 +1328,7 @@ func (p *type2Interpreter) curve(dx1, dy1, dx2, dy2, dx3, dy3 float64) error {
 // 入参: op 路径操作符, a 路径操作数列表
 // 返回: error 参数、路径或坐标错误
 func (p *type2Interpreter) path(op byte, a []float64) error {
-	if op != 4 && op != 21 && op != 22 && (!p.engine.widthSeen || len(p.glyph.geometry.Figures) == 0) {
+	if op != 4 && op != 21 && op != 22 && len(p.glyph.geometry.Figures) == 0 {
 		return type2Arguments(op)
 	}
 	n := len(a)

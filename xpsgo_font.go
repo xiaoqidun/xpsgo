@@ -2628,22 +2628,20 @@ func ResolveGlyphClusters(ctx context.Context, glyphs *Glyphs, font *FontResourc
 			deltaX += item.DeltaX
 		}
 		entry := ResolvedGlyphCluster{
-			RuneStart:  runeStart,
-			RuneCount:  runePos - runeStart,
-			UTF8Start:  utf8Start,
-			UTF8End:    utf8Pos,
-			Text:       text[utf8Start:utf8Pos],
-			GlyphStart: glyphStart,
-			GlyphCount: glyphCount,
-			GlyphIDs:   ids,
-			Glyphs:     items,
-			DeltaX:     deltaX,
-			IsRTL:      run.rtl,
-			IsSideways: run.sideways,
-		}
-		if glyphCount > 0 {
-			entry.Origin = items[0].Origin
-			entry.VerticalOrigin = items[0].VerticalOrigin
+			RuneStart:      runeStart,
+			RuneCount:      runePos - runeStart,
+			UTF8Start:      utf8Start,
+			UTF8End:        utf8Pos,
+			Text:           text[utf8Start:utf8Pos],
+			GlyphStart:     glyphStart,
+			GlyphCount:     glyphCount,
+			GlyphIDs:       ids,
+			Glyphs:         items,
+			Origin:         items[0].Origin,
+			VerticalOrigin: items[0].VerticalOrigin,
+			DeltaX:         deltaX,
+			IsRTL:          run.rtl,
+			IsSideways:     run.sideways,
 		}
 		clusters = append(clusters, entry)
 	}

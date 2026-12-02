@@ -108,10 +108,10 @@ func (p *CoreProperties) MarshalXML(encoder *xml.Encoder, start xml.StartElement
 	if encoder == nil {
 		return fmt.Errorf("%w: nil XML encoder", ErrInvalid)
 	}
-	if _, err := corePropertyEncodeLanguages(p); err != nil {
+	if err := corePropertyEncodeLanguages(p); err != nil {
 		return err
 	}
-	keywordValues, err := corePropertyEncodeKeywords(p)
+	combinedKeywords, hasKeywordValues, err := corePropertyEncodeKeywords(p)
 	if err != nil {
 		return err
 	}
@@ -122,12 +122,8 @@ func (p *CoreProperties) MarshalXML(encoder *xml.Encoder, start xml.StartElement
 	var entries [16]corePropertyEntry
 	count := 0
 	for _, name := range corePropertyNames {
-		if name == (xml.Name{Space: opcCoreNS, Local: "keywords"}) && len(keywordValues) != 0 {
-			var combined strings.Builder
-			for _, item := range keywordValues {
-				combined.WriteString(item.Value)
-			}
-			entries[count] = corePropertyEntry{name: name, value: combined.String()}
+		if name == (xml.Name{Space: opcCoreNS, Local: "keywords"}) && hasKeywordValues {
+			entries[count] = corePropertyEntry{name: name, value: combinedKeywords}
 			count++
 			continue
 		}
@@ -178,22 +174,19 @@ func (p *CoreProperties) MarshalXML(encoder *xml.Encoder, start xml.StartElement
 
 // corePropertyEncodeLanguages 校验核心属性语言映射的允许元素与语言标签词法
 // 入参: p 核心属性
-// 返回: map[string]string 规范化后的语言映射, error 元素不支持、属性省略或标签错误
-func corePropertyEncodeLanguages(p *CoreProperties) (map[string]string, error) {
-	if len(p.Languages) == 0 {
-		return nil, nil
-	}
-	allowed := make(map[string]xml.Name, 9)
-	for _, name := range corePropertyNames {
-		if corePropertyAllowsLanguage(name) {
-			allowed[name.Local] = name
-		}
-	}
-	result := make(map[string]string, len(p.Languages))
+// 返回: error 元素不支持、属性省略或标签错误
+func corePropertyEncodeLanguages(p *CoreProperties) error {
 	for local, raw := range p.Languages {
-		name, ok := allowed[local]
-		if !ok {
-			return nil, fmt.Errorf("%w: xml:lang not allowed on core property %q", ErrInvalid, local)
+		var name xml.Name
+		found := false
+		for _, candidate := range corePropertyNames {
+			if candidate.Local == local && corePropertyAllowsLanguage(candidate) {
+				name, found = candidate, true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("%w: xml:lang not allowed on core property %q", ErrInvalid, local)
 		}
 		present := false
 		if local == "keywords" {
@@ -202,52 +195,43 @@ func corePropertyEncodeLanguages(p *CoreProperties) (map[string]string, error) {
 			present = true
 		}
 		if !present {
-			return nil, fmt.Errorf("%w: xml:lang specified for omitted core property %q", ErrInvalid, local)
+			return fmt.Errorf("%w: xml:lang specified for omitted core property %q", ErrInvalid, local)
 		}
-		lang, err := corePropertyLanguage(raw)
-		if err != nil {
-			return nil, err
+		if _, err := corePropertyLanguage(raw); err != nil {
+			return err
 		}
-		result[local] = lang
 	}
-	return result, nil
+	return nil
 }
 
 // corePropertyEncodeKeywords 校验cp:keywords混合词条并核对与Keywords聚合文本的一致性
 // 入参: p 核心属性
-// 返回: []CoreKeyword 规范化词条副本, error 文本、语言或聚合冲突错误
-func corePropertyEncodeKeywords(p *CoreProperties) ([]CoreKeyword, error) {
+// 返回: string 聚合关键词文本, bool 是否包含KeywordValues词条, error 文本、语言或聚合冲突错误
+func corePropertyEncodeKeywords(p *CoreProperties) (string, bool, error) {
 	if len(p.KeywordValues) == 0 {
-		return nil, nil
+		return "", false, nil
 	}
-	result := make([]CoreKeyword, len(p.KeywordValues))
 	var combined strings.Builder
-	for index, item := range p.KeywordValues {
+	for _, item := range p.KeywordValues {
 		if !xmlTextValid(item.Value) {
-			return nil, fmt.Errorf("%w: core property keywords XML text", ErrInvalid)
+			return "", false, fmt.Errorf("%w: core property keywords XML text", ErrInvalid)
 		}
 		if item.IsText {
 			if item.Language != nil {
-				return nil, fmt.Errorf("%w: core property keywords text fragment cannot carry xml:lang", ErrInvalid)
+				return "", false, fmt.Errorf("%w: core property keywords text fragment cannot carry xml:lang", ErrInvalid)
 			}
-			result[index] = CoreKeyword{Value: item.Value, IsText: true}
-		} else {
-			entry := CoreKeyword{Value: item.Value}
-			if item.Language != nil {
-				lang, err := corePropertyLanguage(*item.Language)
-				if err != nil {
-					return nil, err
-				}
-				entry.Language = &lang
+		} else if item.Language != nil {
+			if _, err := corePropertyLanguage(*item.Language); err != nil {
+				return "", false, err
 			}
-			result[index] = entry
 		}
 		combined.WriteString(item.Value)
 	}
-	if p.Keywords != nil && *p.Keywords != combined.String() {
-		return nil, fmt.Errorf("%w: core property keywords text conflicts with KeywordValues", ErrInvalid)
+	text := combined.String()
+	if p.Keywords != nil && *p.Keywords != text {
+		return "", false, fmt.Errorf("%w: core property keywords text conflicts with KeywordValues", ErrInvalid)
 	}
-	return result, nil
+	return text, true, nil
 }
 
 // SetCoreProperties 编码并写入包级OPC核心属性，复用已有或分配/docProps/core.xml并保留其他根关系
@@ -318,7 +302,6 @@ func (p *Package) SetCoreProperties(props CoreProperties) error {
 		return err
 	}
 	q.commitName(pattern, part)
-	delete(q.deleted, strings.ToLower(part))
 	p.commitSigning(q)
 	return nil
 }

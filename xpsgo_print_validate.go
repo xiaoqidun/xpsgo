@@ -2129,10 +2129,19 @@ func printOptionScoredInt64(option PrintSetting, local string, paramValues map[x
 	if maxDigits <= 0 {
 		maxDigits = DefaultPrintSettingsOptions().MaxNumericDigits
 	}
+	remaining := maxDigits
+	for _, character := range trimmed {
+		if character >= '0' && character <= '9' {
+			remaining--
+			if remaining < 0 {
+				return 0
+			}
+		}
+	}
 	if parsed, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
 		return parsed
 	}
-	if len(trimmed) > maxDigits+2 || !printDecimal(trimmed) {
+	if !printDecimal(trimmed) {
 		return 0
 	}
 	rat, ok := new(big.Rat).SetString(trimmed)

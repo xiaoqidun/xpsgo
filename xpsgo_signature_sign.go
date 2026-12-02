@@ -1455,9 +1455,6 @@ func (r *Reader) validateSignatureDefinitionLinks(ctx context.Context) error {
 // 返回: map[string]bool 规范化小写部件键集合, error 关系、类型或取消错误
 func (r *Reader) signatureDefinitionParts(ctx context.Context) (map[string]bool, error) {
 	result := make(map[string]bool)
-	if r == nil || r.pkg == nil {
-		return result, nil
-	}
 	relType := formatNamespace(r.format) + "/signature-definitions"
 	for _, doc := range r.documents {
 		relations, err := r.pkg.relationshipsContext(ctx, doc.Part)

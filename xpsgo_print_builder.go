@@ -283,6 +283,8 @@ type printDeriveState struct {
 	hasDocStaple    bool
 	hasJobHolePunch bool
 	hasDocHolePunch bool
+	paramValues     map[xml.Name]*PrintValue
+	maxDigits       int
 }
 
 // BuildPrintDeviceCapabilities 按声明式能力规格构造合规的Windows V4 PSF2 PrintDeviceCapabilities文档
@@ -785,12 +787,10 @@ func buildPrintCapabilitiesElements(spec PrintCapabilitiesSpec, isPDC bool) ([]P
 				return nil, nil, fmt.Errorf("%w: invalid duplex mode %v", ErrInvalid, mode)
 			}
 		}
-		if spec.DefaultDuplex != PrintSimplex || slices.Contains(spec.DuplexModes, PrintSimplex) {
-			if slices.Contains(spec.DuplexModes, spec.DefaultDuplex) {
-				defaultDuplexName = spec.DefaultDuplex.String()
-			} else if spec.DefaultDuplex != PrintSimplex {
-				return nil, nil, fmt.Errorf("%w: default duplex not in DuplexModes", ErrInvalid)
-			}
+		if slices.Contains(spec.DuplexModes, spec.DefaultDuplex) {
+			defaultDuplexName = spec.DefaultDuplex.String()
+		} else if spec.DefaultDuplex != PrintSimplex {
+			return nil, nil, fmt.Errorf("%w: default duplex not in DuplexModes", ErrInvalid)
 		}
 		duplexOpts, defIdx, err := printBuildKeywordOptions(duplexNames, defaultDuplexName, printAllowedDuplexOptions)
 		if err != nil {
@@ -904,12 +904,10 @@ func buildPrintCapabilitiesElements(spec PrintCapabilitiesSpec, isPDC bool) ([]P
 			bindingNames = append(bindingNames, b.String())
 		}
 		defBindName := ""
-		if spec.DefaultBinding != PrintBindingNone || slices.Contains(spec.Bindings, PrintBindingNone) {
-			if slices.Contains(spec.Bindings, spec.DefaultBinding) {
-				defBindName = spec.DefaultBinding.String()
-			} else if spec.DefaultBinding != PrintBindingNone {
-				return nil, nil, fmt.Errorf("%w: default binding not in Bindings", ErrInvalid)
-			}
+		if slices.Contains(spec.Bindings, spec.DefaultBinding) {
+			defBindName = spec.DefaultBinding.String()
+		} else if spec.DefaultBinding != PrintBindingNone {
+			return nil, nil, fmt.Errorf("%w: default binding not in Bindings", ErrInvalid)
 		}
 		bindOpts, defIdx, err := printBuildKeywordOptions(bindingNames, defBindName, printAllowedBindingOptions)
 		if err != nil {
@@ -2305,6 +2303,22 @@ func DerivePrintCapabilitiesWithOptions(ctx context.Context, pdc *PrintSettings,
 func printExtractDeriveState(ticket, pdc *PrintSettings, options printSettingsConfig) printDeriveState {
 	var state printDeriveState
 	control := newPrintLayoutSettings(ticket, options)
+	state.maxDigits = options.MaxNumericDigits
+	state.paramValues = make(map[xml.Name]*PrintValue)
+	for _, el := range pdc.Elements {
+		if el.Kind != PrintSettingParameterDef {
+			continue
+		}
+		for _, prop := range el.Children {
+			if prop.Kind == PrintSettingProperty && printFrameworkSpace(prop.Name.Space) && prop.Name.Local == "DefaultValue" && len(prop.Children) == 1 && prop.Children[0].Value != nil {
+				state.paramValues[printCanonicalKey(el.Name)] = prop.Children[0].Value
+				break
+			}
+		}
+	}
+	for k, v := range control.values {
+		state.paramValues[k] = v
+	}
 	orientation := "Portrait"
 	if opt, _, err := control.option(ticket.Elements, "PageOrientation"); err == nil && opt != nil && printPublicKeywordSpace(opt.Name.Space) {
 		orientation = opt.Name.Local
@@ -2598,12 +2612,12 @@ func printApplyDeriveConstraints(feature *PrintSetting, state printDeriveState) 
 				constrained = true
 			}
 		case "JobNUpAllDocumentsContiguously":
-			pages := printOptionScoredInt(*opt, "PagesPerSheet", nil, 0)
+			pages := printOptionScoredInt(*opt, "PagesPerSheet", state.paramValues, state.maxDigits)
 			if state.hasDocNUp || (pages > 1 && (state.activeBooklet || state.activePoster > 1)) {
 				constrained = true
 			}
 		case "DocumentNUp":
-			pages := printOptionScoredInt(*opt, "PagesPerSheet", nil, 0)
+			pages := printOptionScoredInt(*opt, "PagesPerSheet", state.paramValues, state.maxDigits)
 			if state.hasJobNUp || (pages > 1 && (state.activeBooklet || state.activePoster > 1)) {
 				constrained = true
 			}
@@ -2636,7 +2650,7 @@ func printApplyDeriveConstraints(feature *PrintSetting, state printDeriveState) 
 				constrained = true
 			}
 		case "PagePoster":
-			sheets := printOptionScoredInt(*opt, "SheetsPerPage", nil, 0)
+			sheets := printOptionScoredInt(*opt, "SheetsPerPage", state.paramValues, state.maxDigits)
 			if sheets > 1 && (state.activeNUp > 1 || state.activeBooklet) {
 				constrained = true
 			}

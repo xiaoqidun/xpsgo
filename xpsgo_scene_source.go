@@ -67,11 +67,6 @@ func DetectFormat(ctx context.Context, input io.ReaderAt, size int64) (Format, e
 	if err != nil {
 		return FormatUnknown, err
 	}
-	if _, exists := pkg.parts["/_rels/.rels"]; exists {
-		if _, err := pkg.contentType("/_rels/.rels"); err != nil {
-			return FormatUnknown, err
-		}
-	}
 	rels, err := pkg.relationshipsContext(ctx, "/")
 	if err != nil {
 		return FormatUnknown, err

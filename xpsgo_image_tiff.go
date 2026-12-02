@@ -104,7 +104,6 @@ type tiffHeader struct {
 	height          uint32
 	compression     uint32
 	jpegCompression bool
-	orientation     uint32
 	photo           uint32
 	channels        uint32
 	base            uint32
@@ -451,7 +450,6 @@ func parseTIFFHeaderFromDirectoryWithWarning(d *tiffDirectory, part string, warn
 	if compression != 1 && compression != 2 && compression != 3 && compression != 4 && compression != 5 && compression != 6 && compression != 7 && compression != 8 && compression != 32773 && compression != 32946 {
 		return nil, fmt.Errorf("%w: TIFF compression %d", ErrUnsupported, compression)
 	}
-	orientation := uint32(1)
 	if d.entry[262] == nil {
 		return nil, fmt.Errorf("%w: missing TIFF photometric interpretation", ErrInvalid)
 	}
@@ -572,7 +570,6 @@ func parseTIFFHeaderFromDirectoryWithWarning(d *tiffDirectory, part string, warn
 		height:          height,
 		compression:     compression,
 		jpegCompression: jpegCompression,
-		orientation:     orientation,
 		photo:           photo,
 		channels:        channels,
 		base:            base,

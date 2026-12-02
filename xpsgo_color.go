@@ -603,31 +603,24 @@ func resolveICCNamedSpotMetadata(space string, named []iccNamedColor, tints []fl
 	}
 	var spots []ResolvedSpotColor
 	for i, entry := range named {
-		if i < len(tints) {
-			if tint := colorClamp(tints[i]); tint > 0 {
-				spots = append(spots, makeSpot(entry, tint))
-			}
+		if tint := colorClamp(tints[i]); tint > 0 {
+			spots = append(spots, makeSpot(entry, tint))
 		}
 	}
 	if len(spots) == 0 {
-		spots = make([]ResolvedSpotColor, 0, len(named))
+		spots = make([]ResolvedSpotColor, len(named))
 		for i, entry := range named {
-			if i < len(tints) {
-				spots = append(spots, makeSpot(entry, 0))
-			}
+			spots[i] = makeSpot(entry, 0)
 		}
 	}
 	if len(spots) == 1 {
 		return spots[0].Name, slices.Clone(spots[0].Device), spots
 	}
-	if len(spots) > 1 {
-		names := make([]string, len(spots))
-		for i, spot := range spots {
-			names[i] = spot.Name
-		}
-		return strings.Join(names, ", "), nil, spots
+	names := make([]string, len(spots))
+	for i, spot := range spots {
+		names[i] = spot.Name
 	}
-	return "", nil, nil
+	return strings.Join(names, ", "), nil, spots
 }
 
 // applyPrintLinearColor 对非预乘线性RGB依次施加负片反相及灰度或黑白单色转换，并返回最终线性RGB与BT.709线性亮度

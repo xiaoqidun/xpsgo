@@ -215,13 +215,7 @@ func (r *Reader) Write(ctx context.Context, output io.Writer, options *WriteOpti
 			return counted.count, err
 		}
 	}
-	if err := archive.Close(); err != nil {
-		return counted.count, err
-	}
-	if err := checkContext(ctx); err != nil {
-		return counted.count, err
-	}
-	return counted.count, nil
+	return counted.count, archive.Close()
 }
 
 // writeEntryHeader 保留可传递的条目元数据，移除旧ZIP64字段，重压缩时不追加时间戳或沿用压缩级别标志
@@ -662,10 +656,7 @@ func (r *Reader) writeInterleaved(ctx context.Context, output io.Writer, options
 		}
 		start = end
 	}
-	if err := archive.Close(); err != nil {
-		return counted.count, err
-	}
-	return counted.count, checkContext(ctx)
+	return counted.count, archive.Close()
 }
 
 // interleavePlan 检查完整输出分片数及名称，再安排元数据优先级和调用方指定的普通部件顺序
@@ -860,10 +851,7 @@ func (r *Reader) writeMemory(ctx context.Context, output io.Writer, options Writ
 			return counted.count, err
 		}
 	}
-	if err := archive.Close(); err != nil {
-		return counted.count, err
-	}
-	return counted.count, checkContext(ctx)
+	return counted.count, archive.Close()
 }
 
 // memoryItems 为未修改部件沿用原物理条目，修改后的部件以完整条目写出
@@ -1126,9 +1114,6 @@ func zipExtraHasTag(extra []byte, target uint16) bool {
 // 入参: ctx 取消Context, data 待校验字节, chunk 单块大小
 // 返回: uint32 CRC32校验值, error 取消错误
 func zipChunkedCRC32(ctx context.Context, data []byte, chunk int) (uint32, error) {
-	if chunk < 1 {
-		chunk = 32 << 10
-	}
 	checksum := crc32.NewIEEE()
 	for start := 0; start < len(data); start += chunk {
 		if err := checkContext(ctx); err != nil {

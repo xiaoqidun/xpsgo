@@ -1030,7 +1030,7 @@ func (s *imageSampler) buildImageFilter() (*imageBrushFilter, error) {
 		}
 		s.reserved += count
 		defer func() {
-			if !committed && s.release != nil && count > 0 {
+			if !committed && s.release != nil {
 				s.reserved -= count
 				s.release(count)
 			}
@@ -1100,9 +1100,6 @@ func (s *imageSampler) filteredColor(point Point) (renderColor, error) {
 		return renderColor{}, err
 	}
 	f := s.filter
-	if len(f.values) == 0 {
-		return renderColor{}, nil
-	}
 	if s.filterX && s.filterY {
 		c := f.values[0]
 		c.a = colorClamp(c.a)
@@ -1763,9 +1760,7 @@ func (r *Reader) RenderBrushTileWithState(ctx context.Context, brush *Brush, bas
 		return nil, Rect{}, fmt.Errorf("%w: brush tile mapping range", ErrLimit)
 	}
 	tileBrush := *brush
-	if tileBrush.Part == "" {
-		tileBrush.Part = effectivePart
-	}
+	tileBrush.Part = effectivePart
 	if isTileBrush {
 		tileBrush.Transform = nil
 		tileBrush.TileMode = TileNone

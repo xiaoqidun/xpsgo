@@ -1726,9 +1726,6 @@ func resourceDiscardIdentities(root *xmlElement, part string, format Format, res
 				continue
 			}
 			if attr.Name.Space == mcNamespace {
-				if !slices.Contains([]string{"Ignorable", "MustUnderstand", "ProcessContent", "PreserveElements", "PreserveAttributes"}, attr.Name.Local) {
-					return fmt.Errorf("%w: preserved discard compatibility attribute %s", ErrUnsupported, attr.Name.Local)
-				}
 				continue
 			}
 			if format == FormatOpenXPS && attr.Name.Space != "" && scope.ignorable[attr.Name.Space] {

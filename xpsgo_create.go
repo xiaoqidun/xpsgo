@@ -459,9 +459,6 @@ func (p *Package) AddFontWithOptions(ctx context.Context, data []byte, options *
 // 入参: face 已解析的SFNT字体面
 // 返回: bool 包含glyf、CFF或CFF2矢量轮廓表时为true
 func fontFaceHasVectorOutline(face *fontFace) bool {
-	if face == nil {
-		return false
-	}
 	if face.cff {
 		return true
 	}

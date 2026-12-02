@@ -1577,17 +1577,13 @@ func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *
 	if tiled {
 		baseReason = FallbackVisualBrushTile
 	}
-	if brush == nil || brush.Visual == nil {
+	if brush.Visual == nil {
 		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "VisualBrush", Attribute: "Visual", Message: "visual brush has no visual content"})
 		return false, baseReason, nil
 	}
-	if brush.TileMode > TileFlipXY || (tiled && brush.TileMode == TileNone) {
+	if brush.TileMode > TileFlipXY {
 		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "VisualBrush", Attribute: "TileMode", Message: "invalid visual brush tile mode"})
 		return false, baseReason, nil
-	}
-	if !tiled && brush.TileMode != TileNone {
-		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "VisualBrush", Attribute: "TileMode", Message: "tiled visual brush requires raster fallback"})
-		return false, FallbackVisualBrushTile, nil
 	}
 	if state.OpacityMask != nil {
 		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "VisualBrush", Attribute: "OpacityMask", Message: "visual brush host opacity mask requires raster fallback"})
@@ -1750,8 +1746,10 @@ func (w *sceneWalker) walkGlyphs(ctx context.Context, glyphs *Glyphs, state Walk
 					invalidFontURI = true
 				} else {
 					fontPart = resolved
-					collectionIndex = idx
-					hasCollectionIndex = hasIdx
+					if hasIdx {
+						collectionIndex = idx
+						hasCollectionIndex = true
+					}
 				}
 			}
 		}

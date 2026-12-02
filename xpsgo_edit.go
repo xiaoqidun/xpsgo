@@ -721,7 +721,7 @@ func (p *Package) SetThumbnailImage(ctx context.Context, targetPart string, data
 	}
 	collect, flush := newWarningBuffer(p.warning)
 	q.warning = collect
-	if _, _, err := validateThumbnailPayloadWithWarning(ctx, data, p.limits.MaxPartBytes, p.maxImagePixels, part, collect); err != nil {
+	if err := validateThumbnailPayloadWithWarning(ctx, data, media, p.limits.MaxPartBytes, p.maxImagePixels, part, collect); err != nil {
 		return "", err
 	}
 	if err := q.editable(part); err != nil {
@@ -757,24 +757,15 @@ func (p *Package) SetThumbnailImage(ctx context.Context, targetPart string, data
 	return part, nil
 }
 
-// validateThumbnailPayloadWithWarning 按警告回调校验原始缩略图图像字节的格式、字节预算与像素解码
-// 入参: ctx 已规范化取消Context, data 原始缩略图图像字节, maxPartBytes 单部件字节上限, maxImagePixels 最大解码像素预算, part 所属缩略图部件URI, warning 非标准恢复警告回调
-// 返回: string 规范化图像媒体类型, string 推荐扩展名, error 格式、预算、解码或取消错误
-func validateThumbnailPayloadWithWarning(ctx context.Context, data []byte, maxPartBytes int64, maxImagePixels uint64, part string, warning func(Diagnostic)) (string, string, error) {
-	if len(data) == 0 {
-		return "", "", fmt.Errorf("%w: empty thumbnail image data", ErrInvalid)
-	}
-	media, ext, err := detectImageFormat(data)
-	if err != nil || !thumbnailMedia(media) {
-		return "", "", fmt.Errorf("%w: thumbnail requires JPEG or PNG image", ErrInvalid)
-	}
+// validateThumbnailPayloadWithWarning 按警告回调校验原始缩略图图像的字节预算与像素解码
+// 入参: ctx 已规范化取消Context, data 原始缩略图图像字节, media 已识别的图像媒体类型, maxPartBytes 单部件字节上限, maxImagePixels 最大解码像素预算, part 所属缩略图部件URI, warning 非标准恢复警告回调
+// 返回: error 预算、解码或取消错误
+func validateThumbnailPayloadWithWarning(ctx context.Context, data []byte, media string, maxPartBytes int64, maxImagePixels uint64, part string, warning func(Diagnostic)) error {
 	if int64(len(data)) > maxPartBytes {
-		return "", "", fmt.Errorf("%w: thumbnail byte budget", ErrLimit)
+		return fmt.Errorf("%w: thumbnail byte budget", ErrLimit)
 	}
-	if _, err := decodeRasterImageWithWarning(ctx, data, media, maxImagePixels, 0, part, warning); err != nil {
-		return "", "", err
-	}
-	return media, ext, nil
+	_, err := decodeRasterImageWithWarning(ctx, data, media, maxImagePixels, 0, part, warning)
+	return err
 }
 
 // validatePrintTicketPayload 按方言、作用域与资源预算校验原始打印票据媒体类型及标准PrintTicket结构，供Package与StreamWriter共用

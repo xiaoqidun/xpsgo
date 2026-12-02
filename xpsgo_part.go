@@ -307,7 +307,7 @@ func (r *Reader) OpenPart(ctx context.Context, name string, options *PartReadOpt
 	if err != nil {
 		return nil, err
 	}
-	if r.pkg.warning != nil && !strings.EqualFold(part, opcTypesName) {
+	if r.pkg.warning != nil {
 		if _, err := r.pkg.contentType(part); err != nil {
 			return nil, err
 		}
@@ -840,9 +840,6 @@ func CanonicalResourceKey(part string, fragment string) string {
 // 返回: bool 是否属于标准表内禁参媒体类型
 func standardXPSContentType(format Format, baseMedia string) bool {
 	base := strings.ToLower(strings.TrimSpace(baseMedia))
-	if base == "" || strings.Contains(base, ";") {
-		return false
-	}
 	switch base {
 	case opcCoreType,
 		opcCertificateType,

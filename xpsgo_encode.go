@@ -287,9 +287,6 @@ func (p *pageEncoder) prescanPage(value *Page) error {
 // 入参: dict 资源字典, depth 当前深度
 // 返回: error 循环引用、复杂度或取消错误
 func (p *pageEncoder) prescanDictionary(dict *ResourceDictionary, depth int) error {
-	if dict == nil {
-		return nil
-	}
 	if p.active[dict] {
 		return fmt.Errorf("%w: cyclic resource dictionary", ErrInvalid)
 	}
@@ -561,9 +558,6 @@ func (p *pageEncoder) page(value *Page) (*xmlElement, error) {
 // 入参: dict 资源字典模型, depth 节点深度, remoteRoot 是否为独立远程资源字典根元素
 // 返回: *xmlElement 资源字典节点, error 键名、类型、循环或预算错误
 func (p *pageEncoder) resourceDictionary(dict *ResourceDictionary, depth int, remoteRoot bool) (*xmlElement, error) {
-	if dict == nil {
-		return nil, fmt.Errorf("%w: nil resource dictionary", ErrInvalid)
-	}
 	if p.active[dict] {
 		return nil, fmt.Errorf("%w: cyclic resource dictionary", ErrInvalid)
 	}
@@ -1189,15 +1183,11 @@ func (p *pageEncoder) properties(node *xmlElement, owner Element, value ElementP
 			return err
 		}
 	}
-	if value.Clip != nil {
-		if err := p.geometryProperty(node, "Clip", value.Clip, depth); err != nil {
-			return err
-		}
+	if err := p.geometryProperty(node, "Clip", value.Clip, depth); err != nil {
+		return err
 	}
-	if value.OpacityMask != nil {
-		if err := p.brushProperty(node, "OpacityMask", value.OpacityMask, depth); err != nil {
-			return err
-		}
+	if err := p.brushProperty(node, "OpacityMask", value.OpacityMask, depth); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1349,12 +1339,7 @@ func (p *pageEncoder) path(node *xmlElement, value *Path, depth int) error {
 			return err
 		}
 	}
-	if value.Data != nil {
-		if err := p.geometryProperty(node, "Data", value.Data, depth); err != nil {
-			return err
-		}
-	}
-	return nil
+	return p.geometryProperty(node, "Data", value.Data, depth)
 }
 
 // glyphs 编码字形簇、原始文字和定位信息，省略标准默认属性且不从Unicode重新推断显式字形索引
@@ -1528,7 +1513,7 @@ func (p *pageEncoder) glyphIndices(values []GlyphCluster, depth int) (string, er
 // 入参: value 几何模型, depth 几何节点深度, allowAbbreviated 是否检查并允许紧凑Figures缩写
 // 返回: *xmlElement 几何节点, error 模型或预算错误
 func (p *pageEncoder) geometryWithMode(value *Geometry, depth int, allowAbbreviated bool) (*xmlElement, error) {
-	if value == nil || value.FillRule > GeometryNonZero {
+	if value.FillRule > GeometryNonZero {
 		return nil, fmt.Errorf("%w: geometry model", ErrInvalid)
 	}
 	node, err := p.node("PathGeometry", depth)

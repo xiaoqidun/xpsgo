@@ -1190,9 +1190,8 @@ func (x *compositionExecution) prepare(item compositionExecutionPart) error {
 		return nil
 	}
 	value := source.parts[key.part]
-	if _, generated := x.generated[key]; !generated {
-		if source.isSignatureDefinitionsPart(key.part, value.media) {
-		} else if known, _ := printResourceMedia(value.media); known {
+	if _, generated := x.generated[key]; !generated && !source.isSignatureDefinitionsPart(key.part, value.media) {
+		if known, _ := printResourceMedia(value.media); known {
 			for _, reference := range source.printResources[key.part] {
 				if _, err := x.resourceFor(item, reference.uri); err != nil {
 					return err

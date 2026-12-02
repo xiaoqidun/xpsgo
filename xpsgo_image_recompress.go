@@ -785,13 +785,6 @@ func recompressImageLossy(ctx context.Context, media string, data []byte, maxPix
 		if err != nil {
 			return nil, "", err
 		}
-		if !hasAlpha {
-			hasAlpha = !goImageIsOpaque(workImg)
-		}
-	}
-	if len(data) <= 1 {
-		flush()
-		return nil, "", nil
 	}
 	var encImg image.Image = workImg
 	if req != nil && req.externalProfile && srcSpace == ImageColorGray {

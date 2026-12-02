@@ -1180,7 +1180,7 @@ func rewriteXMLAttributes(original []byte, limits Limits, ctx context.Context, n
 		}
 		return output, false, nil
 	}
-	if outputSize > intermediateLimit || outputSize > int64(int(^uint(0)>>1)) {
+	if outputSize > intermediateLimit {
 		return nil, false, fmt.Errorf("%w: XML attribute rewrite output budget", ErrLimit)
 	}
 	output := make([]byte, 0, int(outputSize))

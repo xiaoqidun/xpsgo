@@ -1016,31 +1016,9 @@ func (p *signatureXML) retrievalCharge(size int64) error {
 }
 
 // retrievalCertificates 读取KeyInfo的包内证书引用，按OPC规则仅接受C14N检索变换
-// 入参: node 已通过外层结构检查的RetrievalMethod元素
+// 入参: uri 已校验的包内引用URI, typ 已规范化的Type属性, transforms 已校验的C14N检索变换列表
 // 返回: [][]byte 独立证书，非证书引用为空, bool 证书是否位于当前签名XML, error 引用、存储、变换、预算或取消错误
-func (p *signatureXML) retrievalCertificates(node *xmlElement) ([][]byte, bool, error) {
-	attrs, err := signatureAttributes(node, "URI", "Type")
-	if err != nil {
-		return nil, false, err
-	}
-	typ := strings.Trim(attrs["Type"], " \t\r\n")
-	if typ != "" && typ != xmlSignatureNamespace+"X509Data" && typ != xmlSignatureNamespace+"rawX509Certificate" {
-		return nil, false, nil
-	}
-	var transforms []SignatureTransform
-	if len(node.Children) != 0 {
-		for _, transform := range node.Children[0].Children {
-			algorithm, inclusive, err := signatureCanonicalNode(transform)
-			if err != nil {
-				return nil, false, err
-			}
-			if !signatureCanonicalMethod(algorithm) {
-				return nil, false, fmt.Errorf("%w: OPC M6.19 forbids KeyInfo retrieval transform %s", ErrInvalid, algorithm)
-			}
-			transforms = append(transforms, SignatureTransform{Algorithm: algorithm, InclusiveNamespaces: inclusive})
-		}
-	}
-	uri := strings.Trim(attrs["URI"], " \t\r\n")
+func (p *signatureXML) retrievalCertificates(uri, typ string, transforms []SignatureTransform) ([][]byte, bool, error) {
 	part, target, ordinal, retain, err := p.retrievalInput(uri)
 	if err != nil {
 		return nil, false, err

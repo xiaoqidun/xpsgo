@@ -827,10 +827,7 @@ func (b *printPlanBuilder) appendSheet(plan *PrintPlan, sheet PrintSheet, tempor
 	if b.signatures != nil {
 		sheet.Front.SignaturePolicy = b.signatures.Policy
 	}
-	if sheet.Front.Gutter != nil {
-		gutter := *sheet.Front.Gutter
-		sheet.Front.Gutter = &gutter
-	}
+	sheet.Front.Gutter = printCloneRectPtr(sheet.Front.Gutter)
 	if sheet.Back != nil {
 		back := *sheet.Back
 		if b.signatures != nil {
@@ -838,10 +835,7 @@ func (b *printPlanBuilder) appendSheet(plan *PrintPlan, sheet PrintSheet, tempor
 		}
 		back.Pages = clonePrintPlacements(back.Pages)
 		back.Resolution = clonePrintResolution(back.Resolution)
-		if back.Gutter != nil {
-			gutter := *back.Gutter
-			back.Gutter = &gutter
-		}
+		back.Gutter = printCloneRectPtr(back.Gutter)
 		sheet.Back = &back
 	}
 	plan.Sheets = append(plan.Sheets, sheet)
@@ -854,12 +848,7 @@ func (b *printPlanBuilder) appendSheet(plan *PrintPlan, sheet PrintSheet, tempor
 func clonePrintPlacements(source []PrintPlacement) []PrintPlacement {
 	result := append([]PrintPlacement(nil), source...)
 	for index := range result {
-		result[index].Color = clonePrintColorPlan(result[index].Color)
-		result[index].Resolution = clonePrintResolution(result[index].Resolution)
-		if result[index].Watermark != nil {
-			mark := *result[index].Watermark
-			result[index].Watermark = &mark
-		}
+		result[index] = clonePrintPlacement(result[index])
 	}
 	return result
 }
@@ -2887,10 +2876,7 @@ func (s *PrintSettings) Summary(ctx context.Context, opts *PrintLayoutOptions) (
 		}
 		summary.Borderless = border == "Borderless"
 	}
-	if summary.Borderless && media.Width > 0 && media.Height > 0 {
-		area := Rect{Width: media.Width, Height: media.Height}
-		summary.ImageableArea = &area
-	} else if media.ImageableArea != nil {
+	if !summary.Borderless && media.ImageableArea != nil {
 		area := *media.ImageableArea
 		summary.ImageableArea = &area
 	} else if media.Width > 0 && media.Height > 0 {

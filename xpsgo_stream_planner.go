@@ -327,7 +327,7 @@ func (p *StreamPrintPlanner) recordDocumentFinishing(docIndex int, finishing Pri
 // 入参: ctx 取消Context，nil采用Background, docIndex 零基文档序号, docSettings 当前文档级打印设置，nil沿用作业默认设置
 // 返回: []PrintSheet 切换文档边界时立即结算产出的物理纸张，无产出为nil, error 序号、冲突、票据、预算、关闭或取消错误
 func (p *StreamPrintPlanner) BeginDocument(ctx context.Context, docIndex int, docSettings *PrintSettings) ([]PrintSheet, error) {
-	if p == nil {
+	if p == nil || p.seenDocs == nil {
 		return nil, fmt.Errorf("%w: nil stream print planner", ErrInvalid)
 	}
 	if p.flushed {
@@ -446,7 +446,7 @@ func (p *StreamPrintPlanner) skipUnselectedPage(ctx context.Context, docIndex, d
 // 入参: ctx 取消Context，nil采用Background, page 源页面尺寸、盒子与可选页级打印设置
 // 返回: []PrintSheet 本次产出的完整物理纸张，未凑满窗口或缓冲模式返回nil, *PrintColorPlan 当前页有效色彩计划，跳过或未声明时为nil, error 参数、票据、几何、容量、关闭或取消错误
 func (p *StreamPrintPlanner) pushPageWithColorPlan(ctx context.Context, page StreamPlanPage) ([]PrintSheet, *PrintColorPlan, error) {
-	if p == nil {
+	if p == nil || p.seenDocs == nil {
 		return nil, nil, fmt.Errorf("%w: nil stream print planner", ErrInvalid)
 	}
 	if p.flushed {
@@ -629,7 +629,7 @@ func (p *StreamPrintPlanner) pushPageWithColorPlan(ctx context.Context, page Str
 // 入参: ctx 取消Context，nil采用Background
 // 返回: []PrintSheet 最终产出的物理纸张列表, error 编排、容量或取消错误
 func (p *StreamPrintPlanner) Flush(ctx context.Context) ([]PrintSheet, error) {
-	if p == nil {
+	if p == nil || p.seenDocs == nil {
 		return nil, fmt.Errorf("%w: nil stream print planner", ErrInvalid)
 	}
 	if p.flushed {

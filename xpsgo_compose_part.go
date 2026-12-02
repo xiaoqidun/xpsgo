@@ -3409,6 +3409,7 @@ func transformCompositionPageMarkup(original []byte, format Format, transform co
 	var current *pageSpan
 	depth := 0
 	pageDepth := 0
+	resDepth := 0
 	mcDepth := 0
 	mcSawRes := false
 	mcSawOther := false
@@ -3432,29 +3433,43 @@ func transformCompositionPageMarkup(original []byte, format Format, transform co
 				selfClosing := len(tag) >= 2 && tag[len(tag)-2] == '/' && tag[len(tag)-1] == '>'
 				current = &pageSpan{node: node, start: int(start), startEnd: int(end), selfClosing: selfClosing, prefix: prefix}
 				pageDepth = depth
+				resDepth = 0
 				mcDepth = 0
 				pages = append(pages, current)
-			} else if current != nil {
+			} else if current != nil && resDepth == 0 {
 				if depth == pageDepth+1 {
 					if node.Name == (xml.Name{Space: namespace, Local: "FixedPage.Resources"}) {
-					} else if !current.hasBody && node.Name == (xml.Name{Space: mcNamespace, Local: "AlternateContent"}) {
+						if current.hasBody {
+							return fmt.Errorf("%w: FixedPage.Resources after page body", ErrInvalid)
+						}
+						resDepth = depth
+					} else if node.Name == (xml.Name{Space: mcNamespace, Local: "AlternateContent"}) {
 						mcDepth, mcSawRes, mcSawOther = depth, false, false
-					} else {
+					} else if node.Name.Space == namespace {
 						current.hasBody = true
 					}
-				} else if mcDepth != 0 && depth == mcDepth+2 {
+				} else if mcDepth != 0 && depth > mcDepth {
 					if node.Name == (xml.Name{Space: namespace, Local: "FixedPage.Resources"}) {
 						mcSawRes = true
-					} else {
+						resDepth = depth
+					} else if node.Name.Space != mcNamespace {
 						mcSawOther = true
 					}
 				}
 			}
 		case xml.EndElement:
 			if current != nil {
-				if mcDepth != 0 && depth == mcDepth {
+				if resDepth != 0 && depth == resDepth {
+					if mcDepth == 0 {
+						current.resourcesEnd = int(end)
+					}
+					resDepth = 0
+				} else if mcDepth != 0 && depth == mcDepth {
 					if mcSawRes && mcSawOther {
 						return fmt.Errorf("%w: mixed FixedPage.Resources and body in AlternateContent", ErrUnsupported)
+					}
+					if mcSawRes && current.hasBody {
+						return fmt.Errorf("%w: FixedPage.Resources after page body", ErrInvalid)
 					}
 					if mcSawRes {
 						current.resourcesEnd = int(end)
@@ -3462,12 +3477,11 @@ func transformCompositionPageMarkup(original []byte, format Format, transform co
 						current.hasBody = true
 					}
 					mcDepth = 0
-				} else if depth == pageDepth+1 && node.Name == (xml.Name{Space: namespace, Local: "FixedPage.Resources"}) {
-					current.resourcesEnd = int(end)
 				} else if depth == pageDepth {
 					current.endStart = int(start)
 					current = nil
 					pageDepth = 0
+					resDepth = 0
 					mcDepth = 0
 				}
 			}

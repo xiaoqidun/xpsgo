@@ -1341,7 +1341,6 @@ func buildSubsetCFFCompactPlan(ctx context.Context, font *cffFont, programs [][]
 		}
 	}
 	if randomUsed {
-		plan.programs = programs
 		plan.globalSubr = font.set.globalSubr
 		plan.localSubrs = make(map[[2]uint32][][]byte, len(activePrivates))
 		for key, priv := range activePrivates {

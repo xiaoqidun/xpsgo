@@ -1599,7 +1599,7 @@ func (p *signatureXML) certificates(node *xmlElement) ([][]byte, []crypto.Public
 			}
 			continue
 		case "RetrievalMethod":
-			keyNode, err := p.retrievalMethod(child)
+			keyNode, certURI, certType, hasCert, transforms, err := p.retrievalMethod(child)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1609,7 +1609,10 @@ func (p *signatureXML) certificates(node *xmlElement) ([][]byte, []crypto.Public
 				}
 				continue
 			}
-			data, embedded, err := p.retrievalCertificates(child)
+			if !hasCert {
+				continue
+			}
+			data, embedded, err := p.retrievalCertificates(certURI, certType, transforms)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1686,47 +1689,48 @@ func (p *signatureXML) certificates(node *xmlElement) ([][]byte, []crypto.Public
 	return result, publicKeys, nil
 }
 
-// retrievalMethod 校验KeyInfo的RetrievalMethod引用并拒绝包外远程证书位置，命中同文档KeyValue目标时返回该节点
+// retrievalMethod 校验KeyInfo的RetrievalMethod引用并拒绝包外远程证书位置，命中同文档KeyValue目标或包内证书引用时返回对应解析结果
 // 入参: node KeyInfo的RetrievalMethod元素
-// 返回: *xmlElement 已校验的同文档KeyValue目标元素，不适用时为nil, error 结构、远程证书、悬空片段、类型不符、能力或取消错误
-func (p *signatureXML) retrievalMethod(node *xmlElement) (*xmlElement, error) {
+// 返回: *xmlElement 已校验的同文档KeyValue目标元素，不适用时为nil, string 包内证书引用URI, string 规范化Type属性, bool 是否需要检索包内证书, []SignatureTransform 已校验的C14N检索变换列表, error 结构、远程证书、悬空片段、类型不符、能力或取消错误
+func (p *signatureXML) retrievalMethod(node *xmlElement) (*xmlElement, string, string, bool, []SignatureTransform, error) {
 	attrs, err := signatureAttributes(node, "URI", "Type")
 	if err != nil {
-		return nil, err
+		return nil, "", "", false, nil, err
 	}
 	uri, present := attrs["URI"]
 	uri = strings.Trim(uri, " \t\r\n")
 	typ := strings.Trim(attrs["Type"], " \t\r\n")
 	if !present || !uriReference(uri) || !uriReference(typ) || !xmlWhitespace(node.Text) {
-		return nil, fmt.Errorf("%w: RetrievalMethod URI, Type or content", ErrInvalid)
+		return nil, "", "", false, nil, fmt.Errorf("%w: RetrievalMethod URI, Type or content", ErrInvalid)
 	}
-	if err := p.retrievalTransforms(node); err != nil {
-		return nil, err
+	transforms, err := p.retrievalTransforms(node)
+	if err != nil {
+		return nil, "", "", false, nil, err
 	}
 	reference, err := url.Parse(uri)
 	if err != nil {
-		return nil, fmt.Errorf("%w: RetrievalMethod URI", ErrInvalid)
+		return nil, "", "", false, nil, fmt.Errorf("%w: RetrievalMethod URI", ErrInvalid)
 	}
 	certificate := typ == xmlSignatureNamespace+"X509Data" || typ == xmlSignatureNamespace+"rawX509Certificate"
 	keyValue := typ == xmlSignatureNamespace+"DSAKeyValue" || typ == xmlSignatureNamespace+"RSAKeyValue" || typ == xmlSignature11Namespace+"ECKeyValue"
 	nonCertificate := keyValue || typ == xmlSignatureNamespace+"PGPData" || typ == xmlSignatureNamespace+"SPKIData" || typ == xmlSignatureNamespace+"MgmtData"
 	if reference.Scheme != "" || strings.HasPrefix(uri, "//") {
 		if certificate {
-			return nil, fmt.Errorf("%w: XPS M10.18 forbids remote certificate RetrievalMethod", ErrInvalid)
+			return nil, "", "", false, nil, fmt.Errorf("%w: XPS M10.18 forbids remote certificate RetrievalMethod", ErrInvalid)
 		}
 		if nonCertificate && len(node.Children) == 0 {
-			return nil, nil
+			return nil, "", "", false, nil, nil
 		}
-		return nil, fmt.Errorf("%w: RetrievalMethod external information or transforms", ErrUnsupported)
+		return nil, "", "", false, nil, fmt.Errorf("%w: RetrievalMethod external information or transforms", ErrUnsupported)
 	}
 	if nonCertificate && strings.HasPrefix(uri, "#") && uri != "#" {
 		id, err := signatureReferenceID(uri)
 		if err != nil {
-			return nil, err
+			return nil, "", "", false, nil, err
 		}
 		target := p.ids[id]
 		if target == nil {
-			return nil, fmt.Errorf("%w: unresolved RetrievalMethod fragment", ErrInvalid)
+			return nil, "", "", false, nil, fmt.Errorf("%w: unresolved RetrievalMethod fragment", ErrInvalid)
 		}
 		if len(node.Children) == 0 {
 			want := xml.Name{Space: xmlSignatureNamespace, Local: strings.TrimPrefix(typ, xmlSignatureNamespace)}
@@ -1734,18 +1738,18 @@ func (p *signatureXML) retrievalMethod(node *xmlElement) (*xmlElement, error) {
 				want = xml.Name{Space: xmlSignature11Namespace, Local: strings.TrimPrefix(typ, xmlSignature11Namespace)}
 			}
 			if target.Name != want {
-				return nil, fmt.Errorf("%w: RetrievalMethod target differs from Type", ErrInvalid)
+				return nil, "", "", false, nil, fmt.Errorf("%w: RetrievalMethod target differs from Type", ErrInvalid)
 			}
 			if keyValue {
-				return target, nil
+				return target, "", "", false, nil, nil
 			}
-			return nil, nil
+			return nil, "", "", false, nil, nil
 		}
 	}
 	if certificate || typ == "" {
-		return nil, nil
+		return nil, uri, typ, true, transforms, nil
 	}
-	return nil, fmt.Errorf("%w: RetrievalMethod unclassified information", ErrUnsupported)
+	return nil, "", "", false, nil, fmt.Errorf("%w: RetrievalMethod unclassified information", ErrUnsupported)
 }
 
 // appendKeyValue 按XML-DSig规范解析单个公钥元素并计入工作字节与数量上限
@@ -1798,45 +1802,48 @@ func (p *signatureXML) appendKeyValue(value *xmlElement, publicKeys *[]crypto.Pu
 
 // retrievalTransforms 检查检索变换算法列表并禁止在KeyInfo中使用关系变换
 // 入参: node RetrievalMethod元素
-// 返回: error 子元素、属性、算法URI或取消错误
-func (p *signatureXML) retrievalTransforms(node *xmlElement) error {
+// 返回: []SignatureTransform 已校验的C14N检索变换列表, error 子元素、属性、算法URI或取消错误
+func (p *signatureXML) retrievalTransforms(node *xmlElement) ([]SignatureTransform, error) {
 	if len(node.Children) == 0 {
-		return nil
+		return nil, nil
 	}
 	if len(node.Children) != 1 || node.Children[0].Name != (xml.Name{Space: xmlSignatureNamespace, Local: "Transforms"}) {
-		return fmt.Errorf("%w: RetrievalMethod children", ErrInvalid)
+		return nil, fmt.Errorf("%w: RetrievalMethod children", ErrInvalid)
 	}
 	transforms := node.Children[0]
 	if _, err := signatureAttributes(transforms); err != nil {
-		return err
+		return nil, err
 	}
 	if len(transforms.Children) == 0 || !xmlWhitespace(transforms.Text) {
-		return fmt.Errorf("%w: RetrievalMethod transforms", ErrInvalid)
+		return nil, fmt.Errorf("%w: RetrievalMethod transforms", ErrInvalid)
 	}
+	result := make([]SignatureTransform, 0, len(transforms.Children))
 	for _, transform := range transforms.Children {
 		if err := checkContext(p.context); err != nil {
-			return err
+			return nil, err
 		}
 		if transform.Name != (xml.Name{Space: xmlSignatureNamespace, Local: "Transform"}) {
-			return fmt.Errorf("%w: RetrievalMethod transform element", ErrInvalid)
+			return nil, fmt.Errorf("%w: RetrievalMethod transform element", ErrInvalid)
 		}
 		attrs, err := signatureAttributes(transform, "Algorithm")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		algorithm, present := attrs["Algorithm"]
 		algorithm = strings.Trim(algorithm, " \t\r\n")
 		if !present || algorithm == "" || !uriReference(algorithm) {
-			return fmt.Errorf("%w: missing or invalid signature algorithm", ErrInvalid)
+			return nil, fmt.Errorf("%w: missing or invalid signature algorithm", ErrInvalid)
 		}
 		if !signatureCanonicalMethod(algorithm) {
-			return fmt.Errorf("%w: OPC M6.19 forbids KeyInfo retrieval transform", ErrInvalid)
+			return nil, fmt.Errorf("%w: OPC M6.19 forbids KeyInfo retrieval transform", ErrInvalid)
 		}
-		if _, _, err := signatureCanonicalNode(transform); err != nil {
-			return err
+		canonAlg, inclusive, err := signatureCanonicalNode(transform)
+		if err != nil {
+			return nil, err
 		}
+		result = append(result, SignatureTransform{Algorithm: canonAlg, InclusiveNamespaces: inclusive})
 	}
-	return nil
+	return result, nil
 }
 
 // readSignatureTime 按OPC的格式及值模式检查声明时间，不添加日期、时区或小数精度
@@ -2867,17 +2874,9 @@ func parseC14N11URI(raw string) (c14n11URI, error) {
 	head, query, hasQuery := strings.Cut(beforeFrag, "?")
 	result := c14n11URI{hasQuery: hasQuery, query: query}
 	rest := head
-	if colon := strings.IndexByte(head, ':'); colon > 0 {
-		candidate := head[:colon]
-		validScheme := candidate[0] >= 'A' && candidate[0] <= 'Z' || candidate[0] >= 'a' && candidate[0] <= 'z'
-		for i := 1; validScheme && i < len(candidate); i++ {
-			c := candidate[i]
-			validScheme = c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.'
-		}
-		if validScheme {
-			result.scheme = candidate
-			rest = head[colon+1:]
-		}
+	if colon := strings.IndexByte(head, ':'); colon > 0 && uriScheme(head[:colon]) {
+		result.scheme = head[:colon]
+		rest = head[colon+1:]
 	}
 	if strings.HasPrefix(rest, "//") {
 		result.hasAuth = true

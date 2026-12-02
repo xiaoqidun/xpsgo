@@ -108,16 +108,15 @@ type streamHashEntry struct {
 
 // streamPieceSink 为逐行流式图像编码提供可选分片直写ZIP通道，避免整图载荷驻留内存
 type streamPieceSink struct {
-	writer    *StreamWriter
-	ctx       context.Context
-	part      string
-	maxBytes  int64
-	written   int64
-	pieceIdx  int
-	direct    io.Writer
-	buf       bytes.Buffer
-	touched   bool
-	finalized bool
+	writer   *StreamWriter
+	ctx      context.Context
+	part     string
+	maxBytes int64
+	written  int64
+	pieceIdx int
+	direct   io.Writer
+	buf      bytes.Buffer
+	touched  bool
 }
 
 // streamResourceRef 保存单个页面或远程资源字典引用的规范资源部件URI、用途及可选TTC字体面序号
@@ -464,7 +463,7 @@ func (w *StreamWriter) SequencePart() string {
 // 入参: docIndex 零基固定文档序号
 // 返回: string 固定文档部件URI, error 接收器非法或序号越界错误
 func (w *StreamWriter) DocumentPart(docIndex int) (string, error) {
-	if w == nil {
+	if w == nil || w.archive == nil {
 		return "", fmt.Errorf("%w: nil stream writer", ErrInvalid)
 	}
 	w.mu.Lock()
@@ -494,6 +493,9 @@ func (w *StreamWriter) BeginDocument(ctx context.Context) (int, error) {
 // 入参: ctx 已规范化取消Context
 // 返回: int 新固定文档序号, error 名称、类型、预算、取消或写出错误
 func (w *StreamWriter) beginDocumentLocked(ctx context.Context) (int, error) {
+	if w.currentDoc >= 0 && len(w.documents[w.currentDoc].Pages) == 0 {
+		return 0, fmt.Errorf("%w: stream document %s requires at least one page", ErrInvalid, w.documents[w.currentDoc].Part)
+	}
 	const pattern = "/Documents/%d/FixedDoc.fdoc"
 	part, err := w.newNameLocked(pattern, ctx)
 	if err != nil {
@@ -1501,9 +1503,6 @@ func (h *StreamJXRImageWriter) runWrite(ctx context.Context, fn func(context.Con
 	if h.writer.failed != nil {
 		return h.writer.failed
 	}
-	if h.enc == nil {
-		return fmt.Errorf("%w: nil stream JXR image writer", ErrInvalid)
-	}
 	h.sink.ctx = ctx
 	h.writer.counted.context = ctx
 	h.writer.archive.context = ctx
@@ -1639,10 +1638,6 @@ func (h *StreamJXRImageWriter) Close(ctx context.Context) error {
 		h.closeErr = h.writer.failed
 		return h.closeErr
 	}
-	if h.enc == nil {
-		h.closeErr = fmt.Errorf("%w: nil stream JXR image writer", ErrInvalid)
-		return h.closeErr
-	}
 	h.sink.ctx = ctx
 	h.writer.counted.context = ctx
 	h.writer.archive.context = ctx
@@ -1689,12 +1684,9 @@ func (h *StreamJXRImageWriter) Abort() error {
 		h.writer.activeStreamPart = ""
 	}
 	h.enc = nil
-	if h.sink != nil {
-		h.sink.buf.Reset()
-		h.sink.finalized = true
-		if h.sink.touched {
-			h.writer.failLocked(fmt.Errorf("%w: streaming JXR image %s aborted after partial write", ErrInvalid, h.part))
-		}
+	h.sink.buf.Reset()
+	if h.sink.touched {
+		h.writer.failLocked(fmt.Errorf("%w: streaming JXR image %s aborted after partial write", ErrInvalid, h.part))
 	}
 	return nil
 }
@@ -1783,9 +1775,6 @@ func (h *StreamPNGImageWriter) WriteRow(ctx context.Context, row []byte) error {
 	if h.writer.failed != nil {
 		return h.writer.failed
 	}
-	if h.enc == nil {
-		return fmt.Errorf("%w: nil stream PNG image writer", ErrInvalid)
-	}
 	h.sink.ctx = ctx
 	h.writer.counted.context = ctx
 	h.writer.archive.context = ctx
@@ -1821,23 +1810,15 @@ func (h *StreamPNGImageWriter) Close(ctx context.Context) error {
 		h.writer.activeStreamPart = ""
 	}
 	if h.writer.closed {
-		if h.enc != nil {
-			h.enc.closed = true
-			h.enc = nil
-		}
+		h.enc.closed = true
+		h.enc = nil
 		h.closeErr = ErrClosed
 		return h.closeErr
 	}
 	if h.writer.failed != nil {
-		if h.enc != nil {
-			h.enc.closed = true
-			h.enc = nil
-		}
+		h.enc.closed = true
+		h.enc = nil
 		h.closeErr = h.writer.failed
-		return h.closeErr
-	}
-	if h.enc == nil {
-		h.closeErr = fmt.Errorf("%w: nil stream PNG image writer", ErrInvalid)
 		return h.closeErr
 	}
 	h.sink.ctx = ctx
@@ -1885,16 +1866,11 @@ func (h *StreamPNGImageWriter) Abort() error {
 	if h.writer.activeStreamPart == h.part {
 		h.writer.activeStreamPart = ""
 	}
-	if h.enc != nil {
-		h.enc.closed = true
-		h.enc = nil
-	}
-	if h.sink != nil {
-		h.sink.buf.Reset()
-		h.sink.finalized = true
-		if h.sink.touched {
-			h.writer.failLocked(fmt.Errorf("%w: streaming PNG image %s aborted after partial write", ErrInvalid, h.part))
-		}
+	h.enc.closed = true
+	h.enc = nil
+	h.sink.buf.Reset()
+	if h.sink.touched {
+		h.writer.failLocked(fmt.Errorf("%w: streaming PNG image %s aborted after partial write", ErrInvalid, h.part))
 	}
 	return nil
 }
@@ -2004,9 +1980,6 @@ func (w *StreamWriter) prepareStreamImagePartLocked(ctx context.Context, pattern
 func validateStreamImageCommonOptions(ctx context.Context, options StreamImageRowOptions, maxPixels uint64, iccSpace string) (float64, float64, error) {
 	if options.Width < 1 || options.Height < 1 {
 		return 0, 0, fmt.Errorf("%w: invalid streaming image dimensions", ErrInvalid)
-	}
-	if maxPixels == 0 {
-		maxPixels = DefaultImageOptions().MaxPixels
 	}
 	if options.Width > rasterMaxDimension || options.Height > rasterMaxDimension || uint64(options.Width) > maxPixels/uint64(options.Height) {
 		return 0, 0, fmt.Errorf("%w: image exceeds MaxImagePixels", ErrLimit)
@@ -3004,7 +2977,7 @@ func (w *StreamWriter) SetThumbnail(ctx context.Context, targetPart string, data
 		return "", err
 	}
 	collect, flush := newWarningBuffer(w.warning)
-	if _, _, err := validateThumbnailPayloadWithWarning(ctx, data, w.limits.MaxPartBytes, w.maxImagePixels, part, collect); err != nil {
+	if err := validateThumbnailPayloadWithWarning(ctx, data, media, w.limits.MaxPartBytes, w.maxImagePixels, part, collect); err != nil {
 		return "", err
 	}
 	if err := w.canWritePartWithRelLocked(part, source, media, int64(len(data))); err != nil {
@@ -3274,7 +3247,7 @@ func (w *StreamWriter) SetSignatureDefinitions(ctx context.Context, docIndex int
 // 返回: error 结构、依赖、导航、故事、编码、预算、取消或ZIP关闭错误
 func (w *StreamWriter) Close(ctx context.Context) error {
 	ctx = normalizeContext(ctx)
-	if w == nil {
+	if w == nil || w.archive == nil {
 		return fmt.Errorf("%w: nil stream writer", ErrInvalid)
 	}
 	w.mu.Lock()
@@ -3602,9 +3575,6 @@ func (w *StreamWriter) buildDiscardHintsLocked() []DiscardHint {
 			effective = minIdx
 		}
 		sentinelIdx := effective + 1
-		if sentinelIdx < 0 {
-			sentinelIdx = 0
-		}
 		if sentinelIdx >= len(w.allPages) {
 			continue
 		}
@@ -3617,7 +3587,7 @@ func (w *StreamWriter) buildDiscardHintsLocked() []DiscardHint {
 // 入参: ctx 已规范化取消Context
 // 返回: error 空指针、已关闭或已失败状态错误
 func (w *StreamWriter) lock(ctx context.Context) error {
-	if w == nil {
+	if w == nil || w.archive == nil {
 		return fmt.Errorf("%w: nil stream writer", ErrInvalid)
 	}
 	w.mu.Lock()
@@ -3823,7 +3793,6 @@ func (s *streamPieceSink) Write(p []byte) (int, error) {
 			}
 			s.direct = out
 		}
-		s.touched = true
 		n, err := s.direct.Write(p)
 		s.written += int64(n)
 		return n, err
@@ -3859,10 +3828,6 @@ func (s *streamPieceSink) Write(p []byte) (int, error) {
 // finish 刷写剩余分片或Store/Optimize整部件缓冲至底层ZIP流，复用writeZIPBufferEntry与prepareRawZIPHeader保持时间戳和UTF-8标志一致
 // 返回: error 写出错误
 func (s *streamPieceSink) finish() error {
-	if s.finalized {
-		return nil
-	}
-	s.finalized = true
 	pieceLimit := s.pieceSize()
 	if pieceLimit == 0 && s.writer.compression == CompressionDeflate {
 		if s.direct == nil {

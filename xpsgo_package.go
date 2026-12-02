@@ -360,7 +360,7 @@ func (p *packageReader) readPartContext(ctx context.Context, name string) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	if p.warning != nil && !strings.EqualFold(canonical, opcTypesName) {
+	if p.warning != nil {
 		if _, err := p.contentType(canonical); err != nil {
 			return nil, err
 		}
@@ -720,18 +720,17 @@ func (p *packageReader) relationshipsContext(ctx context.Context, source string)
 		}
 	}
 	if source != "/" {
-		canonical := source
-		key := strings.ToLower(canonical)
+		key := strings.ToLower(source)
 		if _, ok := p.parts[key]; !ok {
 			return nil, fmt.Errorf("%w: part %q: %w", ErrNotFound, key, fs.ErrNotExist)
 		}
-		if p.warning != nil && !strings.EqualFold(canonical, opcTypesName) {
-			if _, err := p.contentType(canonical); err != nil {
+		if p.warning != nil {
+			if _, err := p.contentType(source); err != nil {
 				return nil, err
 			}
 		}
-		slash := strings.LastIndexByte(canonical, '/')
-		name = canonical[:slash+1] + "_rels/" + canonical[slash+1:] + ".rels"
+		slash := strings.LastIndexByte(source, '/')
+		name = source[:slash+1] + "_rels/" + source[slash+1:] + ".rels"
 	}
 	key := strings.ToLower(name)
 	if _, ok := p.parts[key]; !ok {
@@ -755,12 +754,8 @@ func (p *packageReader) readRelationships(source, name string) ([]Relationship, 
 // 返回: []Relationship 完整关系, error 读取、XML、结构或关系错误
 func (p *packageReader) readRelationshipsContext(ctx context.Context, source, name string) ([]Relationship, error) {
 	if p.warning != nil {
-		media, err := p.contentType(name)
-		if err != nil {
+		if _, err := p.contentType(name); err != nil {
 			return nil, err
-		}
-		if !strings.EqualFold(media, opcRelsType) {
-			return nil, fmt.Errorf("%w: relationship part %q content type %q", ErrInvalid, name, media)
 		}
 	}
 	key := strings.ToLower(name)
@@ -1596,9 +1591,6 @@ func readPackageZIPEnd(ctx context.Context, input io.ReaderAt, size int64, limit
 			return binary.LittleEndian.Uint32(digital[:]) == packageZIPDigitalSignature && pos+6+int64(binary.LittleEndian.Uint16(digital[4:])) == limit, nil
 		}
 		hasDigitalSig := func(pos int64) (bool, error) {
-			if pos == boundary {
-				return true, nil
-			}
 			if pos < 0 || boundary-pos < 6 {
 				return false, nil
 			}

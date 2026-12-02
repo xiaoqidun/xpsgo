@@ -599,9 +599,6 @@ func resolveXPSWorkers(requested, tasks int) int {
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
 	}
-	if workers < 1 {
-		return 1
-	}
 	return min(tasks, workers)
 }
 
@@ -661,9 +658,6 @@ func runXPSWorkerSlots(ctx context.Context, workers, tasks int, fn func(context.
 	hasPanic := false
 	panicTask := tasks
 	recordErr := func(task int, taskErr error) {
-		if taskErr == nil {
-			return
-		}
 		isCancelErr := errors.Is(taskErr, context.Canceled) || errors.Is(taskErr, context.DeadlineExceeded)
 		errMu.Lock()
 		if firstErr == nil || !isCancelErr && !hasRealErr || (!isCancelErr || !hasRealErr) && task < firstTask {
