@@ -161,9 +161,6 @@ func (p *StreamPage) Progress() StreamProgress {
 // 入参: src 原始页面头信息
 // 返回: *PageHeader 独立页面头副本
 func clonePageHeader(src *PageHeader) *PageHeader {
-	if src == nil {
-		return nil
-	}
 	copied := *src
 	copied.Diagnostics = slices.Clone(src.Diagnostics)
 	return &copied
@@ -194,9 +191,6 @@ func pageHeaderFromPage(page *Page) *PageHeader {
 // 入参: header 轻量页面头信息
 // 返回: *Page 仅含页头字段的轻量Page
 func pageStubFromHeader(header *PageHeader) *Page {
-	if header == nil {
-		return nil
-	}
 	return &Page{
 		Part:          header.Part,
 		Width:         header.Width,
@@ -2400,9 +2394,6 @@ func cloneOptionalString(value *string) *string {
 // 入参: src 原始核心属性
 // 返回: *CoreProperties 独立深拷贝
 func cloneCoreProperties(src *CoreProperties) *CoreProperties {
-	if src == nil {
-		return nil
-	}
 	dst := &CoreProperties{
 		Part:           src.Part,
 		Category:       cloneOptionalString(src.Category),
@@ -2441,9 +2432,6 @@ func cloneCoreProperties(src *CoreProperties) *CoreProperties {
 // 入参: src 原始文档结构
 // 返回: *DocumentStructure 独立深拷贝
 func cloneDocumentStructure(src *DocumentStructure) *DocumentStructure {
-	if src == nil {
-		return nil
-	}
 	dst := &DocumentStructure{Part: src.Part}
 	if src.Outline != nil {
 		outline := &DocumentOutline{Language: src.Outline.Language}
@@ -2496,9 +2484,6 @@ func cloneContentStructures(src []ContentStructure) []ContentStructure {
 // 入参: src 原始故事片段
 // 返回: *StoryFragments 独立深拷贝
 func cloneStoryFragments(src *StoryFragments) *StoryFragments {
-	if src == nil {
-		return nil
-	}
 	dst := &StoryFragments{Part: src.Part}
 	if len(src.Fragments) != 0 {
 		dst.Fragments = make([]StoryFragment, len(src.Fragments))

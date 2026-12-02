@@ -1092,9 +1092,6 @@ func printOptionProperties(option *PrintSetting, names ...string) error {
 // 入参: settings 原有效打印设置
 // 返回: *PrintSettings 独立过滤后的打印设置
 func printStripPrivateExtensions(settings *PrintSettings) *PrintSettings {
-	if settings == nil {
-		return nil
-	}
 	elements := make([]PrintSetting, 0, len(settings.Elements))
 	for _, element := range settings.Elements {
 		if stripped, keep := printStripPrivateSetting(element); keep {

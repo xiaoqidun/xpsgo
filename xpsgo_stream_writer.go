@@ -99,7 +99,7 @@ type streamWrittenPart struct {
 	media string
 }
 
-// streamHashEntry 保存已落盘资源的内容摘要、长度、媒体类型及规范路径，供流式去重复用
+// streamHashEntry 保存已落盘资源的规范路径、媒体类型及字节长度，供流式去重复用
 type streamHashEntry struct {
 	name  string
 	media string
@@ -874,14 +874,11 @@ func buildStreamDeferredFont(data []byte, part, media string, obfuscate, isColle
 // recordDeferredFontGlyphsLocked 扫描页面或远程资源字典XML中的Glyphs元素，增量记录其对已注册延迟字体的GID使用集合
 // 入参: sourcePart 所属页面或远程字典部件URI, root XML根节点
 func (w *StreamWriter) recordDeferredFontGlyphsLocked(sourcePart string, root *xmlElement) {
-	if len(w.deferredFonts) == 0 || root == nil {
+	if len(w.deferredFonts) == 0 {
 		return
 	}
 	var walk func(*xmlElement)
 	walk = func(node *xmlElement) {
-		if node == nil {
-			return
-		}
 		if node.Name.Local == "Glyphs" && (node.Name.Space == xpsNamespace || node.Name.Space == openXPSNamespace) {
 			if rawURI, ok := node.attribute("FontUri"); ok {
 				uri, faceIdx, _, err := ParseFontURI(strings.Trim(rawURI, " \t\r\n"))
@@ -981,7 +978,7 @@ func (w *StreamWriter) flushDeferredFontsLocked(ctx context.Context, releasedOnl
 			return err
 		}
 		df := w.deferredFonts[key]
-		if df == nil || df.flushed {
+		if df.flushed {
 			continue
 		}
 		if releasedOnly {
@@ -1000,11 +997,15 @@ func (w *StreamWriter) flushDeferredFontsLocked(ctx context.Context, releasedOnl
 					glyphs = append(glyphs, gid)
 				}
 			}
-			subset, subErr := SubsetFont(ctx, df.data, glyphs, &FontSubsetOptions{
+			subOpts := &FontSubsetOptions{
 				MaxBytes:         w.limits.MaxPartBytes,
 				AllowMissingCmap: true,
 				CompactGIDs:      false,
-			})
+			}
+			if w.warning != nil {
+				subOpts.warning = func(Diagnostic) {}
+			}
+			subset, subErr := SubsetFont(ctx, df.data, glyphs, subOpts)
 			if subErr == nil && len(subset) > 0 && len(subset) <= len(outBytes) {
 				outBytes = subset
 			} else if subErr != nil && ctx.Err() != nil {
@@ -2264,7 +2265,11 @@ func (w *StreamWriter) AddPart(ctx context.Context, part, media string, data []b
 		return err
 	}
 	defer w.mu.Unlock()
-	return w.addPartLocked(ctx, part, media, data)
+	canonical, err := w.validateAddPartHeaderLocked(part, media)
+	if err != nil {
+		return err
+	}
+	return w.addPartLocked(ctx, canonical, media, data)
 }
 
 // AddPartFromReader 按OPC规则与媒体类型校验后将自定义或扩展部件流式写入底层ZIP，普通二进制载荷采用恒定内存直通拷贝
@@ -2362,14 +2367,10 @@ func (w *StreamWriter) validateAddPartHeaderLocked(part, media string) (string, 
 	return canonical, nil
 }
 
-// addPartLocked 在持有互斥锁时完成AddPart的完整校验、落盘及远程字典与字体登记
-// 入参: ctx 已规范化取消Context, part 部件URI, media 内容类型, data 部件原始字节
-// 返回: error 名称冲突、媒体类型、字典结构、字体许可、预算、取消或写出错误
-func (w *StreamWriter) addPartLocked(ctx context.Context, part, media string, data []byte) error {
-	canonical, err := w.validateAddPartHeaderLocked(part, media)
-	if err != nil {
-		return err
-	}
+// addPartLocked 在持有互斥锁时完成AddPart的载荷校验、落盘及远程字典与字体登记
+// 入参: ctx 已规范化取消Context, canonical 规范化部件URI, media 内容类型, data 部件原始字节
+// 返回: error 字典结构、字体许可、预算、取消或写出错误
+func (w *StreamWriter) addPartLocked(ctx context.Context, canonical, media string, data []byte) error {
 	var parsedDictRoot *xmlElement
 	var parsedDictDeps []streamResourceRef
 	var parsedDictNavs []string
@@ -2378,7 +2379,7 @@ func (w *StreamWriter) addPartLocked(ctx context.Context, part, media string, da
 		if int64(len(data)) > w.limits.MaxPartBytes {
 			return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
 		}
-		root, err := decodeXML(data, w.limits)
+		root, err := decodeXMLReader(bytes.NewReader(data), w.limits, ctx, nil)
 		if err != nil {
 			return err
 		}
@@ -4414,7 +4415,9 @@ func (w *StreamWriter) flushResolvedLateSourcesLocked(ctx context.Context) error
 					pagePendingDict = true
 					docPending = true
 				} else if dep.kind == requiredFont {
-					docPending = true
+					if _, isDeferred := w.deferredFonts[depKey]; !isDeferred {
+						docPending = true
+					}
 				}
 			}
 			if err := w.appendRelationLocked(rec.pagePart, reqType, dep.part, false); err != nil {

@@ -2015,9 +2015,6 @@ func encodePrintSettingsDocument(output io.Writer, settings *PrintSettings, opti
 	if err := checkContext(options.context); err != nil {
 		return 0, err
 	}
-	if settings == nil {
-		return 0, fmt.Errorf("%w: nil print settings", ErrInvalid)
-	}
 	capabilities := mode != printDocumentTicket
 	version := settings.Version
 	if mode == printDocumentDeviceCapabilities {
@@ -2228,7 +2225,13 @@ func (e *printSettingsEncoder) writeEscaped(text string, attr bool) error {
 // 入参: name 属性词法名称, value 属性值文本
 // 返回: error 字节预算超限或输出错误
 func (e *printSettingsEncoder) writeAttr(name, value string) error {
-	if err := e.writeRaw(" " + name + `="`); err != nil {
+	if err := e.writeRaw(" "); err != nil {
+		return err
+	}
+	if err := e.writeRaw(name); err != nil {
+		return err
+	}
+	if err := e.writeRaw(`="`); err != nil {
 		return err
 	}
 	if err := e.writeEscaped(value, true); err != nil {
@@ -2273,6 +2276,40 @@ func (e *printSettingsEncoder) resolveQName(scope map[string]string, name xml.Na
 		return name.Local
 	}
 	return printSettingsPrefix(scope, name.Space) + ":" + name.Local
+}
+
+// writeQName 按当前命名空间作用域零拼接写出或计费限定名
+// 入参: scope 命名空间作用域, name 展开名称, attr 是否按属性值规则转义本地名
+// 返回: error 字节预算超限或输出错误
+func (e *printSettingsEncoder) writeQName(scope map[string]string, name xml.Name, attr bool) error {
+	if name.Space != "" {
+		if err := e.writeRaw(printSettingsPrefix(scope, name.Space)); err != nil {
+			return err
+		}
+		if err := e.writeRaw(":"); err != nil {
+			return err
+		}
+	}
+	return e.writeEscaped(name.Local, attr)
+}
+
+// writeAttrQName 零拼接写出属性限定名与QName属性值
+// 入参: scope 命名空间作用域, attrName 属性展开名称, value QName属性值
+// 返回: error 字节预算超限或输出错误
+func (e *printSettingsEncoder) writeAttrQName(scope map[string]string, attrName, value xml.Name) error {
+	if err := e.writeRaw(" "); err != nil {
+		return err
+	}
+	if err := e.writeQName(scope, attrName, false); err != nil {
+		return err
+	}
+	if err := e.writeRaw(`="`); err != nil {
+		return err
+	}
+	if err := e.writeQName(scope, value, true); err != nil {
+		return err
+	}
+	return e.writeRaw(`"`)
 }
 
 // collectValueQName 在Pass1收集含QName标量值所需的前缀，保留无冲突词法前缀以便保持值长度不变
@@ -2529,21 +2566,36 @@ func (e *printSettingsEncoder) writeV1(value PrintSetting) error {
 				activeScope = localScope
 			}
 		}
-		tag := e.resolveQName(activeScope, xml.Name{Space: printFrameworkNS, Local: local})
-		typeAttr := e.resolveQName(activeScope, xml.Name{Space: xsiNamespace, Local: "type"})
-		typeVal := e.resolveQName(activeScope, kind)
-		if err := e.writeRaw("<" + tag); err != nil {
+		tagName := xml.Name{Space: printFrameworkNS, Local: local}
+		if err := e.writeRaw("<"); err != nil {
 			return err
 		}
-		if err := e.writeAttr(typeAttr, typeVal); err != nil {
+		if err := e.writeQName(activeScope, tagName, false); err != nil {
+			return err
+		}
+		if err := e.writeAttrQName(activeScope, xml.Name{Space: xsiNamespace, Local: "type"}, kind); err != nil {
 			return err
 		}
 		for _, pair := range localAttrs {
-			attrName := "xmlns"
-			if pair[0] != "" {
-				attrName += ":" + pair[0]
+			if pair[0] == "" {
+				if err := e.writeAttr("xmlns", pair[1]); err != nil {
+					return err
+				}
+				continue
 			}
-			if err := e.writeAttr(attrName, pair[1]); err != nil {
+			if err := e.writeRaw(" xmlns:"); err != nil {
+				return err
+			}
+			if err := e.writeRaw(pair[0]); err != nil {
+				return err
+			}
+			if err := e.writeRaw(`="`); err != nil {
+				return err
+			}
+			if err := e.writeEscaped(pair[1], true); err != nil {
+				return err
+			}
+			if err := e.writeRaw(`"`); err != nil {
 				return err
 			}
 		}
@@ -2553,20 +2605,28 @@ func (e *printSettingsEncoder) writeV1(value PrintSetting) error {
 		if err := e.writeEscaped(text, false); err != nil {
 			return err
 		}
-		return e.writeRaw("</" + tag + ">")
+		if err := e.writeRaw("</"); err != nil {
+			return err
+		}
+		if err := e.writeQName(activeScope, tagName, false); err != nil {
+			return err
+		}
+		return e.writeRaw(">")
 	}
-	tag := e.resolveQName(e.scope, xml.Name{Space: printFrameworkNS, Local: local})
-	if err := e.writeRaw("<" + tag); err != nil {
+	tagName := xml.Name{Space: printFrameworkNS, Local: local}
+	if err := e.writeRaw("<"); err != nil {
+		return err
+	}
+	if err := e.writeQName(e.scope, tagName, false); err != nil {
 		return err
 	}
 	if value.Constraint != PrintConstraintUnknown {
-		cVal := e.resolveQName(e.scope, xml.Name{Space: printKeywordsNS, Local: printConstraintNames[value.Constraint]})
-		if err := e.writeAttr("constrained", cVal); err != nil {
+		if err := e.writeAttrQName(e.scope, xml.Name{Local: "constrained"}, xml.Name{Space: printKeywordsNS, Local: printConstraintNames[value.Constraint]}); err != nil {
 			return err
 		}
 	}
 	if value.Name != (xml.Name{}) {
-		if err := e.writeAttr("name", e.resolveQName(e.scope, value.Name)); err != nil {
+		if err := e.writeAttrQName(e.scope, xml.Name{Local: "name"}, value.Name); err != nil {
 			return err
 		}
 	}
@@ -2578,7 +2638,13 @@ func (e *printSettingsEncoder) writeV1(value PrintSetting) error {
 			return err
 		}
 	}
-	return e.writeRaw("</" + tag + ">")
+	if err := e.writeRaw("</"); err != nil {
+		return err
+	}
+	if err := e.writeQName(e.scope, tagName, false); err != nil {
+		return err
+	}
+	return e.writeRaw(">")
 }
 
 // writeV2 在Pass2按PSF2直接关键字语法流式写出或精确计费节点子树

@@ -2252,7 +2252,16 @@ func DerivePrintCapabilitiesWithOptions(ctx context.Context, pdc *PrintSettings,
 	if err != nil {
 		return nil, nil, err
 	}
-	effectiveTicket.Version = 1
+	if effectiveTicket.Version != 1 {
+		effectiveTicket.Version = 1
+		effectiveTicket, err = validatePrintSettingsModel(effectiveTicket, configuration, printDocumentTicket)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := validatePrintSettingsOutputBudget(effectiveTicket, configuration, printDocumentTicket); err != nil {
+		return nil, nil, err
+	}
 	state := printExtractDeriveState(effectiveTicket, pdcModel, configuration)
 	capsElements := make([]PrintSetting, 0, len(pdcModel.Elements)+1)
 	replacedImageable := false
@@ -2288,11 +2297,17 @@ func DerivePrintCapabilitiesWithOptions(ctx context.Context, pdc *PrintSettings,
 		if err := customConstraints(configuration.context, printCloneSettings(effectiveTicket), derived); err != nil {
 			return nil, nil, err
 		}
-		rechecked, err := validatePrintSettingsModel(&PrintSettings{Version: derived.Version, Elements: derived.Elements}, configuration, printDocumentCapabilities)
+		if derived.Version != 0 && derived.Version != 1 {
+			return nil, nil, fmt.Errorf("%w: derived print capabilities requires framework version 1", ErrInvalid)
+		}
+		rechecked, err := validatePrintSettingsModel(&PrintSettings{Version: 1, Elements: derived.Elements}, configuration, printDocumentCapabilities)
 		if err != nil {
 			return nil, nil, err
 		}
-		derived = &PrintCapabilities{Version: rechecked.Version, Elements: rechecked.Elements}
+		derived = &PrintCapabilities{Version: 1, Elements: rechecked.Elements}
+	}
+	if err := validatePrintSettingsOutputBudget(&PrintSettings{Version: 1, Elements: derived.Elements}, configuration, printDocumentCapabilities); err != nil {
+		return nil, nil, err
 	}
 	return derived, effectiveTicket, nil
 }

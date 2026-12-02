@@ -377,21 +377,14 @@ func (p *StreamPrintPlanner) Capability() PrintStreamCapability {
 	return result
 }
 
-// willSelectPage 预判指定文档与文档内零基页号是否落入当前有效DocumentPageRanges范围内
-// 入参: docIndex 零基文档序号, localIndex 零基文档内页序号
+// willSelectPage 预判当前活动文档内零基页号是否落入当前有效DocumentPageRanges范围内
+// 入参: localIndex 零基文档内页序号
 // 返回: bool 是否会被选中参与编排
-func (p *StreamPrintPlanner) willSelectPage(docIndex, localIndex int) bool {
-	if p == nil || localIndex < 0 {
+func (p *StreamPrintPlanner) willSelectPage(localIndex int) bool {
+	if !p.activeDoc.hasPageRanges {
 		return true
 	}
-	targetCfg := p.activeDoc
-	if !p.activeDocSet || docIndex != p.activeDocIndex {
-		targetCfg = p.defaultDoc
-	}
-	if !targetCfg.hasPageRanges {
-		return true
-	}
-	return streamPageRangeContains(targetCfg.rangeSpans, int64(localIndex)+1)
+	return streamPageRangeContains(p.activeDoc.rangeSpans, int64(localIndex)+1)
 }
 
 // PushPage 输入单个源页面，自动按页码范围过滤；直通或滑动窗口模式攒满物理纸张后立即返回对应PrintSheet并释放窗口内存，随机访问模式缓冲页头待Flush统一编排
@@ -1822,6 +1815,13 @@ func ConsumeStreamPrintPlan(ctx context.Context, input io.Reader, options *Strea
 		pinnedByPage: make(map[int][]string),
 	}
 	defer coord.releaseAll()
+	hasCallbacks := hasStreamReadCallbacks(streamOpts) || onSheet != nil || onComplete != nil
+	warnFlush := func() {}
+	if streamOpts.Warning != nil && !hasCallbacks {
+		var warnCollect func(Diagnostic)
+		warnCollect, warnFlush = newWarningBuffer(wrapWarning(streamOpts.Warning))
+		streamOpts.Warning = warnCollect
+	}
 	streamOpts.OnPage = func(pageCtx context.Context, sp *StreamPage) error {
 		if userOnPage != nil {
 			if err := userOnPage(pageCtx, sp); err != nil {
@@ -1842,16 +1842,17 @@ func ConsumeStreamPrintPlan(ctx context.Context, input io.Reader, options *Strea
 			return coord.finish(ctx, source, complete)
 		},
 	}
-	return consumeStreamInternal(ctx, input, &streamOpts, hooks)
+	if err := consumeStreamInternal(ctx, input, &streamOpts, hooks); err != nil {
+		return err
+	}
+	warnFlush()
+	return nil
 }
 
 // promoteStreamMemoryToRetained 在流中途发现需要完流签名验签且尚未发生任何分块回收时，就地将可回收内存存储原子转换为有界非回收内存存储
 // 入参: owner 流式包状态
 // 返回: error 已回收、缺失分块或超限错误
 func promoteStreamMemoryToRetained(owner *streamPackage) error {
-	if owner == nil {
-		return nil
-	}
 	if owner.reclaimed {
 		return fmt.Errorf("%w: digital signature verification requires completed package stream", ErrUnsupported)
 	}
@@ -2095,7 +2096,7 @@ func (c *streamPrintCoordinator) handlePage(ctx context.Context, sp *StreamPage)
 			}
 		}
 	}
-	if !c.planner.willSelectPage(docIdx, sp.view.pageIndex) {
+	if !c.planner.willSelectPage(sp.view.pageIndex) {
 		if !needDocSwitch {
 			release()
 		}

@@ -576,9 +576,6 @@ func (r *printWatermarkRenderer) elements(part string, elements []Element, water
 // 入参: part 源页面部件, watermark 水印描述
 // 返回: *Canvas 水印独立画布, PrintWatermarkLayer 叠放层级, error 描述、字体、排版、预算或取消错误
 func (r *printWatermarkRenderer) watermarkCanvas(part string, watermark *PrintWatermark) (*Canvas, PrintWatermarkLayer, error) {
-	if watermark == nil {
-		return nil, PrintWatermarkLayerUnknown, nil
-	}
 	mark := *watermark
 	canvas, _, err := r.materialize(part, mark, false)
 	if err != nil {

@@ -1969,11 +1969,8 @@ func printCloneSetting(setting PrintSetting) PrintSetting {
 
 // printCloneSettings 深拷贝PrintSettings结构及其全部节点树与PDC变更标识
 // 入参: src 源打印设置
-// 返回: *PrintSettings 独立深拷贝，源为nil时返回nil
+// 返回: *PrintSettings 独立深拷贝
 func printCloneSettings(src *PrintSettings) *PrintSettings {
-	if src == nil {
-		return nil
-	}
 	dst := &PrintSettings{Version: src.Version, CapabilitiesChangeID: src.CapabilitiesChangeID}
 	if len(src.Elements) != 0 {
 		dst.Elements = make([]PrintSetting, len(src.Elements))

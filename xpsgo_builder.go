@@ -388,6 +388,9 @@ func (p *ImageCMYK16) ColorModel() color.Model {
 // Bounds 返回16位CMYK图像的像素边界矩形
 // 返回: image.Rectangle 图像边界矩形
 func (p *ImageCMYK16) Bounds() image.Rectangle {
+	if p == nil {
+		return image.Rectangle{}
+	}
 	return p.Rect
 }
 
@@ -402,35 +405,46 @@ func (p *ImageCMYK16) At(x, y int) color.Color {
 // 入参: x 横坐标, y 纵坐标
 // 返回: ColorCMYK16 像素16位CMYK颜色
 func (p *ImageCMYK16) CMYK16At(x, y int) ColorCMYK16 {
-	if !(image.Point{X: x, Y: y}.In(p.Rect)) {
+	if p == nil || !(image.Point{X: x, Y: y}.In(p.Rect)) {
 		return ColorCMYK16{}
 	}
-	off := p.PixOffset(x, y)
+	off := int64(y-p.Rect.Min.Y)*int64(p.Stride) + int64(x-p.Rect.Min.X)*8
+	if off < 0 || off > int64(len(p.Pix))-8 {
+		return ColorCMYK16{}
+	}
+	idx := int(off)
 	return ColorCMYK16{
-		C: binary.BigEndian.Uint16(p.Pix[off:]),
-		M: binary.BigEndian.Uint16(p.Pix[off+2:]),
-		Y: binary.BigEndian.Uint16(p.Pix[off+4:]),
-		K: binary.BigEndian.Uint16(p.Pix[off+6:]),
+		C: binary.BigEndian.Uint16(p.Pix[idx:]),
+		M: binary.BigEndian.Uint16(p.Pix[idx+2:]),
+		Y: binary.BigEndian.Uint16(p.Pix[idx+4:]),
+		K: binary.BigEndian.Uint16(p.Pix[idx+6:]),
 	}
 }
 
 // SetCMYK16 写入指定坐标处的16位CMYK颜色，越界时忽略
 // 入参: x 横坐标, y 纵坐标, c 目标16位CMYK颜色
 func (p *ImageCMYK16) SetCMYK16(x, y int, c ColorCMYK16) {
-	if !(image.Point{X: x, Y: y}.In(p.Rect)) {
+	if p == nil || !(image.Point{X: x, Y: y}.In(p.Rect)) {
 		return
 	}
-	off := p.PixOffset(x, y)
-	binary.BigEndian.PutUint16(p.Pix[off:], c.C)
-	binary.BigEndian.PutUint16(p.Pix[off+2:], c.M)
-	binary.BigEndian.PutUint16(p.Pix[off+4:], c.Y)
-	binary.BigEndian.PutUint16(p.Pix[off+6:], c.K)
+	off := int64(y-p.Rect.Min.Y)*int64(p.Stride) + int64(x-p.Rect.Min.X)*8
+	if off < 0 || off > int64(len(p.Pix))-8 {
+		return
+	}
+	idx := int(off)
+	binary.BigEndian.PutUint16(p.Pix[idx:], c.C)
+	binary.BigEndian.PutUint16(p.Pix[idx+2:], c.M)
+	binary.BigEndian.PutUint16(p.Pix[idx+4:], c.Y)
+	binary.BigEndian.PutUint16(p.Pix[idx+6:], c.K)
 }
 
 // PixOffset 计算指定坐标在Pix缓冲中的起始字节偏移
 // 入参: x 横坐标, y 纵坐标
 // 返回: int 字节偏移量
 func (p *ImageCMYK16) PixOffset(x, y int) int {
+	if p == nil {
+		return 0
+	}
 	return (y-p.Rect.Min.Y)*p.Stride + (x-p.Rect.Min.X)*8
 }
 
@@ -492,6 +506,25 @@ func NewOutlineBuilder(language string, options *OutlineBuilderOptions) *Outline
 	return b
 }
 
+// ensureDefaults 为零值OutlineBuilder补齐默认语言、目标路径与锚点映射表
+func (b *OutlineBuilder) ensureDefaults() {
+	if b.language == "" {
+		b.language = "und"
+	}
+	if b.documentPart == "" {
+		b.documentPart = "/Documents/1/FixedDoc.fdoc"
+	}
+	if b.sequencePart == "" {
+		b.sequencePart = "/FixedDocSeq.fdseq"
+	}
+	if b.structurePart == "" {
+		b.structurePart = b.documentPart[:strings.LastIndexByte(b.documentPart, '/')+1] + "Structure1.struct"
+	}
+	if b.usedAnchors == nil {
+		b.usedAnchors = make(map[string]*Page)
+	}
+}
+
 // AddPage 添加指向目标Page及可选锚点的目录书签节点，自动为Page补齐页级锚点名与去重后的LinkTargets
 // anchor为空时复用Page.Name或自动生成唯一页级锚点名；anchor非空且页内不存在同名元素时在Page.Name为空的情况下自动绑定至Page.Name
 // 入参: page 目标页面指针, anchor 可选页内元素或页级锚点名称, description 书签标题文本, level 目录层级，0或1表示一级书签, options 可选语言覆盖配置，nil继承目录语言
@@ -500,6 +533,7 @@ func (b *OutlineBuilder) AddPage(page *Page, anchor, description string, level i
 	if b == nil || b.err != nil {
 		return b
 	}
+	b.ensureDefaults()
 	if page == nil {
 		b.err = fmt.Errorf("%w: outline target page is nil", ErrInvalid)
 		return b
@@ -567,6 +601,7 @@ func (b *OutlineBuilder) AddPageNumber(pageNumber int, description string, level
 	if b == nil || b.err != nil {
 		return b
 	}
+	b.ensureDefaults()
 	if pageNumber < 1 {
 		b.err = fmt.Errorf("%w: outline page number must be positive: %d", ErrInvalid, pageNumber)
 		return b
@@ -619,6 +654,7 @@ func (b *OutlineBuilder) Build() (*DocumentStructure, error) {
 	if b.err != nil {
 		return nil, b.err
 	}
+	b.ensureDefaults()
 	if len(b.entries) == 0 {
 		return nil, fmt.Errorf("%w: outline requires at least one entry", ErrInvalid)
 	}
@@ -645,11 +681,15 @@ func (b *OutlineBuilder) Build() (*DocumentStructure, error) {
 			stories[i] = copied
 		}
 	}
-	return &DocumentStructure{
+	out := &DocumentStructure{
 		Part:    b.structurePart,
 		Outline: &DocumentOutline{Language: b.language, Entries: entries},
 		Stories: stories,
-	}, nil
+	}
+	if _, err := createdDocumentStructure(out, FormatOpenXPS, DefaultLimits(), nil); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // validateEntryArgs 校验目录书签条目的描述文本、层级及可选语言标签
@@ -1403,6 +1443,12 @@ func encodeGoImageWithLimits(ctx context.Context, img image.Image, options *Imag
 	w, h := bounds.Dx(), bounds.Dy()
 	if w > rasterMaxDimension || h > rasterMaxDimension || uint64(w) > maxPixels/uint64(h) {
 		return nil, "", "", fmt.Errorf("%w: image exceeds MaxImagePixels", ErrLimit)
+	}
+	if cmyk16, ok := img.(*ImageCMYK16); ok {
+		minStride := int64(w) * 8
+		if int64(cmyk16.Stride) < minStride || int64(len(cmyk16.Pix)) < int64(h-1)*int64(cmyk16.Stride)+minStride {
+			return nil, "", "", fmt.Errorf("%w: truncated ImageCMYK16 pixel buffer", ErrInvalid)
+		}
 	}
 	cfg := ImageEncodeOptions{Format: ImageFormatAuto}
 	if options != nil {
@@ -3015,11 +3061,11 @@ func (b *StoryFragmentsBuilder) AddContent(nodes ...ContentStructure) *StoryFrag
 	return b
 }
 
-// AddNamedElement 向当前活动故事片段追加一个引用页面命名元素的NamedElement节点
+// AddNamedElement 向当前活动故事片段追加一个仅含指定命名元素引用的段落块
 // 入参: nameRef 页面中对应元素的Name标识
 // 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
 func (b *StoryFragmentsBuilder) AddNamedElement(nameRef string) *StoryFragmentsBuilder {
-	return b.AddContent(NewStoryNamedElement(nameRef))
+	return b.AddParagraph(nameRef)
 }
 
 // AddParagraph 向当前活动故事片段追加一个包含若干命名元素引用的段落结构节点
@@ -3121,6 +3167,9 @@ func (b *StoryFragmentsBuilder) Build() (*StoryFragments, error) {
 			}
 		}
 		out.Fragments[i] = copied
+	}
+	if _, err := createdStoryFragments(out, FormatOpenXPS, DefaultLimits(), nil); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

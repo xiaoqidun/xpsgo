@@ -501,9 +501,6 @@ func (r *Reader) ImageInfo(ctx context.Context, part string) (*ImageInfo, error)
 	if err != nil {
 		return nil, &PartError{Part: canonical, Err: err}
 	}
-	if !requiredResourceMedia(requiredImage, media) {
-		return nil, &PartError{Part: canonical, Err: fmt.Errorf("%w: unexpected image content type %q", ErrInvalid, media)}
-	}
 	key := strings.ToLower(canonical)
 	switch strings.ToLower(media) {
 	case "image/png":
@@ -3513,8 +3510,6 @@ func (p *Package) RecompressImages(ctx context.Context, options *OptimizationOpt
 				encoded, err = recompressTIFFLossless(ctx, part.data, p.maxImagePixels, part.name, collect, &budget)
 			case "image/vnd.ms-photo":
 				encoded, err = recompressJXRLossless(ctx, part.data, p.maxImagePixels, part.name, collect, &budget)
-			default:
-				err = fmt.Errorf("%w: image recompression format %s", ErrUnsupported, part.media)
 			}
 		}
 		if err != nil {

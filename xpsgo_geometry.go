@@ -1221,7 +1221,7 @@ func ParseGeometryXML(ctx context.Context, data []byte, limits *Limits) (*Geomet
 // 入参: node 几何节点, resolveMatrix 当前作用域矩阵解析器, resource 是否为定义, charge 容量回调, shared 同源已校验轮廓
 // 返回: *Geometry 独立外壳及局部变换, error 校验、预算或取消错误
 func parseGeometryElementLimited(node *xmlElement, resolveMatrix func(string) (Matrix, error), resource bool, charge func(int, int) error, shared *Geometry) (*Geometry, error) {
-	if node == nil || node.Name.Space != xpsNamespace && node.Name.Space != openXPSNamespace {
+	if node.Name.Space != xpsNamespace && node.Name.Space != openXPSNamespace {
 		return nil, fmt.Errorf("%w: invalid geometry element namespace", ErrInvalid)
 	}
 	ns := node.Name.Space

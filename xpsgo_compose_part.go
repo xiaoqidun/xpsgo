@@ -3264,7 +3264,7 @@ func rewriteCompositionMarkupWithStrip(original []byte, maximum int64, budget *c
 // 入参: origW 原页面宽度, origH 原页面高度, transform 已校验单页几何配置
 // 返回: compositionPageGeometry 完整几何变换方案, error 尺寸非正或数值溢出错误
 func computeCompositionPageGeometry(origW, origH float64, transform compositionPageTransform) (compositionPageGeometry, error) {
-	if !geometryFinite(origW) || !geometryFinite(origH) || origW <= 0 || origH <= 0 {
+	if !geometryFinite(origW) || !geometryFinite(origH) || origW < 1 || origH < 1 {
 		return compositionPageGeometry{}, fmt.Errorf("%w: composition page dimensions", ErrInvalid)
 	}
 	crop := Rect{X: 0, Y: 0, Width: origW, Height: origH}
@@ -3301,7 +3301,7 @@ func computeCompositionPageGeometry(origW, origH float64, transform compositionP
 	}
 	mScale := Matrix{A: scale, D: scale, E: tx, F: ty}
 	total := mScale.Mul(mRot.Mul(mCrop))
-	if !geometryFinite(newW) || !geometryFinite(newH) || newW <= 0 || newH <= 0 || !geometryFinite(scale) || scale <= 0 || !geometryFillMatrixFinite(total) {
+	if !geometryFinite(newW) || !geometryFinite(newH) || newW < 1 || newH < 1 || !geometryFinite(scale) || scale <= 0 || !geometryFillMatrixFinite(total) {
 		return compositionPageGeometry{}, fmt.Errorf("%w: composition page transform range", ErrInvalid)
 	}
 	return compositionPageGeometry{newWidth: newW, newHeight: newH, crop: crop, matrix: total}, nil
@@ -3372,11 +3372,11 @@ func readCompositionPageDimensions(part packagePart, source *compositionSource, 
 		return 0, 0, fmt.Errorf("%w: missing FixedPage dimensions", ErrInvalid)
 	}
 	w, err := xmlNumber(rawW)
-	if err != nil || w <= 0 {
+	if err != nil || w < 1 {
 		return 0, 0, fmt.Errorf("%w: invalid FixedPage Width", ErrInvalid)
 	}
 	h, err := xmlNumber(rawH)
-	if err != nil || h <= 0 {
+	if err != nil || h < 1 {
 		return 0, 0, fmt.Errorf("%w: invalid FixedPage Height", ErrInvalid)
 	}
 	return w, h, nil
@@ -3410,79 +3410,91 @@ func transformCompositionPageMarkup(original []byte, format Format, transform co
 	depth := 0
 	pageDepth := 0
 	resDepth := 0
-	mcDepth := 0
-	mcSawRes := false
-	mcSawOther := false
+	wrapDepth := 0
+	wrapSawRes := false
+	wrapSawOther := false
+	tracker := newResourceMarkupIgnoreTracker(format, format == FormatOpenXPS, budget.context).withRelaxStructure(true)
 	_, err = parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(input), data: input}, encoding, budget.limits, func(token xml.Token, node *xmlElement, start, end int64) error {
 		if err := budget.step(1); err != nil {
+			return err
+		}
+		skip, _, err := tracker.visit(token, node)
+		if err != nil {
 			return err
 		}
 		switch token.(type) {
 		case xml.StartElement:
 			depth++
-			if node.Name == (xml.Name{Space: namespace, Local: "FixedPage"}) {
-				tag := input[start:end]
-				prefix := ""
-				nameEnd := 1
-				for nameEnd < len(tag) && tag[nameEnd] != ' ' && tag[nameEnd] != '\t' && tag[nameEnd] != '\r' && tag[nameEnd] != '\n' && tag[nameEnd] != '>' && tag[nameEnd] != '/' {
-					nameEnd++
+			if tracker.ignoredDepth > 0 {
+				return nil
+			}
+			if current == nil {
+				if !skip && node.Name == (xml.Name{Space: namespace, Local: "FixedPage"}) {
+					tag := input[start:end]
+					prefix := ""
+					nameEnd := 1
+					for nameEnd < len(tag) && tag[nameEnd] != ' ' && tag[nameEnd] != '\t' && tag[nameEnd] != '\r' && tag[nameEnd] != '\n' && tag[nameEnd] != '>' && tag[nameEnd] != '/' {
+						nameEnd++
+					}
+					if colon := bytes.IndexByte(tag[1:nameEnd], ':'); colon >= 0 {
+						prefix = string(tag[1 : 1+colon+1])
+					}
+					selfClosing := len(tag) >= 2 && tag[len(tag)-2] == '/' && tag[len(tag)-1] == '>'
+					current = &pageSpan{node: node, start: int(start), startEnd: int(end), selfClosing: selfClosing, prefix: prefix}
+					pageDepth = depth
+					resDepth = 0
+					wrapDepth = 0
+					pages = append(pages, current)
 				}
-				if colon := bytes.IndexByte(tag[1:nameEnd], ':'); colon >= 0 {
-					prefix = string(tag[1 : 1+colon+1])
-				}
-				selfClosing := len(tag) >= 2 && tag[len(tag)-2] == '/' && tag[len(tag)-1] == '>'
-				current = &pageSpan{node: node, start: int(start), startEnd: int(end), selfClosing: selfClosing, prefix: prefix}
-				pageDepth = depth
-				resDepth = 0
-				mcDepth = 0
-				pages = append(pages, current)
-			} else if current != nil && resDepth == 0 {
-				if depth == pageDepth+1 {
-					if node.Name == (xml.Name{Space: namespace, Local: "FixedPage.Resources"}) {
+			} else if resDepth == 0 {
+				if wrapDepth == 0 {
+					if skip || node.Name == (xml.Name{Space: mcNamespace, Local: "AlternateContent"}) {
+						wrapDepth, wrapSawRes, wrapSawOther = depth, false, false
+					} else if node.Name == (xml.Name{Space: namespace, Local: "FixedPage.Resources"}) {
 						if current.hasBody {
 							return fmt.Errorf("%w: FixedPage.Resources after page body", ErrInvalid)
 						}
 						resDepth = depth
-					} else if node.Name == (xml.Name{Space: mcNamespace, Local: "AlternateContent"}) {
-						mcDepth, mcSawRes, mcSawOther = depth, false, false
 					} else if node.Name.Space == namespace {
 						current.hasBody = true
 					}
-				} else if mcDepth != 0 && depth > mcDepth {
-					if node.Name == (xml.Name{Space: namespace, Local: "FixedPage.Resources"}) {
-						mcSawRes = true
-						resDepth = depth
-					} else if node.Name.Space != mcNamespace {
-						mcSawOther = true
+				} else if depth > wrapDepth {
+					if !skip && node.Name.Space != mcNamespace {
+						if node.Name == (xml.Name{Space: namespace, Local: "FixedPage.Resources"}) {
+							wrapSawRes = true
+							resDepth = depth
+						} else {
+							wrapSawOther = true
+						}
 					}
 				}
 			}
 		case xml.EndElement:
 			if current != nil {
 				if resDepth != 0 && depth == resDepth {
-					if mcDepth == 0 {
+					if wrapDepth == 0 {
 						current.resourcesEnd = int(end)
 					}
 					resDepth = 0
-				} else if mcDepth != 0 && depth == mcDepth {
-					if mcSawRes && mcSawOther {
+				} else if wrapDepth != 0 && depth == wrapDepth {
+					if wrapSawRes && wrapSawOther {
 						return fmt.Errorf("%w: mixed FixedPage.Resources and body in AlternateContent", ErrUnsupported)
 					}
-					if mcSawRes && current.hasBody {
+					if wrapSawRes && current.hasBody {
 						return fmt.Errorf("%w: FixedPage.Resources after page body", ErrInvalid)
 					}
-					if mcSawRes {
+					if wrapSawRes {
 						current.resourcesEnd = int(end)
-					} else if mcSawOther {
+					} else if wrapSawOther {
 						current.hasBody = true
 					}
-					mcDepth = 0
+					wrapDepth = 0
 				} else if depth == pageDepth {
 					current.endStart = int(start)
 					current = nil
 					pageDepth = 0
 					resDepth = 0
-					mcDepth = 0
+					wrapDepth = 0
 				}
 			}
 			depth--

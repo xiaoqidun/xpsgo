@@ -905,9 +905,6 @@ func (x *compositionExecution) rootRelationships(source int) error {
 // 入参: value 原包根关系, format 包格式, budget 共享预算
 // 返回: []Relationship 过滤后的有效关系, bool 是否触发过滤编辑, error XML、关系、预算或取消错误
 func filterCompositionRootRelationshipsRecords(value packagePart, format Format, budget *compositionBudget) ([]Relationship, bool, error) {
-	if budget == nil || formatNamespace(format) == "" {
-		return nil, false, fmt.Errorf("%w: composition root relationship input", ErrInvalid)
-	}
 	if int64(len(value.data)) > min(budget.limits.MaxMetadataBytes, budget.limits.MaxPartBytes, budget.limits.MaxPackageBytes) {
 		return nil, false, fmt.Errorf("%w: composition relationship capacity", ErrLimit)
 	}

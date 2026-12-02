@@ -290,6 +290,8 @@ type sceneWalker struct {
 	fontData            map[string][]byte
 	fontFaces           map[fontCacheKey]*fontSource
 	imageExtents        map[string]walkImageExtent
+	warnCollect         func(Diagnostic)
+	warnFlush           func()
 }
 
 // String 返回隔离组类别的可读名称
@@ -561,7 +563,11 @@ func (r *Reader) walkPageModel(ctx context.Context, page *Page, globalIndex, doc
 		Opacity:        1,
 		Language:       page.Language,
 	}
-	return walker.walkPageElements(ctx, page.Diagnostics, page.Elements, initial)
+	if err := walker.walkPageElements(ctx, page.Diagnostics, page.Elements, initial); err != nil {
+		return err
+	}
+	walker.warnFlush()
+	return nil
 }
 
 // WalkPrintSide 按拼版纸面放置顺序遍历物理纸面场景并注入每页变换与裁切，同纸面重复源页仅解析一次
@@ -589,7 +595,7 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 	if err := validatePrintColor(side.Color); err != nil {
 		return err
 	}
-	if err := r.scopedWalkReader(config.limits).checkWalkPrintSideSignatures(ctx, side.SignaturePolicy, config.signatures); err != nil {
+	if err := r.checkWalkPrintSideSignatures(ctx, config.limits, side.SignaturePolicy, config.signatures); err != nil {
 		return err
 	}
 	sideClip, err := printSideGutterClip(side.MediaClip, side.Gutter)
@@ -714,18 +720,19 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 			}
 		}
 	}
+	walker.warnFlush()
 	return nil
 }
 
 // checkWalkPrintSideSignatures 在短暂读锁保护下按纸面最低签名策略验证文档签名，回调阶段不持锁
-// 入参: ctx 取消Context, minimum 纸面要求的最低签名策略, options 可选签名验证参数
+// 入参: ctx 取消Context, limits 本次遍历的资源上限, minimum 纸面要求的最低签名策略, options 可选签名验证参数
 // 返回: error 策略非法、签名拒绝、读取或取消错误
-func (r *Reader) checkWalkPrintSideSignatures(ctx context.Context, minimum PrintSignaturePolicy, options *PrintSignatureOptions) error {
+func (r *Reader) checkWalkPrintSideSignatures(ctx context.Context, limits Limits, minimum PrintSignaturePolicy, options *PrintSignatureOptions) error {
 	if err := r.readLock(); err != nil {
 		return err
 	}
 	defer r.mu.RUnlock()
-	return r.printSideSignatures(ctx, minimum, options)
+	return r.scopedWalkReader(limits).printSideSignatures(ctx, minimum, options)
 }
 
 // walkConfig 合并并校验遍历选项与阅读器默认资源上限
@@ -937,6 +944,19 @@ func (r *Reader) readWalkFontFace(ctx context.Context, part string, index uint32
 	return r.pkg.readFontFaceLimit(part, index, maximum)
 }
 
+// readWalkImageInfo 短暂持读锁使用独立资源上限与警告回调读取图像头信息，随后立即释放锁
+// 入参: ctx 取消Context, part 规范化图像部件URI, limits 本次遍历的资源上限, warning 非标准恢复警告回调
+// 返回: *ImageInfo 图像头信息, error 读取、关闭、预算或取消错误
+func (r *Reader) readWalkImageInfo(ctx context.Context, part string, limits Limits, warning func(Diagnostic)) (*ImageInfo, error) {
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	scoped := r.scopedWalkReader(limits)
+	scoped.warning = warning
+	return scoped.ImageInfo(ctx, part)
+}
+
 // newSceneWalker 创建单次遍历独占的场景遍历器状态
 // 入参: r 阅读器实例, visitor 事件回调集合, config 归一化配置
 // 返回: *sceneWalker 遍历器实例
@@ -946,6 +966,11 @@ func newSceneWalker(r *Reader, visitor *SceneVisitor, config walkConfiguration) 
 	}
 	fontBudget := min(int64(defaultWalkMaxFontBytes), config.limits.MaxPackageBytes)
 	boldDefaults := defaultSceneRenderOptions()
+	var warn func(Diagnostic)
+	if r != nil {
+		warn = r.warning
+	}
+	warnCollect, warnFlush := newWarningBuffer(warn)
 	return &sceneWalker{
 		reader:             r,
 		visitor:            visitor,
@@ -963,6 +988,8 @@ func newSceneWalker(r *Reader, visitor *SceneVisitor, config walkConfiguration) 
 		fontData:           make(map[string][]byte),
 		fontFaces:          make(map[fontCacheKey]*fontSource),
 		imageExtents:       make(map[string]walkImageExtent),
+		warnCollect:        warnCollect,
+		warnFlush:          warnFlush,
 	}
 }
 
@@ -1119,6 +1146,7 @@ func (w *sceneWalker) walkCanvas(ctx context.Context, canvas *Canvas, state Walk
 		element:             canvas,
 	}
 	if w.visitor.EnterGroup != nil {
+		w.warnFlush()
 		if err := w.visitor.EnterGroup(ctx, groupEvent); err != nil {
 			if errors.Is(err, ErrSkipGroup) {
 				return nil
@@ -1140,6 +1168,7 @@ func (w *sceneWalker) walkCanvas(ctx context.Context, canvas *Canvas, state Walk
 		return err
 	}
 	if w.visitor.LeaveGroup != nil {
+		w.warnFlush()
 		groupEvent.State = state.clone()
 		if err := w.visitor.LeaveGroup(ctx, groupEvent); err != nil {
 			return err
@@ -1496,6 +1525,7 @@ func (w *sceneWalker) emitImageBrush(ctx context.Context, path *Path, state Walk
 		FallbackDPI:         w.config.fallbackDPI,
 		element:             &normPath,
 	}
+	w.warnFlush()
 	return w.visitor.Image(ctx, event)
 }
 
@@ -1503,14 +1533,14 @@ func (w *sceneWalker) emitImageBrush(ctx context.Context, path *Path, state Walk
 // 入参: ctx 取消Context, imagePart 规范化图像部件URI
 // 返回: walkImageExtent 图像物理宽高及可用标志, error 取消或阅读器已关闭错误
 func (w *sceneWalker) imagePhysicalExtent(ctx context.Context, imagePart string) (walkImageExtent, error) {
-	if w.reader == nil || imagePart == "" {
+	if w.reader == nil {
 		return walkImageExtent{}, nil
 	}
 	key := strings.ToLower(imagePart)
 	if cached, ok := w.imageExtents[key]; ok {
 		return cached, nil
 	}
-	info, err := w.reader.scopedWalkReader(w.config.limits).ImageInfo(ctx, imagePart)
+	info, err := w.reader.readWalkImageInfo(ctx, imagePart, w.config.limits, w.warnCollect)
 	if err != nil {
 		if cerr := walkContextError(ctx, err); cerr != nil {
 			return walkImageExtent{}, cerr
@@ -1566,6 +1596,7 @@ func (w *sceneWalker) emitPathEvent(ctx context.Context, path *Path, state WalkS
 		FallbackDPI:         w.config.fallbackDPI,
 		element:             elem,
 	}
+	w.warnFlush()
 	return w.visitor.Path(ctx, event)
 }
 
@@ -1690,6 +1721,7 @@ func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *
 	w.activeBrushes[brush] = true
 	defer delete(w.activeBrushes, brush)
 	if w.visitor.EnterGroup != nil {
+		w.warnFlush()
 		if err := w.visitor.EnterGroup(ctx, groupEvent); err != nil {
 			if errors.Is(err, ErrSkipGroup) {
 				return true, FallbackNone, nil
@@ -1701,6 +1733,7 @@ func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *
 		return false, FallbackNone, err
 	}
 	if w.visitor.LeaveGroup != nil {
+		w.warnFlush()
 		groupEvent.State = groupState.clone()
 		if err := w.visitor.LeaveGroup(ctx, groupEvent); err != nil {
 			return false, FallbackNone, err
@@ -1799,6 +1832,7 @@ func (w *sceneWalker) walkGlyphs(ctx context.Context, glyphs *Glyphs, state Walk
 			return err
 		}
 	}
+	w.warnFlush()
 	return w.visitor.Glyphs(ctx, event)
 }
 
@@ -2054,7 +2088,7 @@ func (w *sceneWalker) loadFont(ctx context.Context, fontPart string, collectionI
 	if err != nil {
 		return nil, err
 	}
-	source, err := newFontSourceWithWarning(face, part, w.reader.warning)
+	source, err := newFontSourceWithWarning(face, part, w.warnCollect)
 	if err != nil {
 		return nil, wrapPartError(part, "", err)
 	}
@@ -2066,6 +2100,7 @@ func (w *sceneWalker) loadFont(ctx context.Context, fontPart string, collectionI
 // 入参: diag 诊断记录
 func (w *sceneWalker) reportDiagnostic(diag Diagnostic) {
 	if w.visitor.Diagnostic != nil {
+		w.warnFlush()
 		w.visitor.Diagnostic(diag)
 	}
 }

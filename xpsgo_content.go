@@ -883,7 +883,8 @@ func (r *Reader) Text(ctx context.Context, docIndex int, options *ContentOptions
 		return "", err
 	}
 	configuration.ResolveGlyphs = false
-	content, err := r.readContent(ctx, docIndex, configuration)
+	view, flush := r.bufferedWarningView()
+	content, err := view.readContent(ctx, docIndex, configuration)
 	if err != nil {
 		return "", err
 	}
@@ -907,6 +908,7 @@ func (r *Reader) Text(ctx context.Context, docIndex int, options *ContentOptions
 	if err := checkContext(ctx); err != nil {
 		return "", err
 	}
+	flush()
 	return text.String(), nil
 }
 

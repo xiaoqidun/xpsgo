@@ -260,12 +260,10 @@ func recompressJPEGLossless(data []byte, part string, warning func(Diagnostic), 
 	if err := budget.charge(1 + max(0, len(data)-1)/4096); err != nil {
 		return nil, err
 	}
-	meta, err := jpegImageMetadataWithWarning(data, max(1, budget.bytes), part, warning)
+	collect, flush := newWarningBuffer(warning)
+	meta, err := jpegImageMetadataWithWarning(data, max(1, budget.bytes), part, collect)
 	if err != nil {
 		return nil, err
-	}
-	if len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 {
-		return nil, fmt.Errorf("%w: JPEG signature", ErrInvalid)
 	}
 	var out bytes.Buffer
 	out.Grow(len(data))
@@ -300,6 +298,7 @@ func recompressJPEGLossless(data []byte, part string, warning func(Diagnostic), 
 			if pos != len(data) {
 				return nil, fmt.Errorf("%w: trailing JPEG data", ErrInvalid)
 			}
+			flush()
 			if out.Len() >= len(data) {
 				return nil, nil
 			}
@@ -372,96 +371,73 @@ func recompressJPEGLossless(data []byte, part string, warning func(Diagnostic), 
 // 入参: source 已解码栅格图像
 // 返回: image.Image 无损Go图像, bool 是否为纯黑白二值图像, error 不支持格式错误
 func rasterImageToLosslessGoImage(source *rasterImage) (image.Image, bool, error) {
-	if source == nil || source.floating || source.cicp != nil || source.multiChannel {
+	if source.floating {
 		return nil, false, fmt.Errorf("%w: lossless recompression of HDR, CICP or multi-channel image", ErrUnsupported)
 	}
 	if source.native != nil {
-		if source.native.floating != nil || source.native.alpha {
+		if source.native.alpha {
 			return nil, false, fmt.Errorf("%w: lossless recompression of floating or alpha native image", ErrUnsupported)
 		}
 		bounds := source.native.bounds
 		w, h := bounds.Dx(), bounds.Dy()
-		if source.colorSpace == ImageColorCMYK && source.native.channels == 4 {
-			if source.bitDepth <= 8 {
-				dst := image.NewCMYK(image.Rect(0, 0, w, h))
-				for i := range w * h {
-					dst.Pix[i*4] = uint8(source.native.values[i*4] >> 8)
-					dst.Pix[i*4+1] = uint8(source.native.values[i*4+1] >> 8)
-					dst.Pix[i*4+2] = uint8(source.native.values[i*4+2] >> 8)
-					dst.Pix[i*4+3] = uint8(source.native.values[i*4+3] >> 8)
-				}
-				return dst, false, nil
-			}
-			dst := NewImageCMYK16(image.Rect(0, 0, w, h))
-			for i, v := range source.native.values {
-				binary.BigEndian.PutUint16(dst.Pix[i*2:], v)
+		if source.bitDepth <= 8 {
+			dst := image.NewCMYK(image.Rect(0, 0, w, h))
+			for i := range w * h {
+				dst.Pix[i*4] = uint8(source.native.values[i*4] >> 8)
+				dst.Pix[i*4+1] = uint8(source.native.values[i*4+1] >> 8)
+				dst.Pix[i*4+2] = uint8(source.native.values[i*4+2] >> 8)
+				dst.Pix[i*4+3] = uint8(source.native.values[i*4+3] >> 8)
 			}
 			return dst, false, nil
 		}
-		return nil, false, fmt.Errorf("%w: unsupported native TIFF component layout", ErrUnsupported)
-	}
-	if source.pixels == nil {
-		return nil, false, fmt.Errorf("%w: missing decoded image pixels", ErrUnsupported)
-	}
-	if n64, ok := source.pixels.(*image.NRGBA64); ok {
-		bounds := n64.Bounds()
-		w, h := bounds.Dx(), bounds.Dy()
-		if source.colorSpace == ImageColorGray && source.hasAlpha {
-			return nil, false, fmt.Errorf("%w: grayscale alpha TIFF lossless recompression", ErrUnsupported)
+		dst := NewImageCMYK16(image.Rect(0, 0, w, h))
+		for i, v := range source.native.values {
+			binary.BigEndian.PutUint16(dst.Pix[i*2:], v)
 		}
-		if source.colorSpace == ImageColorGray && !source.hasAlpha {
-			if source.bitDepth <= 8 {
-				dst := image.NewGray(image.Rect(0, 0, w, h))
-				bilevel := true
-				for y := range h {
-					for x := range w {
-						v := uint8(n64.NRGBA64At(bounds.Min.X+x, bounds.Min.Y+y).R >> 8)
-						dst.SetGray(x, y, color.Gray{Y: v})
-						if v != 0 && v != 255 {
-							bilevel = false
-						}
+		return dst, false, nil
+	}
+	n64 := source.pixels.(*image.NRGBA64)
+	bounds := n64.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if source.colorSpace == ImageColorGray && source.hasAlpha {
+		return nil, false, fmt.Errorf("%w: grayscale alpha TIFF lossless recompression", ErrUnsupported)
+	}
+	if source.colorSpace == ImageColorGray && !source.hasAlpha {
+		if source.bitDepth <= 8 {
+			dst := image.NewGray(image.Rect(0, 0, w, h))
+			bilevel := true
+			for y := range h {
+				for x := range w {
+					v := uint8(n64.NRGBA64At(bounds.Min.X+x, bounds.Min.Y+y).R >> 8)
+					dst.SetGray(x, y, color.Gray{Y: v})
+					if v != 0 && v != 255 {
+						bilevel = false
 					}
 				}
-				return dst, bilevel, nil
 			}
-			dst := image.NewGray16(image.Rect(0, 0, w, h))
-			for y := range h {
-				for x := range w {
-					dst.SetGray16(x, y, color.Gray16{Y: n64.NRGBA64At(bounds.Min.X+x, bounds.Min.Y+y).R})
-				}
-			}
-			return dst, false, nil
+			return dst, bilevel, nil
 		}
-		if source.bitDepth <= 8 {
-			dst := image.NewNRGBA(image.Rect(0, 0, w, h))
-			for y := range h {
-				row := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
-				for x := range w {
-					c := n64.NRGBA64At(bounds.Min.X+x, bounds.Min.Y+y)
-					off := x * 4
-					row[off], row[off+1], row[off+2], row[off+3] = uint8(c.R>>8), uint8(c.G>>8), uint8(c.B>>8), uint8(c.A>>8)
-				}
+		dst := image.NewGray16(image.Rect(0, 0, w, h))
+		for y := range h {
+			for x := range w {
+				dst.SetGray16(x, y, color.Gray16{Y: n64.NRGBA64At(bounds.Min.X+x, bounds.Min.Y+y).R})
 			}
-			return dst, false, nil
 		}
-		return n64, false, nil
+		return dst, false, nil
 	}
-	bilevel := false
-	switch typed := source.pixels.(type) {
-	case *image.Gray:
-		bilevel = true
-		for _, v := range typed.Pix {
-			if v != 0 && v != 255 {
-				bilevel = false
-				break
+	if source.bitDepth <= 8 {
+		dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+		for y := range h {
+			row := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
+			for x := range w {
+				c := n64.NRGBA64At(bounds.Min.X+x, bounds.Min.Y+y)
+				off := x * 4
+				row[off], row[off+1], row[off+2], row[off+3] = uint8(c.R>>8), uint8(c.G>>8), uint8(c.B>>8), uint8(c.A>>8)
 			}
 		}
-		return typed, bilevel, nil
-	case *image.Gray16, *image.NRGBA, *image.RGBA, *image.RGBA64, *image.CMYK:
-		return typed, false, nil
-	default:
-		return nil, false, fmt.Errorf("%w: unsupported decoded pixel model", ErrUnsupported)
+		return dst, false, nil
 	}
+	return n64, false, nil
 }
 
 // recompressTIFFLossless 在保留位深、色彩空间、DPI与内嵌ICC的前提下尝试最优无损TIFF压缩编码
@@ -527,9 +503,6 @@ func recompressJXRLossless(ctx context.Context, data []byte, maxPixels uint64, p
 	if err != nil {
 		return nil, err
 	}
-	if decoded.jxr == nil || decoded.jxr.raster == nil {
-		return nil, fmt.Errorf("%w: missing JPEG XR raster", ErrUnsupported)
-	}
 	info := decoded.jxr.info
 	if info.ImageType != 0 {
 		return nil, fmt.Errorf("%w: multi-frame or preview JPEG XR image", ErrUnsupported)
@@ -564,10 +537,10 @@ func recompressJXRLossless(ctx context.Context, data []byte, maxPixels uint64, p
 	return out.Bytes(), nil
 }
 
-// encodeCompactPNG 使用最高压缩级别编码标准PNG并写入合法pHYs物理分辨率与可选iCCP配置
-// 入参: ctx 取消Context, img 源Go图像, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC字节, maxBytes 字节上限
+// encodeCompactPNG 使用最高压缩级别编码标准PNG并写入合法pHYs物理分辨率
+// 入参: ctx 取消Context, img 源Go图像, dpix 水平DPI, dpiy 垂直DPI, maxBytes 字节上限
 // 返回: []byte 紧凑PNG字节, error 编码、预算或取消错误
-func encodeCompactPNG(ctx context.Context, img image.Image, dpix, dpiy float64, icc []byte, maxBytes int64) ([]byte, error) {
+func encodeCompactPNG(ctx context.Context, img image.Image, dpix, dpiy float64, maxBytes int64) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -581,23 +554,13 @@ func encodeCompactPNG(ctx context.Context, img image.Image, dpix, dpiy float64, 
 		return nil, err
 	}
 	data := raw.Bytes()
-	if dpix == 0 && dpiy == 0 && len(icc) == 0 {
-		return data, nil
-	}
-	if len(data) < 33 {
-		return nil, fmt.Errorf("%w: truncated encoded PNG", ErrInvalid)
-	}
-	ihdrLen := binary.BigEndian.Uint32(data[8:12])
-	insertPos := 8 + 12 + int(ihdrLen)
-	if insertPos > len(data) {
-		return nil, fmt.Errorf("%w: malformed encoded PNG IHDR", ErrInvalid)
-	}
+	const insertPos = 33
 	var out bytes.Buffer
 	outCounted := packageOutput{writer: &out, context: ctx, limit: maxBytes}
 	if _, err := outCounted.Write(data[:insertPos]); err != nil {
 		return nil, err
 	}
-	if err := encodePNGMetaChunks(&outCounted, dpix, dpiy, icc); err != nil {
+	if err := encodePNGMetaChunks(&outCounted, dpix, dpiy, nil); err != nil {
 		return nil, err
 	}
 	if _, err := outCounted.Write(data[insertPos:]); err != nil {
@@ -675,9 +638,6 @@ func areaDownsampleNRGBA(ctx context.Context, src *image.NRGBA, dstW, dstH int, 
 // 入参: ctx 取消Context, source 已解码栅格图像
 // 返回: *image.NRGBA 八位非预乘图像, error 转换或取消错误
 func rasterRawRGBToNRGBA(ctx context.Context, source *rasterImage) (*image.NRGBA, error) {
-	if source == nil {
-		return nil, fmt.Errorf("%w: nil image", ErrInvalid)
-	}
 	bounds := source.bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	dst := image.NewNRGBA(image.Rect(0, 0, w, h))
@@ -823,7 +783,7 @@ func recompressImageLossy(ctx context.Context, media string, data []byte, maxPix
 			}
 		}
 	} else {
-		encoded, err = encodeCompactPNG(ctx, encImg, newDPIX, newDPIY, nil, int64(len(data)-1))
+		encoded, err = encodeCompactPNG(ctx, encImg, newDPIX, newDPIY, int64(len(data)-1))
 		if err != nil && !errors.Is(err, ErrLimit) {
 			return nil, "", err
 		}

@@ -207,13 +207,11 @@ type fontBitmapEntry struct {
 
 // fontBitmapStrike 保存原序strike的元数据及按字形编号排序的只读目录
 type fontBitmapStrike struct {
-	ppemX      uint8
-	ppemY      uint8
-	bitDepth   uint8
-	flags      uint8
-	startGlyph uint16
-	endGlyph   uint16
-	entries    []fontBitmapEntry
+	ppemX    uint8
+	ppemY    uint8
+	bitDepth uint8
+	flags    uint8
+	entries  []fontBitmapEntry
 }
 
 // fontBitmaps 保存独立于glyf的只读嵌入位图索引
@@ -319,7 +317,7 @@ func parseCFFFontWithOptions(set *cffSet, index int, tolerateEncoding bool) (*cf
 		}
 	}
 	if operands, present := dict.value(0x0c1e); present {
-		if len(dict) == 0 || dict[0].operator != 0x0c1e || len(operands) != 3 {
+		if dict[0].operator != 0x0c1e || len(operands) != 3 {
 			return nil, fmt.Errorf("%w: CFF ROS order or operands", ErrInvalid)
 		}
 		for i := range 2 {
@@ -2056,8 +2054,8 @@ func parseFontBitmapsWithWork(face *fontFace, numGlyphs uint32, charge func(uint
 		raw := location[8+i*48 : 8+(i+1)*48]
 		s := &b.strikes[i]
 		s.ppemX, s.ppemY, s.bitDepth, s.flags = raw[44], raw[45], raw[46], raw[47]
-		s.startGlyph, s.endGlyph = binary.BigEndian.Uint16(raw[40:]), binary.BigEndian.Uint16(raw[42:])
-		if s.startGlyph > s.endGlyph || uint32(s.endGlyph) >= numGlyphs || s.ppemX == 0 || s.ppemY == 0 || s.flags&0xfc != 0 || binary.BigEndian.Uint32(raw[12:]) != 0 {
+		startGlyph, endGlyph := binary.BigEndian.Uint16(raw[40:]), binary.BigEndian.Uint16(raw[42:])
+		if startGlyph > endGlyph || uint32(endGlyph) >= numGlyphs || s.ppemX == 0 || s.ppemY == 0 || s.flags&0xfc != 0 || binary.BigEndian.Uint32(raw[12:]) != 0 {
 			return nil, fmt.Errorf("%w: bitmap strike %d metadata", ErrInvalid, i)
 		}
 		if s.bitDepth != 1 && s.bitDepth != 2 && s.bitDepth != 4 && s.bitDepth != 8 {
@@ -2083,7 +2081,7 @@ func parseFontBitmapsWithWork(face *fontFace, numGlyphs uint32, charge func(uint
 			record := area[j*8 : j*8+8]
 			first, last := binary.BigEndian.Uint16(record), binary.BigEndian.Uint16(record[2:])
 			offset := uint64(binary.BigEndian.Uint32(record[4:]))
-			if first > last || first < s.startGlyph || last > s.endGlyph || offset < n*8 || offset%4 != 0 || offset+8 > size {
+			if first > last || first < startGlyph || last > endGlyph || offset < n*8 || offset%4 != 0 || offset+8 > size {
 				return nil, fmt.Errorf("%w: bitmap strike %d subtable range", ErrInvalid, i)
 			}
 			if err := s.parseIndex(area[offset:], first, last, uint64(len(data)), &remaining, charge); err != nil {

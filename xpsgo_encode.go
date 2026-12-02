@@ -80,13 +80,9 @@ func EncodePage(ctx context.Context, output io.Writer, page *Page, options *Enco
 }
 
 // encodePageTree 编码并校验页面模型，同时返回已校验XML节点树与UTF-8序列化字节，消除写侧二次解码
-// 入参: ctx 取消Context，nil采用Background, page 页面模型, options 编码选项，nil采用默认值
+// 入参: ctx 已规范化取消Context, page 页面模型, options 编码选项，nil采用默认值
 // 返回: *xmlElement 已校验FixedPage根节点, []byte UTF-8页面XML字节, error 模型、资源、取消或编码错误
 func encodePageTree(ctx context.Context, page *Page, options *EncodeOptions) (*xmlElement, []byte, error) {
-	ctx = normalizeContext(ctx)
-	if page == nil {
-		return nil, nil, fmt.Errorf("%w: missing page", ErrInvalid)
-	}
 	root, limits, err := encodePageRoot(ctx, page, options)
 	if err != nil {
 		return nil, nil, err
@@ -161,13 +157,9 @@ func encodePageRoot(ctx context.Context, page *Page, options *EncodeOptions) (*x
 }
 
 // encodeResourceDictionaryTree 编码并校验独立远程资源字典，同时返回XML节点树与UTF-8序列化字节
-// 入参: ctx 取消Context，nil采用Background, dict 资源字典模型，Source必须为空, options 编码选项，nil采用默认值
+// 入参: ctx 已规范化取消Context, dict 资源字典模型，Source必须为空, options 编码选项，nil采用默认值
 // 返回: *xmlElement 已校验ResourceDictionary根节点, []byte UTF-8字典XML字节, error 模型、校验、取消或编码错误
 func encodeResourceDictionaryTree(ctx context.Context, dict *ResourceDictionary, options *EncodeOptions) (*xmlElement, []byte, error) {
-	ctx = normalizeContext(ctx)
-	if dict == nil {
-		return nil, nil, fmt.Errorf("%w: missing resource dictionary", ErrInvalid)
-	}
 	root, limits, err := encodeResourceDictionaryRoot(ctx, dict, options)
 	if err != nil {
 		return nil, nil, err

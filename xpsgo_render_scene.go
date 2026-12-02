@@ -1531,6 +1531,10 @@ func (r *Reader) renderElementMapped(ctx context.Context, part string, element E
 		bounds = bounds.Intersect(*configuration.Region)
 	}
 	if bounds.Empty() {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		flush()
 		return &RenderedElement{Image: image.NewNRGBA(image.Rectangle{})}, nil
 	}
 	pixels, err := validateSceneOutput(bounds, devTransform, settings)

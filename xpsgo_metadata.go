@@ -1165,7 +1165,7 @@ func (p *Package) validateThumbnailLinks(r *Reader, ctx context.Context) error {
 	checked := make(map[string]bool)
 	remaining := p.limits.MaxPackageBytes
 	pixels := p.maxImagePixels
-	collect, flush := newWarningBuffer(p.warning)
+	collect, flush := newWarningBuffer(r.warning)
 	for _, source := range sources {
 		parts, err := r.thumbnailParts(source, ctx)
 		if err != nil {

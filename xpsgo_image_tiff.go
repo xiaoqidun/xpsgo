@@ -1208,9 +1208,6 @@ func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, maxPixels,
 				region := layout.region(blockIdx)
 				visX := region.Min.X
 				visW := min(region.Dx(), int(width)-visX)
-				if visW <= 0 {
-					continue
-				}
 				planeOffsets, planeNeedRev, err := decodeTIFFBlockPlanes(buffer, data, d, layout, blockIdx, region, compression, fillOrder, fax, faxOptions, &reverseScratch)
 				if err != nil {
 					return true, err
