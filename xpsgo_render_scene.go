@@ -1195,7 +1195,27 @@ func releaseSceneWorker(state *sceneWorkerState) {
 // defaultSceneRenderOptions 返回有界图块绘制的默认参数
 // 返回: sceneRenderOptions 八倍线性采样及资源上限
 func defaultSceneRenderOptions() sceneRenderOptions {
-	return sceneRenderOptions{samples: 8, tolerance: 0.025, space: renderSRGB, pixels: 1 << 24, elements: 1 << 20, edges: 1 << 20, work: 1 << 28, glyphs: 1 << 20, fonts: 256, fontBytes: 64 << 20, format: FormatOpenXPS, images: 256, imagePixels: 1 << 24, imageBytes: 64 << 20, profiles: 256, profileBytes: 64 << 20, context: context.Background()}
+	return sceneRenderOptions{samples: 8, tolerance: 0.025, space: renderSRGB, pixels: 1 << 26, elements: 1 << 20, edges: 1 << 20, work: 1 << 30, glyphs: 1 << 20, fonts: 256, fontBytes: 64 << 20, format: FormatOpenXPS, images: 256, imagePixels: 1 << 24, imageBytes: 64 << 20, profiles: 256, profileBytes: 64 << 20, context: context.Background()}
+}
+
+// defaultScaledSceneWork 按输出像素面积与超采样率扩展默认工作量预算，不低于基准值且受安全上界约束
+// 入参: bounds 输出像素范围, samples 线性超采样倍率, base 基准工作量预算
+// 返回: uint64 扩展后的工作量预算
+func defaultScaledSceneWork(bounds image.Rectangle, samples int, base uint64) uint64 {
+	const maxDefaultWork = uint64(1) << 38
+	if bounds.Empty() || samples <= 0 {
+		return base
+	}
+	area := uint64(bounds.Dx()) * uint64(bounds.Dy())
+	subScale := uint64(samples) * uint64(samples) * 16
+	hi, scaled := bits.Mul64(area, subScale)
+	if hi != 0 || scaled > maxDefaultWork {
+		scaled = maxDefaultWork
+	}
+	if scaled > base {
+		return scaled
+	}
+	return base
 }
 
 // renderPageCoversBounds 判断页面矩形经轴对齐有效变换后是否完全覆盖输出像素范围
@@ -1515,6 +1535,13 @@ func (r *Reader) renderElementMapped(ctx context.Context, part string, element E
 	pixels, err := validateSceneOutput(bounds, devTransform, settings)
 	if err != nil {
 		return nil, err
+	}
+	if configuration.Limits.MaxWork == 0 {
+		if scaled := defaultScaledSceneWork(bounds, settings.samples, settings.work); scaled > settings.work {
+			sr.work += scaled - settings.work
+			settings.work = scaled
+			sr.options.work = scaled
+		}
 	}
 	if err := sr.reservePixels(pixels); err != nil {
 		return nil, err
@@ -2266,7 +2293,7 @@ func (r *sceneRenderer) node(element Element, transform Matrix, aliased bool, de
 			if err := r.geometryWork(value.Data); err != nil {
 				return nil, err
 			}
-			edges, e := pathStrokeEdges(value, transform, r.options.tolerance, r.edges)
+			edges, e := pathStrokeEdgesContext(r.options.context, value, transform, r.options.tolerance, r.edges, 0)
 			if e != nil {
 				return nil, e
 			}
@@ -2640,49 +2667,101 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 	samples := r.options.samples
 	surface.bounds = image.Rect(bounds.Min.X*samples, bounds.Min.Y*samples, bounds.Max.X*samples, bounds.Max.Y*samples)
 	surface.pixels = surface.pixels[:surface.bounds.Dx()*surface.bounds.Dy()]
-	touched := false
-	if r.options.background != (renderColor{}) {
-		if err := r.charge(uint64(len(surface.pixels))); err != nil {
-			return err
-		}
-		bg := r.options.background
-		for i := range surface.pixels {
-			surface.pixels[i] = bg
-		}
-		touched = true
-	} else {
-		clear(surface.pixels)
-	}
 	subClip := surface.bounds
 	if r.options.pageSubClip != nil {
 		subClip = subClip.Intersect(*r.options.pageSubClip)
 	}
+	hasContent := false
 	if !subClip.Empty() {
 		for _, node := range nodes {
 			if node.opacity != 0 && node.bounds.Overlaps(bounds) {
-				touched = true
+				hasContent = true
+				break
 			}
-			if err := r.draw(node, surface, bounds, subClip, nil, 0, 0, worker); err != nil {
+		}
+	}
+	width := bounds.Dx()
+	tilePixels := uint64(width) * uint64(bounds.Dy())
+	if !hasContent {
+		if err := r.charge(tilePixels); err != nil {
+			return err
+		}
+		if r.options.outputColor == PrintColorGrayscale || r.options.outputColor == PrintColorMonochrome {
+			if err := r.charge(tilePixels); err != nil {
 				return err
 			}
+		}
+		bg := r.options.background
+		if r.options.device != nil {
+			hi, lo := bits.Mul64(tilePixels, r.options.device.pixelWork)
+			if hi != 0 {
+				return fmt.Errorf("%w: scene work budget", ErrLimit)
+			}
+			if err := r.charge(lo); err != nil {
+				return err
+			}
+			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+				for x := bounds.Min.X; x < bounds.Max.X; x++ {
+					if err := r.options.device.pixel(x, y, bg, r.options.space, r.options.outputColor); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		if bg == (renderColor{}) {
+			return nil
+		}
+		scRGBTonePeak := r.options.hdrPeakNits
+		if scRGBTonePeak == 0 {
+			scRGBTonePeak = math.Float64frombits(r.sceneHDRPeakNits.Load())
+		}
+		outColor, err := r.resolveOutputColor(bg, scRGBTonePeak)
+		if err != nil {
+			return err
+		}
+		if outColor.A == 0 {
+			return nil
+		}
+		firstOff := (bounds.Min.Y-output.Rect.Min.Y)*output.Stride + (bounds.Min.X-output.Rect.Min.X)*4
+		firstRow := output.Pix[firstOff : firstOff+width*4]
+		for col := range width {
+			dstOff := col * 4
+			firstRow[dstOff] = outColor.R
+			firstRow[dstOff+1] = outColor.G
+			firstRow[dstOff+2] = outColor.B
+			firstRow[dstOff+3] = outColor.A
+		}
+		for y := bounds.Min.Y + 1; y < bounds.Max.Y; y++ {
+			outOff := (y-output.Rect.Min.Y)*output.Stride + (bounds.Min.X-output.Rect.Min.X)*4
+			copy(output.Pix[outOff:outOff+width*4], firstRow)
+		}
+		return nil
+	}
+	if r.options.background != (renderColor{}) {
+		bg := r.options.background
+		for i := range surface.pixels {
+			surface.pixels[i] = bg
+		}
+	} else {
+		clear(surface.pixels)
+	}
+	for _, node := range nodes {
+		if err := r.draw(node, surface, bounds, subClip, nil, 0, 0, worker); err != nil {
+			return err
 		}
 	}
 	if err := r.charge(uint64(len(surface.pixels))); err != nil {
 		return err
 	}
 	if r.options.outputColor == PrintColorGrayscale || r.options.outputColor == PrintColorMonochrome {
-		if err := r.charge(uint64(bounds.Dx()) * uint64(bounds.Dy())); err != nil {
+		if err := r.charge(tilePixels); err != nil {
 			return err
 		}
 	}
-	if !touched && r.options.device == nil {
-		return nil
-	}
 	surfStride := surface.bounds.Dx()
-	width := bounds.Dx()
 	factor := 1 / float64(samples*samples)
 	if r.options.device != nil {
-		tilePixels := uint64(width) * uint64(bounds.Dy())
 		hi, lo := bits.Mul64(tilePixels, r.options.device.pixelWork)
 		if hi != 0 {
 			return fmt.Errorf("%w: scene work budget", ErrLimit)
@@ -2782,19 +2861,9 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 				}
 			} else {
 				var err error
-				if r.options.space == renderScRGB && scRGBTonePeak > 0 {
-					outColor, err = renderColorToNRGBAToneMapped(c, scRGBTonePeak)
-				} else {
-					outColor, err = renderColorToNRGBA(c, r.options.space)
-				}
+				outColor, err = r.resolveOutputColor(c, scRGBTonePeak)
 				if err != nil {
 					return err
-				}
-				if r.options.outputColor == PrintColorGrayscale || r.options.outputColor == PrintColorMonochrome {
-					outColor, err = renderPrintOutputColor(outColor, r.options.outputColor)
-					if err != nil {
-						return err
-					}
 				}
 			}
 			dstOff := col * 4
@@ -2805,6 +2874,29 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 		}
 	}
 	return nil
+}
+
+// resolveOutputColor 按合成色彩空间、HDR色调映射与打印灰度黑白模式将预乘像素转换为NRGBA
+// 入参: c 预乘像素颜色, scRGBTonePeak HDR色调映射峰值亮度
+// 返回: color.NRGBA 八位非预乘颜色, error 数值或转换错误
+func (r *sceneRenderer) resolveOutputColor(c renderColor, scRGBTonePeak float64) (color.NRGBA, error) {
+	var outColor color.NRGBA
+	var err error
+	if r.options.space == renderScRGB && scRGBTonePeak > 0 {
+		outColor, err = renderColorToNRGBAToneMapped(c, scRGBTonePeak)
+	} else {
+		outColor, err = renderColorToNRGBA(c, r.options.space)
+	}
+	if err != nil {
+		return color.NRGBA{}, err
+	}
+	if r.options.outputColor == PrintColorGrayscale || r.options.outputColor == PrintColorMonochrome {
+		outColor, err = renderPrintOutputColor(outColor, r.options.outputColor)
+		if err != nil {
+			return color.NRGBA{}, err
+		}
+	}
+	return outColor, nil
 }
 
 // sceneRegionEdgeCost 统计区域内落入当前图块纵范围的非水平边数，用于按实际扫描规模计费

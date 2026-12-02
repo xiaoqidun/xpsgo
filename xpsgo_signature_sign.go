@@ -48,7 +48,7 @@ var signatureDefinitionNumber = regexp.MustCompile(`^[+-]?(?:[0-9]+(?:\.[0-9]*)?
 // SignatureSignOptions 设置签署标识、请求绑定、声明时间、算法、规范化与可选覆盖，Hash缺省时按密钥类型自动选择
 // SpotID非空时须匹配文档SignatureDefinitions中的请求标识并自动用作Signature.Id，若同时提供ID须一致
 // PSS非nil且签名器为RSA时采用RSASSA-PSS；SeparateCertificate为true时证书写入独立部件并建立证书关系
-// SignCertificateParts在SeparateCertificate为true时自动将新建独立证书部件及证书关系纳入签名清单
+// SignCertificateParts在SeparateCertificate为true时按规范可选条款将独立证书部件及证书关系纳入签名清单，默认false以兼容Windows原生签名策略
 // ProtectSignatures按类型组覆盖已有及本次签名关系；存在MCE或签署票据时须提供Validate校验原始内容
 type SignatureSignOptions struct {
 	ID                   string
@@ -159,6 +159,8 @@ func (p *Package) Sign(ctx context.Context, signer crypto.Signer, certificates [
 		return PartInfo{}, err
 	}
 	q := p.signingCopy()
+	collect, flush := newWarningBuffer(p.warning)
+	q.warning = collect
 	reader, err := q.reader(ctx)
 	if err != nil {
 		return PartInfo{}, err
@@ -263,6 +265,7 @@ func (p *Package) Sign(ctx context.Context, signer crypto.Signer, certificates [
 		return PartInfo{}, err
 	}
 	p.commitSigning(q)
+	flush()
 	return PartInfo{Name: part, ContentType: opcSignatureType, Size: int64(len(data))}, nil
 }
 
@@ -338,7 +341,7 @@ func (p *Package) signingParts(reader *Reader, origin, part string, certificates
 // 返回: *Package 独立候选状态
 func (p *Package) signingCopy() *Package {
 	return &Package{
-		format: p.format, limits: p.limits, sequence: p.sequence, documents: p.documents, pageCount: p.pageCount, maxImagePixels: p.maxImagePixels,
+		format: p.format, limits: p.limits, warning: p.warning, sequence: p.sequence, documents: p.documents, pageCount: p.pageCount, maxImagePixels: p.maxImagePixels, compact: p.compact,
 		parts: maps.Clone(p.parts), relations: maps.Clone(p.relations), relationSizes: maps.Clone(p.relationSizes), total: p.total,
 		names: maps.Clone(p.names), layout: p.layout, parents: maps.Clone(p.parents), allocated: maps.Clone(p.allocated),
 		original: p.original, originalRels: p.originalRels, comment: p.comment, dirty: maps.Clone(p.dirty), dirtyRels: maps.Clone(p.dirtyRels), deleted: maps.Clone(p.deleted), protected: p.protected,
@@ -544,11 +547,13 @@ func (p *Package) AddSignatureDefinitions(ctx context.Context, docIndex int, def
 		return PartInfo{}, err
 	}
 	q := p.signingCopy()
+	collect, flush := newWarningBuffer(p.warning)
+	q.warning = collect
 	part, err := q.newName("/Metadata/SignatureDefinitions_%d.xml", ctx)
 	if err != nil {
 		return PartInfo{}, err
 	}
-	media := fixedContentType("signaturedefinitions")
+	media := signatureDefinitionsContentType(p.format)
 	if err := q.store(part, media, encoded.Bytes()); err != nil {
 		return PartInfo{}, err
 	}
@@ -569,8 +574,8 @@ func (p *Package) AddSignatureDefinitions(ctx context.Context, docIndex int, def
 	if err := ctx.Err(); err != nil {
 		return PartInfo{}, err
 	}
-	p.parts, p.relations, p.relationSizes, p.total = q.parts, q.relations, q.relationSizes, q.total
-	p.names, p.parents, p.allocated, p.dirty, p.dirtyRels = q.names, q.parents, q.allocated, q.dirty, q.dirtyRels
+	p.commitSigning(q)
+	flush()
 	return PartInfo{Name: part, ContentType: media, Size: int64(encoded.Len())}, nil
 }
 
@@ -585,7 +590,7 @@ func signatureSigningOrigin(reader *Reader, ctx context.Context) (string, error)
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		if key == strings.ToLower(opcTypesName) {
+		if key == strings.ToLower(opcTypesName) || reader.pkg.warning != nil && reader.pkg.declaredContentType(reader.pkg.names[key]) == "" {
 			continue
 		}
 		media, err := reader.pkg.contentType(key)
@@ -930,7 +935,6 @@ func signatureSigningReferences(reader *Reader, options SignatureSignOptions, ct
 	}
 	totals := make(map[signatureRelationGroup]int)
 	included := make(map[signatureRelationGroup][]string)
-	groupEligible := make(map[signatureRelationGroup]bool)
 	for key, relationship := range c.relations {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
@@ -942,38 +946,91 @@ func signatureSigningReferences(reader *Reader, options SignatureSignOptions, ct
 		if !include && !(mode == signatureCoverageGroup && options.ProtectSignatures) {
 			continue
 		}
-		if _, exists := groupEligible[group]; !exists {
-			groupEligible[group] = true
-		}
-		if mode == signatureCoverageOptionalPart {
-			groupEligible[group] = false
-		}
 		included[group] = append(included[group], relationship.Relationship.ID)
 	}
 	bySource := make(map[string]SignatureTransform)
+	addGroupType := func(source, typ string) {
+		transform := bySource[source]
+		transform.Algorithm = signatureRelationships
+		if !slices.Contains(transform.RelationshipTypes, typ) {
+			transform.RelationshipTypes = append(transform.RelationshipTypes, typ)
+		}
+		bySource[source] = transform
+	}
 	for group, ids := range included {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		transform := bySource[group.source]
-		transform.Algorithm = signatureRelationships
-		if groupEligible[group] && len(ids) == totals[group] {
-			if !slices.Contains(transform.RelationshipTypes, group.typ) {
-				transform.RelationshipTypes = append(transform.RelationshipTypes, group.typ)
-			}
+		if len(ids) == totals[group] {
+			addGroupType(group.source, group.typ)
 		} else {
+			transform := bySource[group.source]
+			transform.Algorithm = signatureRelationships
 			transform.RelationshipIDs = append(transform.RelationshipIDs, ids...)
+			bySource[group.source] = transform
 		}
-		bySource[group.source] = transform
+	}
+	ns := formatNamespace(reader.format)
+	printTicketRel := ns + "/printticket"
+	anyPrintTicket := false
+	for key, relationship := range c.relations {
+		if relationship.Relationship.Type == printTicketRel && signed[c.targets[key]] {
+			anyPrintTicket = true
+			break
+		}
+	}
+	for source, owner := range c.owners {
+		switch owner {
+		case "root":
+			addGroupType(source, ns+"/fixedrepresentation")
+			addGroupType(source, thumbnailRelationship)
+		case "sequence":
+			if anyPrintTicket {
+				group := signatureRelationGroup{source: source, typ: printTicketRel}
+				if totals[group] == 0 || len(included[group]) == totals[group] {
+					addGroupType(source, printTicketRel)
+				}
+			}
+		case "document":
+			addGroupType(source, ns+"/documentstructure")
+			addGroupType(source, ns+"/restricted-font")
+			addGroupType(source, ns+"/signature-definitions")
+			if anyPrintTicket {
+				group := signatureRelationGroup{source: source, typ: printTicketRel}
+				if totals[group] == 0 || len(included[group]) == totals[group] {
+					addGroupType(source, printTicketRel)
+				}
+			}
+		case "page":
+			addGroupType(source, ns+"/required-resource")
+			addGroupType(source, ns+"/storyfragments")
+			addGroupType(source, thumbnailRelationship)
+			if anyPrintTicket {
+				group := signatureRelationGroup{source: source, typ: printTicketRel}
+				if totals[group] == 0 || len(included[group]) == totals[group] {
+					addGroupType(source, printTicketRel)
+				}
+			}
+		}
 	}
 	for _, source := range slices.Sorted(maps.Keys(bySource)) {
-		name := createdRelationshipPart(source)
-		name = pkg.names[strings.ToLower(name)]
+		realSource := source
+		if source != "/" && pkg.names[source] != "" {
+			realSource = pkg.names[source]
+		}
+		name := createdRelationshipPart(realSource)
+		key := strings.ToLower(name)
+		_, exists := pkg.parts[key]
+		if existing, ok := pkg.names[key]; ok {
+			name = existing
+		}
 		transform := bySource[source]
 		slices.Sort(transform.RelationshipTypes)
 		slices.Sort(transform.RelationshipIDs)
-		if err := signatureSigningXML(g, name, opcRelsType, false, options.Validate); err != nil {
-			return nil, nil, err
+		if exists {
+			if err := signatureSigningXML(g, name, opcRelsType, false, options.Validate); err != nil {
+				return nil, nil, err
+			}
 		}
 		result = append(result, SignatureReference{URI: signatureSigningURI(name, opcRelsType), Part: name, ContentType: opcRelsType, Transforms: []SignatureTransform{transform, {Algorithm: options.Canonicalization, InclusiveNamespaces: slices.Clone(options.InclusiveNamespaces)}}})
 	}
@@ -1021,7 +1078,7 @@ func signatureSigningXML(graph *signaturePartGraph, part, media string, ticket b
 	if ticket {
 		limit = min(limit, graph.pkg.limits.MaxMetadataBytes)
 	}
-	data, err := graph.pkg.readItems(key, limit)
+	data, err := graph.pkg.readItemsContext(graph.context, key, limit)
 	if err != nil {
 		return &PartError{Part: part, Err: err}
 	}
@@ -1107,7 +1164,7 @@ func (g *signaturePartGraph) definitions(documents []Document, format Format, li
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		relations, err := pkg.relationships(document.Part)
+		relations, err := pkg.relationshipsContext(ctx, document.Part)
 		if err != nil {
 			return nil, err
 		}
@@ -1118,7 +1175,7 @@ func (g *signaturePartGraph) definitions(documents []Document, format Format, li
 			if relation.Type != namespace {
 				continue
 			}
-			part, err := g.target(document.Part, relation, fixedContentType("signaturedefinitions"))
+			part, err := g.target(document.Part, relation, signatureDefinitionsContentType(format))
 			if err != nil {
 				return nil, err
 			}
@@ -1129,7 +1186,7 @@ func (g *signaturePartGraph) definitions(documents []Document, format Format, li
 				}
 				continue
 			}
-			data, err := pkg.readItems(key, min(limits.MaxPartBytes, limits.MaxMetadataBytes))
+			data, err := pkg.readItemsContext(ctx, key, min(limits.MaxPartBytes, limits.MaxMetadataBytes))
 			if err != nil {
 				return nil, &PartError{Part: part.Name, Err: err}
 			}
@@ -1321,44 +1378,58 @@ func (r *Reader) validateSignatureDefinitionLinks(ctx context.Context) error {
 	pkg.beforeRead, g.pkg = g.readAllowance, &pkg
 	namespace := formatNamespace(r.format) + "/signature-definitions"
 	ids := make(map[string]bool)
-	for _, key := range slices.Sorted(maps.Keys(pkg.parts)) {
+	linked := make(map[string]bool)
+	sigDefType := signatureDefinitionsContentType(r.format)
+	keys := slices.Sorted(maps.Keys(pkg.parts))
+	for _, key := range keys {
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
-		if opcRelationshipName(key) {
-			source := relationshipSource(pkg.names[key])
-			relations, err := pkg.relationships(source)
-			if err != nil {
-				return err
-			}
-			for _, relation := range relations {
-				if err := checkContext(ctx); err != nil {
-					return err
-				}
-				if relation.Type != namespace {
-					continue
-				}
-				media, err := pkg.contentType(source)
-				if err != nil || !strings.EqualFold(media, fixedContentType("fixeddocument")) {
-					return &PartError{Part: source, Err: fmt.Errorf("%w: signature definition source is not a fixed document", ErrInvalid)}
-				}
-				if _, err := g.target(source, relation, fixedContentType("signaturedefinitions")); err != nil {
-					return &PartError{Part: source, Err: err}
-				}
-			}
+		if !opcRelationshipName(key) {
 			continue
 		}
-		if key == strings.ToLower(opcTypesName) {
+		source := relationshipSource(pkg.names[key])
+		relations, err := pkg.relationshipsContext(ctx, source)
+		if err != nil {
+			return err
+		}
+		for _, relation := range relations {
+			if err := checkContext(ctx); err != nil {
+				return err
+			}
+			if relation.Type != namespace {
+				continue
+			}
+			media, err := pkg.contentType(source)
+			if err != nil || !strings.EqualFold(media, fixedContentType("fixeddocument")) {
+				return &PartError{Part: source, Err: fmt.Errorf("%w: signature definition source is not a fixed document", ErrInvalid)}
+			}
+			target, err := g.target(source, relation, sigDefType)
+			if err != nil {
+				return &PartError{Part: source, Err: err}
+			}
+			linked[strings.ToLower(target.Name)] = true
+		}
+	}
+	for _, key := range keys {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		if opcRelationshipName(key) || key == strings.ToLower(opcTypesName) || pkg.warning != nil && pkg.declaredContentType(pkg.names[key]) == "" {
 			continue
 		}
 		media, err := pkg.contentType(key)
 		if err != nil {
 			return err
 		}
-		if !strings.EqualFold(media, fixedContentType("signaturedefinitions")) {
+		if r.format == FormatXPS {
+			if !linked[key] {
+				continue
+			}
+		} else if !strings.EqualFold(media, fixedContentType("signaturedefinitions")) {
 			continue
 		}
-		data, err := pkg.readItems(key, min(r.limits.MaxPartBytes, r.limits.MaxMetadataBytes))
+		data, err := pkg.readItemsContext(ctx, key, min(r.limits.MaxPartBytes, r.limits.MaxMetadataBytes))
 		if err != nil {
 			return &PartError{Part: pkg.names[key], Err: err}
 		}
@@ -1377,6 +1448,48 @@ func (r *Reader) validateSignatureDefinitionLinks(ctx context.Context) error {
 		}
 	}
 	return checkContext(ctx)
+}
+
+// signatureDefinitionParts 收集阅读器中属于当前方言的SignatureDefinitions部件键集合
+// 入参: ctx 取消Context
+// 返回: map[string]bool 规范化小写部件键集合, error 关系、类型或取消错误
+func (r *Reader) signatureDefinitionParts(ctx context.Context) (map[string]bool, error) {
+	result := make(map[string]bool)
+	if r == nil || r.pkg == nil {
+		return result, nil
+	}
+	relType := formatNamespace(r.format) + "/signature-definitions"
+	for _, doc := range r.documents {
+		relations, err := r.pkg.relationshipsContext(ctx, doc.Part)
+		if err != nil {
+			return nil, err
+		}
+		for _, relation := range relations {
+			if relation.Type != relType || relation.TargetMode != TargetModeInternal {
+				continue
+			}
+			target, err := resolvePart(doc.Part, relation.Target)
+			if err != nil {
+				continue
+			}
+			key := strings.ToLower(target)
+			if _, ok := r.pkg.parts[key]; !ok {
+				continue
+			}
+			media, err := r.pkg.contentType(target)
+			if err == nil && matchSignatureDefinitionsContentType(r.format, media) {
+				result[key] = true
+			}
+		}
+	}
+	if r.format == FormatOpenXPS {
+		for key, name := range r.pkg.names {
+			if media, err := r.pkg.contentType(name); err == nil && strings.EqualFold(media, fixedContentType("signaturedefinitions")) {
+				result[key] = true
+			}
+		}
+	}
+	return result, checkContext(ctx)
 }
 
 // EncodeSignatureDefinitions 将签署请求编码为独立UTF-8部件，不创建数字签名或文档关联

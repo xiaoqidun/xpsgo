@@ -270,6 +270,9 @@ func (r *Reader) renderPrint(ctx context.Context, pageIndex int, options *PrintR
 	if _, err := validateSceneOutput(bounds, transform, settings); err != nil {
 		return nil, err
 	}
+	if configuration.Render.Limits.MaxWork == 0 {
+		settings.work = defaultScaledSceneWork(bounds, settings.samples, settings.work)
+	}
 	page, err = r.readPageSceneContent(page, false, nil, settings.context)
 	if err != nil {
 		return nil, err
@@ -375,7 +378,7 @@ func (l *printSideXMLLoader) scenePart(part string, budget *printSideGeometryBud
 	if err != nil {
 		return nil, err
 	}
-	if _, err := r.validateRequiredResources(part, page.resources); err != nil {
+	if _, err := r.validateRequiredResources(l.context, part, page.resources); err != nil {
 		return nil, err
 	}
 	if err := checkContext(l.context); err != nil {
@@ -575,7 +578,11 @@ func (r *printWatermarkRenderer) loadWatermarkFont(part string) (*fontSource, st
 			r.externalLoaded, r.externalErr = true, err
 			return nil, "", err
 		}
-		source, err := newFontSource(face)
+		var warning func(Diagnostic)
+		if r.fonts.pkg != nil {
+			warning = r.fonts.pkg.warning
+		}
+		source, err := newFontSourceWithWarning(face, "", warning)
 		if err != nil {
 			r.externalLoaded, r.externalErr = true, err
 			return nil, "", err

@@ -55,6 +55,8 @@ type compositionStoryInput struct {
 	locations         map[contentFragmentKey][]int
 	extended          bool
 	extendedFragments map[int]bool
+	crossDialect      bool
+	crossFragments    map[int]bool
 }
 
 // compositionStoryProjector 按输出文档协调故事身份，并共享组合预算
@@ -177,7 +179,12 @@ func (g *compositionStoryProjector) root(source int, owner, kind, local string) 
 	if err := g.plan.budget.scan(int64(len(value.data))); err != nil {
 		return "", nil, false, err
 	}
-	ns, extended := structureNamespace(s.format), false
+	warn := s.warning
+	if g.plan.explicitWarning || warn == nil {
+		warn = g.plan.warning
+	}
+	relax := warn != nil
+	extended := false
 	root, err := decodeXMLVisit(value.data, g.plan.budget.limits, func(token xml.Token, node *xmlElement) error {
 		if err := g.plan.budget.step(1); err != nil {
 			return err
@@ -186,7 +193,7 @@ func (g *compositionStoryProjector) root(source int, owner, kind, local string) 
 			if err := g.plan.budget.step(len(node.Attr) + 1); err != nil {
 				return err
 			}
-			if node.Name.Space != ns {
+			if !matchStructureNamespace(node.Name.Space, s.format, relax) {
 				extended = true
 			}
 			for _, attr := range node.Attr {
@@ -198,13 +205,16 @@ func (g *compositionStoryProjector) root(source int, owner, kind, local string) 
 		return nil
 	})
 	if err == nil {
-		root, err = preprocessXMLContext(root, []string{ns}, g.plan.budget.context)
+		root, err = preprocessXMLContext(root, structureNamespaces(s.format, relax), g.plan.budget.context)
 	}
 	if err != nil {
 		return "", nil, false, &PartError{Part: part, Err: err}
 	}
-	if root.Name != (xml.Name{Space: ns, Local: local}) {
+	if !matchStructureNamespace(root.Name.Space, s.format, relax) || root.Name.Local != local {
 		return "", nil, false, &PartError{Part: part, Err: fmt.Errorf("%w: composition story root", ErrInvalid)}
+	}
+	if root.Name.Space != structureNamespace(s.format) {
+		emitWarning(warn, Diagnostic{Part: part, Element: root.Name.Local, Message: fmt.Sprintf("cross-dialect structure namespace %q used in %s document", root.Name.Space, s.format)})
 	}
 	return part, root, extended, nil
 }
@@ -218,7 +228,7 @@ func (g *compositionStoryProjector) input(key compositionStoryDocument) (*compos
 	}
 	s := g.plan.sources[key.source]
 	document := s.documents[key.document]
-	value := &compositionStoryInput{fragments: make(map[int]*StoryFragments), locations: make(map[contentFragmentKey][]int), extendedFragments: make(map[int]bool)}
+	value := &compositionStoryInput{fragments: make(map[int]*StoryFragments), locations: make(map[contentFragmentKey][]int), extendedFragments: make(map[int]bool), crossFragments: make(map[int]bool)}
 	part, root, extended, err := g.root(key.source, document.Part, "documentstructure", "DocumentStructure")
 	if err != nil {
 		return nil, err
@@ -226,7 +236,8 @@ func (g *compositionStoryProjector) input(key compositionStoryDocument) (*compos
 	value.extended = extended
 	known := make(map[string]bool)
 	if root != nil {
-		value.structure, err = parseDocumentStructure(root, structureNamespace(s.format), len(document.Pages))
+		value.crossDialect = root.Name.Space != structureNamespace(g.plan.format)
+		value.structure, err = parseDocumentStructure(root, root.Name.Space, len(document.Pages))
 		if err != nil {
 			return nil, &PartError{Part: part, Err: err}
 		}
@@ -252,7 +263,8 @@ func (g *compositionStoryProjector) input(key compositionStoryDocument) (*compos
 		if root == nil {
 			continue
 		}
-		fragments, err := parseStoryFragments(root, structureNamespace(s.format), g.plan.budget.limits.MaxXMLDepth)
+		value.crossFragments[first+local] = root.Name.Space != structureNamespace(g.plan.format)
+		fragments, err := parseStoryFragments(root, root.Name.Space, g.plan.budget.limits.MaxXMLDepth)
 		if err != nil {
 			return nil, &PartError{Part: part, Err: err}
 		}
@@ -431,9 +443,30 @@ func (g *compositionStoryProjector) document(index int) error {
 			return fmt.Errorf("%w: composition story extension rewrite", ErrUnsupported)
 		}
 		if unchanged {
-			g.result.keepDocuments[index] = input.structure != nil
+			keepDoc := input.structure != nil
+			if keepDoc && g.plan.warning == nil && input.crossDialect {
+				if g.fixed(order[0].source, input.structure.Part) {
+					return fmt.Errorf("%w: protected composition story changed", ErrRestricted)
+				}
+				if input.extended {
+					return fmt.Errorf("%w: composition story extension rewrite", ErrUnsupported)
+				}
+				keepDoc = false
+			}
+			g.result.keepDocuments[index] = keepDoc
 			for _, output := range destination.pages {
-				g.result.keepFragments[output] = g.result.fragments[output] != nil
+				keepFrag := g.result.fragments[output] != nil
+				origPage := g.plan.pages[output].index
+				if keepFrag && g.plan.warning == nil && input.crossFragments[origPage] {
+					if g.fixed(order[0].source, g.result.fragments[output].Part) {
+						return fmt.Errorf("%w: protected composition story changed", ErrRestricted)
+					}
+					if input.extendedFragments[origPage] {
+						return fmt.Errorf("%w: composition story extension rewrite", ErrUnsupported)
+					}
+					keepFrag = false
+				}
+				g.result.keepFragments[output] = keepFrag
 			}
 		}
 	}
@@ -895,13 +928,14 @@ func newCompositionSignatures(plan *compositionPlan, protected []map[string]bool
 				}
 			}
 		}
+		sigDefs := value.signatureDefinitionParts()
 		seen := make(map[string]string)
 		for _, part := range slices.Sorted(maps.Keys(value.parts)) {
 			raw := value.parts[part]
 			if err := b.step(1); err != nil {
 				return nil, err
 			}
-			if !strings.EqualFold(raw.media, fixedContentType("signaturedefinitions")) {
+			if !sigDefs[part] {
 				continue
 			}
 			if err := b.scan(int64(len(raw.data))); err != nil {
@@ -1144,7 +1178,7 @@ func rewriteCompositionSignatureMarkup(value packagePart, options compositionSig
 	if err := b.step(1); err != nil {
 		return nil, err
 	}
-	if !strings.EqualFold(value.media, fixedContentType("signaturedefinitions")) {
+	if !matchSignatureDefinitionsContentType(options.format, value.media) {
 		return nil, fmt.Errorf("%w: composition signature content type", ErrUnsupported)
 	}
 	if err := b.scan(int64(len(options.part))); err != nil {

@@ -26,12 +26,16 @@ import (
 	"io"
 )
 
-// tiffFaxVertical 等常量表示TIFF传真压缩编码模式
 const (
+	// tiffFaxVertical 表示CCITT传真二维垂直模式
 	tiffFaxVertical = iota
+	// tiffFaxHorizontal 表示CCITT传真二维水平模式
 	tiffFaxHorizontal
+	// tiffFaxPass 表示CCITT传真二维直通模式
 	tiffFaxPass
+	// tiffFaxUncompressed 表示CCITT传真二维未压缩模式
 	tiffFaxUncompressed
+	// tiffFaxEnd 表示CCITT传真行结束标记
 	tiffFaxEnd
 )
 

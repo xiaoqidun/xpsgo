@@ -1998,6 +1998,9 @@ func (r *Reader) renderPrintSide(ctx context.Context, side *PrintSide, options *
 	if _, err := validateSceneOutput(bounds, transform, settings); err != nil {
 		return nil, err
 	}
+	if configuration.Render.Limits.MaxWork == 0 {
+		settings.work = defaultScaledSceneWork(bounds, settings.samples, settings.work)
+	}
 	loader := printSideXMLLoader{
 		reader: r, context: settings.context,
 		pageBytes: configuration.MaxPageBytes, resourceBytes: configuration.MaxResourceBytes,

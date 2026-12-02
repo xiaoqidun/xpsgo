@@ -307,6 +307,11 @@ func (r *Reader) OpenPart(ctx context.Context, name string, options *PartReadOpt
 	if err != nil {
 		return nil, err
 	}
+	if r.pkg.warning != nil && !strings.EqualFold(part, opcTypesName) {
+		if _, err := r.pkg.contentType(part); err != nil {
+			return nil, err
+		}
+	}
 	configuration := PartReadOptions{MaxBytes: r.limits.MaxPartBytes}
 	if options != nil && options.MaxBytes != 0 {
 		configuration.MaxBytes = options.MaxBytes
@@ -671,9 +676,12 @@ func uriCharacters(value, extra string, escapes bool) bool {
 }
 
 // validateRequiredResources 校验单页直接与间接资源的关系覆盖、存在性及媒体类型，调用方须持有阅读器读锁
-// 入参: part 页面部件URI, graph 已完成MCE和资源绑定的完整单页资源图
-// 返回: []requiredResource 按首次出现顺序去重的资源依赖, error 依赖或关系错误
-func (r *Reader) validateRequiredResources(part string, graph *resourceGraph) ([]requiredResource, error) {
+// 入参: ctx 取消Context, part 页面部件URI, graph 已完成MCE和资源绑定的完整单页资源图
+// 返回: []requiredResource 按首次出现顺序去重的资源依赖, error 依赖、取消或关系错误
+func (r *Reader) validateRequiredResources(ctx context.Context, part string, graph *resourceGraph) ([]requiredResource, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
 	canonical, err := opcPartName(part)
 	if err != nil {
 		return nil, err
@@ -685,13 +693,16 @@ func (r *Reader) validateRequiredResources(part string, graph *resourceGraph) ([
 	if err != nil {
 		return nil, err
 	}
-	relations, err := r.pkg.relationships(canonical)
+	relations, err := r.pkg.relationshipsContext(ctx, canonical)
 	if err != nil {
 		return nil, &PartError{Part: canonical, Err: err}
 	}
 	typeURI := formatNamespace(r.format) + "/required-resource"
 	targets := make(map[string]string)
 	for _, relation := range relations {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
 		if relation.Type != typeURI {
 			continue
 		}
@@ -719,12 +730,15 @@ func (r *Reader) validateRequiredResources(part string, graph *resourceGraph) ([
 	}
 	checked := make(map[string]bool)
 	for _, dependency := range resources {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
 		key := strings.ToLower(dependency.Part)
 		if checked[key] {
 			continue
 		}
 		checked[key] = true
-		relations, err := r.pkg.relationships(dependency.Part)
+		relations, err := r.pkg.relationshipsContext(ctx, dependency.Part)
 		if err != nil {
 			return nil, &PartError{Part: dependency.Part, Err: err}
 		}
@@ -734,7 +748,7 @@ func (r *Reader) validateRequiredResources(part string, graph *resourceGraph) ([
 			}
 		}
 	}
-	return resources, nil
+	return resources, checkContext(ctx)
 }
 
 // collectRequiredResources 枚举预处理后页面及远程字典的全部包内部件引用，含字典中未使用的定义

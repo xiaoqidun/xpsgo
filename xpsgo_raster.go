@@ -24,14 +24,20 @@ import (
 	"slices"
 )
 
-// rasterMaxDimension 等常量定义光栅化默认资源上限与几何容差
 const (
+	// rasterMaxDimension 限制光栅化单边最大像素尺寸
 	rasterMaxDimension = 1 << 20
-	rasterMaxPixels    = 1 << 24
-	rasterMaxEdges     = 1 << 20
-	rasterMaxWork      = 1 << 27
-	rasterMaxExact     = 1 << 16
-	rasterMaxRegions   = 1 << 10
+	// rasterMaxPixels 限制默认光栅化最大像素总数
+	rasterMaxPixels = 1 << 24
+	// rasterMaxEdges 限制默认几何展开最大边数
+	rasterMaxEdges = 1 << 20
+	// rasterMaxWork 限制默认光栅化最大扫描线工作预算
+	rasterMaxWork = 1 << 27
+	// rasterMaxExact 限制精确几何交点求解最大步数
+	rasterMaxExact = 1 << 16
+	// rasterMaxRegions 限制默认裁剪区域最大数量
+	rasterMaxRegions = 1 << 10
+	// rasterAtOrRightEps 定义扫描线坐标右边界判定浮点容差
 	rasterAtOrRightEps = 0x1p-49
 )
 

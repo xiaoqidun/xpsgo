@@ -43,6 +43,7 @@ type strokeCurveBuilder struct {
 	angleInput                 [4]Point
 	angleMatrix                Matrix
 	arcStartZero, arcEndZero   bool
+	skipLength                 bool
 }
 
 // strokeCurveExact 保存角度证书使用的精确二维控制点
@@ -52,7 +53,21 @@ type strokeCurveExact [2]*big.Rat
 // 入参: start 原始起点, segment 原始段, geometryTransform 几何变换, deviceTransform 设备变换, tolerance 设备位置容差, lengthTolerance 长度容差, angularTolerance 弧度角容差, maxPoints 点数及细分预算
 // 返回: strokeCurve 中心线及原始端点切线, error 非法输入或无法证明误差界的资源及精度错误
 func strokeFlattenSegmentAngle(start Point, segment GeometrySegment, geometryTransform, deviceTransform Matrix, tolerance, lengthTolerance, angularTolerance float64, maxPoints int) (strokeCurve, error) {
-	if !geometryFinite(start.X, start.Y, tolerance, lengthTolerance, angularTolerance) || tolerance <= 0 || lengthTolerance <= 0 || angularTolerance <= 0 || angularTolerance > math.Pi || maxPoints < 0 || !geometryFillMatrixFinite(geometryTransform) || !geometryFillMatrixFinite(deviceTransform) {
+	return strokeFlattenSegmentMode(start, segment, geometryTransform, deviceTransform, tolerance, lengthTolerance, angularTolerance, maxPoints, false)
+}
+
+// strokeFlattenSegmentSolid 以设备平坦度和切线角度约束展开实线原始段，跳过虚线专用弧长约束
+// 入参: start 原始起点, segment 原始段, geometryTransform 几何变换, deviceTransform 设备变换, tolerance 设备位置容差, angularTolerance 弧度角容差, maxPoints 点数及细分预算
+// 返回: strokeCurve 中心线及原始端点切线, error 非法输入或资源及精度错误
+func strokeFlattenSegmentSolid(start Point, segment GeometrySegment, geometryTransform, deviceTransform Matrix, tolerance, angularTolerance float64, maxPoints int) (strokeCurve, error) {
+	return strokeFlattenSegmentMode(start, segment, geometryTransform, deviceTransform, tolerance, 1, angularTolerance, maxPoints, true)
+}
+
+// strokeFlattenSegmentMode 按是否跳过弧长误差约束展开原始段
+// 入参: start 原始起点, segment 原始段, geometryTransform 几何变换, deviceTransform 设备变换, tolerance 设备位置容差, lengthTolerance 长度容差, angularTolerance 弧度角容差, maxPoints 点数及细分预算, skipLength 是否跳过弧长误差约束
+// 返回: strokeCurve 中心线及原始端点切线, error 非法输入或无法证明误差界的资源及精度错误
+func strokeFlattenSegmentMode(start Point, segment GeometrySegment, geometryTransform, deviceTransform Matrix, tolerance, lengthTolerance, angularTolerance float64, maxPoints int, skipLength bool) (strokeCurve, error) {
+	if !geometryFinite(start.X, start.Y, tolerance, lengthTolerance, angularTolerance) || tolerance <= 0 || !skipLength && lengthTolerance <= 0 || angularTolerance <= 0 || angularTolerance > math.Pi || maxPoints < 0 || !geometryFillMatrixFinite(geometryTransform) || !geometryFillMatrixFinite(deviceTransform) {
 		return strokeCurve{}, fmt.Errorf("%w: invalid stroke flattening parameters", ErrInvalid)
 	}
 	if err := geometryFillValidateSegment(segment); err != nil {
@@ -74,7 +89,7 @@ func strokeFlattenSegmentAngle(start Point, segment GeometrySegment, geometryTra
 	if deviceTransform.B == 0 && deviceTransform.C == 0 {
 		norm = max(math.Abs(deviceTransform.A), math.Abs(deviceTransform.D))
 	}
-	b := strokeCurveBuilder{origin: first, last: last, device: deviceTransform, deviceNorm: norm, originError: firstError, tolerance: tolerance, lengthTolerance: lengthTolerance, maxPoints: maxPoints, angularTolerance: angularTolerance}
+	b := strokeCurveBuilder{origin: first, last: last, device: deviceTransform, deviceNorm: norm, originError: firstError, tolerance: tolerance, lengthTolerance: lengthTolerance, maxPoints: maxPoints, angularTolerance: angularTolerance, skipLength: skipLength}
 	if angularTolerance < math.Pi {
 		b.slope = max(0, math.Nextafter(math.Tan(min(angularTolerance, math.Pi/2))*(1-0x1p-45), 0))
 	}
@@ -127,7 +142,7 @@ func strokeFlattenSegmentAngle(start Point, segment GeometrySegment, geometryTra
 			if norm == 0 || bound+firstError == 0 {
 				margin = 0
 			}
-			if e != nil || !geometryFinite(math.Hypot(p[1].X, p[1].Y), bound, margin) || bound > lengthTolerance || margin > tolerance {
+			if e != nil || !geometryFinite(math.Hypot(p[1].X, p[1].Y), bound, margin) || !skipLength && bound > lengthTolerance || margin > tolerance {
 				return strokeCurve{}, fmt.Errorf("%w: stroke line precision or length range exhausted", ErrLimit)
 			}
 			if !b.bezierAngle(p, radius, n, first, last, 0, 1) {
@@ -141,7 +156,7 @@ func strokeFlattenSegmentAngle(start Point, segment GeometrySegment, geometryTra
 	if err != nil {
 		return strokeCurve{}, err
 	}
-	if !geometryFinite(b.result.lengthError) || b.result.lengthError > lengthTolerance {
+	if !skipLength && (!geometryFinite(b.result.lengthError) || b.result.lengthError > lengthTolerance) {
 		return strokeCurve{}, fmt.Errorf("%w: stroke length precision exhausted", ErrLimit)
 	}
 	return b.result, nil
@@ -342,13 +357,16 @@ func (b *strokeCurveBuilder) bezier(p [4]Point, radius [4]float64, n, depth int,
 	}
 	previous := b.result.points[len(b.result.points)-1]
 	firstError += math.Hypot(first.X-previous.X, first.Y-previous.Y)
-	polygon := 0.0
-	for i := 1; i < n; i++ {
-		d := math.Hypot(p[i].X-p[i-1].X, p[i].Y-p[i-1].Y)
-		polygon = strokeCurveUp(polygon + d + radius[i] + radius[i-1] + strokeCurveRound(d))
+	bound := 0.0
+	if !b.skipLength {
+		polygon := 0.0
+		for i := 1; i < n; i++ {
+			d := math.Hypot(p[i].X-p[i-1].X, p[i].Y-p[i-1].Y)
+			polygon = strokeCurveUp(polygon + d + radius[i] + radius[i-1] + strokeCurveRound(d))
+		}
+		chord := math.Hypot(p[n-1].X-p[0].X, p[n-1].Y-p[0].Y)
+		bound = strokeCurveUp(max(0, polygon-chord) + strokeCurveRound(chord) + firstError + endError + radius[0] + radius[n-1])
 	}
-	chord := math.Hypot(p[n-1].X-p[0].X, p[n-1].Y-p[0].Y)
-	bound := strokeCurveUp(max(0, polygon-chord) + strokeCurveRound(chord) + firstError + endError + radius[0] + radius[n-1])
 	flat := true
 	positionError := max(firstError, endError) + b.originError
 	for i := 1; i < n-1; i++ {
@@ -373,7 +391,7 @@ func (b *strokeCurveBuilder) bezier(p [4]Point, radius [4]float64, n, depth int,
 			flat = false
 		}
 	}
-	if flat && geometryFinite(bound) && bound <= budget/2 && b.bezierAngle(p, radius, n, previous, end, lo, hi) {
+	if flat && (b.skipLength || geometryFinite(bound) && bound <= budget/2) && b.bezierAngle(p, radius, n, previous, end, lo, hi) {
 		return b.appendPoint(end, bound)
 	}
 	if err := b.split(depth); err != nil {
@@ -1198,11 +1216,14 @@ func (b *strokeCurveBuilder) arcInterval(p, q Point, lo, hi float64, depth int, 
 		s1, c1 := math.Sincos(hi)
 		v0 := Point{geometryLinearCombination(0, -s0, p.X, c0, q.X), geometryLinearCombination(0, -s0, p.Y, c0, q.Y)}
 		v1 := Point{geometryLinearCombination(0, -s1, p.X, c1, q.X), geometryLinearCombination(0, -s1, p.Y, c1, q.Y)}
-		upper := math.Abs(math.Tan(step/2)) * (math.Hypot(v0.X, v0.Y) + math.Hypot(v1.X, v1.Y))
-		chord := math.Hypot(last.X-first.X, last.Y-first.Y)
 		scale := max(math.Abs(p.X), math.Abs(p.Y), math.Abs(q.X), math.Abs(q.Y))
 		evaluation := (strokeCurveRound(scale) + b.arcVectorError) * min(4, max(math.Abs(lo), math.Abs(hi)))
-		bound := strokeCurveUp(max(0, upper-chord) + strokeCurveRound(upper+chord) + 2*evaluation + beginError + endError + b.arcVectorError*math.Abs(step))
+		bound := 0.0
+		if !b.skipLength {
+			upper := math.Abs(math.Tan(step/2)) * (math.Hypot(v0.X, v0.Y) + math.Hypot(v1.X, v1.Y))
+			chord := math.Hypot(last.X-first.X, last.Y-first.Y)
+			bound = strokeCurveUp(max(0, upper-chord) + strokeCurveRound(upper+chord) + 2*evaluation + beginError + endError + b.arcVectorError*math.Abs(step))
+		}
 		dp, ep := geometryFillPoint(b.device, p)
 		dq, eq := geometryFillPoint(b.device, q)
 		if ep == nil && eq == nil {
@@ -1212,7 +1233,7 @@ func (b *strokeCurveBuilder) arcInterval(p, q Point, lo, hi float64, depth int, 
 			if b.deviceNorm == 0 {
 				margin = 0
 			}
-			if geometryFinite(bound, position, margin) && bound <= budget/2 && position+margin <= b.tolerance && b.arcAngle(v0, v1, scale, lo, hi, previous, end, final) {
+			if (b.skipLength || geometryFinite(bound) && bound <= budget/2) && geometryFinite(position, margin) && position+margin <= b.tolerance && b.arcAngle(v0, v1, scale, lo, hi, previous, end, final) {
 				return b.appendPoint(end, bound)
 			}
 		}

@@ -97,7 +97,7 @@ type DiscardControl struct {
 	Ignored int
 }
 
-// MarshalXML 按OPC核心属性模式编码非nil字段，支持允许元素的xml:lang及cp:keywords混合cp:value结构
+// MarshalXML 按OPC 2006核心属性模式编码非nil字段，不输出xml:lang与cp:value元素以确保XPS与OpenXPS互操作
 // 所有字段在输出前校验，不写入Part位置或自动补造身份、时间及软件信息，底层写入错误原样返回
 // 入参: encoder XML编码器, start 标准库提供的起始标记，根名称按OPC规范固定
 // 返回: error 属性、编码或写入错误
@@ -108,8 +108,7 @@ func (p *CoreProperties) MarshalXML(encoder *xml.Encoder, start xml.StartElement
 	if encoder == nil {
 		return fmt.Errorf("%w: nil XML encoder", ErrInvalid)
 	}
-	languages, err := corePropertyEncodeLanguages(p)
-	if err != nil {
+	if _, err := corePropertyEncodeLanguages(p); err != nil {
 		return err
 	}
 	keywordValues, err := corePropertyEncodeKeywords(p)
@@ -117,16 +116,18 @@ func (p *CoreProperties) MarshalXML(encoder *xml.Encoder, start xml.StartElement
 		return err
 	}
 	type corePropertyEntry struct {
-		name       xml.Name
-		value      string
-		isKeywords bool
+		name  xml.Name
+		value string
 	}
 	var entries [16]corePropertyEntry
 	count := 0
 	for _, name := range corePropertyNames {
-		isKeywords := name == (xml.Name{Space: opcCoreNS, Local: "keywords"})
-		if isKeywords && len(keywordValues) != 0 {
-			entries[count] = corePropertyEntry{name: name, isKeywords: true}
+		if name == (xml.Name{Space: opcCoreNS, Local: "keywords"}) && len(keywordValues) != 0 {
+			var combined strings.Builder
+			for _, item := range keywordValues {
+				combined.WriteString(item.Value)
+			}
+			entries[count] = corePropertyEntry{name: name, value: combined.String()}
 			count++
 			continue
 		}
@@ -167,34 +168,7 @@ func (p *CoreProperties) MarshalXML(encoder *xml.Encoder, start xml.StartElement
 			name = "t:" + name
 			attributes = append(attributes, xml.Attr{Name: xml.Name{Local: "xsi:type"}, Value: "t:W3CDTF"})
 		}
-		if lang, ok := languages[entry.name.Local]; ok {
-			attributes = append(attributes, xml.Attr{Name: xml.Name{Local: "xml:lang"}, Value: lang})
-		}
 		child := xml.StartElement{Name: xml.Name{Local: name}, Attr: attributes}
-		if entry.isKeywords {
-			if err := encoder.EncodeToken(child); err != nil {
-				return err
-			}
-			for _, item := range keywordValues {
-				if item.IsText {
-					if err := encoder.EncodeToken(xml.CharData(item.Value)); err != nil {
-						return err
-					}
-					continue
-				}
-				var subAttrs []xml.Attr
-				if item.Language != nil {
-					subAttrs = []xml.Attr{{Name: xml.Name{Local: "xml:lang"}, Value: *item.Language}}
-				}
-				if err := encoder.EncodeElement(item.Value, xml.StartElement{Name: xml.Name{Local: "value"}, Attr: subAttrs}); err != nil {
-					return err
-				}
-			}
-			if err := encoder.EncodeToken(child.End()); err != nil {
-				return err
-			}
-			continue
-		}
 		if err := encoder.EncodeElement(entry.value, child); err != nil {
 			return err
 		}
@@ -422,13 +396,6 @@ func (r *Reader) CorePropertiesWithOptions(ctx context.Context, options *CorePro
 		}
 	}
 	return nil, &PartError{Part: part, Err: err}
-}
-
-// parseCorePropertiesContent 按OPC模式解析核心属性及cp:keywords混合内容顺序，保留允许元素的xml:lang
-// 入参: root 部件根节点, content 可选有序内容索引
-// 返回: *CoreProperties 独立核心属性, error 根节点、属性、语言、重复或日期错误
-func parseCorePropertiesContent(root *xmlElement, content *xmlContentReader) (*CoreProperties, error) {
-	return parseCorePropertiesWithOptions(root, content, "", false)
 }
 
 // parseCorePropertiesWithOptions 按OPC模式及可选日期容错策略解析核心属性，跳过无效日期时写入诊断信息
@@ -868,6 +835,9 @@ func (r *Reader) discardResourceLifetimes(budget *resourceMergeBudget) (*resourc
 	uncertain := -1
 	pages := make(map[string]int, len(r.pages))
 	for index, page := range r.pages {
+		if err := checkContext(budget.context); err != nil {
+			return nil, nil, nil, -1, err
+		}
 		pageKey := strings.ToLower(page.Part)
 		pages[pageKey] = index
 		seen, err := graph.reachableFrom(map[string]bool{pageKey: true}, false)
@@ -889,7 +859,7 @@ func (r *Reader) discardResourceLifetimes(budget *resourceMergeBudget) (*resourc
 		if prev, exists := last[sourceKey]; !exists || scopeLast > prev {
 			last[sourceKey] = scopeLast
 		}
-		relations, err := r.pkg.relationships(source)
+		relations, err := r.pkg.relationshipsContext(budget.context, source)
 		if err != nil {
 			return err
 		}
@@ -923,6 +893,9 @@ func (r *Reader) discardResourceLifetimes(budget *resourceMergeBudget) (*resourc
 		return nil
 	}
 	for _, doc := range r.documents {
+		if err := checkContext(budget.context); err != nil {
+			return nil, nil, nil, -1, err
+		}
 		if len(doc.Pages) == 0 {
 			continue
 		}
@@ -1209,6 +1182,7 @@ func (p *Package) validateThumbnailLinks(r *Reader, ctx context.Context) error {
 	checked := make(map[string]bool)
 	remaining := p.limits.MaxPackageBytes
 	pixels := p.maxImagePixels
+	collect, flush := newWarningBuffer(p.warning)
 	for _, source := range sources {
 		parts, err := r.thumbnailParts(source, ctx)
 		if err != nil {
@@ -1227,7 +1201,7 @@ func (p *Package) validateThumbnailLinks(r *Reader, ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			image, err := decodeRasterImageContext(ctx, data, part.ContentType, pixels)
+			image, err := decodeRasterImageWithWarning(ctx, data, part.ContentType, pixels, 0, part.Name, collect)
 			if err != nil {
 				return &PartError{Part: part.Name, Err: err}
 			}
@@ -1240,5 +1214,9 @@ func (p *Package) validateThumbnailLinks(r *Reader, ctx context.Context) error {
 			checked[key] = true
 		}
 	}
-	return checkContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	flush()
+	return nil
 }

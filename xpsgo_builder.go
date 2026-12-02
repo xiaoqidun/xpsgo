@@ -368,7 +368,13 @@ func cmyk16Model(c color.Color) color.Color {
 // 入参: r 像素矩形范围
 // 返回: *ImageCMYK16 初始化完成的16位CMYK图像
 func NewImageCMYK16(r image.Rectangle) *ImageCMYK16 {
+	if r.Empty() {
+		return &ImageCMYK16{Rect: r}
+	}
 	w, h := r.Dx(), r.Dy()
+	if uint64(w) > uint64(^uint(0)>>1)/8 || uint64(w)*8 > uint64(^uint(0)>>1)/uint64(h) {
+		panic("xpsgo: NewImageCMYK16 rectangle too huge")
+	}
 	stride := 8 * w
 	return &ImageCMYK16{Pix: make([]uint8, stride*h), Stride: stride, Rect: r}
 }
@@ -1456,11 +1462,13 @@ func encodedGoImageColorSpace(img image.Image, format ImageEncodeFormat, tiffCom
 		switch img.(type) {
 		case *image.Gray, *image.Gray16:
 			return "GRAY"
-		default:
-			return "RGB "
 		}
+		if model := img.ColorModel(); model == color.GrayModel || model == color.Gray16Model {
+			return "GRAY"
+		}
+		return "RGB "
 	case ImageFormatJPEG:
-		if _, ok := img.(*image.Gray); ok {
+		if _, ok := img.(*image.Gray); ok || img.ColorModel() == color.GrayModel {
 			return "GRAY"
 		}
 		return "RGB "
@@ -2701,6 +2709,9 @@ func encodeGoImageJXR(ctx context.Context, img image.Image, cfg ImageEncodeOptio
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
+	if maxBytes <= 0 {
+		return nil, fmt.Errorf("%w: image byte budget", ErrLimit)
+	}
 	if maxPixels == 0 {
 		maxPixels = DefaultImageOptions().MaxPixels
 	}
@@ -3157,9 +3168,13 @@ func NewStoryTableRow(cells ...ContentStructure) ContentStructure {
 func NewStoryTableCell(rowSpan, colSpan int, children ...ContentStructure) ContentStructure {
 	if rowSpan <= 0 {
 		rowSpan = 1
+	} else if rowSpan > math.MaxInt32 {
+		rowSpan = math.MaxInt32
 	}
 	if colSpan <= 0 {
 		colSpan = 1
+	} else if colSpan > math.MaxInt32 {
+		colSpan = math.MaxInt32
 	}
 	return ContentStructure{Kind: StructureCell, RowSpan: int32(rowSpan), ColumnSpan: int32(colSpan), Children: slices.Clone(children)}
 }

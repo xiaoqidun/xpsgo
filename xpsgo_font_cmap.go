@@ -981,10 +981,10 @@ type fontCmapLegacyTable struct {
 	ranges atomic.Pointer[[]fontCmapLegacyRange]
 }
 
-// parseFontCmap 校验cmap编码目录并解析优先级最高的字符映射子表，不因缺字或格式限制改选子表
-// 入参: data 完整cmap表, numGlyphs 字体字形数量
+// parseFontCmapWithWarning 校验cmap编码目录并解析优先级最高的字符映射子表，配置警告回调时放行非Mac平台非零language并上报诊断
+// 入参: data 完整cmap表, numGlyphs 字体字形数量, part 所属字体部件URI, warning 非标准恢复警告回调
 // 返回: *fontCmap 选定映射, error 损坏数据或不支持的编码及格式
-func parseFontCmap(data []byte, numGlyphs uint32) (*fontCmap, error) {
+func parseFontCmapWithWarning(data []byte, numGlyphs uint32, part string, warning func(Diagnostic)) (*fontCmap, error) {
 	if len(data) < 4 || numGlyphs == 0 || numGlyphs > 65535 {
 		return nil, fmt.Errorf("%w: invalid cmap header or glyph count", ErrInvalid)
 	}
@@ -1000,6 +1000,7 @@ func parseFontCmap(data []byte, numGlyphs uint32) (*fontCmap, error) {
 	best := 12
 	var chosen *fontCmap
 	var uvsData []byte
+	collect, flush := newWarningBuffer(warning)
 	for i := uint64(4); i < end; i += 8 {
 		platform := binary.BigEndian.Uint16(data[i:])
 		encoding := binary.BigEndian.Uint16(data[i+2:])
@@ -1017,7 +1018,10 @@ func parseFontCmap(data []byte, numGlyphs uint32) (*fontCmap, error) {
 				return nil, fmt.Errorf("%w: duplicate cmap encoding (%d, %d, %d)", ErrInvalid, platform, encoding, language)
 			}
 			if language != 0 && platform != 1 {
-				return nil, fmt.Errorf("%w: cmap language %d for platform %d encoding %d", ErrInvalid, language, platform, encoding)
+				if collect == nil {
+					return nil, fmt.Errorf("%w: cmap language %d for platform %d encoding %d", ErrInvalid, language, platform, encoding)
+				}
+				collect(Diagnostic{Part: part, Message: fmt.Sprintf("OpenType cmap subtable platform %d encoding %d has non-zero language %d", platform, encoding, language)})
 			}
 			seen[key] = true
 			if binary.BigEndian.Uint16(sub) == 14 {
@@ -1043,6 +1047,7 @@ func parseFontCmap(data []byte, numGlyphs uint32) (*fontCmap, error) {
 	if err := chosen.validate(); err != nil {
 		return nil, err
 	}
+	flush()
 	return chosen, nil
 }
 

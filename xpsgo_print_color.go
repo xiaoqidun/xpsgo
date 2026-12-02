@@ -525,7 +525,7 @@ func (c *printColorRuntime) image(brush *Brush, transform Matrix, alphaOnly bool
 	if source.transform != nil {
 		profile = source.transform.profile
 	}
-	tagged := imageCICPUsable(source.cicp) || source.gammaChroma != nil || source.srgb || source.jxr != nil && source.jxr.info.ColorEncoding != nil
+	tagged := imageCICPUsable(source.cicp) || source.srgb || source.jxr != nil && source.jxr.info.ColorEncoding != nil
 	if profile == nil && !tagged && !source.multiChannel && c.source != nil && (c.plan.SourceSpace == PrintColorSourceSpaceRGB && !source.linear && imageColorChannels(source) == 3 || c.plan.SourceSpace == PrintColorSourceSpaceCMYK && imageColorChannels(source) == 4) {
 		profile = c.source
 		copySource := *source
@@ -591,7 +591,7 @@ func (c *printColorRuntime) image(brush *Brush, transform Matrix, alphaOnly bool
 	c.renderer.registerCleanup(sampler.releaseFilter)
 	intent := c.destinationIntent(profile, true)
 	useExtendedTRC := imageUseExtendedTRC(source, sampler.jxrMode)
-	defaultCMYK := profile == nil && imageColorChannels(source) == 4 && !source.multiChannel && sampler.jxrMode != jxrSampleLinear && sampler.cicp == nil && sampler.gammaChroma == nil
+	defaultCMYK := profile == nil && imageColorChannels(source) == 4 && !source.multiChannel && sampler.jxrMode != jxrSampleLinear && sampler.cicp == nil
 	if working.channels <= 3 {
 		sampler.convert = func(components [iccMaxChannels]float64, alpha float64, linear bool) (renderColor, error) {
 			alpha = colorClamp(alpha)

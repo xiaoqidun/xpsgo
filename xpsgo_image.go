@@ -109,21 +109,6 @@ type imageCICP struct {
 	fullRange bool
 }
 
-// imageGammaChroma 保存PNG gAMA与cHRM声明的伽马与CIE色度坐标
-type imageGammaChroma struct {
-	hasGamma bool
-	gamma    float64
-	hasChrm  bool
-	whiteX   float64
-	whiteY   float64
-	redX     float64
-	redY     float64
-	greenX   float64
-	greenY   float64
-	blueX    float64
-	blueY    float64
-}
-
 // rasterImage 保存图像原生分量、颜色解释、源格式元数据及物理分辨率
 type rasterImage struct {
 	pixels            image.Image
@@ -134,7 +119,6 @@ type rasterImage struct {
 	profile           []byte
 	profileCompressed bool
 	cicp              *imageCICP
-	gammaChroma       *imageGammaChroma
 	srgb              bool
 	hdrPeakNits       float64
 	transform         *iccTransform
@@ -203,18 +187,17 @@ type pngHeaderState struct {
 	imageSeen            bool
 	idatClosed           bool
 	allowUnknownCritical bool
+	part                 string
+	warning              func(Diagnostic)
 	physSeen             bool
 	profileSeen          bool
 	srgbSeen             bool
 	cicpSeen             bool
-	gamaSeen             bool
-	chrmSeen             bool
 	mdcvSeen             bool
 	clliSeen             bool
 	trnsSeen             bool
 	palette              []byte
 	trns                 []byte
-	gammaChroma          imageGammaChroma
 	mdcvMaxNits          float64
 	clliMaxNits          float64
 	metadata             rasterMetadata
@@ -225,11 +208,12 @@ type jpegHeaderState struct {
 	width        int
 	height       int
 	hasFrame     bool
+	part         string
+	warning      func(Diagnostic)
 	exif         Point
 	hasExif      bool
 	exifAbsolute bool
 	jfifAbsolute bool
-	hasOrient    bool
 	profiles     [256][]byte
 	profileSeen  [256]bool
 	profileCount int
@@ -249,7 +233,6 @@ type rasterMetadata struct {
 	profile            []byte
 	profileCompressed  bool
 	cicp               *imageCICP
-	gammaChroma        *imageGammaChroma
 	srgb               bool
 	hdrPeakNits        float64
 	jpegProcess        byte
@@ -334,7 +317,7 @@ func (c *sceneImageCache) load(brush *Brush) (*rasterImage, error) {
 	if err != nil {
 		return nil, &PartError{Part: part, Err: err}
 	}
-	decoded, err := decodeRasterImageWithMemory(normalizeContext(c.context), data, media, c.pixels, uint64(c.bytes))
+	decoded, err := decodeRasterImageWithWarning(normalizeContext(c.context), data, media, c.pixels, uint64(c.bytes), part, c.pkg.warning)
 	if err != nil {
 		return nil, &PartError{Part: part, Err: err}
 	}
@@ -344,41 +327,40 @@ func (c *sceneImageCache) load(brush *Brush) (*rasterImage, error) {
 	return c.colorImage(brush, part, decoded)
 }
 
-// decodeRasterImageContext 检查取消状态并按内容类型解码，JPEG XR各解码阶段使用同一Context
-// 入参: ctx 取消Context, data 图像字节, media 声明内容类型, maxPixels 剩余RGBA64容量
+// decodeRasterImageWithWarning 按警告回调检查取消状态并按内容类型解码，忽略JPEG EXIF和TIFF方向标签
+// 入参: ctx 取消Context, data 图像字节, media 声明内容类型, maxPixels 剩余RGBA64容量, maxBytes 图像字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: *rasterImage 原生图像, error 数据、能力、资源或取消错误
-func decodeRasterImageContext(ctx context.Context, data []byte, media string, maxPixels uint64) (*rasterImage, error) {
-	return decodeRasterImageWithMemory(ctx, data, media, maxPixels, 0)
-}
-
-// decodeRasterImageWithMemory 检查取消状态并按内容类型解码，同时向JPEG XR传递字节上限预算
-// 入参: ctx 取消Context, data 图像字节, media 声明内容类型, maxPixels 剩余RGBA64容量, maxBytes 图像字节上限
-// 返回: *rasterImage 原生图像, error 数据、能力、资源或取消错误
-func decodeRasterImageWithMemory(ctx context.Context, data []byte, media string, maxPixels, maxBytes uint64) (*rasterImage, error) {
+func decodeRasterImageWithWarning(ctx context.Context, data []byte, media string, maxPixels, maxBytes uint64, part string, warning func(Diagnostic)) (*rasterImage, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
 	var config image.Config
 	var metadata rasterMetadata
 	var err error
+	collect, flush := newWarningBuffer(warning)
 	switch strings.ToLower(media) {
 	case "image/png":
-		metadata, err = pngImageMetadata(data)
+		metadata, err = pngImageMetadataWithWarning(data, part, collect)
 		if err == nil {
 			config, err = png.DecodeConfig(bytes.NewReader(data))
 		}
 	case "image/jpeg":
-		metadata, err = jpegImageMetadata(data, 64<<20)
+		metadata, err = jpegImageMetadataWithWarning(data, 64<<20, part, collect)
 		if err == nil && metadata.jpegProcess == 0xc3 {
-			return decodeLosslessJPEGImage(data, metadata, maxPixels)
+			res, err := decodeLosslessJPEGImage(data, metadata, maxPixels)
+			if err != nil {
+				return nil, err
+			}
+			flush()
+			return res, nil
 		}
 		if err == nil {
 			config, err = jpeg.DecodeConfig(bytes.NewReader(data))
 		}
 	case "image/tiff":
-		return decodeTIFFImage(data, maxPixels)
+		return decodeTIFFImageWithWarning(data, maxPixels, part, warning)
 	case "image/vnd.ms-photo":
-		return decodeJXRImage(ctx, data, maxPixels, maxBytes)
+		return decodeJXRImageWithWarning(ctx, data, maxPixels, maxBytes, part, warning)
 	default:
 		return nil, fmt.Errorf("%w: unexpected image content type %q", ErrInvalid, media)
 	}
@@ -404,10 +386,7 @@ func decodeRasterImageWithMemory(ctx context.Context, data []byte, media string,
 	if decoded.Bounds() != image.Rect(0, 0, config.Width, config.Height) {
 		return nil, fmt.Errorf("%w: inconsistent decoded image dimensions", ErrInvalid)
 	}
-	orientation := metadata.orientation
-	if orientation == 0 {
-		orientation = 1
-	}
+	flush()
 	out := &rasterImage{
 		pixels:            decoded,
 		dpi:               metadata.dpi,
@@ -415,17 +394,13 @@ func decodeRasterImageWithMemory(ctx context.Context, data []byte, media string,
 		profile:           metadata.profile,
 		profileCompressed: metadata.profileCompressed,
 		cicp:              metadata.cicp,
-		gammaChroma:       metadata.gammaChroma,
 		srgb:              metadata.srgb,
 		hdrPeakNits:       metadata.hdrPeakNits,
 		colorSpace:        metadata.colorSpace,
 		hasAlpha:          metadata.hasAlpha,
 		bitDepth:          metadata.bitDepth,
 		floating:          metadata.floating,
-		orientation:       orientation,
-	}
-	if orientation > 1 {
-		applyTIFFOrientation(out, orientation)
+		orientation:       1,
 	}
 	return out, nil
 }
@@ -537,7 +512,7 @@ func (r *Reader) ImageInfo(ctx context.Context, part string) (*ImageInfo, error)
 			return nil, &PartError{Part: canonical, Err: err}
 		}
 		defer stream.Close()
-		info, err := readPNGImageInfo(ctx, stream, canonical, media, r.limits.MaxPartBytes)
+		info, err := readPNGImageInfoWithWarning(ctx, stream, canonical, media, r.limits.MaxPartBytes, r.warning)
 		if err != nil {
 			return nil, &PartError{Part: canonical, Err: err}
 		}
@@ -548,7 +523,7 @@ func (r *Reader) ImageInfo(ctx context.Context, part string) (*ImageInfo, error)
 			return nil, &PartError{Part: canonical, Err: err}
 		}
 		defer stream.Close()
-		info, err := readJPEGImageInfo(ctx, stream, canonical, media, r.limits.MaxPartBytes)
+		info, err := readJPEGImageInfoWithWarning(ctx, stream, canonical, media, r.limits.MaxPartBytes, r.warning)
 		if err != nil {
 			return nil, &PartError{Part: canonical, Err: err}
 		}
@@ -556,10 +531,10 @@ func (r *Reader) ImageInfo(ctx context.Context, part string) (*ImageInfo, error)
 	case "image/tiff":
 		info, err := r.readImageInfoStream(ctx, key, canonical,
 			func(ra io.ReaderAt, size int64) (*ImageInfo, error) {
-				return readTIFFImageInfoAt(ctx, ra, size, canonical, media)
+				return readTIFFImageInfoAtWithWarning(ctx, ra, size, canonical, media, r.warning)
 			},
 			func(data []byte) (*ImageInfo, error) {
-				return readTIFFImageInfo(data, canonical, media)
+				return readTIFFImageInfoWithWarning(data, canonical, media, r.warning)
 			},
 		)
 		if err != nil {
@@ -569,10 +544,10 @@ func (r *Reader) ImageInfo(ctx context.Context, part string) (*ImageInfo, error)
 	case "image/vnd.ms-photo":
 		info, err := r.readImageInfoStream(ctx, key, canonical,
 			func(ra io.ReaderAt, size int64) (*ImageInfo, error) {
-				return readJXRImageInfoAt(ctx, ra, size, canonical, media, uint64(r.limits.MaxPartBytes))
+				return readJXRImageInfoAtWithWarning(ctx, ra, size, canonical, media, uint64(r.limits.MaxPartBytes), r.warning)
 			},
 			func(data []byte) (*ImageInfo, error) {
-				return readJXRImageInfo(ctx, data, canonical, media, uint64(r.limits.MaxPartBytes))
+				return readJXRImageInfoWithWarning(ctx, data, canonical, media, uint64(r.limits.MaxPartBytes), r.warning)
 			},
 		)
 		if err != nil {
@@ -625,9 +600,15 @@ func (r *partPrefixReaderAt) ReadAt(p []byte, off int64) (int, error) {
 			want = 64 << 10
 		}
 		start := len(r.buf)
+		maxBuf := min(r.limit, int64(^uint(0)>>1))
+		minCap := int64(start) + want
+		if minCap > maxBuf {
+			r.err = fmt.Errorf("%w: part exceeds byte limit", ErrLimit)
+			return 0, r.err
+		}
 		if cap(r.buf)-start < int(want) {
-			nextCap := max(cap(r.buf)*2, start+int(want))
-			grown := make([]byte, start, nextCap)
+			nextCap := max(min(int64(cap(r.buf))*2, maxBuf), minCap)
+			grown := make([]byte, start, int(nextCap))
 			copy(grown, r.buf)
 			r.buf = grown
 		}
@@ -752,9 +733,10 @@ func (r *Reader) DecodeImageRows(ctx context.Context, part string, options *Imag
 	if convert != nil && (convert.Limits.MaxPartBytes > 0 || convert.Limits.MaxPackageBytes > 0) {
 		explicitStripBudget = maxConvertBytes
 	}
+	collect, flush := newWarningBuffer(r.warning)
 	switch strings.ToLower(media) {
 	case "image/vnd.ms-photo":
-		handled, jxrErr := decodeJXRImageRows(ctx, data, imgCfg.MaxPixels, rowBudget, cfg, rowFn)
+		handled, jxrErr := decodeJXRImageRowsWithWarning(ctx, data, imgCfg.MaxPixels, rowBudget, cfg, canonical, collect, rowFn)
 		if callbackErr != nil {
 			return callbackErr
 		}
@@ -762,10 +744,11 @@ func (r *Reader) DecodeImageRows(ctx context.Context, part string, options *Imag
 			if jxrErr != nil {
 				return &PartError{Part: canonical, Err: jxrErr}
 			}
+			flush()
 			return nil
 		}
 	case "image/png":
-		handled, pngErr := decodePNGImageRows(ctx, data, imgCfg.MaxPixels, rowBudget, cfg, rowFn)
+		handled, pngErr := decodePNGImageRowsWithWarning(ctx, data, imgCfg.MaxPixels, rowBudget, cfg, canonical, collect, rowFn)
 		if callbackErr != nil {
 			return callbackErr
 		}
@@ -773,10 +756,11 @@ func (r *Reader) DecodeImageRows(ctx context.Context, part string, options *Imag
 			if pngErr != nil {
 				return &PartError{Part: canonical, Err: pngErr}
 			}
+			flush()
 			return nil
 		}
 	case "image/tiff":
-		handled, tiffErr := decodeTIFFImageRows(ctx, data, imgCfg.MaxPixels, rowBudget, explicitStripBudget, cfg, rowFn)
+		handled, tiffErr := decodeTIFFImageRowsWithWarning(ctx, data, imgCfg.MaxPixels, rowBudget, explicitStripBudget, cfg, canonical, collect, rowFn)
 		if callbackErr != nil {
 			return callbackErr
 		}
@@ -784,10 +768,11 @@ func (r *Reader) DecodeImageRows(ctx context.Context, part string, options *Imag
 			if tiffErr != nil {
 				return &PartError{Part: canonical, Err: tiffErr}
 			}
+			flush()
 			return nil
 		}
 	}
-	source, err := decodeRasterImageWithMemory(ctx, data, media, imgCfg.MaxPixels, uint64(imgCfg.MaxBytes))
+	source, err := decodeRasterImageWithWarning(ctx, data, media, imgCfg.MaxPixels, uint64(imgCfg.MaxBytes), canonical, collect)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
@@ -804,6 +789,7 @@ func (r *Reader) DecodeImageRows(ctx context.Context, part string, options *Imag
 		}
 		return wrapPartError(canonical, "", err)
 	}
+	flush()
 	return nil
 }
 
@@ -857,7 +843,8 @@ func (r *Reader) readImage(ctx context.Context, part string, options *ImageOptio
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	source, err := decodeRasterImageWithMemory(ctx, data, media, configuration.MaxPixels, uint64(configuration.MaxBytes))
+	collect, flush := newWarningBuffer(r.warning)
+	source, err := decodeRasterImageWithWarning(ctx, data, media, configuration.MaxPixels, uint64(configuration.MaxBytes), part, collect)
 	if err != nil {
 		return nil, &PartError{Part: part, Err: err}
 	}
@@ -877,6 +864,7 @@ func (r *Reader) readImage(ctx context.Context, part string, options *ImageOptio
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
+	flush()
 	return &ImageResource{Part: part, ContentType: media, Resolution: source.dpi, Data: data, Profile: profile, source: source, maxBytes: uint64(configuration.MaxBytes)}, nil
 }
 
@@ -1028,8 +1016,8 @@ func (r *ImageResource) IsFloating() bool {
 	return r.source.native != nil && r.source.native.floating != nil
 }
 
-// Orientation 返回原始文件声明的EXIF/TIFF/JXR方向编号（1至8），未声明时返回1，空资源返回0
-// 解码样本与导出图像均已应用该方向纠正，调用方可据此判断Data原始字节能否免旋转透传
+// Orientation 返回JPEG XR编码方向转换后的标准方向编号（1至8），JPEG与TIFF按ECMA-388忽略方向标签返回1，空资源返回0
+// 解码样本与导出图像均已应用JPEG XR方向纠正，调用方可据此判断Data原始字节能否免旋转透传
 // 返回: uint32 原始方向编号
 func (r *ImageResource) Orientation() uint32 {
 	if r == nil || r.source == nil {
@@ -1070,7 +1058,7 @@ func (r *ImageResource) HDRPeakNits() float64 {
 }
 
 // ToNRGBA 按完整色彩管理管线将已方向纠正的源图像导出为八位非预乘sRGB图像，并发安全且不修改原资源
-// 支持外挂ICC覆盖、内嵌ICC、CICP、PNG gAMA/cHRM、BT.2446色调映射、背景合成以及打印负片与灰度黑白模式
+// 支持外挂ICC覆盖、内嵌ICC、CICP、BT.2446色调映射、背景合成以及打印负片与灰度黑白模式
 // 入参: ctx 取消Context，nil采用Background, opts 转换选项，nil采用默认值
 // 返回: *image.NRGBA 独立八位非预乘图像, error 参数、配置、预算、转换或取消错误
 func (r *ImageResource) ToNRGBA(ctx context.Context, opts *ImageConvertOptions) (*image.NRGBA, error) {
@@ -1748,7 +1736,7 @@ func (r *ImageResource) exportRowsNRGBA(ctx context.Context, cfg ImageConvertOpt
 	return checkContext(ctx)
 }
 
-// pngValidateChunkType 按ISO/IEC 15948 §5.4校验四字节PNG块名均为ASCII字母且第三字节保留位必须为大写
+// pngValidateChunkType 按ISO/IEC 15948 5.4校验四字节PNG块名均为ASCII字母且第三字节保留位必须为大写
 // 入参: kind 四字节块类型
 // 返回: error 非法块名或非法保留位错误
 func pngValidateChunkType(kind []byte) error {
@@ -1968,11 +1956,16 @@ func (s *pngHeaderState) consumeChunk(kind string, payload []byte) error {
 		x, y := binary.BigEndian.Uint32(payload[0:]), binary.BigEndian.Uint32(payload[4:])
 		if payload[8] == 1 {
 			if x == 0 || y == 0 {
+				if s.warning != nil {
+					emitWarning(s.warning, Diagnostic{Part: s.part, Message: "PNG pHYs chunk has zero physical density, falling back to 96 DPI"})
+					s.metadata.dpi = Point{96, 96}
+					return nil
+				}
 				return fmt.Errorf("%w: zero PNG resolution", ErrInvalid)
 			}
 			s.metadata.dpi = Point{float64(x) * 0.0254, float64(y) * 0.0254}
-		} else if x != 0 && y != 0 {
-			s.metadata.dpi = Point{96, 96 * (float64(y) / float64(x))}
+		} else {
+			s.metadata.dpi = Point{96, 96}
 		}
 	case "iCCP":
 		if s.profileSeen || s.paletteSeen || s.imageSeen {
@@ -1994,45 +1987,7 @@ func (s *pngHeaderState) consumeChunk(kind string, payload []byte) error {
 		if !s.profileSeen {
 			s.metadata.srgb = true
 		}
-	case "gAMA":
-		if s.gamaSeen || s.paletteSeen || s.imageSeen || size != 4 {
-			return fmt.Errorf("%w: PNG gAMA chunk", ErrInvalid)
-		}
-		raw := binary.BigEndian.Uint32(payload)
-		if raw == 0 {
-			return fmt.Errorf("%w: PNG gAMA zero value", ErrInvalid)
-		}
-		s.gamaSeen = true
-		s.gammaChroma.hasGamma = true
-		s.gammaChroma.gamma = float64(raw) / 100000
-	case "cHRM":
-		if s.chrmSeen || s.paletteSeen || s.imageSeen || size != 32 {
-			return fmt.Errorf("%w: PNG cHRM chunk", ErrInvalid)
-		}
-		wx := float64(binary.BigEndian.Uint32(payload[0:])) / 100000
-		wy := float64(binary.BigEndian.Uint32(payload[4:])) / 100000
-		rx := float64(binary.BigEndian.Uint32(payload[8:])) / 100000
-		ry := float64(binary.BigEndian.Uint32(payload[12:])) / 100000
-		gx := float64(binary.BigEndian.Uint32(payload[16:])) / 100000
-		gy := float64(binary.BigEndian.Uint32(payload[20:])) / 100000
-		bx := float64(binary.BigEndian.Uint32(payload[24:])) / 100000
-		by := float64(binary.BigEndian.Uint32(payload[28:])) / 100000
-		if !(wx > 0 && wy > 0 && wx+wy < 1 && rx >= 0 && ry > 0 && rx+ry <= 1 && gx >= 0 && gy > 0 && gx+gy <= 1 && bx >= 0 && by > 0 && bx+by <= 1) {
-			return fmt.Errorf("%w: PNG cHRM coordinates", ErrInvalid)
-		}
-		if math.Abs((rx-bx)*(gy-by)-(gx-bx)*(ry-by)) <= 1e-9 {
-			return fmt.Errorf("%w: PNG cHRM degenerate primaries", ErrInvalid)
-		}
-		_, kr, kb, ok := cicpChromaticityToSRGB([3][2]float64{{rx, ry}, {gx, gy}, {bx, by}}, [2]float64{wx, wy})
-		if !ok || kr <= 0 || kb <= 0 || 1-kr-kb <= 0 {
-			return fmt.Errorf("%w: PNG cHRM chromaticity", ErrInvalid)
-		}
-		s.chrmSeen = true
-		s.gammaChroma.hasChrm = true
-		s.gammaChroma.whiteX, s.gammaChroma.whiteY = wx, wy
-		s.gammaChroma.redX, s.gammaChroma.redY = rx, ry
-		s.gammaChroma.greenX, s.gammaChroma.greenY = gx, gy
-		s.gammaChroma.blueX, s.gammaChroma.blueY = bx, by
+	case "gAMA", "cHRM", "sBIT":
 	default:
 		if kind[0]&32 == 0 && !s.allowUnknownCritical {
 			return fmt.Errorf("%w: unknown critical PNG chunk %s", ErrInvalid, kind)
@@ -2049,22 +2004,20 @@ func (s *pngHeaderState) finalize() rasterMetadata {
 	} else if s.mdcvMaxNits > 0 {
 		s.metadata.hdrPeakNits = s.mdcvMaxNits
 	}
-	if !imageCICPUsable(s.metadata.cicp) && !s.profileSeen && !s.srgbSeen && (s.gamaSeen || s.chrmSeen) {
-		gc := s.gammaChroma
-		s.metadata.gammaChroma = &gc
-	}
 	return s.metadata
 }
 
-// readPNGImageInfo 仅流式读取PNG在首个IDAT之前的头部元数据块并校验每块CRC与字节预算，不解压像素数据
-// 入参: ctx 已规范化取消Context, stream 只读流, part 部件包根URI, media 内容类型, maxBytes 单块字节上限
+// readPNGImageInfoWithWarning 按警告回调流式读取PNG首个IDAT之前的头部元数据块
+// 入参: ctx 已规范化取消Context, stream 只读流, part 部件包根URI, media 内容类型, maxBytes 单块字节上限, warning 非标准恢复警告回调
 // 返回: *ImageInfo 轻量图像头元数据, error 签名、块结构、CRC、预算或取消错误
-func readPNGImageInfo(ctx context.Context, stream io.Reader, part, media string, maxBytes int64) (*ImageInfo, error) {
+func readPNGImageInfoWithWarning(ctx context.Context, stream io.Reader, part, media string, maxBytes int64, warning func(Diagnostic)) (*ImageInfo, error) {
 	var sig [8]byte
 	if _, err := io.ReadFull(stream, sig[:]); err != nil || !bytes.Equal(sig[:], []byte("\x89PNG\r\n\x1a\n")) {
 		return nil, fmt.Errorf("%w: PNG signature", ErrInvalid)
 	}
 	state := newPNGHeaderState()
+	collect, flush := newWarningBuffer(warning)
+	state.part, state.warning = part, collect
 	var header [8]byte
 	var crcBuf [4]byte
 	for {
@@ -2089,6 +2042,10 @@ func readPNGImageInfo(ctx context.Context, stream io.Reader, part, media string,
 			if err := state.consumeChunk("IDAT", nil); err != nil {
 				return nil, err
 			}
+			if err := checkContext(ctx); err != nil {
+				return nil, err
+			}
+			flush()
 			return &ImageInfo{
 				Part:          part,
 				ContentType:   media,
@@ -2102,14 +2059,14 @@ func readPNGImageInfo(ctx context.Context, stream io.Reader, part, media string,
 				Orientation:   1,
 				HasICCProfile: state.profileSeen,
 				HasCICP:       state.cicpSeen,
-			}, checkContext(ctx)
+			}, nil
 		}
 		if kind == "IEND" {
 			return nil, fmt.Errorf("%w: PNG missing IDAT", ErrInvalid)
 		}
 		hasher := crc32.NewIEEE()
 		_, _ = hasher.Write(header[4:8])
-		needPayload := kind == "IHDR" || kind == "PLTE" || kind == "tRNS" || kind == "cICP" || kind == "mDCV" || kind == "cLLI" || kind == "pHYs" || kind == "iCCP" || kind == "sRGB" || kind == "gAMA" || kind == "cHRM"
+		needPayload := kind == "IHDR" || kind == "PLTE" || kind == "tRNS" || kind == "cICP" || kind == "mDCV" || kind == "cLLI" || kind == "pHYs" || kind == "iCCP" || kind == "sRGB"
 		var payload []byte
 		if needPayload {
 			if size > uint64(^uint(0)>>1) {
@@ -2137,14 +2094,16 @@ func readPNGImageInfo(ctx context.Context, stream io.Reader, part, media string,
 	}
 }
 
-// decodePNGImageRows 对非隔行PNG执行真O(width)流式zlib解压、行滤镜还原与色彩管理逐行回调，隔行PNG返回handled=false由上层回退
-// 入参: ctx 已规范化取消Context, data 完整PNG字节, maxPixels 像素容量上限, maxBytes 色彩配置与行工作内存上限, cfg 已校验色彩转换选项, fn 逐行消费回调
+// decodePNGImageRowsWithWarning 按警告回调对非隔行PNG执行流式逐行解码与色彩管理导出
+// 入参: ctx 已规范化取消Context, data 完整PNG字节, maxPixels 像素容量上限, maxBytes 色彩配置与行工作内存上限, cfg 已校验色彩转换选项, part 所属图像部件URI, warning 非标准恢复警告回调, fn 逐行消费回调
 // 返回: bool 是否已由流式逐行路径处理, error 解码、色彩、预算、回调或取消错误
-func decodePNGImageRows(ctx context.Context, data []byte, maxPixels, maxBytes uint64, cfg ImageConvertOptions, fn func(y int, nrgba []byte) error) (bool, error) {
+func decodePNGImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, maxBytes uint64, cfg ImageConvertOptions, part string, warning func(Diagnostic), fn func(y int, nrgba []byte) error) (bool, error) {
 	if err := checkContext(ctx); err != nil {
 		return false, err
 	}
 	state := newPNGHeaderState()
+	collect, flush := newWarningBuffer(warning)
+	state.part, state.warning = part, collect
 	idatStart, idatEnd := 0, 0
 	if err := walkPNGChunks(ctx, data, func(pos uint64, kind string, payload []byte) error {
 		if kind == "IEND" {
@@ -2197,7 +2156,6 @@ func decodePNGImageRows(ctx context.Context, data []byte, maxPixels, maxBytes ui
 		profile:           metadata.profile,
 		profileCompressed: metadata.profileCompressed,
 		cicp:              metadata.cicp,
-		gammaChroma:       metadata.gammaChroma,
 		srgb:              metadata.srgb,
 		hdrPeakNits:       metadata.hdrPeakNits,
 		colorSpace:        metadata.colorSpace,
@@ -2261,10 +2219,14 @@ func decodePNGImageRows(ctx context.Context, data []byte, maxPixels, maxBytes ui
 	if _, err := idat.ReadByte(); err != io.EOF {
 		return true, fmt.Errorf("%w: trailing PNG IDAT data", ErrInvalid)
 	}
-	return true, checkContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return true, err
+	}
+	flush()
+	return true, nil
 }
 
-// pngUnfilterRow 按ISO/IEC 15948 §9标准算法原地还原单条PNG过滤扫描行
+// pngUnfilterRow 按ISO/IEC 15948 9标准算法原地还原单条PNG过滤扫描行
 // 入参: filter 滤镜类型0至4, cur 当前行缓冲, prev 上一行缓冲（首行全零）, bpp 像素字节步长
 // 返回: error 未知滤镜类型错误
 func pngUnfilterRow(filter byte, cur, prev []byte, bpp int) error {
@@ -2301,7 +2263,7 @@ func pngUnfilterRow(filter byte, cur, prev []byte, bpp int) error {
 	return nil
 }
 
-// pngPaethPredictor 按ISO/IEC 15948 §9.4计算Paeth滤镜预测值
+// pngPaethPredictor 按ISO/IEC 15948 9.4计算Paeth滤镜预测值
 // 入参: a 左侧字节, b 上方字节, c 左上字节
 // 返回: int Paeth预测值
 func pngPaethPredictor(a, b, c int) int {
@@ -2512,11 +2474,18 @@ func (s *jpegHeaderState) consumeSegment(marker byte, payload []byte, maxProfile
 		}
 		s.metadata.jpegJFIF = true
 		unit, x, y := payload[7], binary.BigEndian.Uint16(payload[8:]), binary.BigEndian.Uint16(payload[10:])
-		if unit > 2 || x == 0 || y == 0 {
+		if unit > 2 {
 			return fmt.Errorf("%w: JFIF density", ErrInvalid)
 		}
-		if unit == 0 {
-			s.metadata.dpi = Point{96, 96 * (float64(y) / float64(x))}
+		if x == 0 || y == 0 {
+			if s.warning == nil {
+				return fmt.Errorf("%w: JFIF density", ErrInvalid)
+			}
+			emitWarning(s.warning, Diagnostic{Part: s.part, Message: "JPEG JFIF header has zero pixel density, falling back to 96 DPI"})
+			s.metadata.dpi = Point{96, 96}
+			s.jfifAbsolute = false
+		} else if unit == 0 {
+			s.metadata.dpi = Point{96, 96}
 			s.jfifAbsolute = false
 		} else {
 			factor := 1.0
@@ -2530,7 +2499,7 @@ func (s *jpegHeaderState) consumeSegment(marker byte, payload []byte, maxProfile
 		s.metadata.jpegAdobe = true
 		s.metadata.jpegAdobeTransform = payload[11]
 	case marker == 0xe1 && bytes.HasPrefix(payload, []byte("Exif\x00\x00")):
-		value, present, absolute, orientation, hasOrientation, err := exifImageMetadata(payload[6:])
+		value, present, absolute, err := exifImageMetadata(payload[6:], s.part, s.warning)
 		if err != nil {
 			return err
 		}
@@ -2539,12 +2508,6 @@ func (s *jpegHeaderState) consumeSegment(marker byte, payload []byte, maxProfile
 				return fmt.Errorf("%w: conflicting EXIF resolution", ErrInvalid)
 			}
 			s.exif, s.hasExif, s.exifAbsolute = value, true, absolute
-		}
-		if hasOrientation {
-			if s.hasOrient && s.metadata.orientation != orientation {
-				return fmt.Errorf("%w: conflicting EXIF orientation", ErrInvalid)
-			}
-			s.metadata.orientation, s.hasOrient = orientation, true
 		}
 	case marker == 0xe2 && bytes.HasPrefix(payload, []byte("ICC_PROFILE\x00")):
 		if len(payload) <= 14 {
@@ -2568,15 +2531,17 @@ func (s *jpegHeaderState) consumeSegment(marker byte, payload []byte, maxProfile
 	return nil
 }
 
-// readJPEGImageInfo 仅流式扫描JPEG标记段至首个SOS或EOI即停止，严格校验SOF长度与APP2 ICC分片序数且不解码熵编码流
-// 入参: ctx 已规范化取消Context, stream 只读流, part 部件包根URI, media 内容类型, maxProfileBytes ICC配置字节预算上限
-// 返回: *ImageInfo 视觉方向规范化后的图像头元数据, error 标记、元数据、预算或取消错误
-func readJPEGImageInfo(ctx context.Context, stream io.Reader, part, media string, maxProfileBytes int64) (*ImageInfo, error) {
+// readJPEGImageInfoWithWarning 按警告回调流式扫描JPEG标记段并返回图像头元数据
+// 入参: ctx 已规范化取消Context, stream 只读流, part 部件包根URI, media 内容类型, maxProfileBytes ICC配置字节预算上限, warning 非标准恢复警告回调
+// 返回: *ImageInfo 图像头元数据, error 标记、元数据、预算或取消错误
+func readJPEGImageInfoWithWarning(ctx context.Context, stream io.Reader, part, media string, maxProfileBytes int64, warning func(Diagnostic)) (*ImageInfo, error) {
 	var soi [2]byte
 	if _, err := io.ReadFull(stream, soi[:]); err != nil || soi[0] != 0xff || soi[1] != 0xd8 {
 		return nil, fmt.Errorf("%w: JPEG signature", ErrInvalid)
 	}
 	state := newJPEGHeaderState()
+	collect, flush := newWarningBuffer(warning)
+	state.part, state.warning = part, collect
 	var single [1]byte
 	var lengthBuf [2]byte
 	for {
@@ -2630,24 +2595,22 @@ func readJPEGImageInfo(ctx context.Context, stream io.Reader, part, media string
 	if state.hasExif && (state.exifAbsolute || !state.jfifAbsolute) {
 		state.metadata.dpi = state.exif
 	}
-	w, h := state.width, state.height
-	dpiX, dpiY := state.metadata.dpi.X, state.metadata.dpi.Y
-	if state.metadata.orientation >= 5 && state.metadata.orientation <= 8 {
-		w, h = h, w
-		dpiX, dpiY = dpiY, dpiX
+	if err := checkContext(ctx); err != nil {
+		return nil, err
 	}
+	flush()
 	return &ImageInfo{
 		Part:          part,
 		ContentType:   media,
-		Width:         w,
-		Height:        h,
-		DPIX:          dpiX,
-		DPIY:          dpiY,
+		Width:         state.width,
+		Height:        state.height,
+		DPIX:          state.metadata.dpi.X,
+		DPIY:          state.metadata.dpi.Y,
 		ColorSpace:    state.metadata.colorSpace,
 		BitDepth:      state.metadata.bitDepth,
-		Orientation:   state.metadata.orientation,
+		Orientation:   1,
 		HasICCProfile: state.profileCount > 0,
-	}, checkContext(ctx)
+	}, nil
 }
 
 // imageEmbeddedProfileBytes 在预算内提取源图像内嵌ICC的未压缩字节视图，不修改源图像状态
@@ -2974,11 +2937,13 @@ func (r *ImageResource) Sample(x, y int, components []float64) (float64, error) 
 	return float64(value.A) / 65535, nil
 }
 
-// pngImageMetadata 读取分辨率、CICP色彩编码、sRGB、HDR亮度块、内嵌配置文件与gAMA/cHRM，按PNG第三版规则校验块顺序与优先级
-// 入参: data 完整PNG数据
+// pngImageMetadataWithWarning 按警告回调读取PNG头元数据并校验块顺序与CRC
+// 入参: data 完整PNG数据, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: rasterMetadata 图像元数据, error 数据或资源错误
-func pngImageMetadata(data []byte) (rasterMetadata, error) {
+func pngImageMetadataWithWarning(data []byte, part string, warning func(Diagnostic)) (rasterMetadata, error) {
 	state := newPNGHeaderState()
+	collect, flush := newWarningBuffer(warning)
+	state.part, state.warning = part, collect
 	if err := walkPNGChunks(nil, data, func(_ uint64, kind string, payload []byte) error {
 		if kind == "IEND" {
 			if !state.hasIHDR {
@@ -2990,17 +2955,20 @@ func pngImageMetadata(data []byte) (rasterMetadata, error) {
 	}); err != nil {
 		return rasterMetadata{}, err
 	}
+	flush()
 	return state.finalize(), nil
 }
 
-// jpegImageMetadata 按绝对物理单位EXIF优先于JFIF解析分辨率与方向，并按片段序号合并内嵌ICC配置文件
-// 入参: data 完整JPEG数据, maxProfileBytes 配置文件字节上限
+// jpegImageMetadataWithWarning 按警告回调解析JPEG分辨率与内嵌ICC配置文件
+// 入参: data 完整JPEG数据, maxProfileBytes 配置文件字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: rasterMetadata 图像元数据, error 标记、元数据或资源错误
-func jpegImageMetadata(data []byte, maxProfileBytes int64) (rasterMetadata, error) {
+func jpegImageMetadataWithWarning(data []byte, maxProfileBytes int64, part string, warning func(Diagnostic)) (rasterMetadata, error) {
 	if !bytes.HasPrefix(data, []byte{0xff, 0xd8}) {
 		return rasterMetadata{}, fmt.Errorf("%w: JPEG signature", ErrInvalid)
 	}
 	state := newJPEGHeaderState()
+	collect, flush := newWarningBuffer(warning)
+	state.part, state.warning = part, collect
 	entropy := false
 	for pos := 2; pos < len(data); {
 		if data[pos] != 0xff {
@@ -3037,6 +3005,7 @@ func jpegImageMetadata(data []byte, maxProfileBytes int64) (rasterMetadata, erro
 					state.metadata.profile = append(state.metadata.profile, state.profiles[i]...)
 				}
 			}
+			flush()
 			return state.metadata, nil
 		}
 		if marker == 1 {
@@ -3059,13 +3028,13 @@ func jpegImageMetadata(data []byte, maxProfileBytes int64) (rasterMetadata, erro
 	return rasterMetadata{}, fmt.Errorf("%w: truncated JPEG", ErrInvalid)
 }
 
-// exifImageMetadata 从EXIF首个图像目录读取分辨率、绝对物理单位标志与方向Tag 274
-// 入参: data 去除EXIF前缀的TIFF数据
-// 返回: Point 分辨率, bool 是否指定分辨率, bool 是否具备绝对物理单位, uint32 方向编号, bool 是否声明方向, error 目录或数值错误
-func exifImageMetadata(data []byte) (Point, bool, bool, uint32, bool, error) {
+// exifImageMetadata 从EXIF首个图像目录读取分辨率与绝对物理单位标志，按ECMA-388忽略Tag 274方向
+// 入参: data 去除EXIF前缀的TIFF数据, part 所属图像部件URI, warning 非标准恢复警告回调
+// 返回: Point 分辨率, bool 是否指定分辨率, bool 是否具备绝对物理单位, error 目录或数值错误
+func exifImageMetadata(data []byte, part string, warning func(Diagnostic)) (Point, bool, bool, error) {
 	invalid := fmt.Errorf("%w: EXIF resolution metadata", ErrInvalid)
 	if len(data) < 8 {
-		return Point{}, false, false, 0, false, invalid
+		return Point{}, false, false, invalid
 	}
 	var order binary.ByteOrder
 	switch string(data[:2]) {
@@ -3074,50 +3043,38 @@ func exifImageMetadata(data []byte) (Point, bool, bool, uint32, bool, error) {
 	case "MM":
 		order = binary.BigEndian
 	default:
-		return Point{}, false, false, 0, false, invalid
+		return Point{}, false, false, invalid
 	}
 	if order.Uint16(data[2:]) != 42 {
-		return Point{}, false, false, 0, false, invalid
+		return Point{}, false, false, invalid
 	}
 	pos := uint64(order.Uint32(data[4:]))
 	if pos < 8 || pos > uint64(len(data))-2 {
-		return Point{}, false, false, 0, false, invalid
+		return Point{}, false, false, invalid
 	}
 	count := uint64(order.Uint16(data[pos:]))
 	if count*12+6 > uint64(len(data))-pos {
-		return Point{}, false, false, 0, false, invalid
+		return Point{}, false, false, invalid
 	}
 	dpi := Point{}
 	unit := uint16(2)
 	seen := [3]bool{}
 	hasColor := false
-	orientation := uint32(0)
-	seenOrient := false
+	zeroRes := false
 	for i := uint64(0); i < count; i++ {
 		entry := data[pos+2+12*i : pos+14+12*i]
 		tag := order.Uint16(entry)
-		if tag == 274 {
-			if seenOrient || order.Uint16(entry[2:]) != 3 || order.Uint32(entry[4:]) != 1 {
-				return Point{}, false, false, 0, false, invalid
-			}
-			value := uint32(order.Uint16(entry[8:]))
-			if value < 1 || value > 8 {
-				return Point{}, false, false, 0, false, invalid
-			}
-			orientation, seenOrient = value, true
-			continue
-		}
 		if tag == 34665 {
 			if hasColor || order.Uint16(entry[2:]) != 4 || order.Uint32(entry[4:]) != 1 {
-				return Point{}, false, false, 0, false, invalid
+				return Point{}, false, false, invalid
 			}
 			hasColor = true
 			offset := uint64(order.Uint32(entry[8:]))
 			if offset == pos {
-				return Point{}, false, false, 0, false, invalid
+				return Point{}, false, false, invalid
 			}
 			if err := exifImageColor(data, order, offset); err != nil {
-				return Point{}, false, false, 0, false, err
+				return Point{}, false, false, err
 			}
 		}
 		if tag != 282 && tag != 283 && tag != 296 {
@@ -3128,26 +3085,31 @@ func exifImageMetadata(data []byte) (Point, bool, bool, uint32, bool, error) {
 			index = 2
 		}
 		if seen[index] || order.Uint32(entry[4:]) != 1 {
-			return Point{}, false, false, 0, false, invalid
+			return Point{}, false, false, invalid
 		}
 		seen[index] = true
 		if tag == 296 {
 			if order.Uint16(entry[2:]) != 3 {
-				return Point{}, false, false, 0, false, invalid
+				return Point{}, false, false, invalid
 			}
 			unit = order.Uint16(entry[8:])
 			continue
 		}
 		if order.Uint16(entry[2:]) != 5 {
-			return Point{}, false, false, 0, false, invalid
+			return Point{}, false, false, invalid
 		}
 		offset := uint64(order.Uint32(entry[8:]))
 		if offset > uint64(len(data))-8 {
-			return Point{}, false, false, 0, false, invalid
+			return Point{}, false, false, invalid
 		}
 		n, d := order.Uint32(data[offset:]), order.Uint32(data[offset+4:])
 		if n == 0 || d == 0 {
-			return Point{}, false, false, 0, false, invalid
+			if warning == nil {
+				return Point{}, false, false, invalid
+			}
+			emitWarning(warning, Diagnostic{Part: part, Message: "JPEG EXIF header has zero resolution, falling back to 96 DPI"})
+			zeroRes = true
+			continue
 		}
 		if tag == 282 {
 			dpi.X = float64(n) / float64(d)
@@ -3156,19 +3118,22 @@ func exifImageMetadata(data []byte) (Point, bool, bool, uint32, bool, error) {
 		}
 	}
 	if unit < 1 || unit > 3 || seen[0] != seen[1] {
-		return Point{}, false, false, 0, false, invalid
+		return Point{}, false, false, invalid
 	}
 	if !seen[0] {
-		return Point{}, false, false, orientation, seenOrient, nil
+		return Point{}, false, false, nil
+	}
+	if zeroRes {
+		return Point{96, 96}, true, false, nil
 	}
 	if unit == 1 {
-		return Point{96, 96 * (dpi.Y / dpi.X)}, true, false, orientation, seenOrient, nil
+		return Point{96, 96}, true, false, nil
 	}
 	if unit == 3 {
 		dpi.X *= 2.54
 		dpi.Y *= 2.54
 	}
-	return dpi, true, true, orientation, seenOrient, nil
+	return dpi, true, true, nil
 }
 
 // exifImageColor 校验EXIF颜色空间声明，未校准颜色由ICC或像素格式解释
@@ -3462,9 +3427,10 @@ func standaloneImageColor(source *rasterImage) (*rasterImage, error) {
 	return &value, nil
 }
 
-// RecompressImages 无损重压缩PNG图像数据，保留像素、ICC与安全辅助块并仅提交更小候选，不改变部件URI和页面引用
-// 未识别或不可安全复制的块与其他格式原样保留并记入结果，保留原包签名且不自动重签
-// 入参: ctx 取消Context，nil采用Background, options 扫描及工作参数，nil采用包上限
+// RecompressImages 重压缩包内PNG、JPEG、TIFF与JPEG XR标准图像资源并仅提交体积更小的候选，不改变部件URI和页面引用
+// 无损模式执行同格式最佳无损重压缩并保留像素、物理分辨率与安全元数据；有损模式按Quality与MaxDPI降采样并按透明通道编码为JPEG或紧凑PNG，媒体类型变更时同步更新内容类型覆盖声明
+// 未支持的特殊特性或受保护资源原样保留并记入结果，保留原包签名且不自动重签
+// 入参: ctx 取消Context，nil采用Background, options 优化参数，nil采用包上限与无损模式
 // 返回: []ResourceOptimization 按部件名排列的图像结果，失败为nil, error 结构、扫描、许可或取消错误
 func (p *Package) RecompressImages(ctx context.Context, options *OptimizationOptions) ([]ResourceOptimization, error) {
 	ctx = normalizeContext(ctx)
@@ -3480,16 +3446,33 @@ func (p *Package) RecompressImages(ctx context.Context, options *OptimizationOpt
 		if options.MaxWork != 0 {
 			configuration.MaxWork = options.MaxWork
 		}
+		configuration.Lossy = options.Lossy
+		configuration.Quality = options.Quality
+		configuration.MaxDPI = options.MaxDPI
 	}
-	if configuration.MaxBytes < 1 || configuration.MaxWork < 1 {
+	if configuration.MaxBytes < 1 || configuration.MaxWork < 1 || configuration.Quality < 0 || configuration.Quality > 100 || !geometryFinite(configuration.MaxDPI) || configuration.MaxDPI < 0 {
 		return nil, fmt.Errorf("%w: image recompression limits", ErrInvalid)
 	}
-	r, err := p.reader(ctx)
+	quality := configuration.Quality
+	if quality == 0 {
+		quality = defaultLossyImageQuality
+	}
+	collect, flush := newWarningBuffer(p.warning)
+	snap := p.snapshot()
+	snap.warning = collect
+	r, err := snap.reader(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
 	budget := resourceMergeBudget{bytes: configuration.MaxBytes, work: configuration.MaxWork, seen: make(map[string]bool), context: ctx}
+	var displayReqs map[string]*imageDisplayRequirement
+	if configuration.Lossy {
+		displayReqs, err = collectImageDisplayRequirements(ctx, r, p, &budget)
+		if err != nil {
+			return nil, err
+		}
+	}
 	compressor, err := zlib.NewWriterLevel(io.Discard, zlib.BestCompression)
 	if err != nil {
 		return nil, err
@@ -3513,30 +3496,47 @@ func (p *Package) RecompressImages(ctx context.Context, options *OptimizationOpt
 			result = append(result, entry)
 			continue
 		}
-		if !strings.EqualFold(part.media, "image/png") {
-			entry.Err = &PartError{Part: part.name, Err: fmt.Errorf("%w: image recompression format %s", ErrUnsupported, part.media)}
-			result = append(result, entry)
-			continue
-		}
 		if err := budget.part(key, len(part.data)); err != nil {
 			return nil, err
 		}
-		encoded, err := recompressPNG(part.data, p.maxImagePixels, &budget, compressor, &candidate, buffer)
+		var encoded []byte
+		targetMedia := part.media
+		if configuration.Lossy {
+			encoded, targetMedia, err = recompressImageLossy(ctx, part.media, part.data, p.maxImagePixels, part.name, collect, displayReqs[key], quality, configuration.MaxDPI, &budget)
+		} else {
+			switch strings.ToLower(part.media) {
+			case "image/png":
+				encoded, err = recompressPNGWithWarning(part.data, p.maxImagePixels, part.name, collect, &budget, compressor, &candidate, buffer)
+			case "image/jpeg":
+				encoded, err = recompressJPEGLossless(part.data, part.name, collect, &budget)
+			case "image/tiff":
+				encoded, err = recompressTIFFLossless(ctx, part.data, p.maxImagePixels, part.name, collect, &budget)
+			case "image/vnd.ms-photo":
+				encoded, err = recompressJXRLossless(ctx, part.data, p.maxImagePixels, part.name, collect, &budget)
+			default:
+				err = fmt.Errorf("%w: image recompression format %s", ErrUnsupported, part.media)
+			}
+		}
 		if err != nil {
 			if !errors.Is(err, ErrUnsupported) {
 				return nil, &PartError{Part: part.name, Err: err}
 			}
 			entry.Err = &PartError{Part: part.name, Err: err}
-		} else if len(encoded) != 0 {
+		} else if len(encoded) != 0 && len(encoded) < len(part.data) {
 			entry.Bytes, entry.Changed = int64(len(encoded)), true
-			pending[key] = packagePart{name: part.name, media: part.media, data: encoded}
+			pending[key] = packagePart{name: part.name, media: targetMedia, data: encoded}
 		}
 		result = append(result, entry)
 	}
 	if len(pending) == 0 {
-		return result, checkContext(ctx)
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		flush()
+		return result, nil
 	}
 	q := p.signingCopy()
+	q.warning = collect
 	for key, part := range pending {
 		if err := budget.charge(1); err != nil {
 			return nil, err
@@ -3553,6 +3553,8 @@ func (p *Package) RecompressImages(ctx context.Context, options *OptimizationOpt
 		return nil, err
 	}
 	p.parts, p.dirty, p.total = q.parts, q.dirty, q.total
+	p.invalidatePartHashIndexLocked()
+	flush()
 	return result, nil
 }
 
@@ -3568,14 +3570,15 @@ func (s *pngCompressionSink) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-// recompressPNG 重压缩原过滤行并合并连续IDAT，其他块逐字节保留，不将整幅图像展开为像素
-// 入参: data 原PNG, maxPixels 图像像素上限, budget 扫描预算, compressor 复用压缩器, candidate 复用候选, buffer 复用扫描缓冲
+// recompressPNGWithWarning 按警告回调重压缩原过滤行并合并连续IDAT，其他块逐字节保留
+// 入参: data 原PNG, maxPixels 图像像素上限, part 所属图像部件URI, warning 非标准恢复警告回调, budget 扫描预算, compressor 复用压缩器, candidate 复用候选, buffer 复用扫描缓冲
 // 返回: []byte 更小的独立候选，无收益时为nil, error 数据、能力、预算或取消错误
-func recompressPNG(data []byte, maxPixels uint64, budget *resourceMergeBudget, compressor *zlib.Writer, candidate *pngCompressionSink, buffer []byte) ([]byte, error) {
+func recompressPNGWithWarning(data []byte, maxPixels uint64, part string, warning func(Diagnostic), budget *resourceMergeBudget, compressor *zlib.Writer, candidate *pngCompressionSink, buffer []byte) ([]byte, error) {
 	if err := budget.charge(1 + max(0, len(data)-1)/4096); err != nil {
 		return nil, err
 	}
-	layout, err := pngCompressionChunks(data, budget)
+	collect, flush := newWarningBuffer(warning)
+	layout, err := pngCompressionChunksWithWarning(data, part, collect, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -3613,6 +3616,7 @@ func recompressPNG(data []byte, maxPixels uint64, budget *resourceMergeBudget, c
 		return nil, err
 	}
 	if candidate.full || candidate.buffer.Len()+12 >= layout.end-layout.start {
+		flush()
 		return nil, nil
 	}
 	payload := candidate.buffer.Bytes()
@@ -3624,16 +3628,18 @@ func recompressPNG(data []byte, maxPixels uint64, budget *resourceMergeBudget, c
 	output = append(output, payload...)
 	output = binary.BigEndian.AppendUint32(output, crc32.ChecksumIEEE(output[start:]))
 	output = append(output, data[layout.end:]...)
+	flush()
 	return output, nil
 }
 
-// pngCompressionChunks 通过共享块遍历校验PNG结构、元数据、IDAT连续性及编辑器复制规则，未知不可安全复制块阻止修改而非被删除
-// 入参: data 完整PNG字节, budget 遍历预算
+// pngCompressionChunksWithWarning 按警告回调校验PNG结构、元数据、IDAT连续性及编辑器复制规则
+// 入参: data 完整PNG字节, part 所属图像部件URI, warning 非标准恢复警告回调, budget 遍历预算
 // 返回: pngCompressionLayout IDAT范围, error 块顺序、能力或预算错误
-func pngCompressionChunks(data []byte, budget *resourceMergeBudget) (pngCompressionLayout, error) {
+func pngCompressionChunksWithWarning(data []byte, part string, warning func(Diagnostic), budget *resourceMergeBudget) (pngCompressionLayout, error) {
 	var layout pngCompressionLayout
 	state := newPNGHeaderState()
 	state.allowUnknownCritical = true
+	state.part, state.warning = part, warning
 	if err := walkPNGChunks(nil, data, func(pos uint64, kind string, payload []byte) error {
 		if err := budget.charge(1); err != nil {
 			return err
@@ -3896,9 +3902,6 @@ func decodeLosslessJPEGImage(data []byte, metadata rasterMetadata, maxPixels uin
 				return nil, fmt.Errorf("%w: incomplete lossless JPEG components", ErrInvalid)
 			}
 			convertLosslessJPEGColor(out, colorSpace, uint32(frame[0]))
-			if metadata.orientation > 1 {
-				applyTIFFOrientation(out, metadata.orientation)
-			}
 			return out, nil
 		}
 		if marker == 1 {
@@ -3946,10 +3949,6 @@ func decodeLosslessJPEGImage(data []byte, metadata rasterMetadata, maxPixels uin
 				return nil, err
 			}
 			frame = payload
-			orientation := metadata.orientation
-			if orientation == 0 {
-				orientation = 1
-			}
 			imgSpace := ImageColorRGB
 			if colorSpace == losslessColorGray {
 				imgSpace = ImageColorGray
@@ -3961,9 +3960,9 @@ func decodeLosslessJPEGImage(data []byte, metadata rasterMetadata, maxPixels uin
 				if err != nil {
 					return nil, err
 				}
-				out = &rasterImage{native: native, dpi: metadata.dpi, channels: 4, profile: metadata.profile, colorSpace: imgSpace, bitDepth: int(frame[0]), orientation: orientation}
+				out = &rasterImage{native: native, dpi: metadata.dpi, channels: 4, profile: metadata.profile, colorSpace: imgSpace, bitDepth: int(frame[0]), orientation: 1}
 			} else {
-				out = &rasterImage{pixels: image.NewNRGBA64(image.Rect(0, 0, width, height)), dpi: metadata.dpi, channels: stream.components, profile: metadata.profile, colorSpace: imgSpace, bitDepth: int(frame[0]), orientation: orientation}
+				out = &rasterImage{pixels: image.NewNRGBA64(image.Rect(0, 0, width, height)), dpi: metadata.dpi, channels: stream.components, profile: metadata.profile, colorSpace: imgSpace, bitDepth: int(frame[0]), orientation: 1}
 			}
 		case 0xc4:
 			for len(payload) != 0 {

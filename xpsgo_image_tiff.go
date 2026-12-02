@@ -370,9 +370,10 @@ func (d *tiffDirectory) integer(data []byte, width int) uint32 {
 	return d.order.Uint32(data)
 }
 
-// resolution 读取横纵分辨率，无物理单位时按九十六像素基准保持像素纵横比
+// resolution 读取横纵分辨率，按ECMA-388 9.1.5.3将ResolutionUnit=1与2同等按英寸解释，零值密度受警告回调控制
+// 入参: part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: Point 横纵分辨率, error 字段错误
-func (d *tiffDirectory) resolution() (Point, error) {
+func (d *tiffDirectory) resolution(part string, warning func(Diagnostic)) (Point, error) {
 	unit, err := d.number(296, 2, false)
 	if err != nil {
 		return Point{}, err
@@ -381,7 +382,6 @@ func (d *tiffDirectory) resolution() (Point, error) {
 		return Point{}, fmt.Errorf("%w: TIFF resolution unit", ErrInvalid)
 	}
 	value := [2]float64{96, 96}
-	var present [2]bool
 	for i, tag := range [2]uint16{282, 283} {
 		entry := d.entry[tag]
 		if entry == nil {
@@ -400,38 +400,36 @@ func (d *tiffDirectory) resolution() (Point, error) {
 		}
 		n, q := d.order.Uint32(raw), d.order.Uint32(raw[4:])
 		if n == 0 || q == 0 {
+			if warning != nil {
+				emitWarning(warning, Diagnostic{Part: part, Message: "TIFF header has zero resolution, falling back to 96 DPI"})
+				value[i] = 96
+				continue
+			}
 			return Point{}, fmt.Errorf("%w: TIFF resolution value", ErrInvalid)
 		}
 		value[i] = float64(n) / float64(q)
-		present[i] = true
 		if unit == 3 {
 			value[i] *= 2.54
 		}
 	}
-	if unit == 1 {
-		if !present[0] || !present[1] || value[0] == value[1] {
-			return Point{96, 96}, nil
-		}
-		return Point{96, 96 * (value[1] / value[0])}, nil
-	}
 	return Point{value[0], value[1]}, nil
 }
 
-// parseTIFFHeader 统一解析并严格校验TIFF首个IFD目录头部标签，供ImageInfo、整图解码与流式逐行解码共用
-// 入参: data 完整TIFF图像字节
+// parseTIFFHeaderWithWarning 按警告回调解析并校验TIFF首个IFD目录头部标签
+// 入参: data 完整TIFF图像字节, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: *tiffHeader 已校验TIFF头元数据, error 目录、标签、压缩或能力错误
-func parseTIFFHeader(data []byte) (*tiffHeader, error) {
+func parseTIFFHeaderWithWarning(data []byte, part string, warning func(Diagnostic)) (*tiffHeader, error) {
 	d, err := readTIFFDirectory(data)
 	if err != nil {
 		return nil, err
 	}
-	return parseTIFFHeaderFromDirectory(d)
+	return parseTIFFHeaderFromDirectoryWithWarning(d, part, warning)
 }
 
-// parseTIFFHeaderFromDirectory 从已读取的首个TIFF目录解析并校验全部头元数据标签
-// 入参: d 已读取的TIFF首目录
+// parseTIFFHeaderFromDirectoryWithWarning 按警告回调从已读取的首个TIFF目录解析头元数据，按ECMA-388忽略Tag 274方向
+// 入参: d 已读取的TIFF首目录, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: *tiffHeader 已校验TIFF头元数据, error 标签、压缩或能力错误
-func parseTIFFHeaderFromDirectory(d *tiffDirectory) (*tiffHeader, error) {
+func parseTIFFHeaderFromDirectoryWithWarning(d *tiffDirectory, part string, warning func(Diagnostic)) (*tiffHeader, error) {
 	width, err := d.number(256, 0, true)
 	if err != nil {
 		return nil, err
@@ -453,13 +451,7 @@ func parseTIFFHeaderFromDirectory(d *tiffDirectory) (*tiffHeader, error) {
 	if compression != 1 && compression != 2 && compression != 3 && compression != 4 && compression != 5 && compression != 6 && compression != 7 && compression != 8 && compression != 32773 && compression != 32946 {
 		return nil, fmt.Errorf("%w: TIFF compression %d", ErrUnsupported, compression)
 	}
-	orientation, err := d.number(274, 1, false)
-	if err != nil {
-		return nil, err
-	}
-	if orientation < 1 || orientation > 8 {
-		return nil, fmt.Errorf("%w: TIFF orientation", ErrInvalid)
-	}
+	orientation := uint32(1)
 	if d.entry[262] == nil {
 		return nil, fmt.Errorf("%w: missing TIFF photometric interpretation", ErrInvalid)
 	}
@@ -557,7 +549,7 @@ func parseTIFFHeaderFromDirectory(d *tiffDirectory) (*tiffHeader, error) {
 	} else if channels > base {
 		return nil, fmt.Errorf("%w: missing TIFF ExtraSamples", ErrInvalid)
 	}
-	dpi, err := d.resolution()
+	dpi, err := d.resolution(part, warning)
 	if err != nil {
 		return nil, err
 	}
@@ -594,55 +586,56 @@ func parseTIFFHeaderFromDirectory(d *tiffDirectory) (*tiffHeader, error) {
 	}, nil
 }
 
-// tiffHeaderToImageInfo 将已校验的TIFF首目录头信息转换为视觉方向规范化的ImageInfo
+// tiffHeaderToImageInfo 将已校验的TIFF首目录头信息转换为ImageInfo，按ECMA-388保持原始像素宽高与DPI
 // 入参: hdr 已校验TIFF头元数据, part 部件包根URI, media 内容类型
-// 返回: *ImageInfo 视觉方向规范化后的图像头信息
+// 返回: *ImageInfo 图像头信息
 func tiffHeaderToImageInfo(hdr *tiffHeader, part, media string) *ImageInfo {
-	w, h := int(hdr.width), int(hdr.height)
-	dpiX, dpiY := hdr.dpi.X, hdr.dpi.Y
-	if hdr.orientation >= 5 && hdr.orientation <= 8 {
-		w, h = h, w
-		dpiX, dpiY = dpiY, dpiX
-	}
 	return &ImageInfo{
 		Part:          part,
 		ContentType:   media,
-		Width:         w,
-		Height:        h,
-		DPIX:          dpiX,
-		DPIY:          dpiY,
+		Width:         int(hdr.width),
+		Height:        int(hdr.height),
+		DPIX:          hdr.dpi.X,
+		DPIY:          hdr.dpi.Y,
 		ColorSpace:    hdr.colorSpace,
 		HasAlpha:      hdr.alpha != 0,
 		BitDepth:      hdr.bitDepth,
 		IsFloat:       hdr.sampleFormat == 3,
-		Orientation:   hdr.orientation,
+		Orientation:   1,
 		HasICCProfile: hdr.dir.entry[34675] != nil,
 	}
 }
 
-// readTIFFImageInfo 仅解析TIFF首个IFD目录标签返回轻量图像元数据，不解码任何条带或图块像素
-// 入参: data 完整TIFF图像字节, part 部件包根URI, media 内容类型
-// 返回: *ImageInfo 视觉方向规范化后的图像头信息, error 目录、标签或能力错误
-func readTIFFImageInfo(data []byte, part, media string) (*ImageInfo, error) {
-	hdr, err := parseTIFFHeader(data)
+// readTIFFImageInfoWithWarning 按警告回调解析TIFF首个IFD目录标签返回轻量图像元数据
+// 入参: data 完整TIFF图像字节, part 部件包根URI, media 内容类型, warning 非标准恢复警告回调
+// 返回: *ImageInfo 图像头信息, error 目录、标签或能力错误
+func readTIFFImageInfoWithWarning(data []byte, part, media string, warning func(Diagnostic)) (*ImageInfo, error) {
+	collect, flush := newWarningBuffer(warning)
+	hdr, err := parseTIFFHeaderWithWarning(data, part, collect)
 	if err != nil {
 		return nil, err
 	}
+	flush()
 	return tiffHeaderToImageInfo(hdr, part, media), nil
 }
 
-// readTIFFImageInfoAt 基于io.ReaderAt按需读取TIFF首个IFD目录标签返回轻量元数据，不读入像素载荷
-// 入参: ctx 取消Context, ra 图像按需随机读取器, size 图像逻辑总字节数, part 部件包根URI, media 内容类型
-// 返回: *ImageInfo 视觉方向规范化后的图像头信息, error 取消、预算、目录、标签或能力错误
-func readTIFFImageInfoAt(ctx context.Context, ra io.ReaderAt, size int64, part, media string) (*ImageInfo, error) {
+// readTIFFImageInfoAtWithWarning 按警告回调基于io.ReaderAt读取TIFF首个IFD目录标签返回轻量元数据
+// 入参: ctx 取消Context, ra 图像按需随机读取器, size 图像逻辑总字节数, part 部件包根URI, media 内容类型, warning 非标准恢复警告回调
+// 返回: *ImageInfo 图像头信息, error 取消、预算、目录、标签或能力错误
+func readTIFFImageInfoAtWithWarning(ctx context.Context, ra io.ReaderAt, size int64, part, media string, warning func(Diagnostic)) (*ImageInfo, error) {
 	d, err := readTIFFDirectoryAt(ctx, ra, size)
 	if err != nil {
 		return nil, err
 	}
-	hdr, err := parseTIFFHeaderFromDirectory(d)
+	collect, flush := newWarningBuffer(warning)
+	hdr, err := parseTIFFHeaderFromDirectoryWithWarning(d, part, collect)
 	if err != nil {
 		return nil, err
 	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	flush()
 	return tiffHeaderToImageInfo(hdr, part, media), nil
 }
 
@@ -739,15 +732,15 @@ func (d *tiffDirectory) parseNonJPEGYCbCr(bits, channels, base, predictor uint32
 }
 
 // parseTIFFDecodeSpec 统一校验TIFF目录样本布局、ICC配置、预测器、传真、YCbCr与JPEG参数及全部块偏移，供整图与流式解码共用
-// 当allowJPEG为false且遇到JPEG压缩或转置方向时返回nil规格与nil错误，提示流式路径平滑回退整图解码
-// 入参: data 完整TIFF字节, maxPixels 像素容量上限, profileLimit ICC配置字节上限，零采用64MiB, allowJPEG 是否允许JPEG及转置方向
+// 当allowJPEG为false且遇到JPEG压缩时返回nil规格与nil错误，提示流式路径平滑回退整图解码
+// 入参: data 完整TIFF字节, maxPixels 像素容量上限, profileLimit ICC配置字节上限，零采用64MiB, allowJPEG 是否允许JPEG压缩, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: *tiffDecodeSpec 已校验解码规格, error 结构、能力或资源错误
-func parseTIFFDecodeSpec(data []byte, maxPixels, profileLimit uint64, allowJPEG bool) (*tiffDecodeSpec, error) {
-	hdr, err := parseTIFFHeader(data)
+func parseTIFFDecodeSpec(data []byte, maxPixels, profileLimit uint64, allowJPEG bool, part string, warning func(Diagnostic)) (*tiffDecodeSpec, error) {
+	hdr, err := parseTIFFHeaderWithWarning(data, part, warning)
 	if err != nil {
 		return nil, err
 	}
-	if !allowJPEG && (hdr.jpegCompression || hdr.orientation >= 5) {
+	if !allowJPEG && hdr.jpegCompression {
 		return nil, nil
 	}
 	d := hdr.dir
@@ -933,11 +926,12 @@ func parseTIFFDecodeSpec(data []byte, maxPixels, profileLimit uint64, allowJPEG 
 	}, nil
 }
 
-// decodeTIFFImage 解码首个目录的条带或分块图像，保持16位颜色及独立透明度并按Tag 274规范化视觉方向
-// 入参: data 图像字节, maxPixels 剩余像素预算
+// decodeTIFFImageWithWarning 按警告回调解码首个目录的条带或分块图像，保持16位颜色及独立透明度
+// 入参: data 图像字节, maxPixels 剩余像素预算, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: *rasterImage 图像与分辨率, error 数据、能力或资源错误
-func decodeTIFFImage(data []byte, maxPixels uint64) (*rasterImage, error) {
-	spec, err := parseTIFFDecodeSpec(data, maxPixels, 64<<20, true)
+func decodeTIFFImageWithWarning(data []byte, maxPixels uint64, part string, warning func(Diagnostic)) (*rasterImage, error) {
+	collect, flush := newWarningBuffer(warning)
+	spec, err := parseTIFFDecodeSpec(data, maxPixels, 64<<20, true, part, collect)
 	if err != nil {
 		return nil, err
 	}
@@ -945,7 +939,7 @@ func decodeTIFFImage(data []byte, maxPixels uint64) (*rasterImage, error) {
 	d, layout, format := hdr.dir, spec.layout, spec.format
 	width, height := hdr.width, hdr.height
 	compression, jpegCompression := hdr.compression, hdr.jpegCompression
-	orientation, photo, channels, base := hdr.orientation, hdr.photo, hdr.channels, hdr.base
+	photo, channels, base := hdr.photo, hdr.channels, hdr.base
 	sampleFormat, bits, alpha := hdr.sampleFormat, hdr.bits, hdr.alpha
 	fillOrder, predictor, fax, faxOptions := spec.fillOrder, spec.predictor, spec.fax, spec.faxOptions
 	jpegTables, legacy, legacyExtra := spec.jpegTables, spec.legacy, spec.legacyExtra
@@ -957,7 +951,7 @@ func decodeTIFFImage(data []byte, maxPixels uint64) (*rasterImage, error) {
 		hasAlpha:    alpha != 0,
 		bitDepth:    hdr.bitDepth,
 		floating:    sampleFormat == 3,
-		orientation: orientation,
+		orientation: 1,
 	}
 	bounds := image.Rect(0, 0, int(width), int(height))
 	var out *image.NRGBA64
@@ -1076,9 +1070,7 @@ func decodeTIFFImage(data []byte, maxPixels uint64) (*rasterImage, error) {
 			}
 		}
 	}
-	if orientation > 1 {
-		applyTIFFOrientation(result, orientation)
-	}
+	flush()
 	return result, nil
 }
 
@@ -1110,15 +1102,15 @@ func decodeTIFFBlockPlanes(buffer, data []byte, d *tiffDirectory, layout tiffLay
 	return offsets, needRev, nil
 }
 
-// decodeTIFFImageRows 按单Strip或单Tile-Row增量流式解码非JPEG非转置TIFF并逐行色彩管理输出，峰值内存远低于整帧缓冲
-// 对JPEG压缩TIFF或需转置方向（EXIF 5至8）返回handled=false由上层平滑回退整帧解码路径
-// 入参: ctx 已规范化取消Context, data 完整TIFF字节, maxPixels 像素容量上限, profileBudget 色彩配置字节上限, stripBudget 显式收紧的解压带内存上限，零表示跟随像素解码预算, cfg 已校验色彩转换选项, fn 逐行消费回调
+// decodeTIFFImageRowsWithWarning 按警告回调增量流式解码非JPEG压缩TIFF并逐行色彩管理输出
+// 入参: ctx 已规范化取消Context, data 完整TIFF字节, maxPixels 像素容量上限, profileBudget 色彩配置字节上限, stripBudget 显式收紧的解压带内存上限，零表示跟随像素解码预算, cfg 已校验色彩转换选项, part 所属图像部件URI, warning 非标准恢复警告回调, fn 逐行消费回调
 // 返回: bool 是否已由流式路径处理, error 解码、色彩、预算、回调或取消错误
-func decodeTIFFImageRows(ctx context.Context, data []byte, maxPixels, profileBudget, stripBudget uint64, cfg ImageConvertOptions, fn func(y int, nrgba []byte) error) (bool, error) {
+func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, profileBudget, stripBudget uint64, cfg ImageConvertOptions, part string, warning func(Diagnostic), fn func(y int, nrgba []byte) error) (bool, error) {
 	if err := checkContext(ctx); err != nil {
 		return false, err
 	}
-	spec, err := parseTIFFDecodeSpec(data, maxPixels, profileBudget, false)
+	collect, flush := newWarningBuffer(warning)
+	spec, err := parseTIFFDecodeSpec(data, maxPixels, profileBudget, false, part, collect)
 	if err != nil {
 		return false, err
 	}
@@ -1202,19 +1194,13 @@ func decodeTIFFImageRows(ctx context.Context, data []byte, maxPixels, profileBud
 		floatScratch = make([]byte, layout.rowBytes)
 	}
 	rowBuf := make([]byte, int(width)*4)
-	reverseY := hdr.orientation == 3 || hdr.orientation == 4
-	flipX := hdr.orientation == 2 || hdr.orientation == 3
 	outY := 0
 	var jxrCache jxrRowCache
 	if layout.tiled {
 		tileRows := (int(height) + layout.blockHeight - 1) / layout.blockHeight
-		for rowBandStep := range tileRows {
+		for ty := range tileRows {
 			if err := checkContext(ctx); err != nil {
 				return true, err
-			}
-			ty := rowBandStep
-			if reverseY {
-				ty = tileRows - 1 - rowBandStep
 			}
 			visH := min(layout.blockHeight, int(height)-ty*layout.blockHeight)
 			for tx := range layout.across {
@@ -1267,15 +1253,11 @@ func decodeTIFFImageRows(ctx context.Context, data []byte, maxPixels, profileBud
 					}
 				}
 			}
-			for yStep := range visH {
+			for y := range visH {
 				if err := checkContext(ctx); err != nil {
 					return true, err
 				}
-				y := yStep
-				if reverseY {
-					y = visH - 1 - yStep
-				}
-				if err := convertSamplerRowToNRGBA(ctx, sampler, &jxrCache, 0, y, int(width), flipX, hasBG, bgLinear, bgAlpha, cfg.Negative, cfg.ColorMode, rowBuf); err != nil {
+				if err := convertSamplerRowToNRGBA(ctx, sampler, &jxrCache, 0, y, int(width), false, hasBG, bgLinear, bgAlpha, cfg.Negative, cfg.ColorMode, rowBuf); err != nil {
 					return true, err
 				}
 				if err := fn(outY, rowBuf); err != nil {
@@ -1284,15 +1266,15 @@ func decodeTIFFImageRows(ctx context.Context, data []byte, maxPixels, profileBud
 				outY++
 			}
 		}
-		return true, checkContext(ctx)
-	}
-	for step := range layout.blocksPerPlane {
 		if err := checkContext(ctx); err != nil {
 			return true, err
 		}
-		stripIdx := step
-		if reverseY {
-			stripIdx = layout.blocksPerPlane - 1 - step
+		flush()
+		return true, nil
+	}
+	for stripIdx := range layout.blocksPerPlane {
+		if err := checkContext(ctx); err != nil {
+			return true, err
 		}
 		region := layout.region(stripIdx)
 		stripRows := region.Dy()
@@ -1301,13 +1283,9 @@ func decodeTIFFImageRows(ctx context.Context, data []byte, maxPixels, profileBud
 			return true, err
 		}
 		planeSize := layout.rowBytes * stripRows
-		for rowStep := range stripRows {
+		for y := range stripRows {
 			if err := checkContext(ctx); err != nil {
 				return true, err
-			}
-			y := rowStep
-			if reverseY {
-				y = stripRows - 1 - rowStep
 			}
 			if subsampledYCbCr {
 				format.writeSubsampledYCbCrRow(bandOut, 0, 0, int(width), y, layout, buffer, planeOffsets)
@@ -1338,7 +1316,7 @@ func decodeTIFFImageRows(ctx context.Context, data []byte, maxPixels, profileBud
 					format.writeRowRange(bandOut, 0, 0, int(width), row)
 				}
 			}
-			if err := convertSamplerRowToNRGBA(ctx, sampler, &jxrCache, 0, 0, int(width), flipX, hasBG, bgLinear, bgAlpha, cfg.Negative, cfg.ColorMode, rowBuf); err != nil {
+			if err := convertSamplerRowToNRGBA(ctx, sampler, &jxrCache, 0, 0, int(width), false, hasBG, bgLinear, bgAlpha, cfg.Negative, cfg.ColorMode, rowBuf); err != nil {
 				return true, err
 			}
 			if err := fn(outY, rowBuf); err != nil {
@@ -1347,7 +1325,11 @@ func decodeTIFFImageRows(ctx context.Context, data []byte, maxPixels, profileBud
 			outY++
 		}
 	}
-	return true, checkContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return true, err
+	}
+	flush()
+	return true, nil
 }
 
 // sampleRange 解析SMinSampleValue或SMaxSampleValue的逐通道标量范围，允许单值广播到全部通道
@@ -1429,151 +1411,6 @@ func (d *tiffDirectory) sampleRange(tag uint16, channels int) ([]float64, error)
 		}
 	}
 	return result, nil
-}
-
-// tiffOrientedPoint 按TIFF Tag 274定义将存储坐标映射到视觉方向坐标
-// 入参: x, y 存储坐标, w, h 存储宽高, orientation 方向编号2到8
-// 返回: int 视觉横坐标, int 视觉纵坐标
-func tiffOrientedPoint(x, y, w, h int, orientation uint32) (int, int) {
-	switch orientation {
-	case 2:
-		return w - 1 - x, y
-	case 3:
-		return w - 1 - x, h - 1 - y
-	case 4:
-		return x, h - 1 - y
-	case 5:
-		return y, x
-	case 6:
-		return h - 1 - y, x
-	case 7:
-		return h - 1 - y, w - 1 - x
-	case 8:
-		return y, w - 1 - x
-	default:
-		return x, y
-	}
-}
-
-// applyTIFFOrientation 按EXIF/TIFF Tag 274对解码后的像素缓冲执行旋转或镜像变换，并在轴交换时同步交换DPI
-// 入参: result 已解码的栅格图像, orientation 合法方向值2到8
-func applyTIFFOrientation(result *rasterImage, orientation uint32) {
-	bounds := result.bounds()
-	w, h := bounds.Dx(), bounds.Dy()
-	dstW, dstH := w, h
-	if orientation >= 5 {
-		dstW, dstH = h, w
-		result.dpi = Point{result.dpi.Y, result.dpi.X}
-	}
-	dstBounds := image.Rect(0, 0, dstW, dstH)
-	if result.native != nil {
-		src := result.native
-		stride := src.channels
-		if src.alpha {
-			stride++
-		}
-		dst := &imageComponents{bounds: dstBounds, channels: src.channels, alpha: src.alpha}
-		if src.floating != nil {
-			dst.floating = make([]float64, len(src.floating))
-			for y := range h {
-				for x := range w {
-					dx, dy := tiffOrientedPoint(x, y, w, h, orientation)
-					sAt := (y*w + x) * stride
-					dAt := (dy*dstW + dx) * stride
-					copy(dst.floating[dAt:dAt+stride], src.floating[sAt:sAt+stride])
-				}
-			}
-		} else {
-			dst.values = make([]uint16, len(src.values))
-			for y := range h {
-				for x := range w {
-					dx, dy := tiffOrientedPoint(x, y, w, h, orientation)
-					sAt := (y*w + x) * stride
-					dAt := (dy*dstW + dx) * stride
-					copy(dst.values[dAt:dAt+stride], src.values[sAt:sAt+stride])
-				}
-			}
-		}
-		result.native = dst
-		return
-	}
-	switch src := result.pixels.(type) {
-	case *image.NRGBA64:
-		dst := image.NewNRGBA64(dstBounds)
-		for y := range h {
-			for x := range w {
-				dx, dy := tiffOrientedPoint(x, y, w, h, orientation)
-				sAt := src.PixOffset(bounds.Min.X+x, bounds.Min.Y+y)
-				dAt := dst.PixOffset(dx, dy)
-				copy(dst.Pix[dAt:dAt+8], src.Pix[sAt:sAt+8])
-			}
-		}
-		result.pixels = dst
-	case *image.NRGBA:
-		dst := image.NewNRGBA(dstBounds)
-		for y := range h {
-			for x := range w {
-				dx, dy := tiffOrientedPoint(x, y, w, h, orientation)
-				sAt := src.PixOffset(bounds.Min.X+x, bounds.Min.Y+y)
-				dAt := dst.PixOffset(dx, dy)
-				copy(dst.Pix[dAt:dAt+4], src.Pix[sAt:sAt+4])
-			}
-		}
-		result.pixels = dst
-	case *image.RGBA:
-		dst := image.NewRGBA(dstBounds)
-		for y := range h {
-			for x := range w {
-				dx, dy := tiffOrientedPoint(x, y, w, h, orientation)
-				sAt := src.PixOffset(bounds.Min.X+x, bounds.Min.Y+y)
-				dAt := dst.PixOffset(dx, dy)
-				copy(dst.Pix[dAt:dAt+4], src.Pix[sAt:sAt+4])
-			}
-		}
-		result.pixels = dst
-	case *image.Gray:
-		dst := image.NewGray(dstBounds)
-		for y := range h {
-			for x := range w {
-				dx, dy := tiffOrientedPoint(x, y, w, h, orientation)
-				dst.Pix[dst.PixOffset(dx, dy)] = src.Pix[src.PixOffset(bounds.Min.X+x, bounds.Min.Y+y)]
-			}
-		}
-		result.pixels = dst
-	case *image.CMYK:
-		dst := image.NewCMYK(dstBounds)
-		for y := range h {
-			for x := range w {
-				dx, dy := tiffOrientedPoint(x, y, w, h, orientation)
-				sAt := src.PixOffset(bounds.Min.X+x, bounds.Min.Y+y)
-				dAt := dst.PixOffset(dx, dy)
-				copy(dst.Pix[dAt:dAt+4], src.Pix[sAt:sAt+4])
-			}
-		}
-		result.pixels = dst
-	case *image.YCbCr:
-		dst := image.NewNRGBA(dstBounds)
-		for y := range h {
-			for x := range w {
-				dx, dy := tiffOrientedPoint(x, y, w, h, orientation)
-				sx, sy := bounds.Min.X+x, bounds.Min.Y+y
-				ci := src.COffset(sx, sy)
-				r, g, b := color.YCbCrToRGB(src.Y[src.YOffset(sx, sy)], src.Cb[ci], src.Cr[ci])
-				dAt := dst.PixOffset(dx, dy)
-				dst.Pix[dAt], dst.Pix[dAt+1], dst.Pix[dAt+2], dst.Pix[dAt+3] = r, g, b, 255
-			}
-		}
-		result.pixels = dst
-	case image.Image:
-		dst := image.NewNRGBA64(dstBounds)
-		for y := range h {
-			for x := range w {
-				dx, dy := tiffOrientedPoint(x, y, w, h, orientation)
-				dst.SetNRGBA64(dx, dy, imagePixel(src, bounds.Min.X+x, bounds.Min.Y+y))
-			}
-		}
-		result.pixels = dst
-	}
 }
 
 // restoreTIFFFloatPredictor 按TIFF技术说明3恢复浮点水平差分及大端字节平面重排

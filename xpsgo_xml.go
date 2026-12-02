@@ -34,13 +34,14 @@ import (
 	"unicode/utf8"
 )
 
-// xpsNamespace 等常量定义XPS、OpenXPS、XML及标记兼容性命名空间
+// xpsNamespace 等常量定义XPS、OpenXPS、XML及标记兼容性命名空间与专用媒体类型
 const (
-	xpsNamespace     = "http://schemas.microsoft.com/xps/2005/06"
-	openXPSNamespace = "http://schemas.openxps.org/oxps/v1.0"
-	xmlNamespace     = "http://www.w3.org/XML/1998/namespace"
-	xmlnsNamespace   = "http://www.w3.org/2000/xmlns/"
-	mcNamespace      = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+	xpsNamespace                = "http://schemas.microsoft.com/xps/2005/06"
+	openXPSNamespace            = "http://schemas.openxps.org/oxps/v1.0"
+	xmlNamespace                = "http://www.w3.org/XML/1998/namespace"
+	xmlnsNamespace              = "http://www.w3.org/2000/xmlns/"
+	mcNamespace                 = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+	xpsSignatureDefinitionsType = "application/xml"
 )
 
 // xmlDateTimePattern 匹配XML Schema dateTime词法结构，数值范围由xmlDateValue校验
@@ -218,7 +219,7 @@ func decodeXMLVisit(data []byte, limits Limits, visit xmlTokenVisitor) (*xmlElem
 // 入参: data XML数据, limits 资源上限, visit 可选范围访问函数
 // 返回: *xmlElement 根元素, error XML、资源或访问错误
 func decodeXMLVisitSpan(data []byte, limits Limits, visit xmlTokenSpanVisitor) (*xmlElement, error) {
-	decoded, encoding, err := xmlDecodedUTF8(data)
+	decoded, encoding, err := xmlDecodedUTF8WithLimit(data, limits.MaxPartBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -229,11 +230,18 @@ func decodeXMLVisitSpan(data []byte, limits Limits, visit xmlTokenSpanVisitor) (
 // 入参: data 原始XML数据
 // 返回: []byte UTF-8数据, string 编码名称, error 编码或非法字符错误
 func xmlDecodedUTF8(data []byte) ([]byte, string, error) {
+	return xmlDecodedUTF8WithLimit(data, 0)
+}
+
+// xmlDecodedUTF8WithLimit 在可选字节上限约束下校验输入编码并转换为合法XML字符的UTF-8字节
+// 入参: data 原始XML数据, maxBytes 转换后UTF-8字节上限，零表示不限制
+// 返回: []byte UTF-8数据, string 编码名称, error 编码、非法字符或资源上限错误
+func xmlDecodedUTF8WithLimit(data []byte, maxBytes int64) ([]byte, string, error) {
 	encoding, bom := xmlInputEncoding(data)
 	if encoding != "utf-8" && bom == 0 {
 		return nil, "", fmt.Errorf("%w: UTF-16 requires a byte order mark", ErrInvalid)
 	}
-	decoded, err := xmlUTF8(data)
+	decoded, err := xmlUTF8WithLimit(data, maxBytes)
 	if err != nil {
 		return nil, "", err
 	}
@@ -701,6 +709,13 @@ func (e *xmlElement) attributeNS(namespace, name string) (string, bool) {
 // 入参: data XML数据
 // 返回: []byte UTF-8数据, error 错误信息
 func xmlUTF8(data []byte) ([]byte, error) {
+	return xmlUTF8WithLimit(data, 0)
+}
+
+// xmlUTF8WithLimit 在可选字节上限约束下将XML的UTF-16编码转换为UTF-8并检查字符序列
+// 入参: data XML数据, maxBytes 转换后UTF-8字节上限，零表示不限制
+// 返回: []byte UTF-8数据, error 编码或资源上限错误
+func xmlUTF8WithLimit(data []byte, maxBytes int64) ([]byte, error) {
 	little, wide, start := false, false, 0
 	if len(data) >= 2 {
 		switch {
@@ -744,6 +759,9 @@ func xmlUTF8(data []byte) ([]byte, error) {
 			return nil, fmt.Errorf("%w: invalid UTF-16 surrogate", ErrInvalid)
 		}
 		output = utf8.AppendRune(output, value)
+		if maxBytes > 0 && int64(len(output)) > maxBytes {
+			return nil, fmt.Errorf("%w: decoded XML exceeds MaxPartBytes", ErrLimit)
+		}
 	}
 	if high != 0 {
 		return nil, fmt.Errorf("%w: incomplete UTF-16 surrogate", ErrInvalid)
@@ -769,6 +787,23 @@ func formatNamespace(format Format) string {
 // 返回: string 媒体类型
 func fixedContentType(kind string) string {
 	return "application/vnd.ms-package.xps-" + kind + "+xml"
+}
+
+// signatureDefinitionsContentType 返回指定方言下SignatureDefinitions部件的标准内容类型
+// 入参: format 文档格式
+// 返回: string 媒体类型
+func signatureDefinitionsContentType(format Format) string {
+	if format == FormatXPS {
+		return xpsSignatureDefinitionsType
+	}
+	return fixedContentType("signaturedefinitions")
+}
+
+// matchSignatureDefinitionsContentType 判断媒体类型是否匹配指定方言的SignatureDefinitions标准内容类型
+// 入参: format 文档格式, media 部件媒体类型
+// 返回: bool 是否匹配
+func matchSignatureDefinitionsContentType(format Format, media string) bool {
+	return matchStandardContentType(format, media, signatureDefinitionsContentType(format))
 }
 
 // xmlNumber 解析XML Schema实数词法，支持尾随小数点，不接受无数字小数点、非有限值或Go专用数值语法

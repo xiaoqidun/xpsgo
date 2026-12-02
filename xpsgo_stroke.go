@@ -547,30 +547,6 @@ func strokeOutlineDirection(p, q Point) Point {
 	return Point{x / norm, y / norm}
 }
 
-// segment 扩展线段两侧的半宽，先变换锚点再变换偏移以保留大坐标下的小笔宽
-// 入参: p 局部起点, q 局部终点, direction 局部单位方向
-// 返回: error 数值表示或边数预算错误
-func (b *strokeOutlineBuilder) segment(p, q, direction Point) error {
-	n := Point{-direction.Y, direction.X}
-	var vertices [4]Point
-	for i, entry := range []struct {
-		p Point
-		n Point
-	}{{p, n}, {p, Point{-n.X, -n.Y}}, {q, Point{-n.X, -n.Y}}, {q, n}} {
-		var err error
-		vertices[i], err = b.outlinePoint(entry.p, entry.n, b.radius)
-		if err != nil {
-			return err
-		}
-	}
-	for i, p := range vertices {
-		if err := b.fill.edge(p, vertices[(i+1)%len(vertices)]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // polygon 将局部凸多边形统一为正向绕序，再应用设备变换并添加闭合边
 // 入参: center 局部锚点, points 缩放前的相对顶点，允许重复及共线顶点, scale 非负局部缩放
 // 返回: error 数值表示或边数预算错误
@@ -613,44 +589,6 @@ func (b *strokeOutlineBuilder) polygon(center Point, points []Point, scale float
 		previous = next
 	}
 	return b.fill.edge(previous, first)
-}
-
-// segmentDirections 以两端切线确定法向截面，用同向三角形覆盖允许折叠的笔画片段
-// 入参: p 起点, q 终点, incoming 起点正向单位切线, outgoing 终点正向单位切线
-// 返回: error 坐标表示或边数预算错误
-func (b *strokeOutlineBuilder) segmentDirections(p, q, incoming, outgoing Point) error {
-	if incoming == outgoing {
-		return b.segment(p, q, incoming)
-	}
-	a := Point{-incoming.Y, incoming.X}
-	z := Point{-outgoing.Y, outgoing.X}
-	var vertices [4]Point
-	for i, entry := range []struct {
-		center Point
-		offset Point
-	}{{p, a}, {p, Point{-a.X, -a.Y}}, {q, Point{-z.X, -z.Y}}, {q, z}} {
-		var err error
-		vertices[i], err = b.outlinePoint(entry.center, entry.offset, b.radius)
-		if err != nil {
-			return err
-		}
-	}
-	orientation := geometryMatrixOrientation(b.transform)
-	for _, triangle := range [][3]Point{{vertices[0], vertices[1], vertices[2]}, {vertices[0], vertices[2], vertices[3]}} {
-		sign := strokeOutlineTriangleSign(triangle)
-		if sign == 0 || orientation == 0 {
-			continue
-		}
-		if sign != orientation {
-			triangle[1], triangle[2] = triangle[2], triangle[1]
-		}
-		for i, point := range triangle {
-			if err := b.fill.edge(point, triangle[(i+1)%3]); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 // strokeOutlineTriangleSign 判定有限设备坐标三角形的绕向，近共线或溢出时精确计算
@@ -1346,13 +1284,6 @@ func (b *strokeOutlineBuilder) miter(p, incoming, outgoing Point, limit float64)
 	return b.devicePolygon(points[:])
 }
 
-// pathStrokeEdges 按路径段、虚线与闭合语义生成设备空间非零规则描边边集
-// 入参: path 已填入规范默认值的路径, transform 有效设备变换, tolerance 正的设备误差容限, maxEdges 非负几何输出及中心线预算
-// 返回: []geometryEdge 供非零规则统一覆盖的描边边集, error 参数、能力、数值或资源限制错误，失败时无部分结果
-func pathStrokeEdges(path *Path, transform Matrix, tolerance float64, maxEdges int) ([]geometryEdge, error) {
-	return pathStrokeEdgesContext(context.Background(), path, transform, tolerance, maxEdges, 0)
-}
-
 // pathStrokeEdgesContext 在支持取消检查与可选标称细线宽的条件下生成闭合非零规则描边边集
 // 入参: ctx 取消Context, path 路径元素, transform 有效仿射变换矩阵, tolerance 逼近容限, maxEdges 边数上限, nominalWidth 零宽细线标称宽度（零值保持标准默认一单位）
 // 返回: []geometryEdge 闭合有向边集, error 参数、样式、数值、预算或取消错误
@@ -1427,9 +1358,15 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 		return nil, nil
 	}
 	scale := math.Hypot(math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D))
-	lengthTolerance := tolerance / max(1, scale) / float64(max(1, segments)) / 8
-	if lengthTolerance == 0 || !geometryFinite(scale) {
+	if !geometryFinite(scale) {
 		return nil, fmt.Errorf("%w: stroke metric tolerance", ErrLimit)
+	}
+	lengthTolerance := 1.0
+	if dashed {
+		lengthTolerance = tolerance / max(1, scale) / float64(max(1, segments)) / 8
+		if lengthTolerance == 0 {
+			return nil, fmt.Errorf("%w: stroke metric tolerance", ErrLimit)
+		}
 	}
 	builder := strokeOutlineBuilder{fill: geometryFillBuilder{tolerance: tolerance / 4, maxEdges: maxEdges}, transform: transform, radius: style.thickness / 2}
 	if builder.radius == 0 && !nominal {
@@ -1444,12 +1381,22 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 		curveGeometry = strokePathCompose(transform, geometry)
 		curveDevice = IdentityMatrix()
 		planningPath.StrokeThickness = effectiveNominalWidth
-		lengthTolerance = tolerance / float64(max(1, segments)) / 8
+		if dashed {
+			lengthTolerance = tolerance / float64(max(1, segments)) / 8
+			if lengthTolerance == 0 {
+				return nil, fmt.Errorf("%w: stroke metric tolerance", ErrLimit)
+			}
+		}
 		if !geometryFillMatrixFinite(curveGeometry) || !geometrySingular && geometryMatrixSingular(curveGeometry) || !geometryZero && curveGeometry.A == 0 && curveGeometry.B == 0 && curveGeometry.C == 0 && curveGeometry.D == 0 {
 			return nil, fmt.Errorf("%w: nominal stroke transform precision", ErrLimit)
 		}
 	}
-	angularTolerance, err := strokePathAngleBudgetWidth(builder.radius, transform, tolerance, nominal, deviceSpace, nominalRadius)
+	var angularTolerance float64
+	if dashed {
+		angularTolerance, err = strokePathAngleBudgetWidth(builder.radius, transform, tolerance, nominal, deviceSpace, nominalRadius)
+	} else {
+		angularTolerance, err = strokePathSolidAngleBudgetWidth(builder.radius, transform, tolerance, nominal, deviceSpace, nominalRadius)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1470,22 +1417,26 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 			return nil, err
 		}
 		var pieces []strokePathPiece
-		precision := lengthTolerance
-		for attempt := 0; ; attempt++ {
-			if err := checkContext(ctx); err != nil {
-				return nil, err
-			}
-			runs, runErr := strokePathRunsContext(ctx, figure, curveGeometry, metric, tolerance/4, precision, curveAngle, &remaining)
-			if runErr != nil {
-				return nil, runErr
-			}
-			pieces, err = strokePathPiecesContext(ctx, runs, figure.IsClosed, &planningPath, dashed, angularTolerance, lengthTolerance*float64(max(1, segments)), maxEdges-len(builder.fill.edges), &dashWork)
-			if err != errStrokePathRefine || attempt == 11 {
-				break
-			}
-			precision /= 4
-			if precision == 0 {
-				return nil, errStrokePathRefine
+		if !dashed {
+			pieces, err = strokePathSolidPiecesContext(ctx, figure, curveGeometry, metric, tolerance/2, curveAngle, &planningPath, &remaining)
+		} else {
+			precision := lengthTolerance
+			for attempt := 0; ; attempt++ {
+				if err := checkContext(ctx); err != nil {
+					return nil, err
+				}
+				runs, runErr := strokePathRunsContext(ctx, figure, curveGeometry, metric, tolerance/4, precision, curveAngle, &remaining)
+				if runErr != nil {
+					return nil, runErr
+				}
+				pieces, err = strokePathPiecesContext(ctx, runs, figure.IsClosed, &planningPath, true, angularTolerance, lengthTolerance*float64(max(1, segments)), maxEdges-len(builder.fill.edges), &dashWork)
+				if err != errStrokePathRefine || attempt == 11 {
+					break
+				}
+				precision /= 4
+				if precision == 0 {
+					return nil, errStrokePathRefine
+				}
 			}
 		}
 		if err != nil {
@@ -1568,6 +1519,175 @@ func strokePathRadiusAngle(tolerance, radius, scale float64) float64 {
 	s, es := math.Frexp(scale)
 	ratio := math.Ldexp(t/r/s, et-er-es-4)
 	return 2 * math.Asin(min(math.Sin(math.Pi/16), ratio))
+}
+
+// strokePathSolidAngleBudgetWidth 按二阶法向矢高容限为实线描边分配切线角度预算
+// 入参: radius 描边半宽, transform 有效设备变换, tolerance 设备误差预算, nominal 是否有标称轮廓, deviceSpace 是否已在设备空间展开, nominalRadius 标称细线半宽
+// 返回: float64 正的弧度上限, error 角度或变换精度超出表示范围错误
+func strokePathSolidAngleBudgetWidth(radius float64, transform Matrix, tolerance float64, nominal, deviceSpace bool, nominalRadius float64) (float64, error) {
+	angle := math.Pi / 8
+	if deviceSpace {
+		angle = strokePathSolidRadiusAngle(tolerance, nominalRadius, 1)
+	} else {
+		scale := math.Hypot(math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D))
+		if radius > 0 {
+			angle = strokePathSolidRadiusAngle(tolerance, radius, scale)
+		}
+		if nominal {
+			linear := transform
+			linear.E, linear.F = 0, 0
+			inverse, err := linear.Inverse()
+			if err != nil {
+				return 0, fmt.Errorf("%w: nominal stroke direction conditioning", ErrLimit)
+			}
+			inverseScale := math.Hypot(math.Hypot(inverse.A, inverse.B), math.Hypot(inverse.C, inverse.D))
+			condition := scale * inverseScale
+			if !geometryFinite(condition) || condition == 0 {
+				return 0, fmt.Errorf("%w: nominal stroke direction range", ErrLimit)
+			}
+			angle = min(angle, strokePathSolidRadiusAngle(tolerance, nominalRadius*2, condition))
+			angle = min(angle, 2*math.Asin(math.Sin(math.Pi/16)/condition/2))
+		}
+	}
+	if angle <= 0 || !geometryFinite(angle) {
+		return 0, fmt.Errorf("%w: stroke angular precision", ErrLimit)
+	}
+	return angle, nil
+}
+
+// strokePathSolidRadiusAngle 按偏移曲线二阶矢高公式计算实线切线转角容限，指数拆分防极值溢出
+// 入参: tolerance 正的设备误差预算, radius 正的描边半宽, scale 正的设备放大率上界
+// 返回: float64 弧度上限，无法表示时为零
+func strokePathSolidRadiusAngle(tolerance, radius, scale float64) float64 {
+	t, et := math.Frexp(tolerance)
+	r, er := math.Frexp(radius)
+	s, es := math.Frexp(scale)
+	ratio := math.Ldexp(t/r/s, et-er-es-3)
+	if ratio <= 0 {
+		return 0
+	}
+	return 4 * math.Asin(min(math.Sin(math.Pi/32), math.Sqrt(ratio)))
+}
+
+// strokePathSolidPiecesContext 按屏幕像素平坦度与二阶角度容限直接展开实线描边片段，跳过弧长与虚线切分
+// 入参: ctx 取消Context, figure 原始子路径, geometry 几何变换, device 设备误差度量变换, tolerance 设备展开误差, angularTolerance 切线角度上限, path 原始描边样式, remaining 剩余中心线点数
+// 返回: []strokePathPiece 实线描边片段, error 展开、数值限制或取消错误
+func strokePathSolidPiecesContext(ctx context.Context, figure GeometryFigure, geometry, device Matrix, tolerance, angularTolerance float64, path *Path, remaining *int) ([]strokePathPiece, error) {
+	var pieces []strokePathPiece
+	var piece strokePathPiece
+	flush := func() {
+		if len(piece.points) == 0 {
+			return
+		}
+		piece.positive = false
+		for i := 1; i < len(piece.points); i++ {
+			if piece.points[i] != piece.points[i-1] {
+				piece.positive = true
+				break
+			}
+		}
+		piece.startDir, piece.endDir = Point{1, 0}, Point{1, 0}
+		if piece.positive {
+			for i := 1; i < len(piece.points); i++ {
+				if piece.points[i] != piece.points[i-1] {
+					piece.startDir = strokeOutlineDirection(piece.points[i-1], piece.points[i])
+					if piece.directions[i-1].outgoing != (Point{}) {
+						piece.startDir = piece.directions[i-1].outgoing
+					}
+					break
+				}
+			}
+			for i := len(piece.points) - 1; i >= 1; i-- {
+				if piece.points[i] != piece.points[i-1] {
+					piece.endDir = strokeOutlineDirection(piece.points[i-1], piece.points[i])
+					if piece.directions[i].incoming != (Point{}) {
+						piece.endDir = piece.directions[i].incoming
+					}
+					break
+				}
+			}
+		}
+		piece.startCap, piece.endCap = LineCapFlat, LineCapFlat
+		if !figure.IsClosed && piece.figureStart {
+			piece.startCap = path.StrokeStartLineCap
+		}
+		if !figure.IsClosed && piece.figureEnd {
+			piece.endCap = path.StrokeEndLineCap
+		}
+		pieces = append(pieces, piece)
+		piece = strokePathPiece{}
+	}
+	current := figure.StartPoint
+	count := len(figure.Segments)
+	if figure.IsClosed {
+		count++
+	}
+	if count == 0 {
+		if *remaining < 2 {
+			return nil, fmt.Errorf("%w: stroke centerline budget", ErrLimit)
+		}
+		point, err := geometryFillPoint(geometry, current)
+		if err != nil {
+			return nil, err
+		}
+		*remaining -= 2
+		startCap, endCap := LineCapFlat, LineCapFlat
+		if !figure.IsClosed {
+			startCap, endCap = path.StrokeStartLineCap, path.StrokeEndLineCap
+		}
+		single := strokePathPiece{
+			points:      []Point{point, point},
+			joins:       []bool{false, false},
+			directions:  make([]strokePathDirection, 2),
+			startDir:    Point{1, 0},
+			endDir:      Point{1, 0},
+			startCap:    startCap,
+			endCap:      endCap,
+			closed:      figure.IsClosed,
+			figureStart: true,
+			figureEnd:   true,
+		}
+		return []strokePathPiece{single}, nil
+	}
+	for i := range count {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		segment := GeometrySegment{Kind: GeometryLine, Point: figure.StartPoint, IsStroked: true}
+		if i < len(figure.Segments) {
+			segment = figure.Segments[i]
+		}
+		if !segment.IsStroked {
+			flush()
+			current = segment.Point
+			continue
+		}
+		curve, err := strokeFlattenSegmentSolid(current, segment, geometry, device, tolerance, angularTolerance, *remaining)
+		if err != nil {
+			return nil, err
+		}
+		*remaining -= len(curve.points)
+		if len(piece.points) == 0 {
+			piece.points = append(piece.points, curve.points[0])
+			piece.joins = append(piece.joins, false)
+			piece.directions = append(piece.directions, strokePathDirection{})
+			piece.figureStart = i == 0
+		} else {
+			piece.joins[len(piece.joins)-1] = true
+		}
+		piece.directions[len(piece.directions)-1].outgoing = curve.startTangent
+		piece.points = append(piece.points, curve.points[1:]...)
+		piece.joins = append(piece.joins, make([]bool, len(curve.points)-1)...)
+		piece.directions = append(piece.directions, make([]strokePathDirection, len(curve.points)-1)...)
+		piece.directions[len(piece.directions)-1].incoming = curve.endTangent
+		piece.figureEnd = i == count-1
+		current = segment.Point
+	}
+	flush()
+	if figure.IsClosed && len(pieces) > 0 && pieces[0].figureStart && pieces[len(pieces)-1].figureEnd {
+		pieces = strokePathClosePieces(pieces, 1)
+	}
+	return pieces, nil
 }
 
 // geometryMatrixSingular 精确区分奇异矩阵，不因逆矩阵超出浮点范围而误判
@@ -1949,12 +2069,20 @@ func strokePathPositionIndex(run strokePathRun, distance float64, outgoing bool)
 	return max(1, i)
 }
 
-// pathPieceContext 在支持取消检查的条件下扩展描边片段的线段、连接与端帽
+// pathPieceContext 在支持取消检查的条件下扩展描边片段的连续轮廓带、连接与端帽
 // 入参: ctx 取消Context, piece 中心线片段及端帽, style 原始描边参数
 // 返回: error 数值、资源限制或取消错误
 func (b *strokeOutlineBuilder) pathPieceContext(ctx context.Context, piece strokePathPiece, style strokeOutlineStyle) error {
+	type strokePieceSegment struct {
+		p, q             Point
+		startDir, endDir Point
+		joinPrev         bool
+		gapPrev          bool
+		explicitStart    bool
+		explicitEnd      bool
+	}
+	segs := make([]strokePieceSegment, 0, max(0, len(piece.points)-1))
 	first, previous := -1, -1
-	var firstDirection, previousDirection Point
 	for i := 1; i < len(piece.points); i++ {
 		if i&63 == 0 {
 			if err := checkContext(ctx); err != nil {
@@ -1967,55 +2095,183 @@ func (b *strokeOutlineBuilder) pathPieceContext(ctx context.Context, piece strok
 		}
 		direction := strokeOutlineDirection(p, q)
 		startDirection, endDirection := direction, direction
+		explicitStart, explicitEnd := false, false
 		if len(piece.directions) != 0 {
 			if piece.directions[i-1].outgoing != (Point{}) {
-				startDirection = piece.directions[i-1].outgoing
+				startDirection, explicitStart = piece.directions[i-1].outgoing, true
 			}
 			if piece.directions[i].incoming != (Point{}) {
-				endDirection = piece.directions[i].incoming
+				endDirection, explicitEnd = piece.directions[i].incoming, true
 			}
 		}
-		if previous >= 0 {
-			join, limit := LineJoinRound, style.miter
-			if piece.joins[i-1] {
-				join = style.join
-			}
-			if i-previous > 1 {
-				join, limit = style.join, 1
-			}
-			reversal := false
-			if !piece.joins[i-1] && i-previous == 1 {
-				dot := previousDirection.X*startDirection.X + previousDirection.Y*startDirection.Y
-				if math.Abs(dot) < 0.5 {
-					return fmt.Errorf("%w: stroke subdivision direction continuity", ErrLimit)
-				}
-				reversal = dot < 0
-			}
-			if !reversal {
-				if err := b.join(p, previousDirection, startDirection, join, limit); err != nil {
-					return err
-				}
-			}
-		} else {
-			first, firstDirection = i, startDirection
+		if first < 0 {
+			first = i
 		}
-		if err := b.segmentDirections(p, q, startDirection, endDirection); err != nil {
-			return err
-		}
-		previous, previousDirection = i, endDirection
+		segs = append(segs, strokePieceSegment{
+			p: p, q: q, startDir: startDirection, endDir: endDirection,
+			joinPrev: previous >= 0 && piece.joins[i-1], gapPrev: previous >= 0 && i-previous > 1,
+			explicitStart: explicitStart, explicitEnd: explicitEnd,
+		})
+		previous = i
 	}
-	if piece.closed {
-		if first == -1 {
+	if len(segs) == 0 {
+		if piece.closed {
 			if err := b.round(piece.points[0], Point{1, 0}, Point{-1, 0}); err != nil {
 				return err
 			}
 			return b.round(piece.points[0], Point{-1, 0}, Point{1, 0})
 		}
+		if err := b.cap(piece.points[0], Point{-piece.startDir.X, -piece.startDir.Y}, piece.startCap); err != nil {
+			return err
+		}
+		return b.cap(piece.points[len(piece.points)-1], piece.endDir, piece.endCap)
+	}
+	firstDirection, lastDirection := segs[0].startDir, segs[len(segs)-1].endDir
+	reversals := make([]bool, len(segs))
+	for k := 1; k < len(segs); k++ {
+		if segs[k].joinPrev || segs[k].gapPrev {
+			continue
+		}
+		dot := segs[k-1].endDir.X*segs[k].startDir.X + segs[k-1].endDir.Y*segs[k].startDir.Y
+		if math.Abs(dot) < 0.5 {
+			return fmt.Errorf("%w: stroke subdivision direction continuity", ErrLimit)
+		}
+		if dot < 0 {
+			reversals[k] = true
+			continue
+		}
+		if !segs[k-1].explicitEnd && !segs[k].explicitStart && segs[k-1].endDir != segs[k].startDir {
+			bisect := strokeOutlineDirection(Point{}, Point{segs[k-1].endDir.X + segs[k].startDir.X, segs[k-1].endDir.Y + segs[k].startDir.Y})
+			segs[k-1].endDir, segs[k].startDir = bisect, bisect
+		}
+	}
+	orientation := geometryMatrixOrientation(b.transform)
+	var ribbonLeft, ribbonRight []Point
+	flushRibbon := func() error {
+		n := len(ribbonLeft)
+		if n < 2 {
+			ribbonLeft, ribbonRight = ribbonLeft[:0], ribbonRight[:0]
+			return nil
+		}
+		if err := b.fill.edge(ribbonLeft[0], ribbonRight[0]); err != nil {
+			return err
+		}
+		for i := 1; i < n; i++ {
+			if err := b.fill.edge(ribbonRight[i-1], ribbonRight[i]); err != nil {
+				return err
+			}
+		}
+		if err := b.fill.edge(ribbonRight[n-1], ribbonLeft[n-1]); err != nil {
+			return err
+		}
+		for i := n - 1; i >= 1; i-- {
+			if err := b.fill.edge(ribbonLeft[i], ribbonLeft[i-1]); err != nil {
+				return err
+			}
+		}
+		ribbonLeft, ribbonRight = ribbonLeft[:0], ribbonRight[:0]
+		return nil
+	}
+	emitFolded := func(vertices [4]Point) error {
+		for _, triangle := range [][3]Point{{vertices[0], vertices[1], vertices[2]}, {vertices[0], vertices[2], vertices[3]}} {
+			sign := strokeOutlineTriangleSign(triangle)
+			if sign == 0 || orientation == 0 {
+				continue
+			}
+			if sign != orientation {
+				triangle[1], triangle[2] = triangle[2], triangle[1]
+			}
+			for i, point := range triangle {
+				if err := b.fill.edge(point, triangle[(i+1)%3]); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for k, seg := range segs {
+		if k&63 == 0 {
+			if err := checkContext(ctx); err != nil {
+				return err
+			}
+		}
+		if k > 0 {
+			prev := segs[k-1]
+			if seg.joinPrev || seg.gapPrev || reversals[k] || prev.endDir != seg.startDir {
+				if err := flushRibbon(); err != nil {
+					return err
+				}
+				if !reversals[k] {
+					join, limit := LineJoinRound, style.miter
+					if seg.joinPrev || seg.gapPrev {
+						join = style.join
+					}
+					if seg.gapPrev {
+						limit = 1
+					}
+					if err := b.join(seg.p, prev.endDir, seg.startDir, join, limit); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		var startL, startR Point
+		var err error
+		if len(ribbonLeft) > 0 {
+			startL, startR = ribbonLeft[len(ribbonLeft)-1], ribbonRight[len(ribbonRight)-1]
+		} else {
+			nStart := Point{-seg.startDir.Y, seg.startDir.X}
+			startL, err = b.outlinePoint(seg.p, nStart, b.radius)
+			if err != nil {
+				return err
+			}
+			startR, err = b.outlinePoint(seg.p, Point{-nStart.X, -nStart.Y}, b.radius)
+			if err != nil {
+				return err
+			}
+		}
+		nEnd := Point{-seg.endDir.Y, seg.endDir.X}
+		endL, err := b.outlinePoint(seg.q, nEnd, b.radius)
+		if err != nil {
+			return err
+		}
+		endR, err := b.outlinePoint(seg.q, Point{-nEnd.X, -nEnd.Y}, b.radius)
+		if err != nil {
+			return err
+		}
+		convex := orientation != 0
+		if convex {
+			s0 := strokeOutlineTriangleSign([3]Point{startL, startR, endR})
+			s1 := strokeOutlineTriangleSign([3]Point{startR, endR, endL})
+			s2 := strokeOutlineTriangleSign([3]Point{endR, endL, startL})
+			s3 := strokeOutlineTriangleSign([3]Point{endL, startL, startR})
+			convex = (s0 == 0 || s0 == orientation) && (s1 == 0 || s1 == orientation) && (s2 == 0 || s2 == orientation) && (s3 == 0 || s3 == orientation)
+		}
+		if convex {
+			if len(ribbonLeft) == 0 {
+				ribbonLeft = append(ribbonLeft, startL)
+				ribbonRight = append(ribbonRight, startR)
+			}
+			ribbonLeft = append(ribbonLeft, endL)
+			ribbonRight = append(ribbonRight, endR)
+		} else {
+			if err := flushRibbon(); err != nil {
+				return err
+			}
+			if err := emitFolded([4]Point{startL, startR, endR, endL}); err != nil {
+				return err
+			}
+		}
+	}
+	if err := flushRibbon(); err != nil {
+		return err
+	}
+	if piece.closed {
 		limit := style.miter
 		if first > 1 || previous < len(piece.points)-1 {
 			limit = 1
 		}
-		return b.join(piece.points[0], previousDirection, firstDirection, style.join, limit)
+		return b.join(piece.points[0], lastDirection, firstDirection, style.join, limit)
 	}
 	if err := b.cap(piece.points[0], Point{-piece.startDir.X, -piece.startDir.Y}, piece.startCap); err != nil {
 		return err

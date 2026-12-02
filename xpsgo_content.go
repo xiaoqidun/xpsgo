@@ -388,9 +388,11 @@ func (r *Reader) readContent(ctx context.Context, index int, configuration Conte
 		return nil, fmt.Errorf("%w: document index out of range: %d", ErrInvalid, index)
 	}
 	g := contentGraph{document: r.documents[index], options: configuration, context: ctx, bytes: configuration.Limits.MaxBytes, nodes: configuration.Limits.MaxNodes, work: configuration.Limits.MaxWork, glyphs: configuration.Limits.MaxGlyphs}
+	collect, flush := newWarningBuffer(r.warning)
 	pkg := *r.pkg
 	pkg.beforeRead = g.readAllowance
-	g.reader = &Reader{pkg: &pkg, format: r.format, limits: r.limits, sequence: r.sequence, documents: r.documents, pages: r.pages, fixedXML: r.fixedXML}
+	pkg.warning = collect
+	g.reader = &Reader{pkg: &pkg, format: r.format, limits: r.limits, warning: collect, sequence: r.sequence, documents: r.documents, pages: r.pages, fixedXML: r.fixedXML}
 	if err := g.charge(0); err != nil {
 		return nil, err
 	}
@@ -422,6 +424,7 @@ func (r *Reader) readContent(ctx context.Context, index int, configuration Conte
 	if err := g.charge(0); err != nil {
 		return nil, err
 	}
+	flush()
 	return &g.result, nil
 }
 
@@ -1422,7 +1425,7 @@ func ValidateGlyphIndices(clusters []GlyphCluster, rawUnicodeString string) erro
 // 入参: text 不含前导零的十进制计数
 // 返回: int 正整数, error 错误信息
 func parseGlyphClusterCount(text string) (int, error) {
-	if !glyphDecimalDigits(text) || text[0] == '0' {
+	if !linkPageNumber(text) || text[0] == '0' {
 		return 0, fmt.Errorf("%w: invalid positive decimal count %q", ErrInvalid, text)
 	}
 	n, err := strconv.ParseUint(text, 10, strconv.IntSize-1)
@@ -1452,7 +1455,7 @@ func parseGlyphIndex(text string) (GlyphIndex, error) {
 		text = remaining
 	}
 	if fields[0] != "" {
-		if !glyphDecimalDigits(fields[0]) {
+		if !linkPageNumber(fields[0]) {
 			return glyph, fmt.Errorf("%w: invalid glyph index %q", ErrInvalid, fields[0])
 		}
 		index, err := strconv.ParseUint(fields[0], 10, 16)
@@ -1517,12 +1520,5 @@ func glyphMetricSyntax(text string) bool {
 	if len(text) > 0 && (text[0] == '+' || text[0] == '-') {
 		text = text[1:]
 	}
-	return glyphDecimalDigits(text)
-}
-
-// glyphDecimalDigits 检查非空ASCII十进制数字串
-// 入参: text 待检查文本
-// 返回: bool 是否全部为十进制数字
-func glyphDecimalDigits(text string) bool {
 	return linkPageNumber(text)
 }

@@ -396,7 +396,7 @@ func (r *Reader) readDocumentReferencesContext(ctx context.Context) ([]string, e
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		part, err := r.readDocumentReference(r.sequence, child)
+		part, err := referencePart(r.sequence, child)
 		if err != nil {
 			return nil, err
 		}
@@ -408,13 +408,6 @@ func (r *Reader) readDocumentReferencesContext(ctx context.Context) ([]string, e
 		parts = append(parts, part)
 	}
 	return parts, nil
-}
-
-// readDocumentReference 解析已完成结构校验的文档引用内部部件URI
-// 入参: source 来源序列URI, node 已完成结构校验的文档引用
-// 返回: string 文档URI, error URI错误
-func (r *Reader) readDocumentReference(source string, node *xmlElement) (string, error) {
-	return referencePart(source, node)
 }
 
 // readDocument 读取单个固定文档并收集页面索引
@@ -623,7 +616,7 @@ func (r *Reader) readPageSceneContent(page *Page, retainVisuals bool, dictionari
 	if retainVisuals {
 		page.visuals = parser.elements
 	}
-	if _, err := r.validateRequiredResources(page.Part, page.resources); err != nil {
+	if _, err := r.validateRequiredResources(ctx, page.Part, page.resources); err != nil {
 		return nil, err
 	}
 	if err := checkContext(ctx); err != nil {
@@ -830,16 +823,19 @@ func (r *Reader) readDocumentStructureContext(ctx context.Context, index int) (*
 		return nil, fmt.Errorf("%w: document index out of range: %d", ErrInvalid, index)
 	}
 	document := r.documents[index]
-	part, root, err := r.readStructurePartContext(ctx, document.Part, "documentstructure", "DocumentStructure")
+	part, root, diag, err := r.readStructurePartContext(ctx, document.Part, "documentstructure", "DocumentStructure")
 	if err != nil || root == nil {
 		return nil, err
 	}
-	result, err := parseDocumentStructure(root, structureNamespace(r.format), len(document.Pages))
+	result, err := parseDocumentStructure(root, root.Name.Space, len(document.Pages))
 	if err != nil {
 		return nil, &PartError{Part: part, Element: root.Name.Local, Err: err}
 	}
 	if err := checkContext(ctx); err != nil {
 		return nil, err
+	}
+	if diag != nil {
+		emitWarning(r.warning, *diag)
 	}
 	result.Part = part
 	return result, nil
@@ -1107,16 +1103,50 @@ func structureNamespace(format Format) string {
 	return ""
 }
 
+// structureNamespaces 返回允许解析的文档结构和故事片段命名空间列表
+// 入参: format 文档格式, relax 是否兼容混用XPS 1.0与OpenXPS标准结构命名空间
+// 返回: []string 命名空间列表
+func structureNamespaces(format Format, relax bool) []string {
+	primary := structureNamespace(format)
+	if primary == "" {
+		return nil
+	}
+	if !relax {
+		return []string{primary}
+	}
+	other := structureNamespace(FormatXPS)
+	if format == FormatXPS {
+		other = structureNamespace(FormatOpenXPS)
+	}
+	return []string{primary, other}
+}
+
+// matchStructureNamespace 校验命名空间是否为当前格式允许的文档结构命名空间
+// 入参: space 待校验命名空间, format 文档格式, relax 是否兼容混用XPS 1.0与OpenXPS标准结构命名空间
+// 返回: bool 是否允许
+func matchStructureNamespace(space string, format Format, relax bool) bool {
+	if space == "" {
+		return false
+	}
+	if space == structureNamespace(format) {
+		return true
+	}
+	if !relax {
+		return false
+	}
+	return space == structureNamespace(FormatXPS) || space == structureNamespace(FormatOpenXPS)
+}
+
 // readStructurePartContext 在持有读锁下加载包内关联的结构部件，未关联返回nil，多目标报错
 // 入参: ctx 取消Context, source 来源文档或页面部件, kind 关联类型, rootName 根元素名
-// 返回: string 目标部件, *xmlElement 预处理后的根元素，未关联时为nil, error 读取、取消或结构错误
-func (r *Reader) readStructurePartContext(ctx context.Context, source, kind, rootName string) (string, *xmlElement, error) {
+// 返回: string 目标部件, *xmlElement 预处理后的根元素，未关联时为nil, *Diagnostic 跨方言恢复诊断，未触发为nil, error 读取、取消或结构错误
+func (r *Reader) readStructurePartContext(ctx context.Context, source, kind, rootName string) (string, *xmlElement, *Diagnostic, error) {
 	if err := checkContext(ctx); err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	relations, err := r.pkg.relationshipsContext(ctx, source)
 	if err != nil {
-		return "", nil, &PartError{Part: source, Err: err}
+		return "", nil, nil, &PartError{Part: source, Err: err}
 	}
 	part := ""
 	for _, relation := range relations {
@@ -1124,42 +1154,47 @@ func (r *Reader) readStructurePartContext(ctx context.Context, source, kind, roo
 			continue
 		}
 		if relation.TargetMode != TargetModeInternal {
-			return "", nil, &PartError{Part: source, Err: fmt.Errorf("%w: external %s part", ErrInvalid, rootName)}
+			return "", nil, nil, &PartError{Part: source, Err: fmt.Errorf("%w: external %s part", ErrInvalid, rootName)}
 		}
 		target, err := resolvePart(source, relation.Target)
 		if err != nil {
-			return "", nil, &PartError{Part: source, Err: err}
+			return "", nil, nil, &PartError{Part: source, Err: err}
 		}
 		if part != "" && !strings.EqualFold(part, target) {
-			return "", nil, &PartError{Part: source, Err: fmt.Errorf("%w: multiple distinct %s parts", ErrInvalid, rootName)}
+			return "", nil, nil, &PartError{Part: source, Err: fmt.Errorf("%w: multiple distinct %s parts", ErrInvalid, rootName)}
 		}
 		part = target
 	}
 	if part == "" {
-		return "", nil, nil
+		return "", nil, nil, nil
 	}
 	media, err := r.pkg.contentType(part)
 	if err != nil {
-		return "", nil, &PartError{Part: part, Err: err}
+		return "", nil, nil, &PartError{Part: part, Err: err}
 	}
 	if !matchStandardContentType(r.format, media, fixedContentType(kind)) {
-		return "", nil, &PartError{Part: part, Err: fmt.Errorf("%w: %s content type %q", ErrInvalid, rootName, media)}
+		return "", nil, nil, &PartError{Part: part, Err: fmt.Errorf("%w: %s content type %q", ErrInvalid, rootName, media)}
 	}
 	data, err := r.pkg.readItemsContext(ctx, strings.ToLower(part), r.limits.MaxPartBytes)
 	if err != nil {
-		return "", nil, &PartError{Part: part, Err: err}
+		return "", nil, nil, &PartError{Part: part, Err: err}
 	}
+	relax := r.warning != nil
 	root, err := decodeXMLVisit(data, r.limits, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
 	if err == nil {
-		root, err = preprocessXMLContext(root, []string{structureNamespace(r.format)}, ctx)
+		root, err = preprocessXMLContext(root, structureNamespaces(r.format, relax), ctx)
 	}
 	if err != nil {
-		return "", nil, &PartError{Part: part, Err: err}
+		return "", nil, nil, &PartError{Part: part, Err: err}
 	}
-	if root.Name.Space != structureNamespace(r.format) || root.Name.Local != rootName {
-		return "", nil, &PartError{Part: part, Element: root.Name.Local, Err: fmt.Errorf("%w: expected %s root", ErrInvalid, rootName)}
+	if !matchStructureNamespace(root.Name.Space, r.format, relax) || root.Name.Local != rootName {
+		return "", nil, nil, &PartError{Part: part, Element: root.Name.Local, Err: fmt.Errorf("%w: expected %s root", ErrInvalid, rootName)}
 	}
-	return part, root, nil
+	var diag *Diagnostic
+	if root.Name.Space != structureNamespace(r.format) {
+		diag = &Diagnostic{Part: part, Element: root.Name.Local, Message: fmt.Sprintf("cross-dialect structure namespace %q used in %s document", root.Name.Space, r.format)}
+	}
+	return part, root, diag, nil
 }
 
 // structureAttributes 校验结构节点的命名空间、空白文本及属性集合，不合并不同命名空间中的同名属性
@@ -1232,7 +1267,7 @@ func structureLanguage(attrs map[string]string, required bool) (*string, error) 
 	}
 	value = strings.Trim(value, " \t\r\n")
 	if !present || !fixedLanguageTag(value) {
-		return nil, fmt.Errorf("%w: document outline language", ErrInvalid)
+		return nil, fmt.Errorf("%w: structure element language", ErrInvalid)
 	}
 	return &value, nil
 }
@@ -1285,28 +1320,42 @@ func (r *Reader) readStoryFragments(index int) (*StoryFragments, error) {
 // 入参: ctx 取消Context, index 全局页面序号
 // 返回: *StoryFragments 独立片段数据, error 读取、取消或模式错误
 func (r *Reader) readStoryFragmentsContext(ctx context.Context, index int) (*StoryFragments, error) {
+	result, diag, err := r.readStoryFragmentsWithDiagnostic(ctx, index)
+	if err != nil || result == nil {
+		return nil, err
+	}
+	if diag != nil {
+		emitWarning(r.warning, *diag)
+	}
+	return result, nil
+}
+
+// readStoryFragmentsWithDiagnostic 在持有读锁时读取页面关联的故事片段并延后返回跨方言恢复诊断
+// 入参: ctx 取消Context, index 全局页面序号
+// 返回: *StoryFragments 独立片段数据, *Diagnostic 跨方言恢复诊断，未触发为nil, error 读取、取消或模式错误
+func (r *Reader) readStoryFragmentsWithDiagnostic(ctx context.Context, index int) (*StoryFragments, *Diagnostic, error) {
 	if r.closed {
-		return nil, ErrClosed
+		return nil, nil, ErrClosed
 	}
 	if err := checkContext(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if index < 0 || index >= len(r.pages) {
-		return nil, fmt.Errorf("%w: page index out of range: %d", ErrInvalid, index)
+		return nil, nil, fmt.Errorf("%w: page index out of range: %d", ErrInvalid, index)
 	}
-	part, root, err := r.readStructurePartContext(ctx, r.pages[index].Part, "storyfragments", "StoryFragments")
+	part, root, diag, err := r.readStructurePartContext(ctx, r.pages[index].Part, "storyfragments", "StoryFragments")
 	if err != nil || root == nil {
-		return nil, err
+		return nil, nil, err
 	}
-	result, err := parseStoryFragments(root, structureNamespace(r.format), r.limits.MaxXMLDepth)
+	result, err := parseStoryFragments(root, root.Name.Space, r.limits.MaxXMLDepth)
 	if err != nil {
-		return nil, &PartError{Part: part, Element: root.Name.Local, Err: err}
+		return nil, nil, &PartError{Part: part, Element: root.Name.Local, Err: err}
 	}
 	if err := checkContext(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	result.Part = part
-	return result, nil
+	return result, diag, nil
 }
 
 // parseStoryFragments 读取至少一个片段，并按XML部件范围校验列表标记的ID唯一性
@@ -1707,7 +1756,7 @@ func (r *Reader) resolveAuxiliaryLink(ctx context.Context, source string, result
 	if !document && !sequence {
 		return result, nil
 	}
-	view := &Reader{pkg: r.pkg, format: r.format, limits: r.limits, fixedXML: r.fixedXML}
+	view := &Reader{pkg: r.pkg, format: r.format, limits: r.limits, warning: r.warning, fixedXML: r.fixedXML}
 	parts := []string{result.Part}
 	if sequence {
 		view.sequence = result.Part
@@ -1779,7 +1828,7 @@ func (r *Reader) StoryBounds(ctx context.Context, pageIndex int) ([]StoryElement
 		return nil, err
 	}
 	defer r.mu.RUnlock()
-	fragments, err := r.readStoryFragmentsContext(ctx, pageIndex)
+	fragments, diag, err := r.readStoryFragmentsWithDiagnostic(ctx, pageIndex)
 	if err != nil || fragments == nil {
 		return nil, err
 	}
@@ -1791,8 +1840,14 @@ func (r *Reader) StoryBounds(ctx context.Context, pageIndex int) ([]StoryElement
 	if err := indexNamedElements(page.Elements, IdentityMatrix(), 0, r.limits.MaxXMLDepth, named); err != nil {
 		return nil, err
 	}
+	collect, flush := newWarningBuffer(r.warning)
+	if diag != nil {
+		emitWarning(collect, *diag)
+	}
+	pkg := *r.pkg
+	pkg.warning = collect
 	fonts := &fontCache{
-		pkg:       r.pkg,
+		pkg:       &pkg,
 		data:      make(map[string][]byte),
 		faces:     make(map[fontCacheKey]*fontSource),
 		remaining: r.limits.MaxPackageBytes,
@@ -1840,7 +1895,11 @@ func (r *Reader) StoryBounds(ctx context.Context, pageIndex int) ([]StoryElement
 			return nil, err
 		}
 	}
-	return out, checkContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	flush()
+	return out, nil
 }
 
 // indexNamedElements 按标记顺序收集页面直接视觉元素树中全部带Name属性的元素及其累积页面变换矩阵
@@ -2057,14 +2116,22 @@ func (r *Reader) ResolveLinkBounds(ctx context.Context, sourcePart, uri string) 
 // 入参: ctx 已规范化取消Context, pagePart 所属页面部件URI, elem 绘制元素, transform 变换矩阵, applySelfTransform 是否叠加元素自身RenderTransform
 // 返回: Rect 页面空间包围盒, bool 是否非空, error 计算或取消错误
 func (r *Reader) elementBoundsInPart(ctx context.Context, pagePart string, elem Element, transform Matrix, applySelfTransform bool) (Rect, bool, error) {
+	collect, flush := newWarningBuffer(r.warning)
+	pkg := *r.pkg
+	pkg.warning = collect
 	fonts := &fontCache{
-		pkg:       r.pkg,
+		pkg:       &pkg,
 		data:      make(map[string][]byte),
 		faces:     make(map[fontCacheKey]*fontSource),
 		remaining: r.limits.MaxPackageBytes,
 		maxFaces:  r.limits.MaxPartCount,
 	}
-	return r.elementBoundsRecursive(ctx, pagePart, elem, transform, applySelfTransform, 0, fonts)
+	box, ok, err := r.elementBoundsRecursive(ctx, pagePart, elem, transform, applySelfTransform, 0, fonts)
+	if err != nil {
+		return Rect{}, false, err
+	}
+	flush()
+	return box, ok, nil
 }
 
 // elementBoundsRecursive 递归计算Path、Glyphs与Canvas的变换后包围盒并应用Clip交集

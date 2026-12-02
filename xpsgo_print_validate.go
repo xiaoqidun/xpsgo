@@ -689,7 +689,7 @@ func (c *printSelectionChecker) filter(settings, supported []PrintSetting) []Pri
 	result := settings[:0]
 	for _, setting := range settings {
 		if setting.Kind != PrintSettingOption && setting.Kind != PrintSettingParameterRef && setting.Name.Space != "" && !c.namespaces[printCanonicalKey(setting.Name).Space] {
-			c.ignored(setting)
+			c.diagnostics = append(c.diagnostics, Diagnostic{Element: printSettingNames[setting.Kind], Attribute: "name", Message: "unknown print setting namespace ignored"})
 			continue
 		}
 		var nextSupported []PrintSetting
@@ -705,12 +705,6 @@ func (c *printSelectionChecker) filter(settings, supported []PrintSetting) []Pri
 		result = append(result, setting)
 	}
 	return result
-}
-
-// ignored 为未声明命名空间的设置记录非致命忽略诊断
-// 入参: setting 被忽略的设置
-func (c *printSelectionChecker) ignored(setting PrintSetting) {
-	c.diagnostics = append(c.diagnostics, Diagnostic{Element: printSettingNames[setting.Kind], Attribute: "name", Message: "unknown print setting namespace ignored"})
 }
 
 // step 在比较前检查取消及总工作量上限
@@ -794,7 +788,7 @@ func (c *printSelectionChecker) feature(requested, supported PrintSetting) error
 			if !named && reqKey != printCanonicalKey(candidate.Name) && printScoredCount(requestedOption.Children) == 0 {
 				continue
 			}
-			same, err := c.scored(requestedOption.Children, candidate.Children, named)
+			same, err := printMatchScoredExact(requestedOption.Children, candidate.Children, named, c.domains, nil, c.options, c.step, true)
 			if err != nil {
 				return err
 			}
@@ -835,13 +829,6 @@ func printScoredCount(settings []PrintSetting) int {
 		}
 	}
 	return count
-}
-
-// scored 匹配声明值及嵌套ScoredProperty，命名选项允许省略设备已知的描述值
-// 入参: requested 请求内容, supported 能力内容, subset 是否允许请求省略描述
-// 返回: bool 是否匹配, error 资源、参数定义或取消错误
-func (c *printSelectionChecker) scored(requested, supported []PrintSetting, subset bool) (bool, error) {
-	return printMatchScoredExact(requested, supported, subset, c.domains, nil, c.options, c.step, true)
 }
 
 // printMatchScoredExact 校验并匹配两组ScoredProperty及嵌套子项，供能力校验器与票据规范化器共享统一语义
@@ -2132,7 +2119,7 @@ func printOptionScoredValue(option PrintSetting, local string, paramValues map[x
 // 返回: int64 数值结果，不可解析或超限时为0
 func printOptionScoredInt64(option PrintSetting, local string, paramValues map[xml.Name]*PrintValue) int64 {
 	val := printOptionScoredValue(option, local, paramValues)
-	if val == nil {
+	if val == nil || (val.Type != (xml.Name{Space: printValueNS, Local: "integer"}) && val.Type != (xml.Name{Space: printValueNS, Local: "decimal"})) {
 		return 0
 	}
 	trimmed := strings.Trim(val.Text, " \t\r\n")
@@ -2142,7 +2129,7 @@ func printOptionScoredInt64(option PrintSetting, local string, paramValues map[x
 	if parsed, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
 		return parsed
 	}
-	if !printDecimal(trimmed) {
+	if len(trimmed) > DefaultPrintSettingsOptions().MaxNumericDigits+2 || !printDecimal(trimmed) {
 		return 0
 	}
 	rat, ok := new(big.Rat).SetString(trimmed)

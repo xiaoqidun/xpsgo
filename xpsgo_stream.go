@@ -60,12 +60,14 @@ const (
 // StreamTicketPolicy 控制前向流交付页面前对打印票据及关系部件的等待策略
 type StreamTicketPolicy uint8
 
-// StreamReadOptions 设置前向流读取的存储、预算、票据等待策略、核心属性选项与回调，MaxInputBytes与MaxMemoryBytes零值沿用MaxPackageBytes（默认1GiB）
+// StreamReadOptions 设置前向流读取的存储、预算、票据等待策略、核心属性选项、非标准警告回调与消费回调，MaxInputBytes与MaxMemoryBytes零值沿用MaxPackageBytes（默认1GiB）
 // Storage为nil使用有界内存并在Reader.Close或ConsumeStream结束时释放，外部Storage不由库关闭；MaxCacheBytes默认16MiB，MaxXMLStreams默认16
 // TicketPolicy零值为StreamTicketsStrict，Windows交错假脱机流推荐使用StreamTicketsInterleaved
+// Warning为nil时严格遵循标准；非nil时对可确定的非标准图像零密度、跨方言结构命名空间、非Macintosh平台cmap语言字段、孤立无ContentType包条目及非标JPEG XR码流执行恢复并回调通知
 // OnPart、OnPage、OnDiscard、OnXML、OnCoreProperties、OnDocumentStructure、OnStoryFragments、OnJobPrintTicket、OnDocumentStart与OnDocumentEnd回调交付临时视图，Read或ConsumeStream成功返回后方确认整包完整有效
 type StreamReadOptions struct {
 	Limits              Limits
+	Warning             func(Diagnostic)
 	MaxInputBytes       int64
 	MaxMemoryBytes      int64
 	MaxCacheBytes       int64
@@ -463,6 +465,7 @@ func normalizeStreamReadOptions(ctx context.Context, input io.Reader, options *S
 	if options != nil {
 		configuration = *options
 		configuration.Limits = mergeLimits(DefaultLimits(), options.Limits)
+		configuration.Warning = wrapWarning(options.Warning)
 	}
 	if configuration.MaxInputBytes == 0 {
 		configuration.MaxInputBytes = configuration.Limits.MaxPackageBytes
@@ -527,7 +530,7 @@ func Read(ctx context.Context, input io.Reader, options *StreamReadOptions) (*Re
 	if err := feed.flush(); err != nil {
 		return nil, err
 	}
-	r, err := NewReader(ctx, storage, feed.count, &ReaderOptions{Limits: configuration.Limits})
+	r, err := NewReader(ctx, storage, feed.count, &ReaderOptions{Limits: configuration.Limits, Warning: configuration.Warning})
 	if err != nil {
 		return nil, err
 	}
@@ -617,7 +620,7 @@ func consumeStreamInternal(ctx context.Context, input io.Reader, options *Stream
 	if err := feed.flush(); err != nil {
 		return err
 	}
-	r, err := NewReader(ctx, storage, feed.count, &ReaderOptions{Limits: configuration.Limits})
+	r, err := NewReader(ctx, storage, feed.count, &ReaderOptions{Limits: configuration.Limits, Warning: configuration.Warning})
 	if err != nil {
 		return err
 	}
@@ -850,7 +853,7 @@ func (p *streamPackage) accept(entry *streamEntry) error {
 			if int64(len(data)) > p.options.Limits.MaxMetadataBytes {
 				return fmt.Errorf("%w: streamed content types bytes", ErrLimit)
 			}
-			p.types = &packageReader{limits: p.options.Limits, defaults: make(map[string]string), overrides: make(map[string]string)}
+			p.types = &packageReader{limits: p.options.Limits, warning: p.options.Warning, defaults: make(map[string]string), overrides: make(map[string]string)}
 			if err := p.types.parseContentTypesContext(p.context, data); err != nil {
 				return err
 			}
@@ -877,7 +880,7 @@ func (p *streamPackage) accept(entry *streamEntry) error {
 // 返回: error 内容类型、XML、冲突、预算或回调错误
 func (p *streamPackage) advanceContentTypes(part *streamPart) error {
 	if p.types == nil {
-		p.types = &packageReader{limits: p.options.Limits, defaults: make(map[string]string), overrides: make(map[string]string)}
+		p.types = &packageReader{limits: p.options.Limits, warning: p.options.Warning, defaults: make(map[string]string), overrides: make(map[string]string)}
 	}
 	if part.xmlNext == 0 && part.entries[0] == nil {
 		return nil
@@ -2923,7 +2926,7 @@ func (p *streamPackage) reclaimDirectoryEntryPayload(entry *streamEntry) {
 	}
 }
 
-// reclaimPendingStorage 推进全部延迟未完全释放条目与部件的已落盘前缀回收，供flush在撞限时打破死锁
+// reclaimPendingStorage 推进全部延迟未完全释放条目与部件的已落盘前缀回收，供推流缓冲撞限时回收待释放部件
 // 返回: int64 本次实际释放的块字节数
 func (p *streamPackage) reclaimPendingStorage() int64 {
 	return p.reclaimPendingStorageMode(false)
@@ -3880,6 +3883,7 @@ func (p *streamPackage) finishConsume() error {
 	if p.types == nil || !p.typesComplete {
 		return fmt.Errorf("%w: missing content types", ErrInvalid)
 	}
+	collect, flush := newWarningBuffer(p.options.Warning)
 	for _, key := range slices.Sorted(maps.Keys(p.parts)) {
 		if err := checkContext(p.context); err != nil {
 			return err
@@ -3898,6 +3902,10 @@ func (p *streamPackage) finishConsume() error {
 		}
 		media := p.types.declaredContentType(part.name)
 		if media == "" {
+			if p.options.Warning != nil {
+				emitWarning(collect, Diagnostic{Part: part.name, Message: "package part has no declared ContentType, skipped unless referenced"})
+				continue
+			}
 			return fmt.Errorf("%w: no content type for %q", ErrInvalid, part.name)
 		}
 		if opcRelationshipName(key) && !strings.EqualFold(media, opcRelsType) {
@@ -4010,7 +4018,11 @@ func (p *streamPackage) finishConsume() error {
 		}
 	}
 	p.closeXML()
-	return checkContext(p.context)
+	if err := checkContext(p.context); err != nil {
+		return err
+	}
+	flush()
+	return nil
 }
 
 // ReadAt 按拼接后的逻辑偏移读取底层顺序存储与末尾内存中央目录

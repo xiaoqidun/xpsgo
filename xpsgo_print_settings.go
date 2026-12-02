@@ -46,18 +46,27 @@ const (
 	PrintScopePage
 )
 
-// printFrameworkNS 等常量定义Print Schema命名空间、关键字与票据内容类型
 const (
-	printFrameworkNS   = "http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
-	printFramework2NS  = "http://schemas.microsoft.com/windows/2013/12/printing/printschemaframework2"
-	printKeywordsNS    = "http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords"
+	// printFrameworkNS 定义Print Schema Framework 1.0命名空间
+	printFrameworkNS = "http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
+	// printFramework2NS 定义Print Schema Framework 2.0命名空间
+	printFramework2NS = "http://schemas.microsoft.com/windows/2013/12/printing/printschemaframework2"
+	// printKeywordsNS 定义Print Schema公共关键字1.0命名空间
+	printKeywordsNS = "http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords"
+	// printKeywordsV11NS 定义Print Schema公共关键字1.1命名空间
 	printKeywordsV11NS = "http://schemas.microsoft.com/windows/2013/05/printing/printschemakeywordsv11"
+	// printKeywordsV12NS 定义Print Schema公共关键字1.2命名空间
 	printKeywordsV12NS = "http://schemas.microsoft.com/windows/2013/12/printing/printschemakeywordsv12"
-	printKeywords2NS   = "http://schemas.microsoft.com/windows/2015/02/printing/printschemakeywords2"
-	printValueNS       = "http://www.w3.org/2001/XMLSchema"
-	printTicketType    = "application/vnd.ms-printing.printticket+xml"
-	printTicket2Type   = "application/vnd.ms-printschematicket+xml"
-	printBuilderNS     = "http://schemas.xpsgo.dev/printing/keywords"
+	// printKeywords2NS 定义Print Schema公共关键字2.0命名空间
+	printKeywords2NS = "http://schemas.microsoft.com/windows/2015/02/printing/printschemakeywords2"
+	// printValueNS 定义XML Schema值类型命名空间
+	printValueNS = "http://www.w3.org/2001/XMLSchema"
+	// printTicketType 定义XPS 1.0打印票据内容类型
+	printTicketType = "application/vnd.ms-printing.printticket+xml"
+	// printTicket2Type 定义OpenXPS PrintTicket2内容类型
+	printTicket2Type = "application/vnd.ms-printschematicket+xml"
+	// printBuilderNS 定义打印票据构建器默认自定义关键字命名空间
+	printBuilderNS = "http://schemas.xpsgo.dev/printing/keywords"
 )
 
 const (
@@ -109,27 +118,45 @@ var printSettingNames = [...]string{"", "Feature", "Option", "ParameterInit", "P
 // printConstraintNames 保存约束枚举对应的关键字名称，Unknown表示未声明
 var printConstraintNames = [...]string{"", "None", "PrintTicketSettings", "AdminSettings", "DeviceSettings"}
 
-// printAllowedOrientations 等切片与映射集中声明Print Schema公共关键字权威白名单与多作用域互斥表
 var (
-	printAllowedOrientations           = []string{"Portrait", "Landscape", "ReversePortrait", "ReverseLandscape"}
-	printAllowedScalings               = []string{"None", "Custom", "CustomSquare", "FitApplicationMediaSizeToPageImageableSize", "FitApplicationContentSizeToPageImageableSize", "FitApplicationBleedSizeToPageImageableSize", "FitApplicationMediaSizeToPageMediaSize"}
-	printAllowedScaleOffsetAlignments  = []string{"Center", "TopLeft", "TopCenter", "TopRight", "LeftCenter", "RightCenter", "BottomLeft", "BottomCenter", "BottomRight"}
-	printAllowedMirrorImages           = []string{"None", "MirrorImageWidth", "MirrorImageHeight"}
-	printAllowedPageOrders             = []string{"Standard", "Reverse"}
-	printAllowedCollateModes           = []string{"Collated", "Uncollated"}
+	// printAllowedOrientations 保存允许的页面方向关键字白名单
+	printAllowedOrientations = []string{"Portrait", "Landscape", "ReversePortrait", "ReverseLandscape"}
+	// printAllowedScalings 保存允许的页面缩放模式关键字白名单
+	printAllowedScalings = []string{"None", "Custom", "CustomSquare", "FitApplicationMediaSizeToPageImageableSize", "FitApplicationContentSizeToPageImageableSize", "FitApplicationBleedSizeToPageImageableSize", "FitApplicationMediaSizeToPageMediaSize"}
+	// printAllowedScaleOffsetAlignments 保存允许的缩放偏移对齐关键字白名单
+	printAllowedScaleOffsetAlignments = []string{"Center", "TopLeft", "TopCenter", "TopRight", "LeftCenter", "RightCenter", "BottomLeft", "BottomCenter", "BottomRight"}
+	// printAllowedMirrorImages 保存允许的页面镜像模式关键字白名单
+	printAllowedMirrorImages = []string{"None", "MirrorImageWidth", "MirrorImageHeight"}
+	// printAllowedPageOrders 保存允许的页面输出顺序关键字白名单
+	printAllowedPageOrders = []string{"Standard", "Reverse"}
+	// printAllowedCollateModes 保存允许的逐份打印关键字白名单
+	printAllowedCollateModes = []string{"Collated", "Uncollated"}
+	// printAllowedPresentationDirections 保存允许的多合一拼版排列方向关键字白名单
 	printAllowedPresentationDirections = []string{"RightBottom", "BottomRight", "LeftBottom", "BottomLeft", "RightTop", "TopRight", "LeftTop", "TopLeft"}
-	printAllowedDuplexOptions          = []string{"OneSided", "TwoSidedLongEdge", "TwoSidedShortEdge"}
-	printAllowedBorderlessOptions      = []string{"None", "Borderless"}
-	printAllowedOutputColors           = []string{"Color", "Grayscale", "Monochrome"}
-	printAllowedColorManagements       = []string{"None", "Device", "Driver", "System"}
-	printAllowedRenderingIntents       = []string{"AbsoluteColorimetric", "BusinessGraphics", "Photographs", "RelativeColorimetric"}
-	printAllowedOutputQualities        = []string{"Automatic", "Draft", "Fax", "High", "Normal", "Photographic", "Text"}
-	printAllowedPhotoPrintingIntents   = []string{"None", "PhotoBest", "PhotoDraft", "PhotoStandard"}
-	printAllowedBindingOptions         = []string{"None", "Bale", "BindBottom", "BindLeft", "BindRight", "BindTop", "Booklet", "EdgeStitchBottom", "EdgeStitchLeft", "EdgeStitchRight", "EdgeStitchTop", "Fold", "JogOffset", "Trim"}
-	printAllowedStapleOptions          = []string{"None", "SaddleStitch", "StapleBottomLeft", "StapleBottomRight", "StapleDualBottom", "StapleDualLeft", "StapleDualRight", "StapleDualTop", "StapleTopLeft", "StapleTopRight"}
-	printAllowedHolePunchOptions       = []string{"None", "BottomEdge", "LeftEdge", "RightEdge", "TopEdge"}
-	printAllowedWatermarkLayers        = []string{"Overlay", "Underlay"}
-	printMutexFeatureGroups            = [][]string{
+	// printAllowedDuplexOptions 保存允许的双面打印选项关键字白名单
+	printAllowedDuplexOptions = []string{"OneSided", "TwoSidedLongEdge", "TwoSidedShortEdge"}
+	// printAllowedBorderlessOptions 保存允许的无边距打印选项关键字白名单
+	printAllowedBorderlessOptions = []string{"None", "Borderless"}
+	// printAllowedOutputColors 保存允许的输出色彩模式关键字白名单
+	printAllowedOutputColors = []string{"Color", "Grayscale", "Monochrome"}
+	// printAllowedColorManagements 保存允许的色彩管理模式关键字白名单
+	printAllowedColorManagements = []string{"None", "Device", "Driver", "System"}
+	// printAllowedRenderingIntents 保存允许的打印色彩渲染意图关键字白名单
+	printAllowedRenderingIntents = []string{"AbsoluteColorimetric", "BusinessGraphics", "Photographs", "RelativeColorimetric"}
+	// printAllowedOutputQualities 保存允许的打印质量关键字白名单
+	printAllowedOutputQualities = []string{"Automatic", "Draft", "Fax", "High", "Normal", "Photographic", "Text"}
+	// printAllowedPhotoPrintingIntents 保存允许的照片打印意图关键字白名单
+	printAllowedPhotoPrintingIntents = []string{"None", "PhotoBest", "PhotoDraft", "PhotoStandard"}
+	// printAllowedBindingOptions 保存允许的装订选项关键字白名单
+	printAllowedBindingOptions = []string{"None", "Bale", "BindBottom", "BindLeft", "BindRight", "BindTop", "Booklet", "EdgeStitchBottom", "EdgeStitchLeft", "EdgeStitchRight", "EdgeStitchTop", "Fold", "JogOffset", "Trim"}
+	// printAllowedStapleOptions 保存允许的订书选项关键字白名单
+	printAllowedStapleOptions = []string{"None", "SaddleStitch", "StapleBottomLeft", "StapleBottomRight", "StapleDualBottom", "StapleDualLeft", "StapleDualRight", "StapleDualTop", "StapleTopLeft", "StapleTopRight"}
+	// printAllowedHolePunchOptions 保存允许的打孔选项关键字白名单
+	printAllowedHolePunchOptions = []string{"None", "BottomEdge", "LeftEdge", "RightEdge", "TopEdge"}
+	// printAllowedWatermarkLayers 保存允许的水印图层位置关键字白名单
+	printAllowedWatermarkLayers = []string{"Overlay", "Underlay"}
+	// printMutexFeatureGroups 保存跨作业、文档与页面作用域互斥的公共Feature分组
+	printMutexFeatureGroups = [][]string{
 		{"JobBindAllDocuments", "DocumentBinding"},
 		{"JobDuplexAllDocumentsContiguously", "DocumentDuplex"},
 		{"JobNUpAllDocumentsContiguously", "DocumentNUp"},
@@ -139,9 +166,11 @@ var (
 		{"JobInputBin", "DocumentInputBin", "PageInputBin"},
 		{"JobOutputBin", "DocumentOutputBin", "PageOutputBin"},
 	}
+	// printMutexParameterGroups 保存跨作业、文档与页面作用域互斥的公共Parameter分组
 	printMutexParameterGroups = [][]string{
 		{"JobCopiesAllDocuments", "DocumentCopiesAllPages", "PageCopies"},
 	}
+	// printDeviceControlFeatures 保存仅作用于打印设备硬件控制的公共Feature集合
 	printDeviceControlFeatures = map[string]bool{
 		"PageMediaType":              true,
 		"PageOutputQuality":          true,

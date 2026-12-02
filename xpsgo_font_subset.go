@@ -40,6 +40,8 @@ type FontSubsetOptions struct {
 	AllowMissingCmap bool
 	CompactGIDs      bool
 	SynthesizeCmap   map[rune]uint16
+	warning          func(Diagnostic)
+	part             string
 }
 
 // subsetCFFPrivate 保存重定位后的私有字典与局部子程序索引
@@ -90,6 +92,7 @@ type cffType2Tracer struct {
 	usedLocal    map[[2]uint32]map[int]bool
 	globalPinned *bool
 	localPinned  map[[2]uint32]bool
+	randomUsed   *bool
 	sites        map[cffProgRef]map[int][]cffType2CallSite
 }
 
@@ -173,6 +176,8 @@ func subsetFontConfig(options *FontSubsetOptions, remaining *int) (FontSubsetOpt
 		configuration.AllowMissingCmap = options.AllowMissingCmap
 		configuration.CompactGIDs = options.CompactGIDs
 		configuration.SynthesizeCmap = options.SynthesizeCmap
+		configuration.warning = options.warning
+		configuration.part = options.part
 		if options.MaxBytes != 0 {
 			configuration.MaxBytes = options.MaxBytes
 		}
@@ -1301,6 +1306,7 @@ func buildSubsetCFFCompactPlan(ctx context.Context, font *cffFont, programs [][]
 			}
 		}
 	}()
+	randomUsed := false
 	for gid, prog := range programs {
 		if err := checkContext(ctx); err != nil {
 			return plan, err
@@ -1324,6 +1330,7 @@ func buildSubsetCFFCompactPlan(ctx context.Context, font *cffFont, programs [][]
 			usedLocal:    usedLocal,
 			globalPinned: &globalPinned,
 			localPinned:  localPinned,
+			randomUsed:   &randomUsed,
 			sites:        sites,
 		}
 		if fd.private.randomSeed != 0 {
@@ -1332,6 +1339,16 @@ func buildSubsetCFFCompactPlan(ctx context.Context, font *cffFont, programs [][]
 		if err := tracer.trace(prog, cffProgRef{kind: 0, index: gid}); err != nil {
 			return plan, err
 		}
+	}
+	if randomUsed {
+		plan.programs = programs
+		plan.globalSubr = font.set.globalSubr
+		plan.localSubrs = make(map[[2]uint32][][]byte, len(activePrivates))
+		for key, priv := range activePrivates {
+			plan.localSubrs[key] = priv.localSubr
+		}
+		pruneSubsetCFFStrings(font, &plan)
+		return plan, nil
 	}
 	for _, posMap := range sites {
 		for _, list := range posMap {
@@ -1657,6 +1674,7 @@ func (t *cffType2Tracer) trace(data []byte, rootRef cffProgRef) error {
 		globalSubr:  t.globalSubr,
 		localSubr:   t.localSubr,
 		randomState: t.randomState,
+		strictHints: true,
 		callbacks: cffType2Callbacks{
 			spend: func(count int) error {
 				if err := checkContext(t.ctx); err != nil {
@@ -1712,6 +1730,9 @@ func (t *cffType2Tracer) trace(data []byte, rootRef cffProgRef) error {
 		},
 	}
 	_, err := engine.execute(data, 0, 0)
+	if engine.randomUsed && t.randomUsed != nil {
+		*t.randomUsed = true
+	}
 	return err
 }
 
@@ -2280,10 +2301,16 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 	if options.MaxBytes < 1 || options.MaxWork < 1 {
 		return nil, nil, fmt.Errorf("%w: package font optimization limits", ErrInvalid)
 	}
+	if options.warning == nil {
+		options.warning = p.warning
+	}
+	collect, flush := newWarningBuffer(options.warning)
 	ownedReader := reader == nil
 	if ownedReader {
 		var err error
-		reader, err = p.reader(ctx)
+		snap := p.snapshot()
+		snap.warning = collect
+		reader, err = snap.reader(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2292,6 +2319,14 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 		if ownedReader && reader != nil {
 			reader.Close()
 			reader = nil
+		}
+	}
+	restoreReaderWarning := func(view *Reader) {
+		if view != nil {
+			view.warning = p.warning
+			if view.pkg != nil {
+				view.pkg.warning = p.warning
+			}
 		}
 	}
 	budget := resourceMergeBudget{bytes: reader.limits.MaxPackageBytes, work: reader.limits.MaxXMLNodes, seen: make(map[string]bool), context: ctx}
@@ -2326,13 +2361,21 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 			return nil, nil, err
 		}
 		if keepReader {
+			if ownedReader {
+				restoreReaderWarning(reader)
+			}
+			flush()
 			return result, reader, nil
 		}
 		closeOwned()
+		flush()
 		return result, nil, nil
 	}
 	usageOpts := OptimizationOptions{MaxBytes: min(options.MaxBytes, reader.limits.MaxPackageBytes), MaxWork: min(options.MaxWork, reader.limits.MaxXMLNodes)}
-	usage, implicitRunes, err := collectFontUsage(ctx, reader, &usageOpts, options.CompactGIDs)
+	usagePkg := *reader.pkg
+	usagePkg.warning = collect
+	usageReader := &Reader{pkg: &usagePkg, format: reader.format, limits: reader.limits, warning: collect, sequence: reader.sequence, documents: reader.documents, pages: reader.pages, fixedXML: reader.fixedXML}
+	usage, implicitRunes, err := collectFontUsage(ctx, usageReader, &usageOpts, options.CompactGIDs)
 	if err != nil {
 		closeOwned()
 		return nil, nil, err
@@ -2366,7 +2409,7 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 			closeOwned()
 			return nil, nil, err
 		}
-		faceOpts := FontSubsetOptions{MaxBytes: options.MaxBytes, MaxWork: options.MaxWork, AllowMissingCmap: options.AllowMissingCmap, CompactGIDs: options.CompactGIDs}
+		faceOpts := FontSubsetOptions{MaxBytes: options.MaxBytes, MaxWork: options.MaxWork, AllowMissingCmap: options.AllowMissingCmap, CompactGIDs: options.CompactGIDs, warning: collect, part: part.name}
 		encoded, gidMaps, err := subsetFontResourceFaceWithRunes(ctx, face, groups[key], implicitRunes[key], faceOpts, &remaining)
 		if err != nil {
 			if !errors.Is(err, ErrUnsupported) && !errors.Is(err, ErrRestricted) {
@@ -2400,27 +2443,40 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 	if len(remaps) == 0 {
 		if len(pending) == 0 {
 			if keepReader {
+				if ownedReader {
+					restoreReaderWarning(reader)
+				}
+				flush()
 				return result, reader, nil
 			}
 			closeOwned()
+			flush()
 			return result, nil, nil
 		}
-		for key, value := range pending {
-			p.total -= int64(len(p.parts[key].data)) - int64(len(value.data))
-			p.parts[key], p.dirty[key] = value, true
-		}
 		closeOwned()
+		q := p.storyCopy()
+		q.warning = collect
+		for key, value := range pending {
+			q.total -= int64(len(q.parts[key].data)) - int64(len(value.data))
+			q.parts[key], q.dirty[key] = value, true
+		}
 		if keepReader {
-			nextReader, err := p.reader(ctx)
+			nextReader, err := q.reader(ctx)
 			if err != nil {
 				return nil, nil, err
 			}
+			p.commitStory(q)
+			restoreReaderWarning(nextReader)
+			flush()
 			return result, nextReader, nil
 		}
+		p.commitStory(q)
+		flush()
 		return result, nil, nil
 	}
 	closeOwned()
 	q := p.storyCopy()
+	q.warning = collect
 	for key, value := range pending {
 		q.total -= int64(len(q.parts[key].data)) - int64(len(value.data))
 		q.parts[key], q.dirty[key] = value, true
@@ -2460,9 +2516,12 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 	}
 	p.commitStory(q)
 	if keepReader {
+		restoreReaderWarning(verified)
+		flush()
 		return result, verified, nil
 	}
 	verified.Close()
+	flush()
 	return result, nil, nil
 }
 
@@ -2789,7 +2848,7 @@ func buildSubsetCmapTable(face *fontFace, numGlyphs uint32, oldToNew map[uint16]
 		if err != nil {
 			return nil, nil, err
 		}
-		parsed, err := parseFontCmap(cmapData, numGlyphs)
+		parsed, err := parseFontCmapWithWarning(cmapData, numGlyphs, options.part, options.warning)
 		if err != nil {
 			return nil, nil, err
 		}

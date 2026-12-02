@@ -23,6 +23,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -82,6 +83,7 @@ type Reader struct {
 	closed    bool
 	format    Format
 	limits    Limits
+	warning   func(Diagnostic)
 	sequence  string
 	documents []Document
 	pages     []PageReference
@@ -89,8 +91,10 @@ type Reader struct {
 }
 
 // ReaderOptions 设置打开文档时的读取选项，Limits中的零值字段采用DefaultLimits
+// Warning为nil时严格遵循XPS 1.0、OpenXPS与OPC标准；非nil时对可确定的非标准图像零密度、跨方言文档结构命名空间、非Macintosh平台cmap语言字段、孤立无ContentType包条目及非标JPEG XR码流执行恢复并回调通知
 type ReaderOptions struct {
-	Limits Limits
+	Limits  Limits
+	Warning func(Diagnostic)
 }
 
 // PartError 记录发生错误的部件及元素
@@ -199,8 +203,10 @@ func NewReader(ctx context.Context, input io.ReaderAt, size int64, options *Read
 		return nil, fmt.Errorf("%w: invalid input", ErrInvalid)
 	}
 	limits := DefaultLimits()
+	var warning func(Diagnostic)
 	if options != nil {
 		limits = mergeLimits(limits, options.Limits)
+		warning = wrapWarning(options.Warning)
 	}
 	if err := validateLimits(limits); err != nil {
 		return nil, err
@@ -208,14 +214,15 @@ func NewReader(ctx context.Context, input io.ReaderAt, size int64, options *Read
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	pkg, err := newPackageReaderWithLimits(ctx, input, size, limits)
+	pkg, err := newPackageReaderWithWarning(ctx, input, size, limits, warning)
 	if err != nil {
 		return nil, err
 	}
-	r := &Reader{pkg: pkg, limits: limits}
+	r := &Reader{pkg: pkg, limits: limits, warning: warning}
 	if err := r.readSequenceContext(ctx); err != nil {
 		return nil, err
 	}
+	pkg.emitDiagnostics()
 	return r, nil
 }
 
@@ -332,7 +339,81 @@ func (r *Reader) Relationships(ctx context.Context, source string) ([]Relationsh
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
+	if source != "/" && r.pkg.warning != nil {
+		canonical, err := opcPartName(source)
+		if err != nil {
+			return nil, err
+		}
+		key := strings.ToLower(canonical)
+		if _, exists := r.pkg.parts[key]; exists && r.pkg.declaredContentType(r.pkg.names[key]) == "" {
+			return nil, &PartError{Part: r.pkg.names[key], Err: fmt.Errorf("%w: no content type", ErrInvalid)}
+		}
+	}
 	return r.pkg.relationshipsContext(ctx, source)
+}
+
+// wrapWarning 为警告回调附加互斥保护，确保并发读取或渲染时串行触发
+// 入参: fn 原始警告回调
+// 返回: func(Diagnostic) 线程安全的警告回调
+func wrapWarning(fn func(Diagnostic)) func(Diagnostic) {
+	if fn == nil {
+		return nil
+	}
+	var mu sync.Mutex
+	return func(diag Diagnostic) {
+		mu.Lock()
+		defer mu.Unlock()
+		fn(diag)
+	}
+}
+
+// emitWarning 在配置警告回调时上报单条非标准恢复诊断信息
+// 入参: fn 警告回调, diag 诊断记录
+func emitWarning(fn func(Diagnostic), diag Diagnostic) {
+	if fn != nil {
+		fn(diag)
+	}
+}
+
+// newWarningBuffer 在启用警告回调时创建带去重的暂存收集器，供调用方在操作完全成功后统一提交诊断
+// 入参: warning 外部警告回调，nil表示严格模式
+// 返回: func(Diagnostic) 暂存收集回调，严格模式返回nil, func() 提交暂存诊断的刷新函数
+func newWarningBuffer(warning func(Diagnostic)) (func(Diagnostic), func()) {
+	if warning == nil {
+		return nil, func() {}
+	}
+	var mu sync.Mutex
+	var pending []Diagnostic
+	seen := make(map[Diagnostic]struct{})
+	collect := func(diag Diagnostic) {
+		mu.Lock()
+		defer mu.Unlock()
+		if _, dup := seen[diag]; dup {
+			return
+		}
+		seen[diag] = struct{}{}
+		pending = append(pending, diag)
+	}
+	flush := func() {
+		mu.Lock()
+		items := pending
+		pending = nil
+		mu.Unlock()
+		for _, diag := range items {
+			emitWarning(warning, diag)
+		}
+	}
+	return collect, flush
+}
+
+// mergeWarning 合并两组警告回调，优先使用显式覆盖，否则继承基础回调
+// 入参: base 基础警告回调, override 显式警告回调
+// 返回: func(Diagnostic) 生效的警告回调
+func mergeWarning(base, override func(Diagnostic)) func(Diagnostic) {
+	if override != nil {
+		return wrapWarning(override)
+	}
+	return base
 }
 
 // mergeLimits 以非零字段覆盖现有资源上限，不改变调用方数据

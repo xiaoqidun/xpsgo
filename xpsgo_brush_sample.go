@@ -78,7 +78,6 @@ type imageSampler struct {
 	jxrMode        jxrSampleMode
 	jxrKey         jxrLinearKey
 	cicp           *imageCICPTransform
-	gammaChroma    *imageGammaChromaTransform
 	toneMapPeak    float64
 	hdrNominalPeak float64
 	cachePool      sync.Pool
@@ -167,7 +166,6 @@ func newImageSampler(brush *Brush, source *rasterImage, transform Matrix, space 
 		return nil, fmt.Errorf("%w: image blend space", ErrUnsupported)
 	}
 	var cicpTransform *imageCICPTransform
-	var gammaChroma *imageGammaChromaTransform
 	var jxrMode jxrSampleMode
 	var jxrKey jxrLinearKey
 	var toneMapPeak float64
@@ -270,13 +268,8 @@ func newImageSampler(brush *Brush, source *rasterImage, transform Matrix, space 
 			} else if hdrPeakNits > 0 && source.linear {
 				toneMapPeak = hdrPeakNits
 			}
-		} else {
-			if brush.ImageProfileURI == "" && !source.associatedProfile && source.selectedProfile == nil && source.transform == nil && source.gammaChroma != nil {
-				gammaChroma = prepareImageGammaChroma(source.gammaChroma, channels)
-			}
-			if hdrPeakNits > 0 && source.linear {
-				toneMapPeak = hdrPeakNits
-			}
+		} else if hdrPeakNits > 0 && source.linear {
+			toneMapPeak = hdrPeakNits
 		}
 	}
 	if !alphaOnly && source.transform == nil && source.selectedProfile == nil && cicpTransform == nil && (channels == 2 || channels > 4 || channels == 4 && source.multiChannel) {
@@ -322,7 +315,6 @@ func newImageSampler(brush *Brush, source *rasterImage, transform Matrix, space 
 		jxrMode:        jxrMode,
 		jxrKey:         jxrKey,
 		cicp:           cicpTransform,
-		gammaChroma:    gammaChroma,
 		toneMapPeak:    toneMapPeak,
 		hdrNominalPeak: hdrNominalPeak,
 	}
@@ -641,11 +633,6 @@ func (s *imageSampler) sampleSourceComponents(x, y int, jxrCache *jxrRowCache) (
 			components[0], components[1], components[2] = rgb[0], rgb[1], rgb[2]
 			colorLinear = true
 			channels = 3
-		} else if s.gammaChroma != nil {
-			rgb := s.gammaChroma.toLinearSRGB(components[0], components[1], components[2], channels == 1)
-			components[0], components[1], components[2] = rgb[0], rgb[1], rgb[2]
-			colorLinear = true
-			channels = 3
 		} else if s.image.jxr != nil && s.jxrMode == jxrSampleRGB {
 			components[0] = renderSignedSRGBToLinear(components[0])
 			components[1] = renderSignedSRGBToLinear(components[1])
@@ -664,7 +651,7 @@ func (s *imageSampler) sampleSourceComponents(x, y int, jxrCache *jxrRowCache) (
 // 入参: x 源横坐标, y 源纵坐标, jxrCache 可选JPEG XR滑动行缓存
 // 返回: renderColor 合成空间颜色, error 颜色或通道错误
 func (s *imageSampler) pixelColorWithCache(x, y int, jxrCache *jxrRowCache) (renderColor, error) {
-	if s.image.jxr == nil && s.image.native == nil && s.image.transform == nil && s.convert == nil && s.cicp == nil && s.gammaChroma == nil && s.toneMapPeak == 0 && !s.image.linear && s.image.channels != 1 && (s.space == renderSRGB || s.space == renderScRGB) {
+	if s.image.jxr == nil && s.image.native == nil && s.image.transform == nil && s.convert == nil && s.cicp == nil && s.toneMapPeak == 0 && !s.image.linear && s.image.channels != 1 && (s.space == renderSRGB || s.space == renderScRGB) {
 		if nrgba, ok := s.image.pixels.(*image.NRGBA); ok {
 			if !image.Pt(x, y).In(nrgba.Rect) {
 				return renderColor{}, nil

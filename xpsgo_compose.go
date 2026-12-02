@@ -49,11 +49,13 @@ type ComposePage struct {
 
 // ComposeOptions 设置组合输出格式、累计资源上限、元数据来源、舍弃策略、剪枝及资源去重
 // Format和Metadata未指定时取首张页面所在来源，Limits和MaxImagePixels零值采用默认上限
+// Warning未指定且全部所选来源均启用Warning时继承元数据来源的警告回调，存在严格来源时输出包保持严格校验
 // DiscardSignatures允许舍弃源签名起点，DiscardSignatureLocations允许移除未选页面的普通签署位置
 // PruneUnselectedOutlines允许剪除指向未选页面的目录条目，StripDanglingNavigateUri允许剥离悬空内部超链接，DeduplicateResources启用跨源静态二进制资源摘要去重
 type ComposeOptions struct {
 	Format                    Format
 	Limits                    Limits
+	Warning                   func(Diagnostic)
 	MaxImagePixels            uint64
 	Metadata                  *Reader
 	DiscardSignatures         bool
@@ -94,6 +96,7 @@ type compositionTicketClass struct {
 // compositionBudget 累计页面组合的源读取和引用工作量，不按输出实例重复计费同一源部件
 type compositionBudget struct {
 	limits  Limits
+	warning func(Diagnostic)
 	bytes   int64
 	scans   int64
 	work    int
@@ -163,6 +166,8 @@ type compositionPlan struct {
 	parts                     int
 	allocated                 int
 	maxImagePixels            uint64
+	warning                   func(Diagnostic)
+	explicitWarning           bool
 	protected                 []map[string]bool
 	fonts                     []*compositionFontReport
 	discardSignatureLocations bool
@@ -188,6 +193,8 @@ type compositionSource struct {
 	format            Format
 	sourceFormat      Format
 	targetFormat      Format
+	limits            Limits
+	warning           func(Diagnostic)
 	sequence          string
 	documents         []Document
 	pages             []PageReference
@@ -202,6 +209,7 @@ type compositionSource struct {
 	indices           map[string]*compositionIndex
 	restricted        map[string]bool
 	printResources    map[string][]printResourceReference
+	sigDefs           map[string]bool
 	signatureOrigin   bool
 }
 
@@ -265,6 +273,15 @@ func ComposePages(ctx context.Context, documents [][]ComposePage, options *Compo
 	if err != nil {
 		return nil, err
 	}
+	explicitWarning := configuration.Warning != nil
+	var finalWarning func(Diagnostic)
+	var flushes []func()
+	if explicitWarning {
+		finalWarning = wrapWarning(configuration.Warning)
+		collect, flush := newWarningBuffer(finalWarning)
+		budget.warning = collect
+		flushes = append(flushes, flush)
+	}
 	if configuration.Format != FormatUnknown && formatNamespace(configuration.Format) == "" {
 		return nil, fmt.Errorf("%w: composition output format", ErrInvalid)
 	}
@@ -327,20 +344,37 @@ func ComposePages(ctx context.Context, documents [][]ComposePage, options *Compo
 		}
 	}
 	snapshots := make([]*compositionSource, len(sources))
+	sourceWarnings := make([]func(Diagnostic), len(sources))
 	protectedList := make([]map[string]bool, len(sources))
 	fontReports := make([]*compositionFontReport, len(sources))
 	fixed := make(map[compositionPartKey]bool)
 	format := configuration.Format
 	for index, source := range sources {
+		savedWarning := budget.warning
+		if !explicitWarning {
+			if err := source.reader.readLock(); err != nil {
+				return nil, err
+			}
+			sourceWarnings[index] = source.reader.warning
+			source.reader.mu.RUnlock()
+			if sourceWarnings[index] != nil {
+				srcCollect, srcFlush := newWarningBuffer(sourceWarnings[index])
+				budget.warning = srcCollect
+				flushes = append(flushes, srcFlush)
+			}
+		}
 		value, err := captureCompositionSourceForTarget(source.reader, source.pages, format, budget)
 		if err != nil {
+			budget.warning = savedWarning
 			return nil, err
 		}
 		if value.signatureOrigin && !configuration.DiscardSignatures {
+			budget.warning = savedWarning
 			return nil, fmt.Errorf("%w: composition requires explicit signature discard", ErrUnsupported)
 		}
 		protected, err := compositionProtection(value, budget)
 		if err != nil {
+			budget.warning = savedWarning
 			return nil, err
 		}
 		protectedList[index] = protected
@@ -348,6 +382,7 @@ func ComposePages(ctx context.Context, documents [][]ComposePage, options *Compo
 			format = value.format
 		}
 		snapshots[index], fontReports[index], err = convertCompositionSourceWithReport(value, format, protected, budget)
+		budget.warning = savedWarning
 		if err != nil {
 			return nil, err
 		}
@@ -360,11 +395,26 @@ func ComposePages(ctx context.Context, documents [][]ComposePage, options *Compo
 			}
 		}
 	}
+	if !explicitWarning && len(snapshots) > 0 {
+		allWarn := true
+		for _, snap := range snapshots {
+			if snap == nil || snap.warning == nil {
+				allWarn = false
+				break
+			}
+		}
+		if allWarn {
+			budget.warning = snapshots[root].warning
+			finalWarning = sourceWarnings[root]
+		}
+	}
 	plan, err := newCompositionPlan(snapshots, selected, fixed, budget)
 	if err != nil {
 		return nil, err
 	}
 	plan.maxImagePixels = configuration.MaxImagePixels
+	plan.warning = budget.warning
+	plan.explicitWarning = explicitWarning
 	plan.protected = protectedList
 	plan.fonts = fontReports
 	plan.discardSignatureLocations = configuration.DiscardSignatureLocations
@@ -378,7 +428,15 @@ func ComposePages(ctx context.Context, documents [][]ComposePage, options *Compo
 	if err != nil {
 		return nil, err
 	}
-	return executeCompositionPlan(plan, names, root)
+	pkg, err := executeCompositionPlan(plan, names, root)
+	if err != nil {
+		return nil, err
+	}
+	pkg.warning = finalWarning
+	for _, flush := range flushes {
+		flush()
+	}
+	return pkg, nil
 }
 
 // normalizeCompositionPageTransform 校验单页旋转角度、裁剪区域与目标尺寸，并返回独立只读变换配置
@@ -1064,6 +1122,8 @@ func convertCompositionSourceWithReport(source *compositionSource, format Format
 		}
 		result.rootRelationships = part
 	}
+	sigDefs := source.signatureDefinitionParts()
+	result.sigDefs = maps.Clone(sigDefs)
 	for _, key := range slices.Sorted(maps.Keys(source.parts)) {
 		part := source.parts[key]
 		if compositionIndexRoot(part.media) != "" && !source.retained[key] && !source.auxiliary[key] {
@@ -1076,7 +1136,7 @@ func convertCompositionSourceWithReport(source *compositionSource, format Format
 				return nil, nil, &PartError{Part: source.parts[key].name, Err: err}
 			}
 		}
-		part, err := convertCompositionPartMarkup(part, source.format, format, source.parts, budget)
+		part, err := convertCompositionPartMarkupWithSigDefs(part, source.format, format, source.parts, sigDefs[key], budget)
 		if err != nil {
 			return nil, nil, &PartError{Part: source.parts[key].name, Err: err}
 		}
@@ -1126,17 +1186,111 @@ func validateCompositionFormatTicket(source string, relation Relationship, from,
 	return nil
 }
 
+// signatureDefinitionParts 收集源快照中被固定文档关联或在OpenXPS下声明为SignatureDefinitions的部件键集合
+// 返回: map[string]bool 规范化小写部件键集合
+func (s *compositionSource) signatureDefinitionParts() map[string]bool {
+	result := make(map[string]bool)
+	if s == nil {
+		return result
+	}
+	for key := range s.sigDefs {
+		if targetPart, ok := s.parts[key]; ok && matchSignatureDefinitionsContentType(s.format, targetPart.media) {
+			result[key] = true
+		}
+	}
+	relType := formatNamespace(s.format) + "/signature-definitions"
+	recordTarget := func(ownerName, targetAttr string) {
+		target, err := resolvePart(ownerName, targetAttr)
+		if err != nil {
+			return
+		}
+		key := strings.ToLower(target)
+		if targetPart, ok := s.parts[key]; ok && matchSignatureDefinitionsContentType(s.format, targetPart.media) {
+			result[key] = true
+		}
+	}
+	for owner, relations := range s.relationships {
+		part, exists := s.parts[owner]
+		if !exists || !strings.EqualFold(part.media, fixedContentType("fixeddocument")) {
+			continue
+		}
+		for _, relation := range relations {
+			if relation.Type == relType && relation.TargetMode == TargetModeInternal {
+				recordTarget(part.name, relation.Target)
+			}
+		}
+	}
+	for _, part := range s.parts {
+		if !strings.EqualFold(part.media, fixedContentType("fixeddocument")) {
+			continue
+		}
+		relPart, exists := s.parts[strings.ToLower(createdRelationshipPart(part.name))]
+		if !exists {
+			continue
+		}
+		limits := s.limits
+		if limits.MaxXMLNodes == 0 {
+			limits = DefaultLimits()
+		}
+		_, _ = decodeXMLVisit(relPart.data, limits, func(token xml.Token, node *xmlElement) error {
+			if _, start := token.(xml.StartElement); !start || node.Name != (xml.Name{Space: opcRelsNS, Local: "Relationship"}) {
+				return nil
+			}
+			kind, _ := node.attribute("Type")
+			mode, _ := node.attribute("TargetMode")
+			targetAttr, _ := node.attribute("Target")
+			if kind == relType && (mode == "" || mode == string(TargetModeInternal)) && targetAttr != "" {
+				recordTarget(part.name, targetAttr)
+			}
+			return nil
+		})
+	}
+	if s.format == FormatOpenXPS {
+		for key, part := range s.parts {
+			if strings.EqualFold(part.media, fixedContentType("signaturedefinitions")) {
+				result[key] = true
+			}
+		}
+	}
+	return result
+}
+
+// isSignatureDefinitionsPart 判断指定部件在当前源快照方言下是否属于SignatureDefinitions部件
+// 入参: key 规范化小写部件键, media 部件媒体类型
+// 返回: bool 是否为签名定义部件
+func (s *compositionSource) isSignatureDefinitionsPart(key, media string) bool {
+	if s == nil {
+		return strings.EqualFold(media, fixedContentType("signaturedefinitions"))
+	}
+	if s.format == FormatOpenXPS {
+		return strings.EqualFold(media, fixedContentType("signaturedefinitions"))
+	}
+	if !matchSignatureDefinitionsContentType(s.format, media) {
+		return false
+	}
+	if s.sigDefs[key] {
+		return true
+	}
+	return s.signatureDefinitionParts()[key]
+}
+
 // convertCompositionPartMarkup 转换方言命名空间、关系类型及相对引用绑定，保持原编码并在目标方言下复核校验
 // 入参: part 原部件, source 原格式, target 目标格式, parts 可选原快照部件表, budget 共享预算
 // 返回: packagePart 目标部件, error 转换、预算或校验错误
 func convertCompositionPartMarkup(part packagePart, source, target Format, parts map[string]packagePart, budget *compositionBudget) (packagePart, error) {
+	return convertCompositionPartMarkupWithSigDefs(part, source, target, parts, matchSignatureDefinitionsContentType(source, part.media), budget)
+}
+
+// convertCompositionPartMarkupWithSigDefs 按明确签名定义标记转换方言命名空间、媒体类型、关系类型及相对引用绑定
+// 入参: part 原部件, source 原格式, target 目标格式, parts 可选原快照部件表, definition 是否为签名定义部件, budget 共享预算
+// 返回: packagePart 目标部件, error 转换、预算或校验错误
+func convertCompositionPartMarkupWithSigDefs(part packagePart, source, target Format, parts map[string]packagePart, definition bool, budget *compositionBudget) (packagePart, error) {
 	if err := budget.step(1); err != nil {
 		return packagePart{}, err
 	}
 	layout, _ := fontUsageMarkup(part.media)
 	index := compositionIndexRoot(part.media) != ""
 	relations := opcRelationshipName(part.name)
-	definition := strings.EqualFold(part.media, fixedContentType("signaturedefinitions"))
 	discard := strings.EqualFold(part.media, fixedContentType("discard-control"))
 	if relations {
 		relSource := relationshipSource(part.name)
@@ -1180,13 +1334,13 @@ func convertCompositionPartMarkup(part packagePart, source, target Format, parts
 			if index {
 				return packagePart{}, fmt.Errorf("%w: composition index acquires target-format semantics", ErrUnsupported)
 			}
-			part, err = projectCompositionPartMCE(part, source, target, budget)
+			part, err = projectCompositionPartMCEWithSigDef(part, source, target, definition, budget)
 			if err != nil {
 				return packagePart{}, err
 			}
 		}
 	}
-	if err := validateCompositionFormatMarkup(part, source, budget); err != nil {
+	if err := validateCompositionFormatMarkupWithSigDef(part, source, source, definition, budget); err != nil {
 		return packagePart{}, err
 	}
 	namespace, destination := formatNamespace(source), formatNamespace(target)
@@ -1194,13 +1348,21 @@ func convertCompositionPartMarkup(part packagePart, source, target Format, parts
 	for _, suffix := range []string{"/resourcedictionary-key", "/documentstructure", "/signature-definitions", "/discard-control"} {
 		namespaces[namespace+suffix] = destination + suffix
 	}
+	if budget.warning != nil {
+		for _, uri := range structureNamespaces(source, true) {
+			namespaces[uri] = structureNamespace(target)
+		}
+	}
 	targetNamespaces := compositionDialectNamespaces(target)
+	if budget.warning != nil {
+		delete(targetNamespaces, structureNamespace(target))
+	}
 	for range 2 {
 		if err := budget.scan(int64(len(part.data))); err != nil {
 			return packagePart{}, err
 		}
 	}
-	filter := newCompositionConvertMCEFilter(part, source, layout, budget.context)
+	filter := newCompositionConvertMCEFilterWithOptions(part, source, layout, definition, budget.warning != nil, budget.context)
 	data, changed, err := rewriteXMLAttributes(part.data, budget.limits, budget.context, namespaces, filter, func(node *xmlElement, attribute xml.Attr) (string, bool, error) {
 		if err := budget.step(1); err != nil {
 			return "", false, err
@@ -1262,14 +1424,17 @@ func convertCompositionPartMarkup(part packagePart, source, target Format, parts
 	}
 	result := part
 	result.data = data
-	if changed {
+	if definition && source != target {
+		result.media = signatureDefinitionsContentType(target)
+	}
+	if changed || result.media != part.media {
 		result.items = nil
 	}
 	nameFormat := target
 	if source == FormatOpenXPS && target == FormatXPS && strings.EqualFold(result.media, fixedContentType("fixeddocument")) {
 		nameFormat = FormatOpenXPS
 	}
-	if err := validateCompositionFormatMarkupMode(result, target, nameFormat, budget); err != nil {
+	if err := validateCompositionFormatMarkupWithSigDef(result, target, nameFormat, definition, budget); err != nil {
 		if errors.Is(err, ErrInvalid) {
 			return packagePart{}, fmt.Errorf("%w: target document format: %v", ErrUnsupported, err)
 		}
@@ -1278,19 +1443,19 @@ func convertCompositionPartMarkup(part packagePart, source, target Format, parts
 	return result, nil
 }
 
-// newCompositionConvertMCEFilter 构建跨方言转换时的词元级MCE过滤器，跳过Ignorable子树与保留子树内未选分支后代，保留存活容器与已知兼容分支以完成命名空间及URI重写
-// 入参: part 原部件, source 源方言, layout 是否为固定布局或字典, ctx 取消Context
+// newCompositionConvertMCEFilterWithOptions 构建跨方言转换时的词元级MCE过滤器，按签名定义与跨方言结构放行标记确定可理解命名空间
+// 入参: part 原部件, source 源方言, layout 是否为固定布局或字典, definition 是否为签名定义部件, relaxStructure 是否允许跨方言文档结构命名空间, ctx 取消Context
 // 返回: func(xml.Token, *xmlElement) (bool, error) 词元跳过回调
-func newCompositionConvertMCEFilter(part packagePart, source Format, layout bool, ctx context.Context) func(xml.Token, *xmlElement) (bool, error) {
+func newCompositionConvertMCEFilterWithOptions(part packagePart, source Format, layout, definition, relaxStructure bool, ctx context.Context) func(xml.Token, *xmlElement) (bool, error) {
 	var tracker *resourceMarkupScopeTracker
 	if layout {
-		tracker = newResourceMarkupIgnoreTracker(source, source == FormatOpenXPS, ctx)
+		tracker = newResourceMarkupIgnoreTracker(source, source == FormatOpenXPS, ctx).withRelaxStructure(relaxStructure)
 	} else {
 		understood := map[string]bool{mcNamespace: true, xmlNamespace: true}
-		for _, uri := range compositionPartUnderstoodNamespaces(part, source) {
+		for _, uri := range compositionPartUnderstoodNamespacesWithOptions(part, source, definition, relaxStructure) {
 			understood[uri] = true
 		}
-		tracker = &resourceMarkupScopeTracker{format: source, ignoreOnly: true, processor: compatibilityProcessor{understood: understood, context: ctx}}
+		tracker = &resourceMarkupScopeTracker{format: source, relaxStructure: relaxStructure, ignoreOnly: true, processor: compatibilityProcessor{understood: understood, context: ctx}}
 	}
 	return func(token xml.Token, node *xmlElement) (bool, error) {
 		_, _, err := tracker.visit(token, node)
@@ -1325,18 +1490,18 @@ func compositionDialectNamespaces(format Format) map[string]bool {
 	return result
 }
 
-// compositionPartUnderstoodNamespaces 返回部件在指定方言下可理解的标准命名空间列表
-// 入参: part XML部件, format 文档方言
+// compositionPartUnderstoodNamespacesWithOptions 返回部件在指定方言、签名定义与跨方言结构放行标记下可理解的命名空间列表
+// 入参: part XML部件, format 文档方言, definition 是否为签名定义部件, relaxStructure 是否允许跨方言文档结构命名空间
 // 返回: []string 理解的命名空间列表
-func compositionPartUnderstoodNamespaces(part packagePart, format Format) []string {
+func compositionPartUnderstoodNamespacesWithOptions(part packagePart, format Format, definition, relaxStructure bool) []string {
 	ns := formatNamespace(format)
 	switch {
-	case strings.EqualFold(part.media, fixedContentType("signaturedefinitions")):
+	case definition:
 		return []string{ns + "/signature-definitions"}
 	case strings.EqualFold(part.media, fixedContentType("discard-control")):
 		return []string{ns + "/discard-control"}
 	case strings.EqualFold(part.media, fixedContentType("documentstructure")), strings.EqualFold(part.media, fixedContentType("storyfragments")):
-		return []string{structureNamespace(format)}
+		return structureNamespaces(format, relaxStructure)
 	default:
 		return []string{ns, ns + "/resourcedictionary-key"}
 	}
@@ -1416,9 +1581,9 @@ func compositionPartMCETargetRisk(data []byte, source, target Format, budget *co
 }
 
 // compositionCanProjectTargetChoices 判断非索引部件在跨方言转换中是否仅含目标方言标准命名空间条件分支而无未知第三方分支
-// 入参: part 原始XML部件, source 原方言, target 目标方言, budget 共享预算
+// 入参: part 原始XML部件, source 原方言, target 目标方言, definition 是否为签名定义部件, relaxStructure 是否允许跨方言文档结构命名空间, budget 共享预算
 // 返回: bool 是否可按源方言有效分支安全跳过沉睡目标方言分支, error XML、前缀解析、预算或取消错误
-func compositionCanProjectTargetChoices(part packagePart, source, target Format, budget *compositionBudget) (bool, error) {
+func compositionCanProjectTargetChoices(part packagePart, source, target Format, definition, relaxStructure bool, budget *compositionBudget) (bool, error) {
 	if target == FormatUnknown || source == target || compositionIndexRoot(part.media) != "" {
 		return false, nil
 	}
@@ -1426,7 +1591,7 @@ func compositionCanProjectTargetChoices(part packagePart, source, target Format,
 		return false, err
 	}
 	sourceNS := map[string]bool{mcNamespace: true, xmlNamespace: true}
-	for _, uri := range compositionPartUnderstoodNamespaces(part, source) {
+	for _, uri := range compositionPartUnderstoodNamespacesWithOptions(part, source, definition, relaxStructure) {
 		sourceNS[uri] = true
 	}
 	targetNS := compositionDialectNamespaces(target)
@@ -1478,14 +1643,14 @@ func compositionCanProjectTargetChoices(part packagePart, source, target Format,
 	return hasTargetChoice && !hasUnknownChoice, nil
 }
 
-// projectCompositionPartMCE 在源方言下执行MCE预处理投影固化当前有效分支，若保留扩展仍冲突目标方言则返回ErrUnsupported
-// 入参: part 原部件, source 原方言, target 目标方言, budget 共享预算
+// projectCompositionPartMCEWithSigDef 按明确签名定义标记在源方言下执行MCE预处理投影固化当前有效分支
+// 入参: part 原部件, source 原方言, target 目标方言, definition 是否为签名定义部件, budget 共享预算
 // 返回: packagePart 投影固化后的源方言部件, error MCE、冲突扩展、预算或取消错误
-func projectCompositionPartMCE(part packagePart, source, target Format, budget *compositionBudget) (packagePart, error) {
+func projectCompositionPartMCEWithSigDef(part packagePart, source, target Format, definition bool, budget *compositionBudget) (packagePart, error) {
 	if err := budget.scan(int64(len(part.data))); err != nil {
 		return packagePart{}, err
 	}
-	understood := compositionPartUnderstoodNamespaces(part, source)
+	understood := compositionPartUnderstoodNamespacesWithOptions(part, source, definition, budget.warning != nil)
 	active, ordered, err := preprocessXMLContentContext(part.data, understood, budget.limits, budget.context)
 	if err != nil {
 		return packagePart{}, err
@@ -1556,7 +1721,7 @@ func projectCompositionPartMCE(part packagePart, source, target Format, budget *
 		return packagePart{}, err
 	}
 	limits := budget.limits
-	if strings.EqualFold(part.media, fixedContentType("signaturedefinitions")) || strings.EqualFold(part.media, fixedContentType("discard-control")) {
+	if definition || strings.EqualFold(part.media, fixedContentType("discard-control")) {
 		limits.MaxPartBytes = min(limits.MaxPartBytes, limits.MaxMetadataBytes, limits.MaxPackageBytes)
 	}
 	projected, err := createdPreservedMarkup(active, ordered, limits, budget.context)
@@ -1852,13 +2017,13 @@ func validateCompositionFixedDocumentNames(root *xmlElement, namespace string) e
 // 入参: part 待校验部件, format 当前格式, budget 共享预算
 // 返回: error XML、名称、文字、颜色、关系、预算或取消错误
 func validateCompositionFormatMarkup(part packagePart, format Format, budget *compositionBudget) error {
-	return validateCompositionFormatMarkupMode(part, format, format, budget)
+	return validateCompositionFormatMarkupWithSigDef(part, format, format, matchSignatureDefinitionsContentType(format, part.media), budget)
 }
 
-// validateCompositionFormatMarkupMode 校验方言结构并按指定名称规则校验LinkTarget，支持跨方言延后规范化
-// 入参: part 待校验部件, format 当前XML结构方言, nameFormat 名称校验采用的方言, budget 共享预算
+// validateCompositionFormatMarkupWithSigDef 按明确签名定义标记复核转换后的部件内容
+// 入参: part 待校验部件, format 当前XML结构方言, nameFormat 名称校验采用的方言, definition 是否为签名定义部件, budget 共享预算
 // 返回: error XML、名称、文字、颜色、关系、预算或取消错误
-func validateCompositionFormatMarkupMode(part packagePart, format, nameFormat Format, budget *compositionBudget) error {
+func validateCompositionFormatMarkupWithSigDef(part packagePart, format, nameFormat Format, definition bool, budget *compositionBudget) error {
 	if compositionIndexRoot(part.media) != "" {
 		view, err := newCompositionIndexWithNameFormat(part, format, nameFormat, budget)
 		if err != nil {
@@ -1871,11 +2036,10 @@ func validateCompositionFormatMarkupMode(part packagePart, format, nameFormat Fo
 	}
 	layout, _ := fontUsageMarkup(part.media)
 	relations := opcRelationshipName(part.name)
-	definition := strings.EqualFold(part.media, fixedContentType("signaturedefinitions"))
 	discard := strings.EqualFold(part.media, fixedContentType("discard-control"))
 	namespace := formatNamespace(format)
 	graph := compositionProtectionGraph{source: &compositionSource{format: format}, budget: budget}
-	tracker := newResourceMarkupScopeTracker(format, format == FormatOpenXPS, budget.context)
+	tracker := newResourceMarkupScopeTracker(format, format == FormatOpenXPS, budget.context).withRelaxStructure(budget.warning != nil)
 	root, err := decodeXMLVisit(part.data, budget.limits, func(token xml.Token, node *xmlElement) error {
 		if err := budget.step(1); err != nil {
 			return err
@@ -1951,8 +2115,9 @@ func validateCompositionFormatMarkupMode(part packagePart, format, nameFormat Fo
 		return err
 	}
 	known := compositionLayoutUnderstoodNamespaces(format)
-	if strings.EqualFold(part.media, fixedContentType("documentstructure")) || strings.EqualFold(part.media, fixedContentType("storyfragments")) {
-		known = []string{structureNamespace(format)}
+	isStructure := strings.EqualFold(part.media, fixedContentType("documentstructure")) || strings.EqualFold(part.media, fixedContentType("storyfragments"))
+	if isStructure {
+		known = structureNamespaces(format, budget.warning != nil)
 	}
 	root, err = preprocessXMLContext(root, known, budget.context)
 	if err != nil {
@@ -1966,7 +2131,17 @@ func validateCompositionFormatMarkupMode(part packagePart, format, nameFormat Fo
 		{fixedContentType("documentstructure"), "DocumentStructure"},
 		{fixedContentType("storyfragments"), "StoryFragments"},
 	} {
-		if strings.EqualFold(part.media, expected.media) && root.Name != (xml.Name{Space: known[0], Local: expected.local}) {
+		if !strings.EqualFold(part.media, expected.media) {
+			continue
+		}
+		if isStructure {
+			if !matchStructureNamespace(root.Name.Space, format, budget.warning != nil) || root.Name.Local != expected.local {
+				return fmt.Errorf("%w: composition format root does not match content type", ErrInvalid)
+			}
+			if root.Name.Space != structureNamespace(format) {
+				emitWarning(budget.warning, Diagnostic{Part: part.name, Element: root.Name.Local, Message: fmt.Sprintf("cross-dialect structure namespace %q used in %s document", root.Name.Space, format)})
+			}
+		} else if root.Name != (xml.Name{Space: known[0], Local: expected.local}) {
 			return fmt.Errorf("%w: composition format root does not match content type", ErrInvalid)
 		}
 	}
@@ -2363,6 +2538,9 @@ func captureCompositionSourceForTarget(r *Reader, selected []int, targetFormat F
 	defer r.mu.RUnlock()
 	shared := budget
 	local := *shared
+	if local.warning == nil {
+		local.warning = r.warning
+	}
 	local.limits.MaxPartBytes = min(local.limits.MaxPartBytes, r.limits.MaxPartBytes)
 	local.limits.MaxMetadataBytes = min(local.limits.MaxMetadataBytes, r.limits.MaxMetadataBytes)
 	local.limits.MaxXMLDepth = min(local.limits.MaxXMLDepth, r.limits.MaxXMLDepth)
@@ -2371,6 +2549,7 @@ func captureCompositionSourceForTarget(r *Reader, selected []int, targetFormat F
 	budget = &local
 	defer func() {
 		local.limits = shared.limits
+		local.warning = shared.warning
 		*shared = local
 	}()
 	if err := budget.step(0); err != nil {
@@ -2382,7 +2561,7 @@ func captureCompositionSourceForTarget(r *Reader, selected []int, targetFormat F
 	if len(r.pages) > budget.limits.MaxPageCount || len(r.documents) > budget.limits.MaxPageCount {
 		return nil, fmt.Errorf("%w: composition source index", ErrLimit)
 	}
-	s := &compositionCapture{reader: r, budget: budget, source: &compositionSource{format: r.format, targetFormat: targetFormat, sequence: r.sequence, selected: make(map[int]bool), parts: make(map[string]packagePart), relationships: make(map[string][]Relationship), parsedRels: make(map[string][]Relationship), parsedXML: make(map[string]*compositionXMLCache), auxiliary: make(map[string]bool), retained: make(map[string]bool), restricted: make(map[string]bool), printResources: make(map[string][]printResourceReference)}, layout: make(map[string]bool), queued: make(map[compositionSourcePart]bool), roles: &createdNavigation{parts: make(map[string]createdNavigationKind)}, owners: make(map[string]bool), unbound: make(map[string]bool), opaque: make(map[string]bool), profiles: make(map[string]bool)}
+	s := &compositionCapture{reader: r, budget: budget, source: &compositionSource{format: r.format, targetFormat: targetFormat, limits: local.limits, warning: local.warning, sequence: r.sequence, selected: make(map[int]bool), parts: make(map[string]packagePart), relationships: make(map[string][]Relationship), parsedRels: make(map[string][]Relationship), parsedXML: make(map[string]*compositionXMLCache), auxiliary: make(map[string]bool), retained: make(map[string]bool), restricted: make(map[string]bool), printResources: make(map[string][]printResourceReference), sigDefs: make(map[string]bool)}, layout: make(map[string]bool), queued: make(map[compositionSourcePart]bool), roles: &createdNavigation{parts: make(map[string]createdNavigationKind)}, owners: make(map[string]bool), unbound: make(map[string]bool), opaque: make(map[string]bool), profiles: make(map[string]bool)}
 	for _, index := range selected {
 		if err := budget.step(1); err != nil {
 			return nil, err
@@ -2648,7 +2827,8 @@ func (s *compositionCapture) markup(part packagePart, owner string) error {
 	}
 	layout, err := fontUsageMarkup(part.media)
 	knownPrint, _ := printResourceMedia(part.media)
-	if err != nil && !knownPrint {
+	definition := s.source.isSignatureDefinitionsPart(strings.ToLower(part.name), part.media)
+	if err != nil && !knownPrint && !definition {
 		return err
 	}
 	if !layout && !compositionXML(part.media) {
@@ -2659,15 +2839,17 @@ func (s *compositionCapture) markup(part packagePart, owner string) error {
 			return err
 		}
 	}
+	relaxStructure := s.budget.warning != nil || s.source.warning != nil
 	selectAlt := false
 	if layout && index == nil {
 		var err error
-		selectAlt, err = compositionCanProjectTargetChoices(part, s.source.format, s.source.targetFormat, s.budget)
+		definition := s.source.sigDefs[strings.ToLower(part.name)] || matchSignatureDefinitionsContentType(s.source.format, part.media)
+		selectAlt, err = compositionCanProjectTargetChoices(part, s.source.format, s.source.targetFormat, definition, relaxStructure, s.budget)
 		if err != nil {
 			return err
 		}
 	}
-	tracker := newResourceMarkupScopeTrackerWithAlternate(s.source.format, s.source.format == FormatOpenXPS, selectAlt, s.budget.context)
+	tracker := newResourceMarkupScopeTrackerWithAlternate(s.source.format, s.source.format == FormatOpenXPS, selectAlt, s.budget.context).withRelaxStructure(relaxStructure)
 	visit := func(token xml.Token, node *xmlElement) error {
 		if err := s.budget.step(1); err != nil {
 			return err
@@ -2718,7 +2900,7 @@ func (s *compositionCapture) markup(part packagePart, owner string) error {
 					}
 				}
 			}
-			if resourceIdentityAttribute(node, attribute, s.source.format) {
+			if resourceIdentityAttributeWithCompatibility(node, attribute, s.source.format, s.source.warning != nil) {
 				base := part.name
 				if attribute.Name.Local == "FixedPage.NavigateUri" {
 					if owner == "" {
@@ -2869,6 +3051,11 @@ func (s *compositionCapture) relations(source, owner string) error {
 		if relation.Type == formatNamespace(s.source.format)+"/printticket" {
 			if err := s.ticket(source, target); err != nil {
 				return err
+			}
+		}
+		if relation.Type == formatNamespace(s.source.format)+"/signature-definitions" && s.roles.parts[strings.ToLower(source)] == createdNavigationDocument && relation.TargetMode == TargetModeInternal {
+			if media, err := s.reader.pkg.contentType(target); err == nil && matchSignatureDefinitionsContentType(s.source.format, media) {
+				s.source.sigDefs[strings.ToLower(target)] = true
 			}
 		}
 		return s.dependency(source, target, owner)

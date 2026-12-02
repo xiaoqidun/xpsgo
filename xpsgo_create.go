@@ -39,20 +39,25 @@ import (
 	"github.com/xiaoqidun/jxrgo"
 )
 
-// createdNavigationOther 等常量表示固定布局部件的导航地址角色
 const (
+	// createdNavigationOther 表示非固定布局导航部件
 	createdNavigationOther createdNavigationKind = iota
+	// createdNavigationSequence 表示FixedDocumentSequence导航部件
 	createdNavigationSequence
+	// createdNavigationDocument 表示FixedDocument导航部件
 	createdNavigationDocument
+	// createdNavigationPage 表示FixedPage导航部件
 	createdNavigationPage
 )
 
-// PackageOptions 设置可编辑包的资源上限与紧凑编码选项，零值字段采用默认值
+// PackageOptions 设置可编辑包的资源上限、紧凑编码与非标准警告回调，零值字段采用默认值
 // MaxImagePixels按RGBA64等价存储容量计费，不只计算图像宽度与高度的乘积；Compact启用后对新增或替换页面及资源字典启用紧凑属性编码
+// Warning为nil时严格遵循标准；非nil时对可确定的非标准图像零密度、跨方言结构命名空间、非Macintosh平台cmap语言字段、孤立无ContentType条目与非标JPEG XR码流执行恢复并回调通知
 type PackageOptions struct {
 	Limits         Limits
 	MaxImagePixels uint64
 	Compact        bool
+	Warning        func(Diagnostic)
 }
 
 // AddFontOptions 设置字体嵌入时的混淆策略、内容去重、TTC/OTC集合面索引与单面提取策略
@@ -70,6 +75,7 @@ type Package struct {
 	mu             sync.RWMutex
 	format         Format
 	limits         Limits
+	warning        func(Diagnostic)
 	sequence       string
 	documents      []Document
 	pageCount      int
@@ -155,17 +161,19 @@ func NewPackage(format Format, options *PackageOptions) (*Package, error) {
 	limits := defaults.Limits
 	maxPixels := defaults.MaxImagePixels
 	compact := false
+	var warning func(Diagnostic)
 	if options != nil {
 		limits = mergeLimits(limits, options.Limits)
 		if options.MaxImagePixels != 0 {
 			maxPixels = options.MaxImagePixels
 		}
 		compact = options.Compact
+		warning = wrapWarning(options.Warning)
 	}
 	if err := validateLimits(limits); err != nil {
 		return nil, err
 	}
-	p := &Package{format: format, limits: limits, maxImagePixels: maxPixels, compact: compact, sequence: "/FixedDocSeq.fdseq", parts: make(map[string]packagePart), relations: make(map[string][]Relationship), relationSizes: make(map[string]int64), names: make(map[string]bool), layout: make(map[string]bool), parents: make(map[string]int), allocated: make(map[string]int), dirty: make(map[string]bool), dirtyRels: make(map[string]bool), protected: make(map[string]bool)}
+	p := &Package{format: format, limits: limits, warning: warning, maxImagePixels: maxPixels, compact: compact, sequence: "/FixedDocSeq.fdseq", parts: make(map[string]packagePart), relations: make(map[string][]Relationship), relationSizes: make(map[string]int64), names: make(map[string]bool), layout: make(map[string]bool), parents: make(map[string]int), allocated: make(map[string]int), dirty: make(map[string]bool), dirtyRels: make(map[string]bool), protected: make(map[string]bool)}
 	p.registerName(p.sequence)
 	p.layout[strings.ToLower(p.sequence)] = true
 	p.registerName("/_rels/.rels")
@@ -466,6 +474,33 @@ func fontFaceHasVectorOutline(face *fontFace) bool {
 	return false
 }
 
+// fontFaceHasBitmapStrike 校验纯位图受限字体是否包含至少一个非空位图字形条带
+// 入参: face 已解析的SFNT字体面
+// 返回: bool 是否含有效嵌入式位图字形, error 字体度量或位图表解析错误
+func fontFaceHasBitmapStrike(face *fontFace) (bool, error) {
+	maxp, err := fontMetricsTable(face, "maxp", 6)
+	if err != nil {
+		return false, err
+	}
+	numGlyphs := uint32(binary.BigEndian.Uint16(maxp[4:]))
+	if numGlyphs == 0 {
+		return false, fmt.Errorf("%w: font maxp numGlyphs is zero", ErrInvalid)
+	}
+	bitmap, err := parseFontBitmapsWithWork(face, numGlyphs, nil)
+	if err != nil {
+		return false, err
+	}
+	if bitmap == nil {
+		return false, nil
+	}
+	for i := range bitmap.strikes {
+		if len(bitmap.strikes[i].entries) != 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // validateEmbeddedFontFace 校验单个字体面的OS/2嵌入、混淆及纯位图嵌入许可规则
 // 入参: face 已解析的SFNT字体面, obfuscate 是否执行混淆嵌入
 // 返回: error 缺失OS/2表、非法fsType、禁止嵌入、需混淆或位图限制含矢量轮廓错误
@@ -484,8 +519,17 @@ func validateEmbeddedFontFace(face *fontFace, obfuscate bool) error {
 	if rights&2 != 0 {
 		return fmt.Errorf("%w: font prohibits embedding", ErrRestricted)
 	}
-	if rights&0x200 != 0 && fontFaceHasVectorOutline(face) {
-		return fmt.Errorf("%w: bitmap-only font prohibits vector outline embedding", ErrRestricted)
+	if rights&0x200 != 0 {
+		if fontFaceHasVectorOutline(face) {
+			return fmt.Errorf("%w: bitmap-only font prohibits vector outline embedding", ErrRestricted)
+		}
+		hasBitmap, err := fontFaceHasBitmapStrike(face)
+		if err != nil {
+			return err
+		}
+		if !hasBitmap {
+			return fmt.Errorf("%w: bitmap-only font has no embedded bitmap", ErrInvalid)
+		}
 	}
 	if !obfuscate && rights&0x30c != 0 {
 		return fmt.Errorf("%w: font requires obfuscation", ErrRestricted)
@@ -1182,7 +1226,7 @@ func (p *Package) lock() error {
 // snapshot 在调用方持有包锁时构造独立的浅拷贝快照，共享不可变部件字节
 // 返回: *Package 独立快照
 func (p *Package) snapshot() *Package {
-	snapshot := &Package{format: p.format, limits: p.limits, sequence: p.sequence, maxImagePixels: p.maxImagePixels, compact: p.compact, parts: maps.Clone(p.parts), relations: maps.Clone(p.relations), documents: slices.Clone(p.documents), original: p.original, originalRels: p.originalRels, comment: p.comment, dirty: maps.Clone(p.dirty), dirtyRels: maps.Clone(p.dirtyRels)}
+	snapshot := &Package{format: p.format, limits: p.limits, warning: p.warning, sequence: p.sequence, maxImagePixels: p.maxImagePixels, compact: p.compact, parts: maps.Clone(p.parts), relations: maps.Clone(p.relations), documents: slices.Clone(p.documents), original: p.original, originalRels: p.originalRels, comment: p.comment, dirty: maps.Clone(p.dirty), dirtyRels: maps.Clone(p.dirtyRels)}
 	for index := range snapshot.documents {
 		snapshot.documents[index].Pages = slices.Clone(snapshot.documents[index].Pages)
 	}
@@ -2123,7 +2167,8 @@ func (p *Package) validateCreatedResourcesCollect(pkg *packageReader, graph *res
 			}
 			channels[partKey] = uint32(profile.inputChannels())
 		} else {
-			img, err := decodeRasterImageContext(ctx, data, media, p.maxImagePixels)
+			collect, flush := newWarningBuffer(pkg.warning)
+			img, err := decodeRasterImageWithWarning(ctx, data, media, p.maxImagePixels, 0, resource.Part, collect)
 			if err == nil && len(img.profile) != 0 {
 				profile := img.profile
 				if img.profileCompressed {
@@ -2141,6 +2186,8 @@ func (p *Package) validateCreatedResourcesCollect(pkg *packageReader, graph *res
 				if stop, retErr := report(resource.Part, resource.Element, resource.Attribute, &PartError{Part: resource.Part, Err: err}); stop {
 					return retErr
 				}
+			} else {
+				flush()
 			}
 		}
 	}
@@ -2241,7 +2288,7 @@ func (r *Reader) validateStoryLinks(ctx context.Context) error {
 	g.backend = &backend
 	pkg := backend
 	pkg.relation = g.relationships
-	g.reader = &Reader{pkg: &pkg, format: r.format, limits: r.limits, sequence: r.sequence, documents: r.documents, pages: r.pages}
+	g.reader = &Reader{pkg: &pkg, format: r.format, limits: r.limits, warning: r.warning, sequence: r.sequence, documents: r.documents, pages: r.pages}
 	navigation, err := newCreatedNavigation(g.reader, ctx)
 	if err != nil {
 		return err
@@ -2772,6 +2819,8 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 		}
 	}
 	pkg := p.partReader()
+	warnCollect, warnFlush := newWarningBuffer(p.warning)
+	pkg.warning = warnCollect
 	var allPages []PageReference
 	for _, document := range p.documents {
 		if err := checkContext(ctx); err != nil {
@@ -2866,7 +2915,7 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 	if err := report(createdRelationshipPart("/"), "Relationships", "", p.composeRelationships(pkg, "/", rootRelations, ctx)); err != nil {
 		return nil, nil, err
 	}
-	r := &Reader{pkg: pkg, format: p.format, limits: p.limits}
+	r := &Reader{pkg: pkg, format: p.format, limits: p.limits, warning: warnCollect}
 	if err := r.readSequence(); err != nil {
 		if retErr := report(p.sequence, "FixedDocumentSequence", "", err); retErr != nil {
 			return nil, nil, retErr
@@ -3107,6 +3156,9 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 	if err := checkContext(ctx); err != nil {
 		return nil, nil, err
 	}
+	pkg.warning = p.warning
+	r.warning = p.warning
+	warnFlush()
 	return r, diagnostics, nil
 }
 

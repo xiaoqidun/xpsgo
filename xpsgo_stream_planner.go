@@ -65,7 +65,7 @@ type StreamPrintOptions struct {
 }
 
 // StreamPrintSheet 表示前向流式拼版消费中窗口资源已就绪的临时物理纸张视图，Index为零基纸张序号
-// WalkPrintSide、RenderPrintSide、RenderPrintSideDevice、Font、Image、ImageInfo、DecodeImageRows、ReadPart、ColorProfile、ResolveColor、ResolveGradientStops、NewColorResolver、RenderElement、RenderElementMapped与RenderBrushTileWithState仅在OnSheet回调期间可用
+// WalkPrintSide、RenderPrintSide、RenderPrintSideDevice、Font、Image、ImageInfo、DecodeImageRows、ReadPart、ColorProfile、ColorProfileFrom、ResolveColor、ResolveColorFrom、ResolveGradientStops、NewColorResolver、RenderElement、RenderElementMapped与RenderBrushTileWithState仅在OnSheet回调期间可用
 // 回调结束后视图自动关闭并回收不再被后续窗口引用的源页面存储，ConsumeStreamPrintPlan成功返回前均为临时结果
 type StreamPrintSheet struct {
 	Index int
@@ -1627,6 +1627,19 @@ func (s *StreamPrintSheet) ColorProfile(ctx context.Context, uri string) ([]byte
 	return s.streamReaderView.colorProfile(ctx, "/", uri)
 }
 
+// ColorProfileFrom 在OnSheet回调期间以指定基准部件解析URI并读取已到达ICC配置部件原始字节，回调完成后返回ErrClosed
+// 入参: ctx 取消Context，nil沿用流读取Context, basePart 基准部件URI，空值回退包根, profileURI 相对或包根ICC配置URI
+// 返回: []byte 独立ICC配置字节, error URI、类型、不存在、预算、取消或关闭错误
+func (s *StreamPrintSheet) ColorProfileFrom(ctx context.Context, basePart, profileURI string) ([]byte, error) {
+	if s == nil {
+		return nil, ErrClosed
+	}
+	if basePart == "" {
+		basePart = "/"
+	}
+	return s.streamReaderView.ColorProfileFrom(ctx, basePart, profileURI)
+}
+
 // ResolveColor 在OnSheet回调期间以指定基准部件解析颜色，回调完成后返回ErrClosed
 // 入参: ctx 取消Context，nil沿用流读取Context, basePart 解析相对ICC的基准部件URI, value 待解析颜色, options 色彩解析选项，nil采用默认值
 // 返回: ResolvedColor 多空间颜色结果, error 参数、部件、配置、转换、取消或关闭错误
@@ -1637,6 +1650,19 @@ func (s *StreamPrintSheet) ResolveColor(ctx context.Context, basePart string, va
 	}
 	defer cleanup()
 	return r.ResolveColor(colorCtx, basePart, value, options)
+}
+
+// ResolveColorFrom 在OnSheet回调期间以指定基准部件解析颜色，回调完成后返回ErrClosed
+// 入参: ctx 取消Context，nil沿用流读取Context, basePart 基准部件URI，空值回退包根, value 待解析颜色, options 色彩解析选项，nil采用默认值
+// 返回: ResolvedColor 多空间颜色结果, error 参数、部件、配置、转换、取消或关闭错误
+func (s *StreamPrintSheet) ResolveColorFrom(ctx context.Context, basePart string, value Color, options *ColorResolveOptions) (ResolvedColor, error) {
+	if s == nil {
+		return ResolvedColor{}, ErrClosed
+	}
+	if basePart == "" {
+		basePart = "/"
+	}
+	return s.streamReaderView.ResolveColorFrom(ctx, basePart, value, options)
 }
 
 // ResolveGradientStops 在OnSheet回调期间以指定基准部件规范化解算渐变停靠点与几何，回调完成后返回ErrClosed
@@ -2399,7 +2425,7 @@ func (c *streamPrintCoordinator) deliverSheets(ctx context.Context, source *Read
 // 入参: ctx 取消Context, source 底层只读阅读器, sheet 物理纸张, mode 规划器执行模式, progress 进度快照, incomplete 未完流标志
 // 返回: error 回调或取消错误
 func (c *streamPrintCoordinator) deliverOneSheet(ctx context.Context, source *Reader, sheet PrintSheet, mode PrintStreamMode, progress StreamProgress, incomplete bool) error {
-	viewReader := &Reader{pkg: source.pkg, limits: source.limits, format: source.format, sequence: source.sequence, documents: source.documents, pages: source.pages, fixedXML: source.fixedXML}
+	viewReader := &Reader{pkg: source.pkg, limits: source.limits, warning: source.warning, format: source.format, sequence: source.sequence, documents: source.documents, pages: source.pages, fixedXML: source.fixedXML}
 	sheetView := &streamPageView{
 		reader:            viewReader,
 		format:            source.format,

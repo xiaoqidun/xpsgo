@@ -297,7 +297,7 @@ func (p *streamPackage) activateStreamIndex() error {
 	} else if _, complete := p.pagePkg.parts["/_rels/.rels"]; !complete {
 		return nil
 	}
-	index := &Reader{pkg: p.pagePkg, limits: p.options.Limits}
+	index := &Reader{pkg: p.pagePkg, limits: p.options.Limits, warning: p.options.Warning}
 	if err := index.readFixedRepresentation(); err != nil {
 		return err
 	}

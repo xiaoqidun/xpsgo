@@ -589,7 +589,7 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 	if err := validatePrintColor(side.Color); err != nil {
 		return err
 	}
-	if err := r.checkWalkPrintSideSignatures(ctx, side.SignaturePolicy, config.signatures); err != nil {
+	if err := r.scopedWalkReader(config.limits).checkWalkPrintSideSignatures(ctx, side.SignaturePolicy, config.signatures); err != nil {
 		return err
 	}
 	sideClip, err := printSideGutterClip(side.MediaClip, side.Gutter)
@@ -886,6 +886,7 @@ func (r *Reader) scopedWalkReader(limits Limits) *Reader {
 		pkg:       &pkg,
 		format:    r.format,
 		limits:    limits,
+		warning:   r.warning,
 		sequence:  r.sequence,
 		documents: r.documents,
 		pages:     r.pages,
@@ -1503,12 +1504,12 @@ func (w *sceneWalker) imagePhysicalExtent(ctx context.Context, imagePart string)
 	if cached, ok := w.imageExtents[key]; ok {
 		return cached, nil
 	}
-	info, err := w.reader.ImageInfo(ctx, imagePart)
+	info, err := w.reader.scopedWalkReader(w.config.limits).ImageInfo(ctx, imagePart)
 	if err != nil {
 		if cerr := walkContextError(ctx, err); cerr != nil {
 			return walkImageExtent{}, cerr
 		}
-		if errors.Is(err, ErrClosed) {
+		if errors.Is(err, ErrClosed) || errors.Is(err, ErrLimit) {
 			return walkImageExtent{}, err
 		}
 		w.imageExtents[key] = walkImageExtent{}
@@ -2049,7 +2050,7 @@ func (w *sceneWalker) loadFont(ctx context.Context, fontPart string, collectionI
 	if err != nil {
 		return nil, err
 	}
-	source, err := newFontSource(face)
+	source, err := newFontSourceWithWarning(face, part, w.reader.warning)
 	if err != nil {
 		return nil, wrapPartError(part, "", err)
 	}
@@ -2163,15 +2164,11 @@ func (w *sceneWalker) walkBoldOutline(ctx context.Context, outline *Geometry, ra
 	if err != nil {
 		return Geometry{}, err
 	}
-	return walkEdgesToGeometry(region.edges), nil
-}
-
-// walkEdgesToGeometry 将闭合有向边集还原为非零绕数规则的矢量闭合子路径几何
-// 入参: edges 经反向抵消后的闭合有向边切片
-// 返回: Geometry 独立矢量几何
-func walkEdgesToGeometry(edges []geometryEdge) Geometry {
-	geom, _ := edgesToClosedGeometryContext(nil, edges, false)
-	return *geom
+	geom, err := edgesToClosedGeometryContext(ctx, region.edges, false)
+	if err != nil {
+		return Geometry{}, err
+	}
+	return *geom, nil
 }
 
 // walkGeometryBounds 计算包含可选Geometry.Transform的路径轴对齐外包矩形

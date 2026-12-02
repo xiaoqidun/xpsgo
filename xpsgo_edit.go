@@ -56,6 +56,7 @@ type documentExtraction struct {
 	scanned map[string]bool
 	scopes  map[string]extractionLinkScope
 	targets map[string]map[string]int
+	sigDefs map[string]bool
 	queue   []extractionPart
 	work    int
 }
@@ -340,6 +341,7 @@ func (p *Package) mutateWithDiscardSync(apply func(*Package) error) error {
 func (p *Package) commitSigning(q *Package) {
 	p.parts, p.relations, p.relationSizes, p.total = q.parts, q.relations, q.relationSizes, q.total
 	p.names, p.parents, p.allocated, p.dirty, p.dirtyRels, p.deleted = q.names, q.parents, q.allocated, q.dirty, q.dirtyRels, q.deleted
+	p.invalidatePartHashIndexLocked()
 }
 
 // DeletePart 删除资源或扩展部件及其源关系，不接受由固定布局模型管理的名称
@@ -592,7 +594,7 @@ func (p *Package) SetSignatureDefinitions(docIndex int, parts []string) error {
 			continue
 		}
 		value, exists := p.parts[partKey]
-		if !exists || !strings.EqualFold(value.media, fixedContentType("signaturedefinitions")) {
+		if !exists || !matchSignatureDefinitionsContentType(p.format, value.media) {
 			return fmt.Errorf("%w: signature definition target part", ErrInvalid)
 		}
 		id := existing[partKey]
@@ -632,6 +634,7 @@ func (p *Package) SetThumbnail(ctx context.Context, source, part string) error {
 			return fmt.Errorf("%w: thumbnail source is not a fixed page", ErrInvalid)
 		}
 	}
+	collect, flush := newWarningBuffer(p.warning)
 	if part != "" {
 		canonical, err := opcPartName(part)
 		if err != nil {
@@ -642,7 +645,7 @@ func (p *Package) SetThumbnail(ctx context.Context, source, part string) error {
 		if !exists || !thumbnailMedia(value.media) {
 			return fmt.Errorf("%w: thumbnail requires existing JPEG or PNG part", ErrInvalid)
 		}
-		if _, err := decodeRasterImageContext(ctx, value.data, value.media, p.maxImagePixels); err != nil {
+		if _, err := decodeRasterImageWithWarning(ctx, value.data, value.media, p.maxImagePixels, 0, part, collect); err != nil {
 			return &PartError{Part: part, Err: err}
 		}
 	}
@@ -664,6 +667,7 @@ func (p *Package) SetThumbnail(ctx context.Context, source, part string) error {
 		retained = append(retained, Relationship{ID: id, Type: thumbnailRelationship, Target: part, TargetMode: TargetModeInternal})
 	}
 	q := p.signingCopy()
+	q.warning = collect
 	if err := q.setRelationships(source, retained); err != nil {
 		return err
 	}
@@ -671,6 +675,7 @@ func (p *Package) SetThumbnail(ctx context.Context, source, part string) error {
 		return err
 	}
 	p.commitSigning(q)
+	flush()
 	return nil
 }
 
@@ -704,14 +709,19 @@ func (p *Package) SetThumbnailImage(ctx context.Context, targetPart string, data
 			return "", fmt.Errorf("%w: thumbnail source is not a valid thumbnail target", ErrInvalid)
 		}
 	}
-	media, ext, err := validateThumbnailPayload(ctx, data, p.limits.MaxPartBytes, p.maxImagePixels)
-	if err != nil {
-		return "", err
+	media, ext, err := detectImageFormat(data)
+	if err != nil || !thumbnailMedia(media) {
+		return "", fmt.Errorf("%w: thumbnail requires JPEG or PNG image", ErrInvalid)
 	}
 	q := p.signingCopy()
 	pattern := "/Metadata/Thumbnail%d." + ext
 	part, err := q.newName(pattern, ctx)
 	if err != nil {
+		return "", err
+	}
+	collect, flush := newWarningBuffer(p.warning)
+	q.warning = collect
+	if _, _, err := validateThumbnailPayloadWithWarning(ctx, data, p.limits.MaxPartBytes, p.maxImagePixels, part, collect); err != nil {
 		return "", err
 	}
 	if err := q.editable(part); err != nil {
@@ -743,13 +753,14 @@ func (p *Package) SetThumbnailImage(ctx context.Context, targetPart string, data
 		return "", err
 	}
 	p.commitSigning(q)
+	flush()
 	return part, nil
 }
 
-// validateThumbnailPayload 校验原始缩略图图像字节的格式、字节预算与像素解码，供Package与StreamWriter共用
-// 入参: ctx 已规范化取消Context, data 原始缩略图图像字节, maxPartBytes 单部件字节上限, maxImagePixels 最大解码像素预算
+// validateThumbnailPayloadWithWarning 按警告回调校验原始缩略图图像字节的格式、字节预算与像素解码
+// 入参: ctx 已规范化取消Context, data 原始缩略图图像字节, maxPartBytes 单部件字节上限, maxImagePixels 最大解码像素预算, part 所属缩略图部件URI, warning 非标准恢复警告回调
 // 返回: string 规范化图像媒体类型, string 推荐扩展名, error 格式、预算、解码或取消错误
-func validateThumbnailPayload(ctx context.Context, data []byte, maxPartBytes int64, maxImagePixels uint64) (string, string, error) {
+func validateThumbnailPayloadWithWarning(ctx context.Context, data []byte, maxPartBytes int64, maxImagePixels uint64, part string, warning func(Diagnostic)) (string, string, error) {
 	if len(data) == 0 {
 		return "", "", fmt.Errorf("%w: empty thumbnail image data", ErrInvalid)
 	}
@@ -760,7 +771,7 @@ func validateThumbnailPayload(ctx context.Context, data []byte, maxPartBytes int
 	if int64(len(data)) > maxPartBytes {
 		return "", "", fmt.Errorf("%w: thumbnail byte budget", ErrLimit)
 	}
-	if _, err := decodeRasterImageContext(ctx, data, media, maxImagePixels); err != nil {
+	if _, err := decodeRasterImageWithWarning(ctx, data, media, maxImagePixels, 0, part, warning); err != nil {
 		return "", "", err
 	}
 	return media, ext, nil
@@ -1244,11 +1255,12 @@ func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, e
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	configuration := PackageOptions{Limits: r.limits}
+	configuration := PackageOptions{Limits: r.limits, Warning: r.warning}
 	if options != nil {
 		configuration.Limits = mergeLimits(configuration.Limits, options.Limits)
 		configuration.MaxImagePixels = options.MaxImagePixels
 		configuration.Compact = options.Compact
+		configuration.Warning = mergeWarning(configuration.Warning, options.Warning)
 	}
 	p, err := NewPackage(r.format, &configuration)
 	if err != nil {
@@ -1268,6 +1280,9 @@ func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, e
 	for _, key := range keys {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
+		}
+		if key != strings.ToLower(opcTypesName) && p.warning != nil && r.pkg.declaredContentType(r.pkg.names[key]) == "" {
+			continue
 		}
 		limit := min(p.limits.MaxPartBytes, p.limits.MaxPackageBytes-p.total)
 		if key == strings.ToLower(opcTypesName) || opcRelationshipName(r.pkg.names[key]) {
@@ -1299,7 +1314,7 @@ func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, e
 		p.original[key] = value
 		p.total += int64(len(data))
 	}
-	view := &Reader{pkg: p.partReader(), format: p.format, limits: p.limits}
+	view := &Reader{pkg: p.partReader(), format: p.format, limits: p.limits, warning: p.warning}
 	if err := view.readSequence(); err != nil {
 		return nil, err
 	}
@@ -1384,7 +1399,7 @@ func (p *Package) Changes(ctx context.Context) ([]PartChange, error) {
 // partReader 为当前不可变部件建立独立内存索引，不复制已由模型拥有的字节
 // 返回: *packageReader 独立索引
 func (p *Package) partReader() *packageReader {
-	pkg := &packageReader{parts: make(map[string][]*zip.File), names: make(map[string]string), data: make(map[string][]byte), original: p.original, comment: p.comment, defaults: make(map[string]string), overrides: make(map[string]string), limits: p.limits}
+	pkg := &packageReader{parts: make(map[string][]*zip.File), names: make(map[string]string), data: make(map[string][]byte), original: p.original, comment: p.comment, defaults: make(map[string]string), overrides: make(map[string]string), limits: p.limits, warning: p.warning}
 	for _, value := range p.parts {
 		createdPut(pkg, value.name, value.media, value.data)
 	}
@@ -2101,7 +2116,7 @@ func (p *Package) editStoryReader(ctx context.Context) (*Reader, error) {
 	if _, present := pkg.parts[strings.ToLower(p.sequence)]; !present {
 		createdPut(pkg, p.sequence, fixedContentType("fixeddocumentsequence"), []byte(`<FixedDocumentSequence xmlns="`+ns+`"/>`))
 	}
-	r := &Reader{pkg: pkg, format: p.format, limits: p.limits, sequence: p.sequence, documents: p.documents}
+	r := &Reader{pkg: pkg, format: p.format, limits: p.limits, warning: p.warning, sequence: p.sequence, documents: p.documents}
 	pageSet := make(map[string]bool)
 	for _, document := range p.documents {
 		if err := checkContext(ctx); err != nil {
@@ -2157,7 +2172,6 @@ func (p *Package) editStoryReader(ctx context.Context) (*Reader, error) {
 // 返回: *Package 独立候选状态
 func (p *Package) storyCopy() *Package {
 	q := p.signingCopy()
-	q.compact = p.compact
 	q.layout = maps.Clone(p.layout)
 	q.documents = slices.Clone(p.documents)
 	for index := range q.documents {
@@ -2173,6 +2187,7 @@ func (p *Package) commitStory(q *Package) {
 	p.parts, p.relations, p.relationSizes, p.total = q.parts, q.relations, q.relationSizes, q.total
 	p.names, p.parents, p.allocated, p.layout = q.names, q.parents, q.allocated, q.layout
 	p.dirty, p.dirtyRels, p.deleted = q.dirty, q.dirtyRels, q.deleted
+	p.invalidatePartHashIndexLocked()
 }
 
 // validateStoryEdit 检查候选状态的结构模式、片段及页面名称绑定，不生成中间ZIP
@@ -2194,7 +2209,9 @@ func (p *Package) setStoryPage(document, index int, page *Page, ctx context.Cont
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
+	collect, flush := newWarningBuffer(p.warning)
 	q := p.storyCopy()
+	q.warning = collect
 	targets, err := q.storePage(page, document, index, ctx)
 	if err != nil {
 		return err
@@ -2210,6 +2227,7 @@ func (p *Package) setStoryPage(document, index int, page *Page, ctx context.Cont
 		}
 	}
 	p.commitStory(q)
+	flush()
 	return nil
 }
 
@@ -2869,17 +2887,21 @@ func remapOutlineTargets(value *DocumentStructure, sequence string, previous, cu
 // 入参: document 来源文档序号, index 来源页面序号, target 目标文档序号, position 移动后页面序号
 // 返回: error 结构、绑定、编辑限制或资源错误
 func (p *Package) moveStoryPage(document, index, target, position int) error {
+	collect, flush := newWarningBuffer(p.warning)
 	r, err := p.editStoryReader(nil)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
+	r.warning = collect
+	r.pkg.warning = collect
 	affected := p.structuredDocuments()
 	structures, owners, err := storyStructures(r, affected...)
 	if err != nil {
 		return err
 	}
 	q := p.storyCopy()
+	q.warning = collect
 	q.movePage(document, index, target, position)
 	dirty := make(map[int]bool)
 	if document == target {
@@ -2925,6 +2947,7 @@ func (p *Package) moveStoryPage(document, index, target, position int) error {
 		return err
 	}
 	p.commitStory(q)
+	flush()
 	return nil
 }
 
@@ -2932,17 +2955,21 @@ func (p *Package) moveStoryPage(document, index, target, position int) error {
 // 入参: docIndex 来源文档序号, position 移动完成后的文档序号
 // 返回: error 结构、绑定、编辑限制或资源错误
 func (p *Package) moveStoryDocument(docIndex, position int) error {
+	collect, flush := newWarningBuffer(p.warning)
 	r, err := p.editStoryReader(nil)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
+	r.warning = collect
+	r.pkg.warning = collect
 	affected := p.structuredDocuments()
 	structures, owners, err := storyStructures(r, affected...)
 	if err != nil {
 		return err
 	}
 	q := p.storyCopy()
+	q.warning = collect
 	q.moveDocument(docIndex, position)
 	newIndexByPart := make(map[string]int, len(q.documents))
 	for idx, doc := range q.documents {
@@ -2970,6 +2997,7 @@ func (p *Package) moveStoryDocument(docIndex, position int) error {
 		return err
 	}
 	p.commitStory(q)
+	flush()
 	return nil
 }
 
@@ -2977,17 +3005,21 @@ func (p *Package) moveStoryDocument(docIndex, position int) error {
 // 入参: docIndex 待删除文档序号
 // 返回: error 结构、绑定、编辑限制或资源错误
 func (p *Package) deleteStoryDocument(docIndex int) error {
+	collect, flush := newWarningBuffer(p.warning)
 	r, err := p.editStoryReader(nil)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
+	r.warning = collect
+	r.pkg.warning = collect
 	affected := p.structuredDocuments()
 	structures, _, err := storyStructures(r, affected...)
 	if err != nil {
 		return err
 	}
 	q := p.storyCopy()
+	q.warning = collect
 	q.deleteDocument(docIndex)
 	remainingOwners := q.storyPartUsage("documentstructure")
 	for oldIdx, structure := range structures {
@@ -3015,6 +3047,7 @@ func (p *Package) deleteStoryDocument(docIndex int) error {
 		return err
 	}
 	p.commitStory(q)
+	flush()
 	return nil
 }
 
@@ -3022,17 +3055,21 @@ func (p *Package) deleteStoryDocument(docIndex int) error {
 // 入参: document 文档序号, index 页面序号
 // 返回: error 结构、绑定、编辑限制或资源错误
 func (p *Package) deleteStoryPage(document, index int) error {
+	collect, flush := newWarningBuffer(p.warning)
 	r, err := p.editStoryReader(nil)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
+	r.warning = collect
+	r.pkg.warning = collect
 	affected := p.structuredDocuments()
 	structures, owners, err := storyStructures(r, affected...)
 	if err != nil {
 		return err
 	}
 	q := p.storyCopy()
+	q.warning = collect
 	q.deletePage(document, index)
 	dirty := make(map[int]bool)
 	changed, err := remapStoryPages(structures[document], p.documents[document].Pages, q.documents[document].Pages)
@@ -3068,6 +3105,7 @@ func (p *Package) deleteStoryPage(document, index int) error {
 		return err
 	}
 	p.commitStory(q)
+	flush()
 	return nil
 }
 
@@ -3279,11 +3317,12 @@ func (r *Reader) ExtractDocument(ctx context.Context, docIndex int, options *Pac
 	if docIndex < 0 || docIndex >= len(r.documents) {
 		return nil, fmt.Errorf("%w: document index", ErrInvalid)
 	}
-	configuration := PackageOptions{Limits: r.limits}
+	configuration := PackageOptions{Limits: r.limits, Warning: r.warning}
 	if options != nil {
 		configuration.Limits = mergeLimits(configuration.Limits, options.Limits)
 		configuration.MaxImagePixels = options.MaxImagePixels
 		configuration.Compact = options.Compact
+		configuration.Warning = mergeWarning(configuration.Warning, options.Warning)
 	}
 	p, err := NewPackage(r.format, &configuration)
 	if err != nil {
@@ -3301,7 +3340,11 @@ func (r *Reader) ExtractDocument(ctx context.Context, docIndex int, options *Pac
 		return nil, fmt.Errorf("%w: extracted page count", ErrLimit)
 	}
 	p.documents, p.pageCount = []Document{document}, len(document.Pages)
-	s := documentExtraction{reader: r, output: p, context: ctx, count: len(document.Pages), queued: make(map[extractionPart]bool), scanned: make(map[string]bool), scopes: make(map[string]extractionLinkScope), targets: make(map[string]map[string]int), work: p.limits.MaxXMLNodes}
+	sigDefs, err := r.signatureDefinitionParts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s := documentExtraction{reader: r, output: p, context: ctx, count: len(document.Pages), queued: make(map[extractionPart]bool), scanned: make(map[string]bool), scopes: make(map[string]extractionLinkScope), targets: make(map[string]map[string]int), sigDefs: sigDefs, work: p.limits.MaxXMLNodes}
 	for _, prior := range r.documents[:docIndex] {
 		if err := s.step(1); err != nil {
 			return nil, err
@@ -3340,7 +3383,7 @@ func (r *Reader) ExtractDocument(ctx context.Context, docIndex int, options *Pac
 		}
 	}
 	p.dirty[strings.ToLower(p.sequence)] = true
-	view := &Reader{pkg: p.partReader(), format: p.format, limits: p.limits, sequence: p.sequence, documents: p.documents, pages: p.documents[0].Pages}
+	view := &Reader{pkg: p.partReader(), format: p.format, limits: p.limits, warning: p.warning, sequence: p.sequence, documents: p.documents, pages: p.documents[0].Pages}
 	if err := p.protectImported(view, ctx); err != nil {
 		return nil, err
 	}
@@ -3533,6 +3576,9 @@ func (s *documentExtraction) part(item extractionPart) error {
 	if err := s.relationships(item.part, item.owner); err != nil {
 		return err
 	}
+	if s.sigDefs[strings.ToLower(item.part)] {
+		return nil
+	}
 	markup, err := fontUsageMarkup(value.media)
 	if err != nil {
 		return &PartError{Part: item.part, Err: err}
@@ -3540,7 +3586,7 @@ func (s *documentExtraction) part(item extractionPart) error {
 	if !markup {
 		return nil
 	}
-	tracker := newResourceMarkupScopeTracker(s.reader.format, s.reader.format == FormatOpenXPS, s.context)
+	tracker := newResourceMarkupScopeTracker(s.reader.format, s.reader.format == FormatOpenXPS, s.context).withRelaxStructure(s.output.warning != nil)
 	if _, err := decodeXMLVisit(value.data, s.output.limits, func(token xml.Token, node *xmlElement) error {
 		if _, start := token.(xml.StartElement); start {
 			if err := s.step(1); err != nil {
@@ -3555,7 +3601,7 @@ func (s *documentExtraction) part(item extractionPart) error {
 	if strings.EqualFold(item.part, s.reader.sequence) {
 		return nil
 	}
-	rewriteTracker := newResourceMarkupScopeTracker(s.reader.format, s.reader.format == FormatOpenXPS, s.context)
+	rewriteTracker := newResourceMarkupScopeTracker(s.reader.format, s.reader.format == FormatOpenXPS, s.context).withRelaxStructure(s.output.warning != nil)
 	data, err := rewriteExtractMarkup(value.data, s.output.limits, s.context, func(token xml.Token, node *xmlElement) (bool, error) {
 		skip, _, err := rewriteTracker.visit(token, node)
 		return skip, err
@@ -3577,7 +3623,7 @@ func (s *documentExtraction) part(item extractionPart) error {
 			}
 		}
 		base := item.part
-		if resourceIdentityAttribute(node, attribute, s.reader.format) {
+		if resourceIdentityAttributeWithCompatibility(node, attribute, s.reader.format, s.output.warning != nil) {
 			if attribute.Name.Local == "FixedPage.NavigateUri" {
 				if item.owner == "" {
 					return "", false, fmt.Errorf("%w: dictionary navigation lacks page context", ErrUnsupported)

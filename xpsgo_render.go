@@ -246,6 +246,9 @@ func (r *Reader) renderSelectedPage(ctx context.Context, options *RenderOptions,
 	if _, err := validateSceneOutput(bounds, transform, settings); err != nil {
 		return nil, err
 	}
+	if configuration.Limits.MaxWork == 0 {
+		settings.work = defaultScaledSceneWork(bounds, settings.samples, settings.work)
+	}
 	page, err = r.readPageSceneContent(page, false, nil, settings.context)
 	if err != nil {
 		return nil, err

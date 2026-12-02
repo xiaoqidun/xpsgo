@@ -26,6 +26,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -64,14 +65,15 @@ const (
 	signatureMethodDSA256   = "http://www.w3.org/2009/xmldsig11#dsa-sha256"
 )
 
-// opcSignatureOriginType 等常量定义OPC数字签名内容类型与关系
+// opcSignatureOriginType 等常量定义OPC数字签名内容类型、关系及空关系XML
 const (
-	opcSignatureOriginType = "application/vnd.openxmlformats-package.digital-signature-origin"
-	opcSignatureType       = "application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml"
-	opcCertificateType     = "application/vnd.openxmlformats-package.digital-signature-certificate"
-	opcSignatureOriginRel  = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin"
-	opcSignatureRel        = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/signature"
-	opcCertificateRel      = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/certificate"
+	opcSignatureOriginType   = "application/vnd.openxmlformats-package.digital-signature-origin"
+	opcSignatureType         = "application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml"
+	opcCertificateType       = "application/vnd.openxmlformats-package.digital-signature-certificate"
+	opcSignatureOriginRel    = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin"
+	opcSignatureRel          = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/signature"
+	opcCertificateRel        = "http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/certificate"
+	opcEmptyRelationshipsXML = `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`
 )
 
 // signatureCoverageRequiredPart 等常量表示数字签名覆盖检查项类别
@@ -304,7 +306,7 @@ func (r *Reader) loadSignature(ctx context.Context, part string) (*SignatureInfo
 // 返回: *SignatureInfo 声明信息, []byte 原始XML, error 读取、声明、预算或取消错误
 func (r *Reader) loadSignaturePart(info PartInfo, graph *signaturePartGraph) (*SignatureInfo, []byte, error) {
 	ctx, pkg := graph.context, graph.pkg
-	data, err := pkg.readItems(strings.ToLower(info.Name), min(r.limits.MaxPartBytes, r.limits.MaxMetadataBytes))
+	data, err := pkg.readItemsContext(ctx, strings.ToLower(info.Name), min(r.limits.MaxPartBytes, r.limits.MaxMetadataBytes))
 	if err != nil {
 		return nil, nil, &PartError{Part: info.Name, Err: err}
 	}
@@ -318,7 +320,11 @@ func (r *Reader) loadSignaturePart(info PartInfo, graph *signaturePartGraph) (*S
 		}
 		media, err := pkg.contentType(reference.Part)
 		if err != nil {
-			return nil, nil, err
+			if errors.Is(err, ErrNotFound) && signatureReferenceHasRelationshipTransform(reference) {
+				media = opcRelsType
+			} else {
+				return nil, nil, err
+			}
 		}
 		if !signaturePartMedia(r.format, media, reference.ContentType) {
 			return nil, nil, fmt.Errorf("%w: signature content type differs for %s", ErrInvalid, reference.Part)
@@ -329,6 +335,21 @@ func (r *Reader) loadSignaturePart(info PartInfo, graph *signaturePartGraph) (*S
 		return nil, nil, err
 	}
 	return result, data, nil
+}
+
+// signatureReferenceHasRelationshipTransform 判断签名引用是否指向关系部件且声明了RelationshipTransform变换
+// 入参: reference 签名部件引用
+// 返回: bool 是否为带关系变换的引用
+func signatureReferenceHasRelationshipTransform(reference SignatureReference) bool {
+	if !opcRelationshipName(reference.Part) {
+		return false
+	}
+	for _, transform := range reference.Transforms {
+		if transform.Algorithm == signatureRelationships {
+			return true
+		}
+	}
+	return false
 }
 
 // signaturePartMedia 按方言禁参规则比对包部件与签名引用声明的媒体类型，仅对非禁参自定义扩展类型规范化MIME参数比对
@@ -547,7 +568,7 @@ func (r *Reader) SignatureBindings(ctx context.Context) ([]SignatureBinding, err
 		return nil, err
 	}
 	for _, part := range parts {
-		data, err := pkg.readItems(strings.ToLower(part.Part.Name), min(r.limits.MaxPartBytes, r.limits.MaxMetadataBytes))
+		data, err := pkg.readItemsContext(ctx, strings.ToLower(part.Part.Name), min(r.limits.MaxPartBytes, r.limits.MaxMetadataBytes))
 		if err != nil {
 			return nil, &PartError{Part: part.Part.Name, Err: err}
 		}
@@ -676,7 +697,7 @@ func (g *signaturePartGraph) read() ([]SignaturePart, error) {
 		if err := g.context.Err(); err != nil {
 			return nil, err
 		}
-		if key == strings.ToLower(opcTypesName) {
+		if key == strings.ToLower(opcTypesName) || g.pkg.warning != nil && g.pkg.declaredContentType(g.pkg.names[key]) == "" {
 			continue
 		}
 		media, err := g.pkg.contentType(key)
@@ -696,7 +717,7 @@ func (g *signaturePartGraph) read() ([]SignaturePart, error) {
 			keys = append(keys, key)
 		}
 	}
-	relationships, err := g.pkg.relationships("/")
+	relationships, err := g.pkg.relationshipsContext(g.context, "/")
 	if err != nil {
 		return nil, err
 	}
@@ -729,7 +750,7 @@ func (g *signaturePartGraph) read() ([]SignaturePart, error) {
 	if !rooted {
 		return nil, fmt.Errorf("%w: digital signature origin is not targeted from package root", ErrInvalid)
 	}
-	relationships, err = g.pkg.relationships(origin)
+	relationships, err = g.pkg.relationshipsContext(g.context, origin)
 	if err != nil {
 		return nil, err
 	}
@@ -773,7 +794,7 @@ func (g *signaturePartGraph) read() ([]SignaturePart, error) {
 // 入参: source 签名部件名称
 // 返回: []PartInfo 独立证书索引, error 结构、资源或取消错误
 func (g *signaturePartGraph) certificates(source string) ([]PartInfo, error) {
-	relationships, err := g.pkg.relationships(source)
+	relationships, err := g.pkg.relationshipsContext(g.context, source)
 	if err != nil {
 		return nil, err
 	}
@@ -828,7 +849,7 @@ func (g *signaturePartGraph) target(source string, relationship Relationship, me
 	return PartInfo{Name: g.pkg.names[key], ContentType: typ, Size: int64(size)}, nil
 }
 
-// readAllowance 在解压关系部件前检查取消及累计字节预算，限制实际读取不超过声明尺寸
+// readAllowance 在解压签名图部件前检查取消及累计字节预算，限制实际读取不超过声明尺寸
 // 入参: key 逻辑部件键, size 声明解压字节数, limit 单次读取上限
 // 返回: int64 收紧后的读取上限, error 取消或预算错误
 func (g *signaturePartGraph) readAllowance(key string, size uint64, limit int64) (int64, error) {
@@ -836,7 +857,7 @@ func (g *signaturePartGraph) readAllowance(key string, size uint64, limit int64)
 		return 0, err
 	}
 	if size > uint64(g.remaining) {
-		return 0, fmt.Errorf("%w: signature relationship part %s exceeds byte budget", ErrLimit, key)
+		return 0, fmt.Errorf("%w: signature graph part %s exceeds byte budget", ErrLimit, key)
 	}
 	if g.work != nil {
 		if err := g.work(size); err != nil {
@@ -952,7 +973,7 @@ func (c *signatureCoverageGraph) collect(reader *Reader) error {
 			c.owners[key], c.parts[key], c.required[key] = "page", true, true
 		}
 	}
-	rootRelations, err := c.graph.pkg.relationships("/")
+	rootRelations, err := c.graph.pkg.relationshipsContext(c.graph.context, "/")
 	if err != nil {
 		return err
 	}
@@ -976,7 +997,7 @@ func (c *signatureCoverageGraph) collect(reader *Reader) error {
 		c.owners[strings.ToLower(origin)] = "origin"
 	}
 	if origin != "" {
-		originRelations, err := c.graph.pkg.relationships(origin)
+		originRelations, err := c.graph.pkg.relationshipsContext(c.graph.context, origin)
 		if err != nil {
 			return err
 		}
@@ -1009,7 +1030,7 @@ func (c *signatureCoverageGraph) collect(reader *Reader) error {
 		relations, cached := c.bySource[sourceKey]
 		if !cached {
 			var err error
-			relations, err = c.graph.pkg.relationships(source)
+			relations, err = c.graph.pkg.relationshipsContext(c.graph.context, source)
 			if err != nil {
 				return err
 			}
@@ -1059,7 +1080,7 @@ func (c *signatureCoverageGraph) rule(owner, typ string) (int, string) {
 	case owner == "document" && typ == namespace+"/documentstructure":
 		return signatureCoverageRequiredPart, fixedContentType("documentstructure")
 	case owner == "document" && typ == namespace+"/signature-definitions":
-		return signatureCoverageRequiredPart, fixedContentType("signaturedefinitions")
+		return signatureCoverageRequiredPart, signatureDefinitionsContentType(c.format)
 	case owner == "page" && typ == namespace+"/storyfragments":
 		return signatureCoverageRequiredPart, fixedContentType("storyfragments")
 	case owner == "page" && typ == namespace+"/required-resource":
@@ -1105,9 +1126,13 @@ func (c *signatureCoverageGraph) selectRelationships(reference SignatureReferenc
 		}
 		return c.graph.context.Err()
 	}
-	data, err := c.graph.pkg.readItems(strings.ToLower(reference.Part), min(c.graph.pkg.limits.MaxMetadataBytes, c.graph.pkg.limits.MaxPartBytes))
+	data, err := c.graph.pkg.readItemsContext(c.graph.context, strings.ToLower(reference.Part), min(c.graph.pkg.limits.MaxMetadataBytes, c.graph.pkg.limits.MaxPartBytes))
 	if err != nil {
-		return err
+		if errors.Is(err, ErrNotFound) {
+			data = []byte(opcEmptyRelationshipsXML)
+		} else {
+			return err
+		}
 	}
 	data, err = signatureRelationshipXML(data, *selection, c.graph.pkg.limits, c.graph.context)
 	if err != nil {
@@ -1137,7 +1162,7 @@ func signatureIsMetadataPart(part, media string) bool {
 	if opcRelationshipName(part) || strings.EqualFold(part, opcTypesName) || strings.EqualFold(media, opcRelsType) || strings.EqualFold(media, opcCoreType) || strings.EqualFold(media, opcSignatureType) {
 		return true
 	}
-	if strings.EqualFold(media, fixedContentType("signaturedefinitions")) || strings.EqualFold(media, fixedContentType("discard-control")) {
+	if strings.EqualFold(media, fixedContentType("signaturedefinitions")) || strings.EqualFold(media, xpsSignatureDefinitionsType) || strings.EqualFold(media, fixedContentType("discard-control")) {
 		return true
 	}
 	known, _ := printResourceMedia(media)
@@ -1162,6 +1187,11 @@ func signatureNamespaces(info *SignatureInfo, data []byte, graph *signaturePartG
 	var result []SignatureNamespace
 	inspect := func(part, media string, data []byte, ids map[string]bool) error {
 		known := signatureKnownNamespaces(media, format)
+		if graph.pkg.warning != nil && (strings.EqualFold(media, fixedContentType("documentstructure")) || strings.EqualFold(media, fixedContentType("storyfragments"))) {
+			for _, uri := range structureNamespaces(format, true) {
+				known[uri] = true
+			}
+		}
 		for _, namespace := range namespaces {
 			if err := checkContext(graph.context); err != nil {
 				return err
@@ -1214,11 +1244,17 @@ func signatureNamespaces(info *SignatureInfo, data []byte, graph *signaturePartG
 		if !compositionXML(media) {
 			continue
 		}
-		data, err := graph.pkg.readItems(key, signaturePartByteLimit(reference.Part, media, graph.pkg.limits))
+		partName := graph.pkg.names[key]
+		data, err := graph.pkg.readItemsContext(graph.context, key, signaturePartByteLimit(reference.Part, media, graph.pkg.limits))
 		if err != nil {
-			return nil, &PartError{Part: reference.Part, Err: err}
+			if errors.Is(err, ErrNotFound) && signatureReferenceHasRelationshipTransform(reference) {
+				data = []byte(opcEmptyRelationshipsXML)
+				partName = reference.Part
+			} else {
+				return nil, &PartError{Part: reference.Part, Err: err}
+			}
 		}
-		if err := inspect(graph.pkg.names[key], media, data, nil); err != nil {
+		if err := inspect(partName, media, data, nil); err != nil {
 			return nil, err
 		}
 	}
@@ -1263,6 +1299,10 @@ func signatureKnownNamespaces(media string, format Format) map[string]bool {
 		}
 	case fixedContentType("signaturedefinitions"):
 		known[formatNamespace(format)+"/signature-definitions"] = true
+	case xpsSignatureDefinitionsType:
+		if format == FormatXPS {
+			known[formatNamespace(format)+"/signature-definitions"] = true
+		}
 	case fixedContentType("documentstructure"), fixedContentType("storyfragments"):
 		known[structureNamespace(format)] = true
 	case fixedContentType("discard-control"):
@@ -2657,10 +2697,10 @@ func signatureRelationshipXML(data []byte, transform SignatureTransform, limits 
 		return nil, err
 	}
 	limit := min(limits.MaxMetadataBytes, limits.MaxPartBytes, limits.MaxPackageBytes)
-	if int64(len(data)) > limit || transform.Algorithm != signatureRelationships {
-		if int64(len(data)) > limit {
-			return nil, fmt.Errorf("%w: relationship transform input", ErrLimit)
-		}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: relationship transform input", ErrLimit)
+	}
+	if transform.Algorithm != signatureRelationships {
 		return nil, fmt.Errorf("%w: relationship transform algorithm", ErrInvalid)
 	}
 	root, err := decodeXMLVisit(data, limits, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })

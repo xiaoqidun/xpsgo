@@ -182,7 +182,7 @@ func validateCompositionFonts(source *compositionSource, budget *compositionBudg
 	if err := budget.step(len(source.parts)); err != nil {
 		return nil, err
 	}
-	c := &compositionFontCheck{source: source, budget: budget, pkg: &packageReader{parts: make(map[string][]*zip.File), names: make(map[string]string), data: make(map[string][]byte), defaults: make(map[string]string), overrides: make(map[string]string), limits: budget.limits}, markup: make(map[string]*compositionFontMarkup), data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontOS2Metrics), relations: make(map[string]map[string]bool)}
+	c := &compositionFontCheck{source: source, budget: budget, pkg: &packageReader{parts: make(map[string][]*zip.File), names: make(map[string]string), data: make(map[string][]byte), defaults: make(map[string]string), overrides: make(map[string]string), limits: budget.limits, warning: source.warning}, markup: make(map[string]*compositionFontMarkup), data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontOS2Metrics), relations: make(map[string]map[string]bool)}
 	selected := make(map[string]bool)
 	pending := make(map[compositionFontPage]bool)
 	for index, active := range source.selected {
@@ -395,15 +395,17 @@ func (c *compositionFontCheck) parse(part packagePart, whole bool) (*composition
 		}
 	}
 	result := &compositionFontMarkup{}
+	relaxStructure := c.budget.warning != nil || c.source.warning != nil
 	selectAlt := false
 	if index == nil {
 		var err error
-		selectAlt, err = compositionCanProjectTargetChoices(part, c.source.format, c.source.targetFormat, c.budget)
+		definition := c.source.sigDefs[strings.ToLower(part.name)] || matchSignatureDefinitionsContentType(c.source.format, part.media)
+		selectAlt, err = compositionCanProjectTargetChoices(part, c.source.format, c.source.targetFormat, definition, relaxStructure, c.budget)
 		if err != nil {
 			return nil, &PartError{Part: part.name, Err: err}
 		}
 	}
-	tracker := newResourceMarkupScopeTrackerWithAlternate(c.source.format, c.source.format == FormatOpenXPS, selectAlt, c.budget.context)
+	tracker := newResourceMarkupScopeTrackerWithAlternate(c.source.format, c.source.format == FormatOpenXPS, selectAlt, c.budget.context).withRelaxStructure(relaxStructure)
 	visit := func(token xml.Token, node *xmlElement) error {
 		if err := c.budget.step(1); err != nil {
 			return err
@@ -700,8 +702,7 @@ func (c *compositionFontCheck) font(glyphs Glyphs) (*fontOS2Metrics, error) {
 		return nil, &PartError{Part: part.name, Err: fmt.Errorf("%w: composition font requires obfuscation", ErrRestricted)}
 	}
 	if rights&0x200 != 0 {
-		_, outlines := face.tables["glyf"]
-		if outlines || face.cff {
+		if fontFaceHasVectorOutline(face) {
 			return nil, &PartError{Part: part.name, Err: fmt.Errorf("%w: bitmap-only composition font contains outlines", ErrRestricted)}
 		}
 		maxp, err := fontMetricsTable(face, "maxp", 6)
@@ -993,7 +994,8 @@ func rewriteCompositionMarkup(value packagePart, options compositionMarkupOption
 		if err := budget.scan(int64(len(value.data))); err != nil {
 			return nil, err
 		}
-		tracker := newResourceMarkupScopeTracker(options.format, options.format == FormatOpenXPS, budget.context)
+		relaxStructure := budget.warning != nil || (options.source != nil && options.source.warning != nil)
+		tracker := newResourceMarkupScopeTracker(options.format, options.format == FormatOpenXPS, budget.context).withRelaxStructure(relaxStructure)
 		visit := func(token xml.Token, node *xmlElement) error {
 			if err := budget.step(1); err != nil {
 				return err
@@ -1008,7 +1010,7 @@ func rewriteCompositionMarkup(value packagePart, options compositionMarkupOption
 			if skip {
 				return nil
 			}
-			if node.Name.Space == structureNamespace(options.format) || node.Name.Space == mcNamespace && !slices.Contains([]string{"AlternateContent", "Choice", "Fallback"}, node.Name.Local) {
+			if matchStructureNamespace(node.Name.Space, options.format, relaxStructure) || node.Name.Space == mcNamespace && !slices.Contains([]string{"AlternateContent", "Choice", "Fallback"}, node.Name.Local) {
 				return fmt.Errorf("%w: composition markup element %s", ErrUnsupported, node.Name.Local)
 			}
 			if err := budget.step(len(node.Attr)); err != nil {
@@ -1081,15 +1083,16 @@ func rewriteCompositionMarkup(value packagePart, options compositionMarkupOption
 		aliases[key] = target
 		return target, nil
 	}
-	collector := newCompositionNameCollector(options.format, budget)
+	collector := newCompositionNameCollector(options.format, options.source, budget)
 	if err := budget.scan(int64(len(value.data))); err != nil {
 		return nil, err
 	}
+	relaxRewrite := budget.warning != nil || (options.source != nil && options.source.warning != nil)
 	var rewriteTracker *resourceMarkupScopeTracker
 	if compositionIndexRoot(value.media) != "" {
-		rewriteTracker = newResourceMarkupIgnoreTracker(options.format, options.format == FormatOpenXPS, budget.context)
+		rewriteTracker = newResourceMarkupIgnoreTracker(options.format, options.format == FormatOpenXPS, budget.context).withRelaxStructure(relaxRewrite)
 	} else {
-		rewriteTracker = newResourceMarkupScopeTracker(options.format, options.format == FormatOpenXPS, budget.context)
+		rewriteTracker = newResourceMarkupScopeTracker(options.format, options.format == FormatOpenXPS, budget.context).withRelaxStructure(relaxRewrite)
 	}
 	filter := func(token xml.Token, node *xmlElement) (bool, error) {
 		skip, _, err := rewriteTracker.visit(token, node)
@@ -1281,8 +1284,7 @@ func newCompositionNames(plan *compositionPlan) (*compositionNames, error) {
 		}
 		names, exists := pageCache[pageKey]
 		if !exists {
-			collector := newCompositionNameCollector(source.format, b)
-			collector.source = source
+			collector := newCompositionNameCollector(source.format, source, b)
 			collector.retain = retain
 			documentKey := compositionPartKey{source: instance.source, part: strings.ToLower(source.documents[owner].Part), document: -1, page: -1}
 			if !collector.retain {
@@ -1524,15 +1526,18 @@ func (n *compositionNames) document(format Format, document int, order []int, pa
 }
 
 // newCompositionNameCollector 建立仅理解固定布局和MCE名称语义的收集器
-// 入参: format 源格式, budget 共享预算
+// 入参: format 源格式, source 可选源快照, budget 共享预算
 // 返回: compositionNameCollector 名称收集器
-func newCompositionNameCollector(format Format, budget *compositionBudget) compositionNameCollector {
+func newCompositionNameCollector(format Format, source *compositionSource, budget *compositionBudget) compositionNameCollector {
 	namespace := formatNamespace(format)
-	understood := map[string]bool{namespace: true, namespace + "/resourcedictionary-key": true, structureNamespace(format): true, mcNamespace: true, xmlNamespace: true}
+	understood := map[string]bool{namespace: true, namespace + "/resourcedictionary-key": true, mcNamespace: true, xmlNamespace: true}
+	for _, uri := range structureNamespaces(format, budget.warning != nil || (source != nil && source.warning != nil)) {
+		understood[uri] = true
+	}
 	if format == FormatOpenXPS {
 		understood[openXPS3DNamespace] = true
 	}
-	return compositionNameCollector{budget: budget, format: format, retain: true, mce: compatibilityProcessor{understood: understood, context: budget.context}}
+	return compositionNameCollector{budget: budget, source: source, format: format, retain: true, mce: compatibilityProcessor{understood: understood, context: budget.context}}
 }
 
 // root 校验原始部件并计入扫描预算，不以过滤后的树替代保留标记
@@ -1565,7 +1570,7 @@ func (c *compositionNameCollector) root(part packagePart, local string) (*xmlEle
 		return nil, err
 	}
 	nodes := 0
-	tracker := newResourceMarkupScopeTracker(c.format, c.format == FormatOpenXPS, c.budget.context)
+	tracker := newResourceMarkupScopeTracker(c.format, c.format == FormatOpenXPS, c.budget.context).withRelaxStructure(c.budget.warning != nil || (c.source != nil && c.source.warning != nil))
 	visit := func(token xml.Token, node *xmlElement) error {
 		if err := c.budget.step(1); err != nil {
 			return err
@@ -2473,8 +2478,8 @@ func (g *compositionProtectionGraph) add(name, media string) error {
 func (g *compositionProtectionGraph) markup(part packagePart) error {
 	knownPrint, capabilities := printResourceMedia(part.media)
 	layout, err := fontUsageMarkup(part.media)
-	definition := strings.EqualFold(part.media, fixedContentType("signaturedefinitions"))
-	if err != nil && !knownPrint {
+	definition := g.source.isSignatureDefinitionsPart(strings.ToLower(part.name), part.media)
+	if err != nil && !knownPrint && !definition {
 		return err
 	}
 	if !layout && !knownPrint && !definition {
@@ -2506,7 +2511,7 @@ func (g *compositionProtectionGraph) markup(part packagePart) error {
 	}
 	nodes := 0
 	var printVersion uint32
-	tracker := newResourceMarkupScopeTracker(g.source.format, g.source.format == FormatOpenXPS, g.budget.context)
+	tracker := newResourceMarkupScopeTracker(g.source.format, g.source.format == FormatOpenXPS, g.budget.context).withRelaxStructure(g.budget.warning != nil || g.source.warning != nil)
 	visit := func(token xml.Token, node *xmlElement) error {
 		if err := g.budget.step(1); err != nil {
 			return err

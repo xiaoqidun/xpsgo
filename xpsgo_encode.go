@@ -612,7 +612,7 @@ func (p *pageEncoder) resourceDictionary(dict *ResourceDictionary, depth int, re
 			if typed == nil || typed.ResourceKey != "" {
 				return nil, fmt.Errorf("%w: invalid geometry resource definition %q", ErrInvalid, entry.Key)
 			}
-			child, err = p.geometry(typed, depth+1)
+			child, err = p.geometryWithMode(typed, depth+1, true)
 		case *Matrix:
 			if typed == nil || !geometryFillMatrixFinite(*typed) {
 				return nil, fmt.Errorf("%w: invalid matrix resource definition %q", ErrInvalid, entry.Key)
@@ -1522,13 +1522,6 @@ func (p *pageEncoder) glyphIndices(values []GlyphCluster, depth int) (string, er
 		}
 	}
 	return output.String(), nil
-}
-
-// geometry 编码所有路径段及填充、描边标志，缺省标志统一时使用紧凑几何，其余采用显式段元素
-// 入参: value 几何模型, depth 几何节点深度
-// 返回: *xmlElement 几何节点, error 模型或预算错误
-func (p *pageEncoder) geometry(value *Geometry, depth int) (*xmlElement, error) {
-	return p.geometryWithMode(value, depth, true)
 }
 
 // geometryWithMode 按可选缩写判定编码PathGeometry节点，避免非紧凑路径在属性预检后重复消耗预算

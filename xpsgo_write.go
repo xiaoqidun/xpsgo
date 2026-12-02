@@ -376,7 +376,7 @@ func (r *Reader) interleavePriorities(ctx context.Context) (map[string]int, erro
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		if key == strings.ToLower(opcTypesName) {
+		if key == strings.ToLower(opcTypesName) || r.pkg.warning != nil && r.pkg.declaredContentType(r.pkg.names[key]) == "" {
 			continue
 		}
 		media, err := r.pkg.contentType(r.pkg.names[key])
@@ -392,11 +392,23 @@ func (r *Reader) interleavePriorities(ctx context.Context) (map[string]int, erro
 			priority[relKey] = max(priority[relKey], 4)
 		}
 	}
-	if rootRels, err := r.pkg.relationships("/"); err == nil {
-		if target, err := discardControlTarget(rootRels, r.format); err == nil && target != "" {
-			key := strings.ToLower(target)
-			priority[key] = max(priority[key], 5)
+	rootRels, err := r.pkg.relationshipsContext(ctx, "/")
+	if err != nil {
+		return nil, err
+	}
+	target, err := discardControlTarget(rootRels, r.format)
+	if err != nil {
+		return nil, err
+	}
+	if target != "" {
+		key := strings.ToLower(target)
+		if _, exists := r.pkg.parts[key]; !exists {
+			return nil, fmt.Errorf("%w: discard control part %q missing", ErrInvalid, target)
 		}
+		if _, err := r.pkg.contentType(target); err != nil {
+			return nil, err
+		}
+		priority[key] = max(priority[key], 5)
 	}
 	seqKey := strings.ToLower(r.sequence)
 	priority[seqKey] = max(priority[seqKey], 2)
@@ -417,7 +429,7 @@ func (r *Reader) interleavePriorities(ctx context.Context) (map[string]int, erro
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		relations, err := r.pkg.relationships(owner)
+		relations, err := r.pkg.relationshipsContext(ctx, owner)
 		if err != nil {
 			return nil, err
 		}
@@ -435,6 +447,9 @@ func (r *Reader) interleavePriorities(ctx context.Context) (map[string]int, erro
 			key := strings.ToLower(target)
 			if _, exists := r.pkg.parts[key]; !exists {
 				return nil, fmt.Errorf("%w: missing interleaved PrintTicket %s", ErrInvalid, target)
+			}
+			if _, err := r.pkg.contentType(target); err != nil {
+				return nil, err
 			}
 			priority[key] = max(priority[key], 3)
 		}
@@ -634,7 +649,8 @@ func (r *Reader) writeInterleaved(ctx context.Context, output io.Writer, options
 					}
 					part.input = nil
 				}
-				if err := writeInterleavePiece(ctx, archive, part, last, payload[:count], options, compressor, &candidate, buffer); err != nil {
+				header := interleavePieceHeader(part, part.index, last)
+				if err := writeZIPBufferEntry(ctx, archive, header, payload[:count], options.Compression, compressor, &candidate, buffer); err != nil {
 					return counted.count, err
 				}
 				part.index++
@@ -676,6 +692,11 @@ func (r *Reader) interleavePlan(ctx context.Context, options WriteOptions) ([]*i
 		if _, exists := r.pkg.parts[key]; !exists {
 			return nil, fmt.Errorf("%w: interleaved order part %s missing", ErrInvalid, part)
 		}
+		if key != strings.ToLower(opcTypesName) {
+			if _, err := r.pkg.contentType(r.pkg.names[key]); err != nil {
+				return nil, err
+			}
+		}
 		if _, duplicate := order[key]; duplicate {
 			return nil, fmt.Errorf("%w: interleaved order part %s repeated", ErrInvalid, part)
 		}
@@ -686,6 +707,9 @@ func (r *Reader) interleavePlan(ctx context.Context, options WriteOptions) ([]*i
 	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
+		}
+		if key != strings.ToLower(opcTypesName) && r.pkg.warning != nil && r.pkg.declaredContentType(r.pkg.names[key]) == "" {
+			continue
 		}
 		size, err := r.pkg.partSize(key)
 		if err != nil {
@@ -775,14 +799,6 @@ func interleavePieceHeader(part *interleavePart, index int, last bool) zip.FileH
 	header.CompressedSize, header.UncompressedSize = 0, 0
 	header.CompressedSize64, header.UncompressedSize64, header.CRC32 = 0, 0, 0
 	return header
-}
-
-// writeInterleavePiece 写出单个独立CRC分片，优化仅比较该片Deflate候选与直接存储
-// 入参: ctx 取消Context, archive 输出ZIP, part 部件状态, last 是否末片, data 分片字节, options 压缩参数, compressor 复用压缩器, candidate 复用候选, buffer 输出缓冲
-// 返回: error 压缩、取消或输出错误
-func writeInterleavePiece(ctx context.Context, archive zipEntryWriter, part *interleavePart, last bool, data []byte, options WriteOptions, compressor *flate.Writer, candidate *compressionBuffer, buffer []byte) error {
-	header := interleavePieceHeader(part, part.index, last)
-	return writeZIPBufferEntry(ctx, archive, header, data, options.Compression, compressor, candidate, buffer)
 }
 
 // writeMemory 写出内存包，保留未修改条目的元数据与分片，Original沿用导入压缩方法且新条目采用Deflate

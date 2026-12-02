@@ -92,6 +92,8 @@ type cffFontParser struct {
 type fontSource struct {
 	face         *fontFace
 	metrics      *fontMetrics
+	part         string
+	warning      func(Diagnostic)
 	cmapOnce     sync.Once
 	cmap         *fontCmap
 	cmapErr      error
@@ -282,8 +284,8 @@ func parseCFFFont(set *cffSet, index int) (*cffFont, error) {
 	return parseCFFFontWithOptions(set, index, false)
 }
 
-// parseCFFFontWithOptions 按指定严格度解析CFF字体，在OpenType宿主模式下允许将非CID字体Encoding异常降级为诊断
-// 入参: set 已解析的字体集, index 字体集中的零基序号, tolerateEncoding 是否容忍非CID字体Encoding解析失败并记录诊断
+// parseCFFFontWithOptions 解析CFF字体，在OpenType宿主模式下按ISO/IEC 14496-22忽略非CID字体的Encoding表
+// 入参: set 已解析的字体集, index 字体集中的零基序号, tolerateEncoding 是否按OpenType宿主模式忽略非CID字体Encoding表
 // 返回: *cffFont 字体程序, error 结构、能力或资源限制错误
 func parseCFFFontWithOptions(set *cffSet, index int, tolerateEncoding bool) (*cffFont, error) {
 	if set == nil || index < 0 || index >= len(set.top) || index >= len(set.names) {
@@ -567,18 +569,25 @@ func cffTranslateGlyph(geometry *Geometry, offset Point) error {
 // 入参: face 已校验封装范围的字体面，使用期间不得修改其数据
 // 返回: *fontSource 字体访问器, error 度量表错误
 func newFontSource(face *fontFace) (*fontSource, error) {
+	return newFontSourceWithWarning(face, "", nil)
+}
+
+// newFontSourceWithWarning 解析共用字体度量并绑定非标准cmap恢复警告回调
+// 入参: face 已校验封装范围的字体面，使用期间不得修改其数据, part 所属字体部件URI, warning 非标准恢复警告回调
+// 返回: *fontSource 字体访问器, error 度量表错误
+func newFontSourceWithWarning(face *fontFace, part string, warning func(Diagnostic)) (*fontSource, error) {
 	metrics, err := parseFontMetrics(face)
 	if err != nil {
 		return nil, err
 	}
-	return &fontSource{face: face, metrics: metrics}, nil
+	return &fontSource{face: face, metrics: metrics, part: part, warning: warning}, nil
 }
 
 // loadCmap 初始化选定字符映射，结果及错误由一次性初始化机制保护
 func (f *fontSource) loadCmap() {
 	data, err := f.face.table("cmap")
 	if err == nil {
-		f.cmap, err = parseFontCmap(data, uint32(f.metrics.numGlyphs))
+		f.cmap, err = parseFontCmapWithWarning(data, uint32(f.metrics.numGlyphs), f.part, f.warning)
 	}
 	f.cmapErr = err
 }
@@ -1013,7 +1022,11 @@ func (f *fontSource) glyphBoldOutline(gid uint16, radius float64) (Geometry, err
 		}
 		return cmp.Compare(a.end.Y, b.end.Y)
 	})
-	return walkEdgesToGeometry(region.edges), nil
+	geom, err := edgesToClosedGeometryContext(options.context, region.edges, false)
+	if err != nil {
+		return Geometry{}, err
+	}
+	return *geom, nil
 }
 
 // glyphBitmapOutline 按请求尺寸与书写方向解码指定位图字形，并将非零像素行程导出为UnitsPerEm设计单位闭合几何

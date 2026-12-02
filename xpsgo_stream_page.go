@@ -1174,7 +1174,7 @@ func (p *streamPackage) registerPagePart(part *streamPart) {
 // preparePagePackage 建立临时完整部件后端，并通过独立关系快照支持未结束的元数据，不伪造完整部件
 func (p *streamPackage) preparePagePackage() {
 	if p.needsIndex() && p.pagePkg == nil {
-		p.pagePkg = &packageReader{limits: p.options.Limits, parts: make(map[string][]*zip.File), names: make(map[string]string), defaults: p.types.defaults, overrides: p.types.overrides, cache: p.cache}
+		p.pagePkg = &packageReader{limits: p.options.Limits, warning: p.options.Warning, parts: make(map[string][]*zip.File), names: make(map[string]string), defaults: p.types.defaults, overrides: p.types.overrides, cache: p.cache}
 		p.pagePkg.open = func(key string) (io.ReadCloser, error) {
 			part := p.parts[key]
 			if part == nil || part.reclaimed || part.partiallyReclaimed || part.compactData == nil && (!part.isComplete() || len(part.entries) != part.last+1) {
@@ -1424,7 +1424,7 @@ func (p *streamPackage) notifyPage(source *Reader, index int, parsed *Page) erro
 	if err := p.startDiscard(source, index); err != nil {
 		return err
 	}
-	view := &Reader{pkg: source.pkg, limits: source.limits, format: source.format, sequence: source.sequence, documents: source.documents, pages: source.pages, fixedXML: source.fixedXML}
+	view := &Reader{pkg: source.pkg, limits: source.limits, warning: source.warning, format: source.format, sequence: source.sequence, documents: source.documents, pages: source.pages, fixedXML: source.fixedXML}
 	pageView := &streamPageView{reader: view, owner: p, format: source.format, index: index, streamIncomplete: source == p.index && (!p.centralVerified || p.reclaimed), context: p.context, parsedPage: parsed, parsedHeader: pageHeaderFromPage(parsed)}
 	defer func() {
 		pageView.close()
@@ -2161,22 +2161,26 @@ func (r *Reader) streamReadStoryFragmentsPart(ctx context.Context, part string) 
 	if err != nil {
 		return nil, false, &PartError{Part: part, Err: err}
 	}
+	relax := r.warning != nil
 	root, err := decodeXMLVisit(data, r.limits, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
 	if err == nil {
-		root, err = preprocessXMLContext(root, []string{structureNamespace(r.format)}, ctx)
+		root, err = preprocessXMLContext(root, structureNamespaces(r.format, relax), ctx)
 	}
 	if err != nil {
 		return nil, false, &PartError{Part: part, Err: err}
 	}
-	if root.Name.Space != structureNamespace(r.format) || root.Name.Local != "StoryFragments" {
+	if !matchStructureNamespace(root.Name.Space, r.format, relax) || root.Name.Local != "StoryFragments" {
 		return nil, false, &PartError{Part: part, Element: root.Name.Local, Err: fmt.Errorf("%w: expected StoryFragments root", ErrInvalid)}
 	}
-	result, err := parseStoryFragments(root, structureNamespace(r.format), r.limits.MaxXMLDepth)
+	result, err := parseStoryFragments(root, root.Name.Space, r.limits.MaxXMLDepth)
 	if err != nil {
 		return nil, false, &PartError{Part: part, Element: root.Name.Local, Err: err}
 	}
 	if err := checkContext(ctx); err != nil {
 		return nil, false, err
+	}
+	if root.Name.Space != structureNamespace(r.format) {
+		emitWarning(r.warning, Diagnostic{Part: part, Element: root.Name.Local, Message: fmt.Sprintf("cross-dialect structure namespace %q used in %s document", root.Name.Space, r.format)})
 	}
 	result.Part = part
 	return result, true, nil
@@ -2248,22 +2252,26 @@ func (r *Reader) streamReadDocumentStructurePart(ctx context.Context, part strin
 	if err != nil {
 		return nil, false, 0, &PartError{Part: part, Err: err}
 	}
+	relax := r.warning != nil
 	root, err := decodeXMLVisit(data, r.limits, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
 	if err == nil {
-		root, err = preprocessXMLContext(root, []string{structureNamespace(r.format)}, ctx)
+		root, err = preprocessXMLContext(root, structureNamespaces(r.format, relax), ctx)
 	}
 	if err != nil {
 		return nil, false, 0, &PartError{Part: part, Err: err}
 	}
-	if root.Name.Space != structureNamespace(r.format) || root.Name.Local != "DocumentStructure" {
+	if !matchStructureNamespace(root.Name.Space, r.format, relax) || root.Name.Local != "DocumentStructure" {
 		return nil, false, 0, &PartError{Part: part, Element: root.Name.Local, Err: fmt.Errorf("%w: expected DocumentStructure root", ErrInvalid)}
 	}
-	result, err := parseDocumentStructure(root, structureNamespace(r.format), pageLimit)
+	result, err := parseDocumentStructure(root, root.Name.Space, pageLimit)
 	if err != nil {
 		return nil, false, 0, &PartError{Part: part, Element: root.Name.Local, Err: err}
 	}
 	if err := checkContext(ctx); err != nil {
 		return nil, false, 0, err
+	}
+	if root.Name.Space != structureNamespace(r.format) {
+		emitWarning(r.warning, Diagnostic{Part: part, Element: root.Name.Local, Message: fmt.Sprintf("cross-dialect structure namespace %q used in %s document", root.Name.Space, r.format)})
 	}
 	result.Part = part
 	maxPage := 0
@@ -2539,7 +2547,7 @@ func (p *streamPackage) emitMetadataCallbacks() error {
 		if err := checkContext(p.context); err != nil {
 			return err
 		}
-		probe := &Reader{pkg: p.pagePkg, limits: p.options.Limits}
+		probe := &Reader{pkg: p.pagePkg, limits: p.options.Limits, warning: p.options.Warning}
 		var props *CoreProperties
 		var arrived bool
 		var err error
@@ -3075,7 +3083,7 @@ func (p *streamPackage) appendLayoutReference(part *streamPart, node *xmlElement
 	var page PageReference
 	var err error
 	if strings.EqualFold(part.name, p.index.sequence) {
-		target, err = p.index.readDocumentReference(part.name, node)
+		target, err = referencePart(part.name, node)
 	} else {
 		if len(s.pages) >= p.options.Limits.MaxPageCount {
 			return fmt.Errorf("%w: streamed document page count", ErrLimit)

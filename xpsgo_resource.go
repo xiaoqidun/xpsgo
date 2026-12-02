@@ -98,12 +98,15 @@ type resourceReachability struct {
 	parts  []string
 }
 
-// OptimizationOptions 设置资源优化的扫描字节、遍历、比对、重写工作上限及紧凑字体字形重映射，零值采用包上限
-// 快照校验及字体使用预检沿用阅读器上限，CompactGIDs仅作用于Package.SubsetFonts
+// OptimizationOptions 设置资源优化的扫描字节、工作量上限、紧凑字形重映射与图像有损压缩参数，零值采用默认值
+// CompactGIDs仅作用于Package.SubsetFonts；Lossy、Quality与MaxDPI仅作用于Package.RecompressImages
 type OptimizationOptions struct {
 	MaxBytes    int64
 	MaxWork     int
 	CompactGIDs bool
+	Lossy       bool
+	Quality     int
+	MaxDPI      float64
 }
 
 // ResourceOptimization 记录字体子集化或图像重压缩前后的逻辑字节数及替换状态
@@ -159,6 +162,7 @@ type resourceAlternateState struct {
 type resourceMarkupScopeTracker struct {
 	format             Format
 	models             bool
+	relaxStructure     bool
 	selectAlternate    bool
 	ignoreOnly         bool
 	processor          compatibilityProcessor
@@ -181,13 +185,6 @@ type ResourceRemoval struct {
 func DefaultOptimizationOptions() OptimizationOptions {
 	limits := DefaultLimits()
 	return OptimizationOptions{MaxBytes: limits.MaxPackageBytes, MaxWork: limits.MaxXMLNodes}
-}
-
-// parseResourceGraph 按文档格式建立单页资源图，并将引用绑定固定于定义时的查找结果
-// 入参: part 页面部件URI, root 预处理页面, format 文档格式, limits 累计节点与深度上限, load 包内字典加载器
-// 返回: *resourceGraph 资源图, error 结构、引用或资源限制错误
-func parseResourceGraph(part string, root *xmlElement, format Format, limits Limits, load resourceLoader) (*resourceGraph, error) {
-	return parseResourceGraphContext(part, root, format, limits, load, nil)
 }
 
 // parseResourceGraphContext 共用资源图绑定，在每个节点及字典读取前检查取消
@@ -1234,6 +1231,10 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 		return nil, err
 	}
 	keys := slices.Sorted(maps.Keys(r.pkg.parts))
+	sigDefs, err := r.signatureDefinitionParts(budget.context)
+	if err != nil {
+		return nil, err
+	}
 	g := resourceReachability{edges: make(map[string]map[string]bool), roots: map[string]bool{"/": true}, budget: budget, parts: keys}
 	var pages []string
 	dictEdges := make(map[string]map[string]bool)
@@ -1268,7 +1269,7 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 			continue
 		}
 		markup := false
-		if !opcRelationshipName(part) {
+		if !opcRelationshipName(part) && !sigDefs[key] {
 			markup, err = fontUsageMarkup(media)
 			if err != nil {
 				return nil, &PartError{Part: part, Err: err}
@@ -1339,7 +1340,8 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 		}
 		dictionary := strings.EqualFold(media, resourceDictionaryContentType)
 		modelMarkup := false
-		tracker := newResourceMarkupScopeTrackerWithAlternate(r.format, true, selectAlternate, budget.context)
+		relaxStructure := r.warning != nil
+		tracker := newResourceMarkupScopeTrackerWithAlternate(r.format, true, selectAlternate, budget.context).withRelaxStructure(relaxStructure)
 		root, err := decodeXMLVisit(data, r.limits, func(token xml.Token, node *xmlElement) error {
 			if discard {
 				if _, start := token.(xml.StartElement); !start {
@@ -1393,7 +1395,7 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 						return err
 					}
 				}
-				if includeNavigation && resourceIdentityAttribute(node, a, r.format) {
+				if includeNavigation && resourceIdentityAttributeWithCompatibility(node, a, r.format, relaxStructure) {
 					if dictionary && a.Name.Local == "FixedPage.NavigateUri" {
 						dictNavigations[key] = append(dictNavigations[key], a.Value)
 						continue
@@ -1429,7 +1431,7 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 					return nil, err
 				}
 			}
-		} else if _, err := preprocessXMLContext(root, []string{formatNamespace(r.format), formatNamespace(r.format) + "/resourcedictionary-key", structureNamespace(r.format)}, budget.context); err != nil {
+		} else if _, err := preprocessXMLContext(root, append([]string{formatNamespace(r.format), formatNamespace(r.format) + "/resourcedictionary-key"}, structureNamespaces(r.format, relaxStructure)...), budget.context); err != nil {
 			return nil, &PartError{Part: part, Err: err}
 		}
 	}
@@ -1508,6 +1510,10 @@ func (g *resourceReachability) reachableFrom(roots map[string]bool, potential bo
 // 入参: budget 累计扫描和遍历预算
 // 返回: map[string]bool 不应合并的部件键, error 标记、引用或预算错误
 func (r *Reader) resourceIdentityReferences(budget *resourceMergeBudget) (map[string]bool, error) {
+	sigDefs, err := r.signatureDefinitionParts(budget.context)
+	if err != nil {
+		return nil, err
+	}
 	result := make(map[string]bool)
 	var pages []string
 	dictEdges := make(map[string]map[string]bool)
@@ -1517,7 +1523,7 @@ func (r *Reader) resourceIdentityReferences(budget *resourceMergeBudget) (map[st
 			return nil, err
 		}
 		part := r.pkg.names[key]
-		if key == strings.ToLower(opcTypesName) || opcRelationshipName(part) {
+		if key == strings.ToLower(opcTypesName) || opcRelationshipName(part) || sigDefs[key] {
 			continue
 		}
 		media, err := r.pkg.contentType(part)
@@ -1578,7 +1584,7 @@ func (r *Reader) resourceIdentityReferences(budget *resourceMergeBudget) (map[st
 					}
 					continue
 				}
-				if !resourceIdentityAttribute(node, a, r.format) {
+				if !resourceIdentityAttributeWithCompatibility(node, a, r.format, r.warning != nil) {
 					continue
 				}
 				if dictionary && a.Name.Local == "FixedPage.NavigateUri" {
@@ -1625,11 +1631,18 @@ func (r *Reader) resourceIdentityReferences(budget *resourceMergeBudget) (map[st
 // 入参: node 属性所属元素, attribute 原始属性, format 包格式
 // 返回: bool 是否承载独立身份引用
 func resourceIdentityAttribute(node *xmlElement, attribute xml.Attr, format Format) bool {
+	return resourceIdentityAttributeWithCompatibility(node, attribute, format, false)
+}
+
+// resourceIdentityAttributeWithCompatibility 判断布局导航及目录目标属性，按relaxStructure标记放行跨方言结构命名空间
+// 入参: node 属性所属元素, attribute 原始属性, format 包格式, relaxStructure 是否允许跨方言结构命名空间
+// 返回: bool 是否承载独立身份引用
+func resourceIdentityAttributeWithCompatibility(node *xmlElement, attribute xml.Attr, format Format, relaxStructure bool) bool {
 	if attribute.Name.Space != "" {
 		return false
 	}
 	layout := node.Name.Space == formatNamespace(format) && slices.Contains([]string{"Canvas", "Path", "Glyphs"}, node.Name.Local) && attribute.Name.Local == "FixedPage.NavigateUri"
-	outline := node.Name == (xml.Name{Space: structureNamespace(format), Local: "OutlineEntry"}) && attribute.Name.Local == "OutlineTarget"
+	outline := matchStructureNamespace(node.Name.Space, format, relaxStructure) && node.Name.Local == "OutlineEntry" && attribute.Name.Local == "OutlineTarget"
 	return layout || outline
 }
 
@@ -1829,6 +1842,19 @@ func newResourceMarkupIgnoreTracker(format Format, models bool, ctx context.Cont
 	return tracker
 }
 
+// withRelaxStructure 按relaxStructure标记将跨方言文档结构命名空间纳入作用域跟踪器的理解集合
+// 入参: relax 是否允许跨方言文档结构命名空间
+// 返回: *resourceMarkupScopeTracker 自身指针
+func (t *resourceMarkupScopeTracker) withRelaxStructure(relax bool) *resourceMarkupScopeTracker {
+	if relax {
+		t.relaxStructure = true
+		for _, uri := range structureNamespaces(t.format, true) {
+			t.processor.understood[uri] = true
+		}
+	}
+	return t
+}
+
 // visit 跟踪词元进出栈的MCE作用域，放行合法可忽略扩展并校验保留元素内部MustUnderstand及属性规则
 // 入参: token 当前XML词元, node 当前元素节点
 // 返回: bool 是否应跳过消费标记语义扫描, compatibilityScope 当前元素生效作用域, error 兼容性或未支持语义错误
@@ -1963,7 +1989,7 @@ func (t *resourceMarkupScopeTracker) visit(token xml.Token, node *xmlElement) (b
 	if t.ignoreOnly {
 		return false, scope, nil
 	}
-	if err := validateResourceMarkupScope(node, t.format, t.models, scope); err != nil {
+	if err := validateResourceMarkupScopeWithCompatibility(node, t.format, t.models, t.relaxStructure, scope); err != nil {
 		return false, scope, err
 	}
 	return false, scope, nil
@@ -2034,15 +2060,15 @@ func (t *resourceMarkupScopeTracker) visitAlternateChild(node *xmlElement, inher
 	return true, scope, nil
 }
 
-// validateResourceMarkupScope 在已知MCE作用域下校验原始布局标记，放行当前作用域合法可忽略扩展属性与元素
-// 入参: node 原始元素, format 包格式, models 是否识别模型画刷的保留语义, scope 当前生效MCE作用域
+// validateResourceMarkupScopeWithCompatibility 在已知MCE作用域下校验原始布局标记，按relaxStructure标记放行跨方言结构命名空间
+// 入参: node 原始元素, format 包格式, models 是否识别模型画刷的保留语义, relaxStructure 是否允许跨方言结构命名空间, scope 当前生效MCE作用域
 // 返回: error 未理解标记、属性或XML作用域错误
-func validateResourceMarkupScope(node *xmlElement, format Format, models bool, scope compatibilityScope) error {
+func validateResourceMarkupScopeWithCompatibility(node *xmlElement, format Format, models, relaxStructure bool, scope compatibilityScope) error {
 	namespace := formatNamespace(format)
 	if models && node.Name.Space == openXPS3DNamespace {
 		return resourceModelBrushAttributes(node)
 	}
-	if node.Name.Space != namespace && node.Name.Space != structureNamespace(format) && node.Name.Space != mcNamespace {
+	if node.Name.Space != namespace && !matchStructureNamespace(node.Name.Space, format, relaxStructure) && node.Name.Space != mcNamespace {
 		if scope.ignorable[node.Name.Space] {
 			return nil
 		}
@@ -2051,7 +2077,7 @@ func validateResourceMarkupScope(node *xmlElement, format Format, models bool, s
 	if node.Name.Space == namespace && !fontUsageElement(node.Name.Local) {
 		return fmt.Errorf("%w: preserved resource element %s", ErrUnsupported, node.Name.Local)
 	}
-	if node.Name.Space == structureNamespace(format) && !resourceStructureElement(node.Name.Local) {
+	if matchStructureNamespace(node.Name.Space, format, relaxStructure) && !resourceStructureElement(node.Name.Local) {
 		return fmt.Errorf("%w: preserved structure element %s", ErrUnsupported, node.Name.Local)
 	}
 	isControl := node.Name.Space == mcNamespace
@@ -2066,7 +2092,7 @@ func validateResourceMarkupScope(node *xmlElement, format Format, models bool, s
 			if attr.Name.Space == "" && node.Name.Local == "Choice" && attr.Name.Local == "Requires" {
 				continue
 			}
-			if attr.Name.Space == "" || attr.Name.Space == xmlNamespace || attr.Name.Space == namespace || attr.Name.Space == structureNamespace(format) || attr.Name.Space == namespace+"/resourcedictionary-key" {
+			if attr.Name.Space == "" || attr.Name.Space == xmlNamespace || attr.Name.Space == namespace || matchStructureNamespace(attr.Name.Space, format, relaxStructure) || attr.Name.Space == namespace+"/resourcedictionary-key" {
 				return fmt.Errorf("%w: attribute {%s}%s on MCE %s", ErrInvalid, attr.Name.Space, attr.Name.Local, node.Name.Local)
 			}
 			return fmt.Errorf("%w: preserved resource attribute {%s}%s", ErrUnsupported, attr.Name.Space, attr.Name.Local)
@@ -2082,7 +2108,7 @@ func validateResourceMarkupScope(node *xmlElement, format Format, models bool, s
 		requires, _ := node.attribute("Requires")
 		for _, prefix := range compatibilityWords(requires) {
 			uri := node.Namespaces[prefix]
-			if uri != namespace && uri != structureNamespace(format) && uri != namespace+"/resourcedictionary-key" && uri != xmlNamespace && uri != mcNamespace && !(models && format == FormatOpenXPS && uri == openXPS3DNamespace) {
+			if uri != namespace && !matchStructureNamespace(uri, format, relaxStructure) && uri != namespace+"/resourcedictionary-key" && uri != xmlNamespace && uri != mcNamespace && !(models && format == FormatOpenXPS && uri == openXPS3DNamespace) {
 				return fmt.Errorf("%w: preserved resource requirement %q", ErrUnsupported, uri)
 			}
 		}
@@ -2295,7 +2321,10 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 	if err != nil {
 		return nil, err
 	}
-	r, err := p.reader(ctx)
+	collect, flush := newWarningBuffer(p.warning)
+	snap := p.snapshot()
+	snap.warning = collect
+	r, err := snap.reader(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -2308,7 +2337,11 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 		if _, err := r.resourceReferenceGraph(&budget); err != nil {
 			return nil, err
 		}
-		return nil, checkContext(ctx)
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		flush()
+		return nil, nil
 	}
 	if _, err := r.FontUsage(ctx, nil); err != nil {
 		return nil, err
@@ -2322,15 +2355,24 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 		return nil, err
 	}
 	if len(aliases) == 0 {
-		return result, checkContext(ctx)
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		flush()
+		return result, nil
+	}
+	sigDefs, err := r.signatureDefinitionParts(ctx)
+	if err != nil {
+		return nil, err
 	}
 	q := p.signingCopy()
+	q.warning = collect
 	q.layout = maps.Clone(p.layout)
 	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
 		if err := budget.charge(1); err != nil {
 			return nil, err
 		}
-		if aliases[key] != "" {
+		if aliases[key] != "" || sigDefs[key] {
 			continue
 		}
 		name := r.pkg.names[key]
@@ -2360,7 +2402,7 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 		if opcRelationshipName(name) {
 			updated, changed, err = resourceRelationshipTargets(relationshipSource(name), data, aliases, p.limits, &budget)
 		} else {
-			rewriteTracker := newResourceMarkupScopeTracker(p.format, p.format == FormatOpenXPS, ctx)
+			rewriteTracker := newResourceMarkupScopeTracker(p.format, p.format == FormatOpenXPS, ctx).withRelaxStructure(p.warning != nil)
 			updated, changed, err = rewriteXMLAttributes(data, p.limits, ctx, nil, func(token xml.Token, node *xmlElement) (bool, error) {
 				skip, _, err := rewriteTracker.visit(token, node)
 				return skip, err
@@ -2412,6 +2454,8 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 	p.parts, p.relations, p.relationSizes, p.total = q.parts, q.relations, q.relationSizes, q.total
 	p.names, p.parents, p.allocated, p.layout = q.names, q.parents, q.allocated, q.layout
 	p.dirty, p.dirtyRels = q.dirty, q.dirtyRels
+	p.invalidatePartHashIndexLocked()
+	flush()
 	return result, nil
 }
 
@@ -2618,7 +2662,7 @@ func (b *resourceMergeBudget) readPart(pkg *packageReader, key string) ([]byte, 
 		}
 	} else {
 		var err error
-		data, err = pkg.readItems(key, limit)
+		data, err = pkg.readItemsContext(b.context, key, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -2643,7 +2687,10 @@ func (p *Package) PruneResources(ctx context.Context, options *OptimizationOptio
 	if err != nil {
 		return nil, err
 	}
-	r, err := p.reader(ctx)
+	collect, flush := newWarningBuffer(p.warning)
+	snap := p.snapshot()
+	snap.warning = collect
+	r, err := snap.reader(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -2680,9 +2727,14 @@ func (p *Package) PruneResources(ctx context.Context, options *OptimizationOptio
 		result = append(result, ResourceRemoval{Part: part.name, Bytes: size})
 	}
 	if len(result) == 0 {
-		return nil, checkContext(ctx)
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		flush()
+		return nil, nil
 	}
 	q := p.signingCopy()
+	q.warning = collect
 	q.layout = maps.Clone(p.layout)
 	for _, removal := range result {
 		if err := budget.charge(1); err != nil {
@@ -2702,5 +2754,7 @@ func (p *Package) PruneResources(ctx context.Context, options *OptimizationOptio
 	p.parts, p.relations, p.relationSizes, p.total = q.parts, q.relations, q.relationSizes, q.total
 	p.names, p.parents, p.allocated, p.layout = q.names, q.parents, q.allocated, q.layout
 	p.dirty, p.dirtyRels = q.dirty, q.dirtyRels
+	p.invalidatePartHashIndexLocked()
+	flush()
 	return result, nil
 }

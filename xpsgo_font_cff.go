@@ -22,10 +22,11 @@ import (
 	"strconv"
 )
 
-// cffMaxDictEntries 等常量限制CFF解析资源上限
 const (
+	// cffMaxDictEntries 限制单个CFF字典允许的最大条目数
 	cffMaxDictEntries = 1 << 16
-	cffMaxRealBytes   = 4096
+	// cffMaxRealBytes 限制单个CFF浮点操作数编码的最大字节数
+	cffMaxRealBytes = 4096
 )
 
 // cffStandardEncoding 保存CFF标准编码的字符码到SID映射表
@@ -192,6 +193,7 @@ type cffType2Engine struct {
 	stems         int
 	stage         int
 	randomState   uint32
+	randomUsed    bool
 	strictHints   bool
 	callbacks     cffType2Callbacks
 }
@@ -854,9 +856,9 @@ func (e *cffType2Engine) hint(op byte, data []byte) (int, error) {
 		if unused := (8 - e.stems%8) % 8; data[count-1]&byte((1<<unused)-1) != 0 {
 			return 0, fmt.Errorf("%w: nonzero Type2 mask padding", ErrInvalid)
 		}
-		if err := e.spend(count); err != nil {
-			return 0, err
-		}
+	}
+	if err := e.spend(count); err != nil {
+		return 0, err
 	}
 	return count, nil
 }
@@ -886,6 +888,7 @@ func (e *cffType2Engine) escape(op byte) error {
 		return nil
 	}
 	if op == 23 {
+		e.randomUsed = true
 		x := e.randomState
 		x ^= x << 13
 		x ^= x >> 17

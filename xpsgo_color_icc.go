@@ -29,9 +29,10 @@ import (
 	"time"
 )
 
-// iccMaxTags 与 iccMaxCurveSamples 限制ICC配置标签数量与曲线采样数上限
 const (
-	iccMaxTags         = 4096
+	// iccMaxTags 限制ICC配置文件允许的最大标签数量
+	iccMaxTags = 4096
+	// iccMaxCurveSamples 限制ICC色调曲线允许的最大采样点数
 	iccMaxCurveSamples = 1 << 20
 )
 
@@ -799,7 +800,7 @@ func validateCreatedICCMetadata(p *iccProfile, ctx context.Context) error {
 		return fmt.Errorf("%w: ICC metadata version", ErrUnsupported)
 	}
 	v := iccMetadataValidator{ctx: ctx, remaining: uint64(len(p.data))*16 + 4096}
-	for _, name := range [...]string{"desc", "cprt", "dmnd", "dmdd", "vued", "pseq", "clrt", "clot", "chad"} {
+	for _, name := range [...]string{"desc", "cprt", "dmnd", "dmdd", "vued", "pseq", "clrt", "clot", "clro", "chad"} {
 		tag, exists := p.tags[name]
 		if !exists {
 			continue
@@ -841,6 +842,8 @@ func validateCreatedICCMetadata(p *iccProfile, ctx context.Context) error {
 			} else {
 				_, err = parseICCColorantTableData(data, p, name == "clot", true, v.step)
 			}
+		case "clro":
+			_, err = parseICCColorantOrder(p)
 		case "chad":
 			err = iccMetadataAdaptation(data, major == 4)
 		}
@@ -1271,7 +1274,7 @@ func validateCreatedICCTransforms(p *iccProfile, ctx context.Context) error {
 				return err
 			}
 		case "ncl2":
-			if err := validateCreatedICCNamed(p, ctx); err != nil {
+			if err := walkICCNamedColor(p, ctx, p.class == "nmcl", 0, nil); err != nil {
 				return err
 			}
 		}
@@ -1412,13 +1415,6 @@ func walkICCNamedColor(p *iccProfile, ctx context.Context, requireNonEmpty bool,
 		}
 	}
 	return checkContext(ctx)
-}
-
-// validateCreatedICCNamed 校验命名色表的完整记录，不将OpenXPS绘制时的色调数量限制套用于ICC封装
-// 入参: p 配置文件, ctx 取消Context
-// 返回: error 记录、通道、字符串或取消错误
-func validateCreatedICCNamed(p *iccProfile, ctx context.Context) error {
-	return walkICCNamedColor(p, ctx, false, 0, nil)
 }
 
 // prepareICCTarget 按目标意图选择B2A，缺省表不存在时使用允许的矩阵或灰阶模型

@@ -700,9 +700,15 @@ func newGradientSampler(brush *Brush, transform Matrix) (*gradientSampler, error
 		if !geometryFinite(s.start.X, s.start.Y, s.end.X, s.end.Y) {
 			return nil, fmt.Errorf("%w: non-finite linear gradient", ErrInvalid)
 		}
-		s.start, s.end = transform.Transform(s.start), transform.Transform(s.end)
-		if !geometryFinite(s.start.X, s.start.Y, s.end.X, s.end.Y) {
-			return nil, fmt.Errorf("%w: transformed gradient endpoint overflow", ErrLimit)
+		inverse, err := transform.Inverse()
+		if err != nil {
+			s.singular = true
+			s.start, s.end = transform.Transform(s.start), transform.Transform(s.end)
+			if !geometryFinite(s.start.X, s.start.Y, s.end.X, s.end.Y) {
+				return nil, fmt.Errorf("%w: transformed gradient endpoint overflow", ErrLimit)
+			}
+		} else {
+			s.inverse = inverse
 		}
 		if s.start == s.end {
 			s.constant = true
@@ -968,9 +974,16 @@ func (s *gradientSampler) sampleValues(point Point) ([4]float64, error) {
 	var t float64
 	var err error
 	if s.kind == BrushLinearGradient {
+		samplePoint := point
+		if !s.singular {
+			samplePoint = s.inverse.Transform(point)
+			if !geometryFinite(samplePoint.X, samplePoint.Y) {
+				return [4]float64{}, fmt.Errorf("%w: gradient inverse coordinate overflow", ErrLimit)
+			}
+		}
 		resolved := false
 		if s.linFast {
-			qx, qy := point.X-s.start.X, point.Y-s.start.Y
+			qx, qy := samplePoint.X-s.start.X, samplePoint.Y-s.start.Y
 			if geometryFinite(qx, qy) {
 				if cand := (qx/s.linScale*s.linX + qy/s.linScale*s.linY) / s.linDenom; geometryFinite(cand) {
 					t, resolved = cand, true
@@ -978,7 +991,7 @@ func (s *gradientSampler) sampleValues(point Point) ([4]float64, error) {
 			}
 		}
 		if !resolved {
-			t, err = gradientLinearParameter(point, s.start, s.end)
+			t, err = gradientLinearParameter(samplePoint, s.start, s.end)
 		}
 	} else {
 		var inside bool

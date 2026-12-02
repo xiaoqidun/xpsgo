@@ -269,10 +269,27 @@ func jxrIntentFromRender(intent RenderingIntent) jxrgo.RenderingIntent {
 	}
 }
 
-// decodeJXRImage 使用JXRGo重建主图原生分量并完整保留内嵌ICC及CICP元数据，不在解码期固化颜色管线
-// 入参: ctx 已规范化取消Context, data JPEG XR文件, maxPixels 剩余RGBA64等价容量, maxBytes 调用方图像字节上限
+// jxrDecodeOptions 构造JXRGo解码参数，并在配置警告回调时将JPEG XR恢复诊断附带部件名与字节偏移转发
+// 入参: workers 并发Goroutine上限, limits JXRGo资源上限, part 所属图像部件URI, warning 非标准恢复警告回调
+// 返回: *jxrgo.DecodeOptions JXRGo解码选项
+func jxrDecodeOptions(workers int, limits jxrgo.Limits, part string, warning func(Diagnostic)) *jxrgo.DecodeOptions {
+	opts := &jxrgo.DecodeOptions{Workers: workers, Limits: limits}
+	if warning != nil {
+		opts.Warning = func(diag jxrgo.Diagnostic) {
+			message := diag.Message
+			if diag.Offset >= 0 {
+				message = fmt.Sprintf("offset %d: %s", diag.Offset, diag.Message)
+			}
+			emitWarning(warning, Diagnostic{Part: part, Message: message})
+		}
+	}
+	return opts
+}
+
+// decodeJXRImageWithWarning 按警告回调使用JXRGo重建主图原生分量并完整保留内嵌ICC及CICP元数据
+// 入参: ctx 已规范化取消Context, data JPEG XR文件, maxPixels 剩余RGBA64等价容量, maxBytes 调用方图像字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: *rasterImage 独立原生图像, error 数据、能力、资源或取消错误
-func decodeJXRImage(ctx context.Context, data []byte, maxPixels, maxBytes uint64) (*rasterImage, error) {
+func decodeJXRImageWithWarning(ctx context.Context, data []byte, maxPixels, maxBytes uint64, part string, warning func(Diagnostic)) (*rasterImage, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -285,7 +302,8 @@ func decodeJXRImage(ctx context.Context, data []byte, maxPixels, maxBytes uint64
 	memoryLimit := jxrDecodeMemoryLimit(uint64(len(data)), maxPixels, maxBytes)
 	workers := jxrDecodeWorkers(ctx, maxPixels, memoryLimit)
 	limits := jxrgo.Limits{MaxInputBytes: uint64(max(1, len(data))), MaxPixels: maxPixels, MaxMemoryBytes: memoryLimit}
-	decoder, err := jxrgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), &jxrgo.DecodeOptions{Workers: workers, Limits: limits})
+	collect, flush := newWarningBuffer(warning)
+	decoder, err := jxrgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), jxrDecodeOptions(workers, limits, part, collect))
 	if err != nil {
 		return nil, jxrImageError(err)
 	}
@@ -373,6 +391,7 @@ func decodeJXRImage(ctx context.Context, data []byte, maxPixels, maxBytes uint64
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
+	flush()
 	return &rasterImage{
 		jxr:          view,
 		dpi:          Point{info.Resolution.X, info.Resolution.Y},
@@ -953,17 +972,17 @@ func jxrImageError(err error) error {
 	return fmt.Errorf("%w: JPEG XR: %w", category, err)
 }
 
-// readJXRImageInfo 仅解析JPEG XR容器主图文件头元数据，不触发任何图像解码或像素分配
-// 入参: ctx 已规范化取消Context, data JPEG XR字节数据, part 部件包根URI, media 内容类型, maxBytes 字节上限
+// readJXRImageInfoWithWarning 按警告回调解析JPEG XR容器主图文件头元数据
+// 入参: ctx 已规范化取消Context, data JPEG XR字节数据, part 部件包根URI, media 内容类型, maxBytes 字节上限, warning 非标准恢复警告回调
 // 返回: *ImageInfo 主图视觉头元数据, error 容器、目录、预算或取消错误
-func readJXRImageInfo(ctx context.Context, data []byte, part, media string, maxBytes uint64) (*ImageInfo, error) {
-	return readJXRImageInfoAt(ctx, bytes.NewReader(data), int64(len(data)), part, media, maxBytes)
+func readJXRImageInfoWithWarning(ctx context.Context, data []byte, part, media string, maxBytes uint64, warning func(Diagnostic)) (*ImageInfo, error) {
+	return readJXRImageInfoAtWithWarning(ctx, bytes.NewReader(data), int64(len(data)), part, media, maxBytes, warning)
 }
 
-// readJXRImageInfoAt 基于io.ReaderAt解析JPEG XR容器主图文件头元数据，不触发像素解码或整图缓冲
-// 入参: ctx 已规范化取消Context, ra 图像按需随机读取器, size 图像逻辑总字节数, part 部件包根URI, media 内容类型, maxBytes 字节上限
+// readJXRImageInfoAtWithWarning 按警告回调基于io.ReaderAt解析JPEG XR容器主图文件头元数据
+// 入参: ctx 已规范化取消Context, ra 图像按需随机读取器, size 图像逻辑总字节数, part 部件包根URI, media 内容类型, maxBytes 字节上限, warning 非标准恢复警告回调
 // 返回: *ImageInfo 主图视觉头元数据, error 容器、目录、预算或取消错误
-func readJXRImageInfoAt(ctx context.Context, ra io.ReaderAt, size int64, part, media string, maxBytes uint64) (*ImageInfo, error) {
+func readJXRImageInfoAtWithWarning(ctx context.Context, ra io.ReaderAt, size int64, part, media string, maxBytes uint64, warning func(Diagnostic)) (*ImageInfo, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -974,7 +993,8 @@ func readJXRImageInfoAt(ctx context.Context, ra io.ReaderAt, size int64, part, m
 		return nil, fmt.Errorf("%w: JPEG XR input byte budget", ErrLimit)
 	}
 	limits := jxrgo.Limits{MaxInputBytes: uint64(max(1, size)), MaxPixels: uint64(rasterMaxDimension) * uint64(rasterMaxDimension), MaxMemoryBytes: jxrDecodeMemoryLimit(uint64(size), 1<<24, maxBytes)}
-	decoder, err := jxrgo.NewDecoderAt(ctx, ra, size, &jxrgo.DecodeOptions{Workers: 1, Limits: limits})
+	collect, flush := newWarningBuffer(warning)
+	decoder, err := jxrgo.NewDecoderAt(ctx, ra, size, jxrDecodeOptions(1, limits, part, collect))
 	if err != nil {
 		return nil, jxrImageError(err)
 	}
@@ -986,6 +1006,13 @@ func readJXRImageInfoAt(ctx context.Context, ra io.ReaderAt, size int64, part, m
 	if err != nil {
 		return nil, err
 	}
+	if info.Bounds.Min != (image.Point{}) || info.Bounds.Empty() || info.Bounds.Dx() > rasterMaxDimension || info.Bounds.Dy() > rasterMaxDimension {
+		return nil, fmt.Errorf("%w: JPEG XR document pixel capacity", ErrLimit)
+	}
+	colorSpace := jxrImageColorSpace(info.ColorSpace)
+	if colorSpace == ImageColorUnknown {
+		return nil, fmt.Errorf("%w: JPEG XR document color interpretation", ErrUnsupported)
+	}
 	dpiX, dpiY := info.Resolution.X, info.Resolution.Y
 	if !geometryFinite(dpiX, dpiY) || dpiX <= 0 || dpiY <= 0 {
 		dpiX, dpiY = 96, 96
@@ -994,6 +1021,10 @@ func readJXRImageInfoAt(ctx context.Context, ra io.ReaderAt, size int64, part, m
 	if len(info.Components) > 0 {
 		bitDepth = int(info.Components[0].Precision)
 	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	flush()
 	return &ImageInfo{
 		Part:          part,
 		ContentType:   media,
@@ -1001,7 +1032,7 @@ func readJXRImageInfoAt(ctx context.Context, ra io.ReaderAt, size int64, part, m
 		Height:        info.Bounds.Dy(),
 		DPIX:          dpiX,
 		DPIY:          dpiY,
-		ColorSpace:    jxrImageColorSpace(info.ColorSpace),
+		ColorSpace:    colorSpace,
 		HasAlpha:      info.Alpha,
 		BitDepth:      bitDepth,
 		IsFloat:       jxrIsFloating(info),
@@ -1094,11 +1125,10 @@ func (source *jxrImage) readAlphaRow(y int, dst []float64) error {
 	return nil
 }
 
-// decodeJXRImageRows 经ImageDecoderWithOptions、DecodeStrips与ConvertStripRegion逐条带流式导出JPEG XR八位NRGBA行
-// 正序水平行带仅保持三带滑动窗口以常数内存流式回调，倒序与转置方向在三带窗口转换后按y递增回调；不适用时返回false由上层回退
-// 入参: ctx 已规范化取消Context, data JPEG XR字节数据, maxPixels 像素容量上限, maxBytes 字节上限, cfg 色彩转换选项, fn 逐行回调
+// decodeJXRImageRowsWithWarning 按警告回调逐条带流式导出JPEG XR八位NRGBA行
+// 入参: ctx 已规范化取消Context, data JPEG XR字节数据, maxPixels 像素容量上限, maxBytes 字节上限, cfg 色彩转换选项, part 所属图像部件URI, warning 非标准恢复警告回调, fn 逐行回调
 // 返回: bool 是否已由流式条带管线处理完成, error 解码、色彩、预算、回调或取消错误
-func decodeJXRImageRows(ctx context.Context, data []byte, maxPixels, maxBytes uint64, cfg ImageConvertOptions, fn func(y int, nrgba []byte) error) (bool, error) {
+func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, maxBytes uint64, cfg ImageConvertOptions, part string, warning func(Diagnostic), fn func(y int, nrgba []byte) error) (bool, error) {
 	if len(cfg.Profile) > 0 {
 		return false, nil
 	}
@@ -1114,7 +1144,8 @@ func decodeJXRImageRows(ctx context.Context, data []byte, maxPixels, maxBytes ui
 	memoryLimit := jxrDecodeMemoryLimit(uint64(len(data)), maxPixels, maxBytes)
 	workers := jxrDecodeWorkers(ctx, maxPixels, memoryLimit)
 	limits := jxrgo.Limits{MaxInputBytes: uint64(max(1, len(data))), MaxPixels: maxPixels, MaxMemoryBytes: memoryLimit}
-	decoder, err := jxrgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), &jxrgo.DecodeOptions{Workers: workers, Limits: limits})
+	collect, flush := newWarningBuffer(warning)
+	decoder, err := jxrgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), jxrDecodeOptions(workers, limits, part, collect))
 	if err != nil {
 		return false, jxrImageError(err)
 	}
@@ -1136,7 +1167,7 @@ func decodeJXRImageRows(ctx context.Context, data []byte, maxPixels, maxBytes ui
 	}
 	imgDec := decoder
 	if imageIndex != 0 {
-		sub, subErr := decoder.ImageDecoderWithOptions(ctx, imageIndex, &jxrgo.DecodeOptions{Workers: workers, Limits: limits})
+		sub, subErr := decoder.ImageDecoderWithOptions(ctx, imageIndex, jxrDecodeOptions(workers, limits, part, collect))
 		if subErr != nil {
 			if errors.Is(subErr, jxrgo.ErrUnsupported) {
 				return false, nil
@@ -1269,5 +1300,9 @@ func decodeJXRImageRows(ctx context.Context, data []byte, maxPixels, maxBytes ui
 			}
 		}
 	}
-	return true, checkContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return true, err
+	}
+	flush()
+	return true, nil
 }

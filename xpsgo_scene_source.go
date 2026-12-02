@@ -19,14 +19,13 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"strings"
 )
 
+// 确保Reader、StreamPrintSheet与streamPageSceneSource实现SceneSource Interface
 var (
-	// readerSceneSourceCheck 确保Reader实现SceneSource接口
 	_ SceneSource = (*Reader)(nil)
-	// streamPrintSheetSceneSourceCheck 确保StreamPrintSheet实现SceneSource接口
 	_ SceneSource = (*StreamPrintSheet)(nil)
-	// streamPageSceneSourceCheck 确保streamPageSceneSource实现SceneSource接口
 	_ SceneSource = (*streamPageSceneSource)(nil)
 )
 
@@ -48,7 +47,7 @@ type SceneSource interface {
 	RenderBrushTileWithState(ctx context.Context, brush *Brush, basePart string, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error)
 }
 
-// streamPageSceneSource 将单页流式视图适配为统一的SceneSource接口
+// streamPageSceneSource 将单页流式视图适配为统一的SceneSource Interface
 type streamPageSceneSource struct {
 	*StreamPage
 }
@@ -64,9 +63,14 @@ func DetectFormat(ctx context.Context, input io.ReaderAt, size int64) (Format, e
 	if err := checkContext(ctx); err != nil {
 		return FormatUnknown, err
 	}
-	pkg, err := newPackageReaderWithLimits(ctx, input, size, DefaultLimits())
+	pkg, err := newPackageReaderWithWarning(ctx, input, size, DefaultLimits(), func(Diagnostic) {})
 	if err != nil {
 		return FormatUnknown, err
+	}
+	if _, exists := pkg.parts["/_rels/.rels"]; exists {
+		if _, err := pkg.contentType("/_rels/.rels"); err != nil {
+			return FormatUnknown, err
+		}
 	}
 	rels, err := pkg.relationshipsContext(ctx, "/")
 	if err != nil {
@@ -99,8 +103,15 @@ func DetectFormat(ctx context.Context, input io.ReaderAt, size int64) (Format, e
 	if sequence == "" {
 		return FormatUnknown, fmt.Errorf("%w: missing fixed representation relationship", ErrInvalid)
 	}
-	if _, err := pkg.contentType(sequence); err != nil {
+	if _, exists := pkg.parts[strings.ToLower(sequence)]; !exists {
+		return FormatUnknown, fmt.Errorf("%w: missing fixed document sequence %q", ErrInvalid, sequence)
+	}
+	media, err := pkg.contentType(sequence)
+	if err != nil {
 		return FormatUnknown, err
+	}
+	if !matchStandardContentType(selected, media, fixedContentType("fixeddocumentsequence")) {
+		return FormatUnknown, fmt.Errorf("%w: fixed document sequence content type %q", ErrInvalid, media)
 	}
 	return selected, nil
 }
@@ -153,7 +164,7 @@ func (r *Reader) ResolveGradientStops(ctx context.Context, brush *Brush, basePar
 }
 
 // SceneSource 返回当前流式页面视图的统一SceneSource适配器，仅在OnPage回调期间可用
-// 返回: SceneSource 统一场景资源访问接口
+// 返回: SceneSource 统一场景资源访问Interface
 func (p *StreamPage) SceneSource() SceneSource {
 	return &streamPageSceneSource{StreamPage: p}
 }

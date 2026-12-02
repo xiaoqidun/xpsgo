@@ -73,11 +73,12 @@ type StreamImageRowOptions struct {
 	TIFFCompression TIFFCompression
 }
 
-// StreamWriteOptions 设置前向流式写出器的压缩策略、交错分片大小、自动释放提示、前置内容类型表、紧凑编码、资源预算与固定时间戳
+// StreamWriteOptions 设置前向流式写出器的压缩策略、交错分片大小、自动释放提示、前置内容类型表、紧凑编码、资源预算、非标准警告回调与固定时间戳
 // InterleaveBytes为零时按整部件直接落盘，非零时按至多8MiB分片交错落盘；AutoDiscard启用后按页生命周期自动生成DiscardControl
 // EarlyContentTypes启用后在流起始即写入[Content_Types].xml并以交错分片增量推进索引、关系与释放提示，供ConsumeStream实时逐页交付
 // EarlyExcludePrintTicket启用后前置Default表不预声明xml打印票据类型，使无票据包在StreamTicketsStrict下零阻塞实时交付
 // EarlyDefaultTypes允许在EarlyContentTypes下扩展或覆写前置Default扩展名到媒体类型映射，Compact启用后使用紧凑属性编码
+// Warning为nil时严格遵循标准；非nil时对可确定的非标准图像零密度、非Macintosh平台cmap语言字段及非标JPEG XR码流执行恢复并回调通知
 type StreamWriteOptions struct {
 	Compression             Compression
 	InterleaveBytes         int64
@@ -88,6 +89,7 @@ type StreamWriteOptions struct {
 	Compact                 bool
 	Limits                  Limits
 	MaxImagePixels          uint64
+	Warning                 func(Diagnostic)
 	FixedTime               time.Time
 }
 
@@ -233,6 +235,7 @@ type StreamWriter struct {
 	mu                 sync.Mutex
 	format             Format
 	limits             Limits
+	warning            func(Diagnostic)
 	maxImagePixels     uint64
 	compression        Compression
 	interleaveBytes    int64
@@ -344,6 +347,7 @@ func NewStreamWriter(ctx context.Context, w io.Writer, format Format, options *S
 		if options.MaxImagePixels != 0 {
 			cfg.MaxImagePixels = options.MaxImagePixels
 		}
+		cfg.Warning = wrapWarning(options.Warning)
 		cfg.FixedTime = options.FixedTime
 	}
 	if cfg.Compression == CompressionOriginal {
@@ -366,6 +370,7 @@ func NewStreamWriter(ctx context.Context, w io.Writer, format Format, options *S
 	sw := &StreamWriter{
 		format:             format,
 		limits:             cfg.Limits,
+		warning:            cfg.Warning,
 		maxImagePixels:     cfg.MaxImagePixels,
 		compression:        cfg.Compression,
 		interleaveBytes:    cfg.InterleaveBytes,
@@ -523,6 +528,9 @@ func (w *StreamWriter) beginDocumentLocked(ctx context.Context) (int, error) {
 		}
 		if extraBytes > w.limits.MaxPackageBytes-w.partBytes {
 			return 0, fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
+		}
+		if err := w.flushResolvedLateSourcesLocked(ctx); err != nil {
+			return 0, w.failLocked(err)
 		}
 		if err := w.closeReadyPageRelsLocked(ctx); err != nil {
 			return 0, w.failLocked(err)
@@ -690,7 +698,8 @@ func (w *StreamWriter) RegisterDeferredFont(ctx context.Context, data []byte, op
 		return "", fmt.Errorf("%w: stream package part count", ErrLimit)
 	}
 	owned := bytes.Clone(prep.data)
-	df, err := buildStreamDeferredFont(owned, prep.part, prep.media, prep.obfuscate, prep.isCollection)
+	collect, flush := newWarningBuffer(w.warning)
+	df, err := buildStreamDeferredFont(owned, prep.part, prep.media, prep.obfuscate, prep.isCollection, collect)
 	if err != nil {
 		return "", err
 	}
@@ -698,6 +707,7 @@ func (w *StreamWriter) RegisterDeferredFont(ctx context.Context, data []byte, op
 	w.commitNameLocked(prep.pattern, prep.part)
 	w.recordRestrictedFaceIndicesLocked(prep.part, prep.restrictedFaces)
 	w.deferredFonts[strings.ToLower(prep.part)] = df
+	flush()
 	return prep.uri, nil
 }
 
@@ -773,9 +783,9 @@ func (w *StreamWriter) prepareEmbeddedFontLocked(ctx context.Context, data []byt
 }
 
 // buildStreamDeferredFont 预解析延迟字体的各面度量、cmap与子集化资格，供AddPage增量收集引用GID
-// 入参: data 独立原始字体字节, part 预分配部件URI, media 内容类型, obfuscate 是否混淆, isCollection 是否为集合
+// 入参: data 独立原始字体字节, part 预分配部件URI, media 内容类型, obfuscate 是否混淆, isCollection 是否为集合, warning 非标准恢复警告回调
 // 返回: *streamDeferredFont 延迟字体状态, error 字体解析错误
-func buildStreamDeferredFont(data []byte, part, media string, obfuscate, isCollection bool) (*streamDeferredFont, error) {
+func buildStreamDeferredFont(data []byte, part, media string, obfuscate, isCollection bool, warning func(Diagnostic)) (*streamDeferredFont, error) {
 	count := uint32(1)
 	if isCollection {
 		count = binary.BigEndian.Uint32(data[8:12])
@@ -801,7 +811,7 @@ func buildStreamDeferredFont(data []byte, part, media string, obfuscate, isColle
 		}
 		df.faceMetrics[index] = metrics
 		if cmapRaw, err := face.table("cmap"); err == nil {
-			if parsed, cmapErr := parseFontCmap(cmapRaw, uint32(metrics.numGlyphs)); cmapErr == nil {
+			if parsed, cmapErr := parseFontCmapWithWarning(cmapRaw, uint32(metrics.numGlyphs), part, warning); cmapErr == nil {
 				df.faceCmaps[index] = parsed
 			}
 		}
@@ -841,7 +851,7 @@ func (w *StreamWriter) recordDeferredFontGlyphsLocked(sourcePart string, root *x
 				if err == nil {
 					if fontPart, rErr := resolvePart(sourcePart, uri); rErr == nil {
 						if df := w.deferredFonts[strings.ToLower(fontPart)]; df != nil && !df.flushed {
-							collectDeferredGlyphsFromNode(df, faceIdx, node)
+							collectDeferredGlyphsFromNode(df, faceIdx, node, w.limits.MaxXMLNodes)
 						}
 					}
 				}
@@ -855,8 +865,8 @@ func (w *StreamWriter) recordDeferredFontGlyphsLocked(sourcePart string, root *x
 }
 
 // collectDeferredGlyphsFromNode 从单个Glyphs节点解析显式Indices或经UnicodeString查cmap收集目标字体面的引用GID
-// 入参: df 延迟字体状态, faceIdx 字体面索引, node Glyphs元素节点
-func collectDeferredGlyphsFromNode(df *streamDeferredFont, faceIdx uint32, node *xmlElement) {
+// 入参: df 延迟字体状态, faceIdx 字体面索引, node Glyphs元素节点, maxNodes 最大允许的字形展开上限
+func collectDeferredGlyphsFromNode(df *streamDeferredFont, faceIdx uint32, node *xmlElement, maxNodes int) {
 	metrics := df.faceMetrics[faceIdx]
 	if metrics == nil {
 		return
@@ -882,15 +892,26 @@ func collectDeferredGlyphsFromNode(df *streamDeferredFont, faceIdx uint32, node 
 	if cmap != nil {
 		lookup = cmap.unicodeGlyph
 	}
-	if _, err := glyphRunCount(g, 1<<20); err == nil {
+	if _, err := glyphRunCount(g, max(1, maxNodes)); err == nil {
+		missingCmap := false
 		_ = walkGlyphRun(g, func(entry GlyphIndex, r rune, _, _, _ int) error {
+			if !entry.HasIndex && lookup == nil {
+				missingCmap = true
+				return nil
+			}
 			gid, gErr := glyphRunIndex(entry, r, metrics.numGlyphs, lookup)
 			if gErr == nil {
 				used[gid] = true
 			}
 			return nil
 		})
+		if missingCmap {
+			df.subsettable[faceIdx] = false
+		}
 		return
+	}
+	if text != "" && cmap == nil {
+		df.subsettable[faceIdx] = false
 	}
 	for _, cluster := range indices {
 		for _, entry := range cluster.Glyphs {
@@ -913,6 +934,9 @@ func collectDeferredGlyphsFromNode(df *streamDeferredFont, faceIdx uint32, node 
 // 返回: error 子集化、混淆、预算、取消或写出错误
 func (w *StreamWriter) flushDeferredFontsLocked(ctx context.Context, releasedOnly bool) error {
 	if len(w.deferredFonts) == 0 {
+		return nil
+	}
+	if releasedOnly && len(w.pendingDicts) != 0 {
 		return nil
 	}
 	for _, key := range slices.Sorted(maps.Keys(w.deferredFonts)) {
@@ -1050,6 +1074,15 @@ func validateStreamAddedFontPart(ctx context.Context, data []byte, maxBytes int6
 			prohibited = append(prohibited, index)
 			continue
 		}
+		if rights&0x200 != 0 {
+			hasBitmap, err := fontFaceHasBitmapStrike(face)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if !hasBitmap {
+				return nil, nil, nil, fmt.Errorf("%w: bitmap-only font has no embedded bitmap", ErrInvalid)
+			}
+		}
 		if !obfuscated && rights&0x30c != 0 {
 			needObf = append(needObf, index)
 			continue
@@ -1129,7 +1162,48 @@ func (w *StreamWriter) AddImageWithOptions(ctx context.Context, data []byte, opt
 	if err != nil {
 		return "", err
 	}
-	return w.writeDeduplicatedResourceLocked(ctx, "/Resources/Images/%d."+ext, media, data, options != nil && options.Deduplicate)
+	if int64(len(data)) > w.limits.MaxPartBytes {
+		return "", fmt.Errorf("%w: image byte budget", ErrLimit)
+	}
+	digest := sha256.Sum256(data)
+	if options != nil && options.Deduplicate {
+		if existing, found := w.findHashLocked(digest, media, len(data)); found {
+			return existing, nil
+		}
+	}
+	pattern := "/Resources/Images/%d." + ext
+	part, err := w.newNameLocked(pattern, ctx)
+	if err != nil {
+		return "", err
+	}
+	collect, flush := newWarningBuffer(w.warning)
+	img, err := decodeRasterImageWithWarning(ctx, data, media, w.maxImagePixels, uint64(w.limits.MaxPartBytes), part, collect)
+	if err != nil {
+		return "", err
+	}
+	if len(img.profile) != 0 {
+		profile := img.profile
+		if img.profileCompressed {
+			profile, err = inflatePNGProfile(profile, w.limits.MaxMetadataBytes)
+			if err != nil {
+				return "", err
+			}
+		}
+		parsed, err := validateCreatedICCProfile(profile, ctx)
+		if err != nil {
+			return "", err
+		}
+		if parsed.class == "link" || parsed.class == "abst" {
+			return "", fmt.Errorf("%w: ICC profile class cannot be embedded in an image", ErrInvalid)
+		}
+	}
+	if err := w.writePartLocked(ctx, part, media, data, true); err != nil {
+		return "", err
+	}
+	w.commitNameLocked(pattern, part)
+	w.recordHashLocked(digest, part, media, len(data))
+	flush()
+	return part, nil
 }
 
 // AddGoImage 编码Go标准图像并立即落盘至底层流，支持内容去重与MaxImagePixels像素上限控制
@@ -2103,6 +2177,11 @@ func (w *StreamWriter) AddResourceDictionaryWithOptions(ctx context.Context, dic
 	if err != nil {
 		return "", err
 	}
+	for _, dep := range w.expandDependenciesRecursiveLocked(deps) {
+		if df := w.deferredFonts[strings.ToLower(dep.part)]; df != nil && df.flushed {
+			return "", fmt.Errorf("%w: deferred font %s was already flushed after ReleaseResource", ErrInvalid, dep.part)
+		}
+	}
 	navRefs := collectStreamNodeNavigateURIs(root)
 	if err := w.writePartLocked(ctx, part, resourceDictionaryContentType, data, true); err != nil {
 		return "", err
@@ -2272,6 +2351,11 @@ func (w *StreamWriter) addPartLocked(ctx context.Context, part, media string, da
 		if err != nil {
 			return err
 		}
+		for _, dep := range w.expandDependenciesRecursiveLocked(parsedDictDeps) {
+			if df := w.deferredFonts[strings.ToLower(dep.part)]; df != nil && df.flushed {
+				return fmt.Errorf("%w: deferred font %s was already flushed after ReleaseResource", ErrInvalid, dep.part)
+			}
+		}
 		parsedDictNavs = collectStreamNodeNavigateURIs(root)
 		parsedDictRoot = root
 	}
@@ -2392,6 +2476,9 @@ func (w *StreamWriter) AddPage(ctx context.Context, page *Page) (string, error) 
 		if _, discarded := w.emittedDiscardPage[depKey]; discarded {
 			return "", fmt.Errorf("%w: resource %s was already discarded", ErrInvalid, dep.part)
 		}
+		if df := w.deferredFonts[depKey]; df != nil && df.flushed {
+			return "", fmt.Errorf("%w: deferred font %s was already flushed after ReleaseResource", ErrInvalid, dep.part)
+		}
 		if dep.hasFace {
 			faceKey := fontCacheKey{part: depKey, index: dep.faceIndex}
 			if w.prohibitedFaces[faceKey] {
@@ -2479,6 +2566,9 @@ func (w *StreamWriter) AddPage(ctx context.Context, page *Page) (string, error) 
 		docPart = w.documents[docIdx].Part
 	}
 	if w.earlyContentTypes {
+		if err := w.flushResolvedLateSourcesLocked(ctx); err != nil {
+			return "", w.failLocked(err)
+		}
 		if err := w.closeReadyPageRelsLocked(ctx); err != nil {
 			return "", w.failLocked(err)
 		}
@@ -2796,13 +2886,20 @@ func (w *StreamWriter) SetThumbnail(ctx context.Context, targetPart string, data
 	if err := w.canReserveRelationPartLocked(source); err != nil {
 		return "", err
 	}
-	media, ext, err := validateThumbnailPayload(ctx, data, w.limits.MaxPartBytes, w.maxImagePixels)
-	if err != nil {
-		return "", err
+	if len(data) == 0 {
+		return "", fmt.Errorf("%w: empty thumbnail image data", ErrInvalid)
+	}
+	media, ext, err := detectImageFormat(data)
+	if err != nil || !thumbnailMedia(media) {
+		return "", fmt.Errorf("%w: thumbnail requires JPEG or PNG image", ErrInvalid)
 	}
 	pattern := "/Metadata/Thumbnail%d." + ext
 	part, err := w.newNameLocked(pattern, ctx)
 	if err != nil {
+		return "", err
+	}
+	collect, flush := newWarningBuffer(w.warning)
+	if _, _, err := validateThumbnailPayloadWithWarning(ctx, data, w.limits.MaxPartBytes, w.maxImagePixels, part, collect); err != nil {
 		return "", err
 	}
 	if err := w.canWritePartWithRelLocked(part, source, media, int64(len(data))); err != nil {
@@ -2821,6 +2918,7 @@ func (w *StreamWriter) SetThumbnail(ctx context.Context, targetPart string, data
 		}
 		w.trackOpenPageRelLocked(source)
 	}
+	flush()
 	return part, nil
 }
 
@@ -3027,7 +3125,7 @@ func (w *StreamWriter) SetSignatureDefinitions(ctx context.Context, docIndex int
 	if int64(len(data)) > min(w.limits.MaxPartBytes, w.limits.MaxMetadataBytes) {
 		return "", fmt.Errorf("%w: signature definitions byte budget", ErrLimit)
 	}
-	media := fixedContentType("signaturedefinitions")
+	media := signatureDefinitionsContentType(w.format)
 	ext := "xml"
 	if w.earlyContentTypes {
 		ext = "psigdef"
@@ -3838,7 +3936,7 @@ func (w *StreamWriter) expandDependenciesRecursiveLocked(direct []streamResource
 	return result
 }
 
-// earlyStreamDefaultTypes 按OPC§10.1.2.2构建指定方言前置Default内容类型表，支持排除默认xml打印票据映射及合并用户自定义映射
+// earlyStreamDefaultTypes 按OPC 10.1.2.2构建指定方言前置Default内容类型表，支持排除默认xml打印票据映射及合并用户自定义映射
 // 入参: format 文档方言, excludePrintTicket 是否不预声明默认xml打印票据映射, custom 可选用户扩展或覆写映射
 // 返回: map[string]string 小写扩展名到合法内容类型的映射, error 扩展名或内容类型非法错误
 func earlyStreamDefaultTypes(format Format, excludePrintTicket bool, custom map[string]string) (map[string]string, error) {
@@ -3851,8 +3949,8 @@ func earlyStreamDefaultTypes(format Format, excludePrintTicket bool, custom map[
 		"struct":   fixedContentType("documentstructure"),
 		"frag":     fixedContentType("storyfragments"),
 		"discard":  fixedContentType("discard-control"),
-		"psigdef":  fixedContentType("signaturedefinitions"),
-		"psigdefs": fixedContentType("signaturedefinitions"),
+		"psigdef":  signatureDefinitionsContentType(format),
+		"psigdefs": signatureDefinitionsContentType(format),
 		"xml":      printTicketType,
 		"psmdcp":   opcCoreType,
 		"png":      "image/png",
@@ -4010,7 +4108,7 @@ func (w *StreamWriter) appendEarlyDiscardHintsLocked(ctx context.Context, hints 
 }
 
 // flushEarlyDiscardsForNextPageLocked 在EarlyContentTypes模式下对已显式ReleaseResource且不受新页及全局关系保护的资源立即落盘Discard分片
-// 当存在尚未落盘的后置远程资源字典时暂缓刷出该批早释放提示，避免违反ECMA-388§10.2.3提前释放传递依赖资源
+// 当存在尚未落盘的后置远程资源字典时暂缓刷出该批早释放提示，避免违反ECMA-388 10.2.3提前释放传递依赖资源
 // 入参: ctx 已规范化取消Context, sentinelPage 即将落盘的新页面URI, nextPageDeps 新页面展开依赖集合
 // 返回: error 编码、预算、取消或写出错误
 func (w *StreamWriter) flushEarlyDiscardsForNextPageLocked(ctx context.Context, sentinelPage string, nextPageDeps []streamResourceRef) error {

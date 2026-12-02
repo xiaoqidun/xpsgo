@@ -119,14 +119,6 @@ type imageCICPTransform struct {
 	peakNits     float64
 }
 
-// imageGammaChromaTransform 保存已校验的PNG gAMA线性化幂次与cHRM到D65线性sRGB转换矩阵
-type imageGammaChromaTransform struct {
-	hasGamma     bool
-	invGamma     float64
-	hasMatrix    bool
-	linearMatrix [9]float64
-}
-
 // ColorSpace 表示颜色的源色彩空间
 type ColorSpace uint8
 
@@ -2403,76 +2395,6 @@ func (t *imageCICPTransform) toLinearSRGB(r, g, b float64, gray bool) [3]float64
 	}
 	if gray && !t.hdr && t.primaries != 10 {
 		return [3]float64{rgb[0], rgb[0], rgb[0]}
-	}
-	return iccMatrixColor(t.linearMatrix, rgb)
-}
-
-// prepareImageGammaChroma 校验并构建PNG gAMA与cHRM线性转换器，灰度图像仅应用gAMA
-// 入参: gc 图像伽马与色度坐标元数据, channels 源颜色通道数
-// 返回: *imageGammaChromaTransform 转换器，无有效参数时返回nil
-func prepareImageGammaChroma(gc *imageGammaChroma, channels int) *imageGammaChromaTransform {
-	if gc == nil {
-		return nil
-	}
-	hasGamma := gc.hasGamma && geometryFinite(gc.gamma) && gc.gamma > 0
-	invGamma := 0.0
-	if hasGamma {
-		invGamma = 1 / gc.gamma
-		if !geometryFinite(invGamma) {
-			hasGamma = false
-		}
-	}
-	hasMatrix := false
-	var linearMatrix [9]float64
-	if channels != 1 && gc.hasChrm &&
-		geometryFinite(gc.whiteX, gc.whiteY, gc.redX, gc.redY, gc.greenX, gc.greenY, gc.blueX, gc.blueY) &&
-		gc.whiteX > 0 && gc.whiteY > 0 && gc.whiteX+gc.whiteY < 1 &&
-		gc.redX >= 0 && gc.redY > 0 && gc.redX+gc.redY <= 1 &&
-		gc.greenX >= 0 && gc.greenY > 0 && gc.greenX+gc.greenY <= 1 &&
-		gc.blueX >= 0 && gc.blueY > 0 && gc.blueX+gc.blueY <= 1 {
-		matrix, kr, kb, ok := cicpChromaticityToSRGB(
-			[3][2]float64{{gc.redX, gc.redY}, {gc.greenX, gc.greenY}, {gc.blueX, gc.blueY}},
-			[2]float64{gc.whiteX, gc.whiteY},
-		)
-		if ok && kr > 0 && kb > 0 && 1-kr-kb > 0 {
-			hasMatrix = true
-			linearMatrix = matrix
-		}
-	}
-	if !hasGamma && !hasMatrix {
-		return nil
-	}
-	return &imageGammaChromaTransform{
-		hasGamma:     hasGamma,
-		invGamma:     invGamma,
-		hasMatrix:    hasMatrix,
-		linearMatrix: linearMatrix,
-	}
-}
-
-// toLinearSRGB 将归一化PNG像素按gAMA与cHRM转换为D65线性scRGB，灰度图像仅执行伽马解码
-// 入参: r, g, b 源像素分量, gray 是否为单通道灰度源
-// 返回: [3]float64 D65线性scRGB三通道
-func (t *imageGammaChromaTransform) toLinearSRGB(r, g, b float64, gray bool) [3]float64 {
-	if gray {
-		v := colorClamp(r)
-		if t.hasGamma {
-			v = math.Pow(v, t.invGamma)
-		} else {
-			v = renderSRGBToLinear(v)
-		}
-		return [3]float64{v, v, v}
-	}
-	rgb := [3]float64{colorClamp(r), colorClamp(g), colorClamp(b)}
-	for i, v := range rgb {
-		if t.hasGamma {
-			rgb[i] = math.Pow(v, t.invGamma)
-		} else {
-			rgb[i] = renderSRGBToLinear(v)
-		}
-	}
-	if !t.hasMatrix {
-		return rgb
 	}
 	return iccMatrixColor(t.linearMatrix, rgb)
 }

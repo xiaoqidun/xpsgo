@@ -11,6 +11,9 @@
 go get -u github.com/xiaoqidun/xpsgo
 ```
 
+# 应用案例
+[OFDGo](https://github.com/xiaoqidun/ofdgo)：使用 XPSGo 将 XPS 转换为可编辑的 OFD
+
 # 创建文档
 ```go
 package main
@@ -48,12 +51,13 @@ func main() {
 }
 ```
 
-# 渲染页面
+# 渲染全部
 ```go
 package main
 
 import (
 	"context"
+	"fmt"
 	"image/png"
 	"log"
 	"os"
@@ -68,17 +72,22 @@ func main() {
 		log.Fatal(err)
 	}
 	defer reader.Close()
-	img, err := reader.Render(ctx, 0, nil)
-	if err != nil {
-		log.Fatal(err)
-	}
-	out, err := os.Create("test.png")
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer out.Close()
-	if err := png.Encode(out, img); err != nil {
-		log.Fatal(err)
+	for i := range reader.PageCount() {
+		img, err := reader.Render(ctx, i, nil)
+		if err != nil {
+			log.Fatal(err)
+		}
+		out, err := os.Create(fmt.Sprintf("test_%d.png", i))
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := png.Encode(out, img); err != nil {
+			out.Close()
+			log.Fatal(err)
+		}
+		if err := out.Close(); err != nil {
+			log.Fatal(err)
+		}
 	}
 }
 ```

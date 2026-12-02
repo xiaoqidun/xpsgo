@@ -284,9 +284,13 @@ func (v *signatureVerifier) computePartDigest(reference SignatureReference) ([]b
 		return nil, fmt.Errorf("%w: signed part media: %w", ErrInvalid, err)
 	}
 	limit := signaturePartByteLimit(reference.Part, media, v.limits)
-	data, err := v.graph.pkg.readItems(strings.ToLower(reference.Part), limit)
+	data, err := v.graph.pkg.readItemsContext(v.graph.context, strings.ToLower(reference.Part), limit)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, ErrNotFound) && signatureReferenceHasRelationshipTransform(reference) {
+			data = []byte(opcEmptyRelationshipsXML)
+		} else {
+			return nil, err
+		}
 	}
 	for _, transform := range reference.Transforms {
 		if transform.Algorithm == signatureRelationships {
@@ -602,7 +606,7 @@ func loadSignatureCertificates(info *SignatureInfo, graph *signaturePartGraph) (
 			return nil, fmt.Errorf("%w: signer certificate part count", ErrLimit)
 		}
 		for _, part := range parts {
-			der, err := graph.pkg.readItems(strings.ToLower(part.Name), min(graph.pkg.limits.MaxMetadataBytes, graph.pkg.limits.MaxPartBytes))
+			der, err := graph.pkg.readItemsContext(graph.context, strings.ToLower(part.Name), min(graph.pkg.limits.MaxMetadataBytes, graph.pkg.limits.MaxPartBytes))
 			if err != nil {
 				return nil, &PartError{Part: part.Name, Err: err}
 			}
@@ -1142,7 +1146,7 @@ func (p *signatureXML) retrievalInput(uri string) (*signatureRetrievalPart, *xml
 			} else {
 				media = opcSignatureType
 			}
-			data, err := p.graph.pkg.readItems(key, min(p.limits.MaxMetadataBytes, p.limits.MaxPartBytes))
+			data, err := p.graph.pkg.readItemsContext(p.graph.context, key, min(p.limits.MaxMetadataBytes, p.limits.MaxPartBytes))
 			if err != nil {
 				return nil, nil, 0, false, &PartError{Part: name, Err: err}
 			}

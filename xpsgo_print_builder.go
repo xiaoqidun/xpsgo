@@ -535,15 +535,6 @@ func buildPrintCapabilitiesElements(spec PrintCapabilitiesSpec, isPDC bool) ([]P
 			if heightDef > heightMax {
 				return nil, nil, fmt.Errorf("%w: incompatible dynamic media height margins", ErrInvalid)
 			}
-			if heightStep > 1 {
-				if rem := (heightDef - heightMin) % heightStep; rem != 0 {
-					aligned := heightDef + (heightStep - rem)
-					if aligned > heightMax {
-						return nil, nil, fmt.Errorf("%w: incompatible dynamic media height step", ErrInvalid)
-					}
-					heightDef = aligned
-				}
-			}
 		}
 		for _, roll := range pendingRolls {
 			rollChildren := []PrintSetting{

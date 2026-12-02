@@ -175,7 +175,7 @@ func executeCompositionPlan(plan *compositionPlan, names *compositionNames, root
 	if err != nil {
 		return nil, err
 	}
-	x.output, err = NewPackage(plan.format, &PackageOptions{Limits: plan.budget.limits, MaxImagePixels: plan.maxImagePixels})
+	x.output, err = NewPackage(plan.format, &PackageOptions{Limits: plan.budget.limits, MaxImagePixels: plan.maxImagePixels, Warning: plan.warning})
 	if err != nil {
 		return nil, err
 	}
@@ -600,7 +600,7 @@ func (x *compositionExecution) part(item compositionExecutionPart) error {
 	data, generated := x.generated[key]
 	if !generated {
 		data = value.data
-		if strings.EqualFold(value.media, fixedContentType("signaturedefinitions")) {
+		if source.isSignatureDefinitionsPart(key.part, value.media) {
 			x.requests = append(x.requests, key)
 			return x.relationships(target, []compositionOrigin{{key.source, value.name}}, item, false, "")
 		}
@@ -685,7 +685,7 @@ func (x *compositionExecution) part(item compositionExecutionPart) error {
 				if err != nil {
 					return err
 				}
-				if key.page >= 0 && x.pageTransformed[key.page] {
+				if key.page >= 0 && x.pageTransformed[key.page] && strings.EqualFold(value.media, fixedContentType("fixedpage")) {
 					if x.protected[key.source][key.part] {
 						return fmt.Errorf("%w: composition protected page transform", ErrRestricted)
 					}
@@ -1191,7 +1191,8 @@ func (x *compositionExecution) prepare(item compositionExecutionPart) error {
 	}
 	value := source.parts[key.part]
 	if _, generated := x.generated[key]; !generated {
-		if known, _ := printResourceMedia(value.media); known {
+		if source.isSignatureDefinitionsPart(key.part, value.media) {
+		} else if known, _ := printResourceMedia(value.media); known {
 			for _, reference := range source.printResources[key.part] {
 				if _, err := x.resourceFor(item, reference.uri); err != nil {
 					return err
@@ -1218,11 +1219,12 @@ func (x *compositionExecution) prepareMarkup(item compositionExecutionPart, valu
 	}
 	source := x.plan.sources[item.source]
 	format := source.format
+	relaxStructure := b.warning != nil || source.warning != nil
 	var tracker *resourceMarkupScopeTracker
 	if compositionIndexRoot(value.media) != "" {
-		tracker = newResourceMarkupIgnoreTracker(format, format == FormatOpenXPS, b.context)
+		tracker = newResourceMarkupIgnoreTracker(format, format == FormatOpenXPS, b.context).withRelaxStructure(relaxStructure)
 	} else {
-		tracker = newResourceMarkupScopeTracker(format, format == FormatOpenXPS, b.context)
+		tracker = newResourceMarkupScopeTracker(format, format == FormatOpenXPS, b.context).withRelaxStructure(relaxStructure)
 	}
 	visit := func(token xml.Token, node *xmlElement) error {
 		if err := b.step(1); err != nil {
@@ -1235,14 +1237,14 @@ func (x *compositionExecution) prepareMarkup(item compositionExecutionPart, valu
 		if _, start := token.(xml.StartElement); !start || skip {
 			return nil
 		}
-		if node.Name.Space != formatNamespace(format) && !(format == FormatOpenXPS && node.Name.Space == openXPS3DNamespace) {
+		if node.Name.Space != formatNamespace(format) && !(format == FormatOpenXPS && node.Name.Space == openXPS3DNamespace) && !matchStructureNamespace(node.Name.Space, format, relaxStructure) {
 			return nil
 		}
 		for _, attr := range node.Attr {
 			if err := b.step(1); err != nil {
 				return err
 			}
-			if resourceIdentityAttribute(node, attr, format) {
+			if resourceIdentityAttributeWithCompatibility(node, attr, format, relaxStructure) {
 				base := value.name
 				if strings.EqualFold(value.media, resourceDictionaryContentType) && item.owner != "" {
 					base = item.owner
@@ -2539,7 +2541,7 @@ func (x *compositionExecution) projectStories() error {
 				if err := x.plan.budget.step(1); err != nil {
 					return err
 				}
-				if _, start := token.(xml.StartElement); start && node.Name == (xml.Name{Space: structureNamespace(x.plan.format), Local: "OutlineEntry"}) {
+				if _, start := token.(xml.StartElement); start && matchStructureNamespace(node.Name.Space, x.plan.format, x.plan.warning != nil || x.plan.sources[key.source].warning != nil) && node.Name.Local == "OutlineEntry" {
 					if uri, exists := node.attribute("OutlineTarget"); exists {
 						return x.prepareNavigation(x.instance(key), original.name, uri)
 					}
@@ -2637,12 +2639,13 @@ func (x *compositionExecution) finishStories() error {
 		var err error
 		if x.stories.keepDocuments[index] && !pruned {
 			original := x.plan.sources[key.source].parts[key.part]
-			rewriteTracker := newResourceMarkupScopeTracker(x.plan.format, x.plan.format == FormatOpenXPS, x.plan.budget.context)
+			relaxStructure := x.plan.warning != nil || x.plan.sources[key.source].warning != nil
+			rewriteTracker := newResourceMarkupScopeTracker(x.plan.format, x.plan.format == FormatOpenXPS, x.plan.budget.context).withRelaxStructure(relaxStructure)
 			data, err = rewriteExtractMarkup(original.data, x.plan.budget.limits, x.plan.budget.context, func(token xml.Token, node *xmlElement) (bool, error) {
 				skip, _, err := rewriteTracker.visit(token, node)
 				return skip, err
 			}, func(node *xmlElement, attr xml.Attr) (string, bool, error) {
-				if node.Name == (xml.Name{Space: structureNamespace(x.plan.format), Local: "OutlineEntry"}) && attr.Name == (xml.Name{Local: "OutlineTarget"}) {
+				if matchStructureNamespace(node.Name.Space, x.plan.format, relaxStructure) && node.Name.Local == "OutlineEntry" && attr.Name == (xml.Name{Local: "OutlineTarget"}) {
 					return x.navigate(x.instance(key), original.name, target, attr.Value)
 				}
 				return attr.Value, false, x.plan.budget.step(1)

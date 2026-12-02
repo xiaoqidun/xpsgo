@@ -227,7 +227,7 @@ type ResolvedGlyphItem struct {
 	IsSideways     bool
 }
 
-// ResolvedGlyphCluster 保存按ECMA-388 §5.1解算的单个字形簇的码点区间、UTF-8字节区间、逻辑文本与字形定位结果
+// ResolvedGlyphCluster 保存按ECMA-388 5.1解算的单个字形簇的码点区间、UTF-8字节区间、逻辑文本与字形定位结果
 type ResolvedGlyphCluster struct {
 	RuneStart      int
 	RuneCount      int
@@ -684,7 +684,7 @@ func (c *fontCache) load(glyphs *Glyphs) (*fontSource, error) {
 		}
 		return nil, &PartError{Part: part, Err: err}
 	}
-	source, err := newFontSource(face)
+	source, err := newFontSourceWithWarning(face, part, c.pkg.warning)
 	if err != nil {
 		return nil, &PartError{Part: part, Err: err}
 	}
@@ -738,7 +738,7 @@ func (r *Reader) Font(ctx context.Context, fontURI string) (*FontResource, error
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	source, err := newFontSource(face)
+	source, err := newFontSourceWithWarning(face, part, r.warning)
 	if err != nil {
 		return nil, &PartError{Part: part, Err: err}
 	}
@@ -1374,7 +1374,7 @@ func ParseFontURI(fontURI string) (partURI string, collectionIndex uint32, hasCo
 	if !hasCollectionIndex {
 		return partURI, 0, false, nil
 	}
-	if !glyphDecimalDigits(u.Fragment) {
+	if !linkPageNumber(u.Fragment) {
 		return "", 0, false, fmt.Errorf("%w: font collection index must be a nonnegative decimal integer", ErrInvalid)
 	}
 	index, err := strconv.ParseUint(u.Fragment, 10, 32)
@@ -2161,7 +2161,7 @@ func (run *glyphRun) placeGlyph(p *positionedGlyph, entry GlyphIndex, metrics *f
 	}
 	m := Matrix{A: scale, C: scale * shear, D: -scale}
 	if run.sideways {
-		m = Matrix{B: -scale, C: -scale, D: -scale * shear}
+		m = Matrix{A: scale * shear, B: -scale, C: -scale}
 	}
 	m.E = p.origin.X - (m.A*anchor.X + m.C*anchor.Y)
 	m.F = p.origin.Y - (m.B*anchor.X + m.D*anchor.Y)
@@ -2201,16 +2201,23 @@ func collectFontUsage(ctx context.Context, r *Reader, options *OptimizationOptio
 	if configuration.MaxBytes < 1 || configuration.MaxWork < 1 {
 		return nil, nil, fmt.Errorf("%w: font usage limits", ErrInvalid)
 	}
-	c := fontUsageCollector{reader: r, fonts: fontCache{pkg: r.pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: configuration.MaxBytes, maxFaces: r.limits.MaxPartCount}, usage: make(map[fontCacheKey]map[uint16]bool), work: configuration.MaxWork, context: ctx}
+	collect, flush := newWarningBuffer(r.pkg.warning)
+	pkg := *r.pkg
+	pkg.warning = collect
+	c := fontUsageCollector{reader: r, fonts: fontCache{pkg: &pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: configuration.MaxBytes, maxFaces: r.limits.MaxPartCount}, usage: make(map[fontCacheKey]map[uint16]bool), work: configuration.MaxWork, context: ctx}
 	if collectImplicit {
 		c.implicit = make(map[fontCacheKey]map[rune]uint16)
+	}
+	sigDefs, err := r.signatureDefinitionParts(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
 	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
 		if err := c.charge(1); err != nil {
 			return nil, nil, err
 		}
 		part := r.pkg.names[key]
-		if key == strings.ToLower(opcTypesName) || opcRelationshipName(part) {
+		if key == strings.ToLower(opcTypesName) || opcRelationshipName(part) || sigDefs[key] {
 			continue
 		}
 		media, err := r.pkg.contentType(part)
@@ -2289,6 +2296,7 @@ func collectFontUsage(ctx context.Context, r *Reader, options *OptimizationOptio
 	if err := checkContext(ctx); err != nil {
 		return nil, nil, err
 	}
+	flush()
 	return result, implicitByPart, nil
 }
 
@@ -2554,7 +2562,7 @@ func (s *fontSource) resolveGlyphRun(ctx context.Context, glyphs *Glyphs) (*glyp
 	return resolveGlyphRunWithStep(glyphs, s.metrics, s.glyphIndex, yMax, fontGlyphClusterMax, func() error { return checkContext(ctx) })
 }
 
-// ResolveGlyphClusters 严格按ECMA-388 §5.1解析Glyphs的ClusterMap、已去转义文本与Indices并输出结构化字形簇
+// ResolveGlyphClusters 严格按ECMA-388 5.1解析Glyphs的ClusterMap、已去转义文本与Indices并输出结构化字形簇
 // 视Glyphs.Text为已按ECMA-388 [M5.7]完成前导{}去转义的逻辑Unicode文本，正确处理UTF-16代理对，各字形Origin为相对Glyphs.Origin的局部偏移
 // 入参: ctx 取消Context，nil采用Background, glyphs 待解算字形元素, font 关联字体资源
 // 返回: []ResolvedGlyphCluster 按逻辑顺序排列的结构化字形簇, error 参数、字体、度量、结构、资源或取消错误
