@@ -697,7 +697,7 @@ func (g *signaturePartGraph) read() ([]SignaturePart, error) {
 		if err := g.context.Err(); err != nil {
 			return nil, err
 		}
-		if key == strings.ToLower(opcTypesName) || g.pkg.warning != nil && g.pkg.declaredContentType(g.pkg.names[key]) == "" {
+		if key == strings.ToLower(opcTypesName) || g.pkg.isSkippedUntypedPart(g.pkg.names[key], g.pkg.warning != nil) {
 			continue
 		}
 		media, err := g.pkg.contentType(key)
@@ -1022,7 +1022,7 @@ func (c *signatureCoverageGraph) collect(reader *Reader) error {
 		if err := c.graph.context.Err(); err != nil {
 			return err
 		}
-		if !opcRelationshipName(key) {
+		if !opcRelationshipName(key) || c.graph.pkg.isSkippedUntypedPart(c.graph.pkg.names[key], c.graph.pkg.warning != nil) {
 			continue
 		}
 		source := relationshipSource(c.graph.pkg.names[key])

@@ -3919,9 +3919,6 @@ func collectStreamNodeNavigateURIs(root *xmlElement) []string {
 	var refs []string
 	var walk func(*xmlElement)
 	walk = func(node *xmlElement) {
-		if node == nil {
-			return
-		}
 		if node.Name.Local == "Canvas" || node.Name.Local == "Path" || node.Name.Local == "Glyphs" {
 			if target, present := node.attribute("FixedPage.NavigateUri"); present {
 				refs = append(refs, target)

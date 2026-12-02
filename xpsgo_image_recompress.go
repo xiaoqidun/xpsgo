@@ -402,7 +402,7 @@ func rasterImageToLosslessGoImage(source *rasterImage) (image.Image, bool, error
 	if source.colorSpace == ImageColorGray && source.hasAlpha {
 		return nil, false, fmt.Errorf("%w: grayscale alpha TIFF lossless recompression", ErrUnsupported)
 	}
-	if source.colorSpace == ImageColorGray && !source.hasAlpha {
+	if source.colorSpace == ImageColorGray {
 		if source.bitDepth <= 8 {
 			dst := image.NewGray(image.Rect(0, 0, w, h))
 			bilevel := true
@@ -778,7 +778,15 @@ func recompressImageLossy(ctx context.Context, media string, data []byte, maxPix
 			if warning != nil {
 				stripWarn = func(Diagnostic) {}
 			}
-			if stripped, stripErr := recompressJPEGLossless(data, part, stripWarn, budget); stripErr == nil && len(stripped) != 0 && (len(encoded) == 0 || len(stripped) < len(encoded)) {
+			stripped, stripErr := recompressJPEGLossless(data, part, stripWarn, budget)
+			if stripErr != nil {
+				if cerr := budget.context.Err(); cerr != nil {
+					return nil, "", cerr
+				}
+				if errors.Is(stripErr, ErrLimit) {
+					return nil, "", stripErr
+				}
+			} else if len(stripped) != 0 && (len(encoded) == 0 || len(stripped) < len(encoded)) {
 				encoded = stripped
 			}
 		}

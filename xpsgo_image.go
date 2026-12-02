@@ -221,15 +221,13 @@ type jpegHeaderState struct {
 	metadata     rasterMetadata
 }
 
-// rasterMetadata 保存图像分辨率、原生通道数、颜色空间、位深、透明度、方向及颜色提示元数据
+// rasterMetadata 保存图像分辨率、原生通道数、颜色空间、位深、透明度及颜色提示元数据
 type rasterMetadata struct {
 	dpi                Point
 	channels           int
 	colorSpace         ImageColorSpace
 	hasAlpha           bool
 	bitDepth           int
-	floating           bool
-	orientation        uint32
 	profile            []byte
 	profileCompressed  bool
 	cicp               *imageCICP
@@ -399,7 +397,6 @@ func decodeRasterImageWithWarning(ctx context.Context, data []byte, media string
 		colorSpace:        metadata.colorSpace,
 		hasAlpha:          metadata.hasAlpha,
 		bitDepth:          metadata.bitDepth,
-		floating:          metadata.floating,
 		orientation:       1,
 	}
 	return out, nil
@@ -833,7 +830,10 @@ func (r *Reader) readImage(ctx context.Context, part string, options *ImageOptio
 	if err != nil {
 		return nil, &PartError{Part: part, Err: err}
 	}
-	data, err := r.pkg.readItems(strings.ToLower(part), min(configuration.MaxBytes, r.limits.MaxPartBytes))
+	if !requiredResourceMedia(requiredImage, media) {
+		return nil, &PartError{Part: part, Err: fmt.Errorf("%w: unexpected image content type %q", ErrInvalid, media)}
+	}
+	data, err := r.pkg.readItemsContext(ctx, strings.ToLower(part), min(configuration.MaxBytes, r.limits.MaxPartBytes))
 	if err != nil {
 		return nil, &PartError{Part: part, Err: err}
 	}
@@ -1795,7 +1795,7 @@ func walkPNGChunks(ctx context.Context, data []byte, fn func(pos uint64, kind st
 // newPNGHeaderState 初始化带默认96 DPI的PNG头与元数据解析状态
 // 返回: pngHeaderState 初始解析状态
 func newPNGHeaderState() pngHeaderState {
-	return pngHeaderState{metadata: rasterMetadata{dpi: Point{96, 96}, orientation: 1}}
+	return pngHeaderState{metadata: rasterMetadata{dpi: Point{96, 96}}}
 }
 
 // consumeChunk 统一校验并吸收PNG单个非像素元数据块，供ImageInfo、元数据解析及流式逐行解码共用
@@ -2423,10 +2423,10 @@ func pngUnpackRowToNRGBA64(raw []byte, dst *image.NRGBA64, width int, colorType 
 	return nil
 }
 
-// newJPEGHeaderState 初始化带默认96 DPI与方向1的JPEG标记段解析状态
+// newJPEGHeaderState 初始化带默认96 DPI的JPEG标记段解析状态
 // 返回: jpegHeaderState 初始解析状态
 func newJPEGHeaderState() jpegHeaderState {
-	return jpegHeaderState{metadata: rasterMetadata{dpi: Point{96, 96}, orientation: 1}}
+	return jpegHeaderState{metadata: rasterMetadata{dpi: Point{96, 96}}}
 }
 
 // consumeSegment 统一校验并吸收JPEG帧头、JFIF、Adobe、EXIF及APP2 ICC分片标记段，供ImageInfo与解码路径共用
@@ -3656,7 +3656,7 @@ func pngCompressionChunksWithWarning(data []byte, part string, warning func(Diag
 			layout.end = int(pos + uint64(len(payload)) + 12)
 		case "IHDR", "PLTE":
 		default:
-			if kind[0]&32 == 0 || kind[3]&32 == 0 && !slices.Contains([]string{"tRNS", "cHRM", "gAMA", "iCCP", "sBIT", "sRGB", "cICP", "mDCv", "cLLi", "mDCV", "cLLI", "bKGD", "hIST", "pHYs", "sPLT", "tIME"}, kind) {
+			if kind[0]&32 == 0 || kind[3]&32 == 0 && !slices.Contains([]string{"tRNS", "cHRM", "gAMA", "iCCP", "sBIT", "sRGB", "cICP", "mDCV", "cLLI", "bKGD", "hIST", "sPLT", "tIME"}, kind) {
 				return fmt.Errorf("%w: PNG preserved chunk %s", ErrUnsupported, kind)
 			}
 		}

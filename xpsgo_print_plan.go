@@ -2795,9 +2795,12 @@ func (s *PrintSettings) Summary(ctx context.Context, opts *PrintLayoutOptions) (
 	}
 	control := newPrintLayoutSettings(model, configuration)
 	summary := &PrintTicketSummary{Orientation: "Portrait", MirrorImage: "None", Copies: 1, JobCopies: 1, DocumentCopies: 1, PageCopies: 1, Collate: "Collated", NUp: 1, PresentationDirection: "RightBottom", PageOrder: "Standard", Poster: 1}
-	summary.Resolution, err = control.resolution()
-	if err != nil {
-		return nil, err
+	if res, err := control.resolution(); err != nil {
+		if !layoutOpts.IgnoreUnsupportedFeatures || !errors.Is(err, ErrUnsupported) {
+			return nil, err
+		}
+	} else {
+		summary.Resolution = res
 	}
 	if quality, err := control.strictSummaryChoice("PageOutputQuality", "Automatic", "Draft", "Fax", "High", "Normal", "Photographic", "Text"); err != nil {
 		if !layoutOpts.IgnoreUnsupportedFeatures || !errors.Is(err, ErrUnsupported) {

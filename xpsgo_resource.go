@@ -2484,7 +2484,7 @@ func (p *Package) resourceAliases(r *Reader, budget *resourceMergeBudget, reserv
 			return nil, nil, err
 		}
 		if kind == requiredFont {
-			face, err := r.pkg.readFontFaceLimit(part.name, 0, int64(len(data)))
+			face, err := r.pkg.readFontFaceLimitContext(budget.context, part.name, 0, int64(len(data)))
 			if err != nil {
 				return nil, nil, err
 			}

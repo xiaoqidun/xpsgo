@@ -544,13 +544,15 @@ func (b *OutlineBuilder) AddPage(page *Page, anchor, description string, level i
 		return b
 	}
 	resolved := anchor
+	nextAuto := b.autoSeq
+	setPageName := false
 	if resolved == "" {
 		if page.Name != "" {
 			resolved = page.Name
 		} else {
 			for {
-				b.autoSeq++
-				candidate := "OutlineTarget" + strconv.Itoa(b.autoSeq)
+				nextAuto++
+				candidate := "OutlineTarget" + strconv.Itoa(nextAuto)
 				if _, taken := b.usedAnchors[candidate]; taken {
 					continue
 				}
@@ -558,7 +560,7 @@ func (b *OutlineBuilder) AddPage(page *Page, anchor, description string, level i
 					continue
 				}
 				resolved = candidate
-				page.Name = candidate
+				setPageName = true
 				break
 			}
 		}
@@ -572,20 +574,24 @@ func (b *OutlineBuilder) AddPage(page *Page, anchor, description string, level i
 			b.err = fmt.Errorf("%w: outline anchor %q not found on page with existing Name %q", ErrInvalid, resolved, page.Name)
 			return b
 		}
-		page.Name = resolved
+		setPageName = true
 	}
 	if owner, exists := b.usedAnchors[resolved]; exists && owner != page {
 		b.err = fmt.Errorf("%w: duplicate outline anchor %q across different pages", ErrInvalid, resolved)
 		return b
 	}
-	b.usedAnchors[resolved] = page
-	if !slices.Contains(page.LinkTargets, resolved) {
-		page.LinkTargets = append(page.LinkTargets, resolved)
-	}
 	target, err := InternalNavigateURI(b.structurePart, b.documentPart, resolved)
 	if err != nil {
 		b.err = err
 		return b
+	}
+	b.autoSeq = nextAuto
+	if setPageName {
+		page.Name = resolved
+	}
+	b.usedAnchors[resolved] = page
+	if !slices.Contains(page.LinkTargets, resolved) {
+		page.LinkTargets = append(page.LinkTargets, resolved)
 	}
 	if level == 0 {
 		level = 1

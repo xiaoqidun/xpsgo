@@ -673,7 +673,7 @@ func (c *compositionFontCheck) font(glyphs Glyphs) (*fontOS2Metrics, error) {
 			return nil, err
 		}
 		createdPut(c.pkg, part.name, part.media, part.data)
-		face, err = c.pkg.readFontFaceLimit(part.name, key.index, c.budget.limits.MaxPartBytes)
+		face, err = c.pkg.readFontFaceLimitContext(c.budget.context, part.name, key.index, c.budget.limits.MaxPartBytes)
 		if err == nil {
 			c.data[key.part] = face.data
 		}

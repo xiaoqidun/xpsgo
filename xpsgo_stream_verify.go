@@ -423,9 +423,6 @@ func (p *streamPackage) openNextDocument(source *Reader) (int, error) {
 // 入参: source 当前文档索引, docIndex 目标文档序号
 // 返回: error 回调或取消错误
 func (p *streamPackage) ensureDocumentStarted(source *Reader, docIndex int) error {
-	if source == nil {
-		return nil
-	}
 	if p.activeDocument > 0 && p.activeDocument-1 < docIndex {
 		if err := p.closeActiveDocument(source); err != nil {
 			return err

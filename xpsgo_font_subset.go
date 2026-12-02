@@ -1729,7 +1729,7 @@ func (t *cffType2Tracer) trace(data []byte, rootRef cffProgRef) error {
 		},
 	}
 	_, err := engine.execute(data, 0, 0)
-	if engine.randomUsed && t.randomUsed != nil {
+	if engine.randomUsed {
 		*t.randomUsed = true
 	}
 	return err
@@ -2403,12 +2403,13 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 			result = append(result, entry)
 			continue
 		}
-		face, err := reader.pkg.readFontFaceLimit(part.name, 0, options.MaxBytes)
+		face, err := reader.pkg.readFontFaceLimitContext(ctx, part.name, 0, options.MaxBytes)
 		if err != nil {
 			closeOwned()
 			return nil, nil, err
 		}
-		faceOpts := FontSubsetOptions{MaxBytes: options.MaxBytes, MaxWork: options.MaxWork, AllowMissingCmap: options.AllowMissingCmap, CompactGIDs: options.CompactGIDs, warning: collect, part: part.name}
+		partCollect, partFlush := newWarningBuffer(collect)
+		faceOpts := FontSubsetOptions{MaxBytes: options.MaxBytes, MaxWork: options.MaxWork, AllowMissingCmap: options.AllowMissingCmap, CompactGIDs: options.CompactGIDs, warning: partCollect, part: part.name}
 		encoded, gidMaps, err := subsetFontResourceFaceWithRunes(ctx, face, groups[key], implicitRunes[key], faceOpts, &remaining)
 		if err != nil {
 			if !errors.Is(err, ErrUnsupported) && !errors.Is(err, ErrRestricted) {
@@ -2427,6 +2428,7 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 					return nil, nil, err
 				}
 			}
+			partFlush()
 			entry.Bytes, entry.Changed = int64(len(encoded)), true
 			pending[key] = packagePart{name: part.name, media: part.media, data: encoded}
 			if options.CompactGIDs && fontSubsetHasNonIdentityRemap(gidMaps) {

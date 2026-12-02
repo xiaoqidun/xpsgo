@@ -1275,7 +1275,7 @@ func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, e
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		if key != strings.ToLower(opcTypesName) && p.warning != nil && r.pkg.declaredContentType(r.pkg.names[key]) == "" {
+		if r.pkg.isSkippedUntypedPart(r.pkg.names[key], p.warning != nil) {
 			continue
 		}
 		limit := min(p.limits.MaxPartBytes, p.limits.MaxPackageBytes-p.total)
@@ -1359,7 +1359,10 @@ func (p *Package) Changes(ctx context.Context) ([]PartChange, error) {
 		return nil, err
 	}
 	defer p.mu.Unlock()
-	r, err := p.snapshot().reader(ctx)
+	snap := p.snapshot()
+	warnCollect, warnFlush := newWarningBuffer(snap.warning)
+	snap.warning = warnCollect
+	r, err := snap.reader(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1389,6 +1392,7 @@ func (p *Package) Changes(ctx context.Context) ([]PartChange, error) {
 		}
 	}
 	slices.SortFunc(result, func(a, b PartChange) int { return strings.Compare(a.Part, b.Part) })
+	warnFlush()
 	return result, nil
 }
 

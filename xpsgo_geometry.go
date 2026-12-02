@@ -1352,9 +1352,6 @@ func geometryXMLFigureLimited(node *xmlElement, ns string, charge func(int, int)
 // 入参: node 段节点, ns 文档命名空间, charge 容量回调
 // 返回: []GeometrySegment 规范化段, error 校验、预算或取消错误
 func geometryXMLSegmentsLimited(node *xmlElement, ns string, charge func(int, int) error) ([]GeometrySegment, error) {
-	if node == nil {
-		return nil, fmt.Errorf("%w: nil segment", ErrInvalid)
-	}
 	name := node.Name.Local
 	allowed := []string{"Points", "IsStroked"}
 	stride, kind := 1, GeometryLine
@@ -1452,7 +1449,7 @@ func geometryXMLSegmentsLimited(node *xmlElement, ns string, charge func(int, in
 // 入参: node 元素, ns 命名空间, name 元素名称, resource 是否要求资源键, allowed 允许的无命名空间属性
 // 返回: map[string]string 已校验属性, error 错误信息
 func geometryXMLAttributes(node *xmlElement, ns, name string, resource bool, allowed ...string) (map[string]string, error) {
-	if node == nil || node.Name != (xml.Name{Space: ns, Local: name}) {
+	if node.Name != (xml.Name{Space: ns, Local: name}) {
 		return nil, fmt.Errorf("%w: expected {%s}%s", ErrInvalid, ns, name)
 	}
 	if !xmlWhitespace(node.Text) {

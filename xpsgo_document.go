@@ -1549,8 +1549,12 @@ func (r *Reader) ResolveLink(ctx context.Context, source, target string) (LinkTa
 	if err != nil {
 		return LinkTarget{}, err
 	}
-	if _, exists := r.pkg.parts[strings.ToLower(source)]; !exists {
+	sourceKey := strings.ToLower(source)
+	if _, exists := r.pkg.parts[sourceKey]; !exists {
 		return LinkTarget{}, fmt.Errorf("%w: link source part %s is absent", ErrInvalid, source)
+	}
+	if r.pkg.warning != nil && r.pkg.declaredContentType(r.pkg.names[sourceKey]) == "" {
+		return LinkTarget{}, &PartError{Part: r.pkg.names[sourceKey], Err: fmt.Errorf("%w: no content type", ErrInvalid)}
 	}
 	target = structureURI(target)
 	result := LinkTarget{URI: target, Page: -1, Transform: IdentityMatrix()}

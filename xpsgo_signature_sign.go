@@ -590,7 +590,7 @@ func signatureSigningOrigin(reader *Reader, ctx context.Context) (string, error)
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		if key == strings.ToLower(opcTypesName) || reader.pkg.warning != nil && reader.pkg.declaredContentType(reader.pkg.names[key]) == "" {
+		if key == strings.ToLower(opcTypesName) {
 			continue
 		}
 		media, err := reader.pkg.contentType(key)
@@ -1415,7 +1415,7 @@ func (r *Reader) validateSignatureDefinitionLinks(ctx context.Context) error {
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
-		if opcRelationshipName(key) || key == strings.ToLower(opcTypesName) || pkg.warning != nil && pkg.declaredContentType(pkg.names[key]) == "" {
+		if opcRelationshipName(key) || key == strings.ToLower(opcTypesName) {
 			continue
 		}
 		media, err := pkg.contentType(key)

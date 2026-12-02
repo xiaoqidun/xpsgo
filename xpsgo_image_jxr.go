@@ -703,7 +703,7 @@ func (source *jxrImage) sample(x, y int, components []float64) (float64, error) 
 		}
 		alpha = colorClamp(value)
 	}
-	premultiplied := source.premultiplied && source.alpha
+	premultiplied := source.premultiplied
 	if !premultiplied && source.linear && !source.ycc {
 		for channel := range source.channels {
 			value, err := source.components[channel].Sample(x, y)
@@ -774,7 +774,7 @@ func (source *jxrImage) readRow(y int, buf *jxrRowBuffer) error {
 			return err
 		}
 	}
-	premultiplied := source.premultiplied && source.alpha
+	premultiplied := source.premultiplied
 	for channel := range source.channels {
 		row := buf.channels[channel][:width]
 		component := source.components[channel]
@@ -985,12 +985,6 @@ func readJXRImageInfoWithWarning(ctx context.Context, data []byte, part, media s
 func readJXRImageInfoAtWithWarning(ctx context.Context, ra io.ReaderAt, size int64, part, media string, maxBytes uint64, warning func(Diagnostic)) (*ImageInfo, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
-	}
-	if size < 0 {
-		return nil, fmt.Errorf("%w: negative JPEG XR size", ErrInvalid)
-	}
-	if maxBytes > 0 && uint64(size) > maxBytes {
-		return nil, fmt.Errorf("%w: JPEG XR input byte budget", ErrLimit)
 	}
 	limits := jxrgo.Limits{MaxInputBytes: uint64(max(1, size)), MaxPixels: uint64(rasterMaxDimension) * uint64(rasterMaxDimension), MaxMemoryBytes: jxrDecodeMemoryLimit(uint64(size), 1<<24, maxBytes)}
 	collect, flush := newWarningBuffer(warning)

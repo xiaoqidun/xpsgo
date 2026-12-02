@@ -370,7 +370,7 @@ func (r *Reader) interleavePriorities(ctx context.Context) (map[string]int, erro
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		if key == strings.ToLower(opcTypesName) || r.pkg.warning != nil && r.pkg.declaredContentType(r.pkg.names[key]) == "" {
+		if key == strings.ToLower(opcTypesName) || r.pkg.isSkippedUntypedPart(r.pkg.names[key], r.pkg.warning != nil) {
 			continue
 		}
 		media, err := r.pkg.contentType(r.pkg.names[key])
@@ -699,7 +699,7 @@ func (r *Reader) interleavePlan(ctx context.Context, options WriteOptions) ([]*i
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		if key != strings.ToLower(opcTypesName) && r.pkg.warning != nil && r.pkg.declaredContentType(r.pkg.names[key]) == "" {
+		if r.pkg.isSkippedUntypedPart(r.pkg.names[key], r.pkg.warning != nil) {
 			continue
 		}
 		size, err := r.pkg.partSize(key)

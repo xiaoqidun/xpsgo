@@ -2298,14 +2298,14 @@ func (r *Reader) streamReadDocumentStructureIfPresent(ctx context.Context, docPa
 }
 
 // streamReadJobPrintSettingsIfPresent 若作业级PrintTicket已关联且目标部件已到达则解析返回并写入缓存
-// 入参: ctx 取消Context, owner 可选流式包缓存持有者
+// 入参: ctx 取消Context, owner 流式包缓存持有者
 // 返回: *PrintSettings 独立作业打印设置或nil, string 命中的票据部件URI, bool 是否已到达, error 关系、读取、格式、预算或取消错误
 func (r *Reader) streamReadJobPrintSettingsIfPresent(ctx context.Context, owner *streamPackage) (*PrintSettings, string, bool, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, "", false, err
 	}
 	target := ""
-	if owner != nil && owner.jobTicketTarget != "" {
+	if owner.jobTicketTarget != "" {
 		target = owner.jobTicketTarget
 	} else {
 		relations, err := r.pkg.relationshipsContext(ctx, r.sequence)
@@ -2319,7 +2319,7 @@ func (r *Reader) streamReadJobPrintSettingsIfPresent(ctx context.Context, owner 
 		if err != nil {
 			return nil, "", false, err
 		}
-		if owner != nil && target != "" {
+		if target != "" {
 			owner.jobTicketTarget = target
 		}
 	}
@@ -2342,10 +2342,8 @@ func (r *Reader) streamReadJobPrintSettingsIfPresent(ctx context.Context, owner 
 		maxNumericDigits:     normalized.MaxNumericDigits,
 		maxOptionComparisons: normalized.MaxOptionComparisons,
 	}
-	if owner != nil {
-		if cached, hit := owner.getCachedTicket(cacheKey); hit {
-			return printCloneSettings(cached.settings), target, true, nil
-		}
+	if cached, hit := owner.getCachedTicket(cacheKey); hit {
+		return printCloneSettings(cached.settings), target, true, nil
 	}
 	typeName, err := r.pkg.contentType(target)
 	if err != nil {
@@ -2370,11 +2368,9 @@ func (r *Reader) streamReadJobPrintSettingsIfPresent(ctx context.Context, owner 
 	if err != nil {
 		return nil, target, false, &PartError{Part: ticket.Part, Err: err}
 	}
-	if owner != nil {
-		owner.putCachedTicket(cacheKey, settings, int64(len(ticket.Data)))
-		if tp := owner.parts[key]; tp != nil {
-			tp.ticketVerifiedScopes |= streamTicketScopeBit(PrintScopeJob)
-		}
+	owner.putCachedTicket(cacheKey, settings, int64(len(ticket.Data)))
+	if tp := owner.parts[key]; tp != nil {
+		tp.ticketVerifiedScopes |= streamTicketScopeBit(PrintScopeJob)
 	}
 	return printCloneSettings(settings), target, true, nil
 }

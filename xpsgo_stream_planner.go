@@ -97,6 +97,7 @@ type streamPrintCoordinator struct {
 	sigVerifiedOpts   *PrintSignatureOptions
 	pinnedByPage      map[int][]string
 	pendingSheets     []streamPendingSheet
+	warnFlush         func()
 }
 
 // streamDocumentConfig 保存单个文档在当前作业基线上合并后的有效打印设置与编排参数
@@ -1627,9 +1628,6 @@ func (s *StreamPrintSheet) ColorProfileFrom(ctx context.Context, basePart, profi
 	if s == nil {
 		return nil, ErrClosed
 	}
-	if basePart == "" {
-		basePart = "/"
-	}
 	return s.streamReaderView.ColorProfileFrom(ctx, basePart, profileURI)
 }
 
@@ -1651,9 +1649,6 @@ func (s *StreamPrintSheet) ResolveColor(ctx context.Context, basePart string, va
 func (s *StreamPrintSheet) ResolveColorFrom(ctx context.Context, basePart string, value Color, options *ColorResolveOptions) (ResolvedColor, error) {
 	if s == nil {
 		return ResolvedColor{}, ErrClosed
-	}
-	if basePart == "" {
-		basePart = "/"
 	}
 	return s.streamReaderView.ResolveColorFrom(ctx, basePart, value, options)
 }
@@ -1806,6 +1801,12 @@ func ConsumeStreamPrintPlan(ctx context.Context, input io.Reader, options *Strea
 			streamOpts.Storage = retained
 		}
 	}
+	warnFlush := func() {}
+	if streamOpts.Warning != nil && !hasStreamReadCallbacks(streamOpts) {
+		var warnCollect func(Diagnostic)
+		warnCollect, warnFlush = newWarningBuffer(wrapWarning(streamOpts.Warning))
+		streamOpts.Warning = warnCollect
+	}
 	coord := &streamPrintCoordinator{
 		planOptions:  planOpts,
 		onSheet:      onSheet,
@@ -1813,15 +1814,9 @@ func ConsumeStreamPrintPlan(ctx context.Context, input io.Reader, options *Strea
 		lastDoc:      -1,
 		sigPolicy:    PrintSignatureIgnore,
 		pinnedByPage: make(map[int][]string),
+		warnFlush:    warnFlush,
 	}
 	defer coord.releaseAll()
-	hasCallbacks := hasStreamReadCallbacks(streamOpts) || onSheet != nil || onComplete != nil
-	warnFlush := func() {}
-	if streamOpts.Warning != nil && !hasCallbacks {
-		var warnCollect func(Diagnostic)
-		warnCollect, warnFlush = newWarningBuffer(wrapWarning(streamOpts.Warning))
-		streamOpts.Warning = warnCollect
-	}
 	streamOpts.OnPage = func(pageCtx context.Context, sp *StreamPage) error {
 		if userOnPage != nil {
 			if err := userOnPage(pageCtx, sp); err != nil {
@@ -2389,6 +2384,9 @@ func (c *streamPrintCoordinator) finish(ctx context.Context, source *Reader, com
 		}
 	}
 	if c.onComplete != nil {
+		if c.warnFlush != nil {
+			c.warnFlush()
+		}
 		summary := c.planner.Summary()
 		summary.Signatures = c.sigReport
 		if err := c.onComplete(ctx, summary); err != nil {
@@ -2447,6 +2445,9 @@ func (c *streamPrintCoordinator) deliverOneSheet(ctx context.Context, source *Re
 		Index:            c.sheetIndex,
 		Sheet:            sheet,
 		streamReaderView: streamReaderView{view: sheetView},
+	}
+	if c.warnFlush != nil {
+		c.warnFlush()
 	}
 	if err := c.onSheet(ctx, item); err != nil {
 		return err

@@ -356,9 +356,11 @@ func (r *Reader) Relationships(ctx context.Context, source string) ([]Relationsh
 		if err != nil {
 			return nil, err
 		}
-		key := strings.ToLower(canonical)
-		if _, exists := r.pkg.parts[key]; exists && r.pkg.declaredContentType(r.pkg.names[key]) == "" {
-			return nil, &PartError{Part: r.pkg.names[key], Err: fmt.Errorf("%w: no content type", ErrInvalid)}
+		if !opcRelationshipName(canonical) {
+			key := strings.ToLower(canonical)
+			if _, exists := r.pkg.parts[key]; exists && r.pkg.declaredContentType(r.pkg.names[key]) == "" {
+				return nil, &PartError{Part: r.pkg.names[key], Err: fmt.Errorf("%w: no content type", ErrInvalid)}
+			}
 		}
 	}
 	return r.pkg.relationshipsContext(ctx, source)

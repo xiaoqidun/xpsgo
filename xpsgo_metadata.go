@@ -1058,8 +1058,12 @@ func (r *Reader) thumbnailParts(source string, ctx context.Context) ([]PartInfo,
 			return nil, err
 		}
 		source = canonical
-		if _, exists := r.pkg.parts[strings.ToLower(source)]; !exists {
+		sourceKey := strings.ToLower(source)
+		if _, exists := r.pkg.parts[sourceKey]; !exists {
 			return nil, fmt.Errorf("%w: missing thumbnail source", ErrInvalid)
+		}
+		if r.pkg.warning != nil && r.pkg.declaredContentType(r.pkg.names[sourceKey]) == "" {
+			return nil, &PartError{Part: r.pkg.names[sourceKey], Err: fmt.Errorf("%w: no content type", ErrInvalid)}
 		}
 		for _, value := range r.pages {
 			if strings.EqualFold(value.Part, source) {
@@ -1165,7 +1169,6 @@ func (p *Package) validateThumbnailLinks(r *Reader, ctx context.Context) error {
 	checked := make(map[string]bool)
 	remaining := p.limits.MaxPackageBytes
 	pixels := p.maxImagePixels
-	collect, flush := newWarningBuffer(r.warning)
 	for _, source := range sources {
 		parts, err := r.thumbnailParts(source, ctx)
 		if err != nil {
@@ -1184,7 +1187,7 @@ func (p *Package) validateThumbnailLinks(r *Reader, ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			image, err := decodeRasterImageWithWarning(ctx, data, part.ContentType, pixels, 0, part.Name, collect)
+			image, err := decodeRasterImageWithWarning(ctx, data, part.ContentType, pixels, 0, part.Name, r.warning)
 			if err != nil {
 				return &PartError{Part: part.Name, Err: err}
 			}
@@ -1197,9 +1200,5 @@ func (p *Package) validateThumbnailLinks(r *Reader, ctx context.Context) error {
 			checked[key] = true
 		}
 	}
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	flush()
-	return nil
+	return checkContext(ctx)
 }

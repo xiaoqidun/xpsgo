@@ -280,14 +280,21 @@ type fontUsageMCEChecker struct {
 // 入参: part 字体部件URI, index 字体面索引, maximum 本次读取上限
 // 返回: *fontFace 已解除混淆的字体面, error 字体、封装或预算错误
 func (p *packageReader) readFontFaceLimit(part string, index uint32, maximum int64) (*fontFace, error) {
-	face, _, err := p.readFontFaceInfo(part, index, maximum)
+	return p.readFontFaceLimitContext(nil, part, index, maximum)
+}
+
+// readFontFaceLimitContext 在取消Context保护下按实际解压数据限制字体读取，不仅依赖ZIP声明的部件长度
+// 入参: ctx 可选取消Context, part 字体部件URI, index 字体面索引, maximum 本次读取上限
+// 返回: *fontFace 已解除混淆的字体面, error 字体、封装、取消或预算错误
+func (p *packageReader) readFontFaceLimitContext(ctx context.Context, part string, index uint32, maximum int64) (*fontFace, error) {
+	face, _, err := p.readFontFaceInfo(ctx, part, index, maximum)
 	return face, err
 }
 
 // readFontFaceInfo 合并内容类型与部件规范化查表，按实际解压上限读取并解除混淆字体面
-// 入参: part 字体部件URI, index 字体面索引, maximum 本次读取上限
-// 返回: *fontFace 已解除混淆的字体面, bool 原部件是否为ODTTF混淆字体, error 字体、封装或预算错误
-func (p *packageReader) readFontFaceInfo(part string, index uint32, maximum int64) (*fontFace, bool, error) {
+// 入参: ctx 可选取消Context, part 字体部件URI, index 字体面索引, maximum 本次读取上限
+// 返回: *fontFace 已解除混淆的字体面, bool 原部件是否为ODTTF混淆字体, error 字体、封装、取消或预算错误
+func (p *packageReader) readFontFaceInfo(ctx context.Context, part string, index uint32, maximum int64) (*fontFace, bool, error) {
 	canonical, err := opcPartName(part)
 	if err != nil {
 		return nil, false, &PartError{Part: part, Err: err}
@@ -299,7 +306,7 @@ func (p *packageReader) readFontFaceInfo(part string, index uint32, maximum int6
 	if !requiredResourceMedia(requiredFont, media) {
 		return nil, false, &PartError{Part: part, Err: fmt.Errorf("%w: unexpected font content type %q", ErrInvalid, media)}
 	}
-	data, err := p.readItems(strings.ToLower(canonical), min(maximum, p.limits.MaxPartBytes))
+	data, err := p.readItemsContext(ctx, strings.ToLower(canonical), min(maximum, p.limits.MaxPartBytes))
 	if err != nil {
 		return nil, false, &PartError{Part: part, Err: err}
 	}
@@ -731,17 +738,15 @@ func (r *Reader) Font(ctx context.Context, fontURI string) (*FontResource, error
 	if err != nil {
 		return nil, err
 	}
-	face, obfuscated, err := r.pkg.readFontFaceInfo(part, collectionIndex, r.pkg.limits.MaxPartBytes)
+	face, obfuscated, err := r.pkg.readFontFaceInfo(ctx, part, collectionIndex, r.pkg.limits.MaxPartBytes)
 	if err != nil {
-		return nil, err
-	}
-	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
 	source, err := newFontSourceWithWarning(face, part, r.warning)
 	if err != nil {
 		return nil, &PartError{Part: part, Err: err}
 	}
+	source.deferCmapWarn = true
 	fsType, permission, _ := fontResourceEmbedding(source.metrics.os2)
 	names := parseFontResourceNames(face)
 	style := fontResourceStyle(face, source.metrics)
@@ -1032,7 +1037,11 @@ func (f *FontResource) GlyphRunes(gid uint16) []rune {
 	if f == nil || f.source == nil {
 		return nil
 	}
-	return f.source.glyphRunes(gid)
+	runes := f.source.glyphRunes(gid)
+	if f.source.cmapErr == nil {
+		f.source.flushCmapWarnings()
+	}
+	return runes
 }
 
 // GlyphAdvance 返回指定字形以em为单位归一化的水平步进宽度
@@ -1071,7 +1080,11 @@ func (f *FontResource) RuneGlyph(r rune) (uint16, bool) {
 		return 0, false
 	}
 	gid, err := f.source.glyphIndex(r)
-	if err != nil || gid == 0 {
+	if err != nil {
+		return 0, false
+	}
+	f.source.flushCmapWarnings()
+	if gid == 0 {
 		return 0, false
 	}
 	return gid, true
@@ -1085,7 +1098,11 @@ func (f *FontResource) RuneVariationGlyph(r, variationSelector rune) (uint16, bo
 		return 0, false
 	}
 	gid, found, err := f.source.variationGlyphIndex(r, variationSelector)
-	if err != nil || !found || gid == 0 {
+	if err != nil {
+		return 0, false
+	}
+	f.source.flushCmapWarnings()
+	if !found || gid == 0 {
 		return 0, false
 	}
 	return gid, true
@@ -2239,7 +2256,7 @@ func collectFontUsage(ctx context.Context, r *Reader, options *OptimizationOptio
 			continue
 		}
 		limit := min(signaturePartByteLimit(part, opcMediaTypeBase(media), r.limits), c.fonts.remaining)
-		data, err := r.pkg.readItems(key, limit)
+		data, err := r.pkg.readItemsContext(ctx, key, limit)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2671,7 +2688,11 @@ func ResolveGlyphClusters(ctx context.Context, glyphs *Glyphs, font *FontResourc
 		utf8Pos += size
 		glyphPos++
 	}
-	return clusters, checkContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	font.source.flushCmapWarnings()
+	return clusters, nil
 }
 
 // fontUsageMarkup 区分字体标记和已知非布局元数据，拒绝猜测自定义XML的字体语义

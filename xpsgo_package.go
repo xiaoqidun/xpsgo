@@ -441,9 +441,11 @@ func (p *packageReader) readItemsContext(ctx context.Context, key string, limit 
 		limit = min(limit, allowed)
 	}
 	var result []byte
-	for _, file := range files {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
+	for i, file := range files {
+		if i > 0 {
+			if err := checkContext(ctx); err != nil {
+				return nil, err
+			}
 		}
 		remaining := limit - int64(len(result))
 		if file.UncompressedSize64 > uint64(remaining) {
@@ -550,6 +552,27 @@ func (p *packageReader) declaredContentType(name string) string {
 		}
 	}
 	return value
+}
+
+// isSkippedUntypedPart 判断在非标准恢复模式下是否应跳过无声明ContentType的孤立部件或其附属关系部件
+// 入参: name 规范部件URI, warning 是否启用非标准恢复
+// 返回: bool 是否应作为未引用无类型孤立部件跳过
+func (p *packageReader) isSkippedUntypedPart(name string, warning bool) bool {
+	if !warning || strings.EqualFold(name, opcTypesName) {
+		return false
+	}
+	if p.declaredContentType(name) == "" {
+		return true
+	}
+	if opcRelationshipName(name) {
+		source := relationshipSource(name)
+		if source != "/" {
+			if srcName, exists := p.names[strings.ToLower(source)]; exists && p.declaredContentType(srcName) == "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // parseContentTypes 解析OPC内容类型索引，检查命名空间、属性及重复定义
@@ -934,7 +957,7 @@ func (r *Reader) Parts() ([]PartInfo, error) {
 	result := make([]PartInfo, 0, len(keys))
 	for _, key := range keys {
 		name := r.pkg.names[key]
-		if r.pkg.warning != nil && r.pkg.declaredContentType(name) == "" {
+		if r.pkg.isSkippedUntypedPart(name, r.pkg.warning != nil) {
 			continue
 		}
 		media, err := r.pkg.contentType(name)

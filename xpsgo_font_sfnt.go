@@ -90,22 +90,25 @@ type cffFontParser struct {
 
 // fontSource 持有共享的只读字体数据，字符映射、轮廓和位图索引分别按需解析
 type fontSource struct {
-	face         *fontFace
-	metrics      *fontMetrics
-	part         string
-	warning      func(Diagnostic)
-	cmapOnce     sync.Once
-	cmap         *fontCmap
-	cmapErr      error
-	outlineOnce  sync.Once
-	trueType     *trueTypeFont
-	cff          *cffFont
-	outlineErr   error
-	bitmapMutex  sync.Mutex
-	bitmapLoaded bool
-	bitmaps      *fontBitmaps
-	bitmapErr    error
-	bitmapScale  fontSourceBitmapScale
+	face          *fontFace
+	metrics       *fontMetrics
+	part          string
+	warning       func(Diagnostic)
+	deferCmapWarn bool
+	cmapOnce      sync.Once
+	cmapWarnOnce  sync.Once
+	cmapDiags     []Diagnostic
+	cmap          *fontCmap
+	cmapErr       error
+	outlineOnce   sync.Once
+	trueType      *trueTypeFont
+	cff           *cffFont
+	outlineErr    error
+	bitmapMutex   sync.Mutex
+	bitmapLoaded  bool
+	bitmaps       *fontBitmaps
+	bitmapErr     error
+	bitmapScale   fontSourceBitmapScale
 }
 
 // fontSourceBitmapScale 保存单个字体访问器独立的EBSC懒加载状态
@@ -585,9 +588,26 @@ func newFontSourceWithWarning(face *fontFace, part string, warning func(Diagnost
 func (f *fontSource) loadCmap() {
 	data, err := f.face.table("cmap")
 	if err == nil {
-		f.cmap, err = parseFontCmapWithWarning(data, uint32(f.metrics.numGlyphs), f.part, f.warning)
+		var collect func(Diagnostic)
+		if f.warning != nil {
+			collect = func(d Diagnostic) {
+				f.cmapDiags = append(f.cmapDiags, d)
+			}
+		}
+		f.cmap, err = parseFontCmapWithWarning(data, uint32(f.metrics.numGlyphs), f.part, collect)
 	}
 	f.cmapErr = err
+}
+
+// flushCmapWarnings 在确认本次操作成功后单次幂等触发已暂存的cmap非标准警告
+func (f *fontSource) flushCmapWarnings() {
+	if len(f.cmapDiags) != 0 && f.warning != nil {
+		f.cmapWarnOnce.Do(func() {
+			for _, d := range f.cmapDiags {
+				f.warning(d)
+			}
+		})
+	}
 }
 
 // glyphIndex 将Unicode字符映射到当前字体的字形，不回退到其他字体或低优先级编码表
@@ -597,6 +617,9 @@ func (f *fontSource) glyphIndex(char rune) (uint16, error) {
 	f.cmapOnce.Do(f.loadCmap)
 	if f.cmapErr != nil {
 		return 0, f.cmapErr
+	}
+	if !f.deferCmapWarn {
+		f.flushCmapWarnings()
 	}
 	return f.cmap.unicodeGlyph(char)
 }
@@ -608,6 +631,9 @@ func (f *fontSource) variationGlyphIndex(char, selector rune) (uint16, bool, err
 	f.cmapOnce.Do(f.loadCmap)
 	if f.cmapErr != nil {
 		return 0, false, f.cmapErr
+	}
+	if !f.deferCmapWarn {
+		f.flushCmapWarnings()
 	}
 	return f.cmap.unicodeVariationGlyph(char, selector)
 }
@@ -622,6 +648,9 @@ func (f *fontSource) glyphRunes(gid uint16) []rune {
 	f.cmapOnce.Do(f.loadCmap)
 	if f.cmapErr != nil || f.cmap == nil {
 		return nil
+	}
+	if !f.deferCmapWarn {
+		f.flushCmapWarnings()
 	}
 	return f.cmap.runesForGlyph(gid, fontGlyphRunesLimit)
 }

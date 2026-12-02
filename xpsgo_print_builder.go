@@ -533,13 +533,8 @@ func buildPrintCapabilitiesElements(spec PrintCapabilitiesSpec, isPDC bool) ([]P
 				heightStep = 1
 			}
 		}
-		if hasHeightParam {
-			if heightDef < minDynamicHeight {
-				heightDef = minDynamicHeight
-			}
-			if heightDef > heightMax {
-				return nil, nil, fmt.Errorf("%w: incompatible dynamic media height margins", ErrInvalid)
-			}
+		if hasHeightParam && heightDef < minDynamicHeight {
+			heightDef = minDynamicHeight
 		}
 		for _, roll := range pendingRolls {
 			rollChildren := []PrintSetting{
@@ -1327,14 +1322,21 @@ func printBuildCustomParameterDef(spec PrintCustomParameterSpec) (PrintSetting, 
 		if text == "" {
 			text = spec.DefaultQName.Local
 		}
-		children = append(children, PrintSetting{
-			Kind: PrintSettingProperty,
-			Name: xml.Name{Space: printFrameworkNS, Local: "DefaultValue"},
-			Children: []PrintSetting{{
-				Kind:  PrintSettingValue,
-				Value: &PrintValue{Type: xml.Name{Space: printValueNS, Local: "QName"}, Text: text, QName: spec.DefaultQName},
-			}},
-		})
+		minLen := spec.MinValue
+		if minLen == "" {
+			minLen = "1"
+		}
+		maxLen := spec.MaxValue
+		if maxLen == "" {
+			maxLen = strconv.Itoa(max(256, utf8.RuneCountInString(text)))
+		}
+		intType := xml.Name{Space: printValueNS, Local: "integer"}
+		defVal := &PrintValue{Type: xml.Name{Space: printValueNS, Local: "string"}, Text: text, QName: spec.DefaultQName}
+		children = append(children,
+			PrintSetting{Kind: PrintSettingProperty, Name: xml.Name{Space: printFrameworkNS, Local: "MinLength"}, Children: []PrintSetting{{Kind: PrintSettingValue, Value: &PrintValue{Type: intType, Text: minLen}}}},
+			PrintSetting{Kind: PrintSettingProperty, Name: xml.Name{Space: printFrameworkNS, Local: "MaxLength"}, Children: []PrintSetting{{Kind: PrintSettingValue, Value: &PrintValue{Type: intType, Text: maxLen}}}},
+			PrintSetting{Kind: PrintSettingProperty, Name: xml.Name{Space: printFrameworkNS, Local: "DefaultValue"}, Children: []PrintSetting{{Kind: PrintSettingValue, Value: defVal}}},
+		)
 	}
 	return PrintSetting{Kind: PrintSettingParameterDef, Name: spec.Name, Children: children}, nil
 }

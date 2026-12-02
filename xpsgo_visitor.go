@@ -643,7 +643,7 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 		var watermarkLayer PrintWatermarkLayer
 		if placement.Watermark != nil {
 			if config.watermark != nil && (config.watermark.FontURI != "" || len(config.watermark.FontData) > 0) {
-				watermarkCanvas, watermarkLayer, err = r.materializeWalkWatermarkCanvas(ctx, page.Part, placement.Watermark, config.watermark, config.limits)
+				watermarkCanvas, watermarkLayer, err = r.materializeWalkWatermarkCanvas(ctx, page.Part, placement.Watermark, config.watermark, config.limits, walker.warnCollect)
 				if err != nil {
 					if cerr := walkContextError(ctx, err); cerr != nil {
 						return cerr
@@ -686,6 +686,7 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 			SignaturePolicy: side.SignaturePolicy,
 		}
 		if walker.visitor.EnterPlacement != nil {
+			walker.warnFlush()
 			if err := walker.visitor.EnterPlacement(WalkPlacementEvent{PlacementIndex: placementIndex, Placement: clonePrintPlacement(placement), State: initial.clone(), NeedsRasterFallback: placementForceRaster, FallbackReasons: placementReasons}); err != nil {
 				return err
 			}
@@ -715,6 +716,7 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 			return err
 		}
 		if walker.visitor.LeavePlacement != nil {
+			walker.warnFlush()
 			if err := walker.visitor.LeavePlacement(WalkPlacementEvent{PlacementIndex: placementIndex, Placement: clonePrintPlacement(placement), State: initial.clone(), NeedsRasterFallback: placementForceRaster, FallbackReasons: placementReasons}); err != nil {
 				return err
 			}
@@ -833,9 +835,9 @@ func (r *Reader) loadScenePageByPart(ctx context.Context, part string, limits Li
 }
 
 // materializeWalkWatermarkCanvas 短暂持读锁将拼版放置水印物化为独立Canvas后立即释放锁
-// 入参: ctx 取消Context, part 页面部件URI, watermark 水印描述, options 水印字体配置, limits 资源上限
+// 入参: ctx 取消Context, part 页面部件URI, watermark 水印描述, options 水印字体配置, limits 资源上限, warning 非标准恢复警告回调
 // 返回: *Canvas 独立水印画布, PrintWatermarkLayer 叠放层级, error 水印、字体、预算、关闭或取消错误
-func (r *Reader) materializeWalkWatermarkCanvas(ctx context.Context, part string, watermark *PrintWatermark, options *PrintWatermarkOptions, limits Limits) (*Canvas, PrintWatermarkLayer, error) {
+func (r *Reader) materializeWalkWatermarkCanvas(ctx context.Context, part string, watermark *PrintWatermark, options *PrintWatermarkOptions, limits Limits, warning func(Diagnostic)) (*Canvas, PrintWatermarkLayer, error) {
 	if err := r.readLock(); err != nil {
 		return nil, PrintWatermarkLayerUnknown, err
 	}
@@ -847,6 +849,7 @@ func (r *Reader) materializeWalkWatermarkCanvas(ctx context.Context, part string
 	settings.fonts = defaultWalkMaxFonts
 	settings.fontBytes = min(int64(defaultWalkMaxFontBytes), limits.MaxPackageBytes)
 	scoped := r.scopedWalkReader(limits)
+	scoped.warning = warning
 	view, flush := scoped.bufferedWarningView()
 	renderer := newPrintWatermarkRenderer(view, options, settings)
 	canvas, layer, err := renderer.watermarkCanvas(part, watermark)
@@ -941,7 +944,7 @@ func (r *Reader) readWalkFontFace(ctx context.Context, part string, index uint32
 	if maximum < 0 || size > uint64(maximum) {
 		return nil, wrapPartError(part, "", fmt.Errorf("%w: font byte budget", ErrLimit))
 	}
-	return r.pkg.readFontFaceLimit(part, index, maximum)
+	return r.pkg.readFontFaceLimitContext(ctx, part, index, maximum)
 }
 
 // readWalkImageInfo 短暂持读锁使用独立资源上限与警告回调读取图像头信息，随后立即释放锁
@@ -2151,7 +2154,7 @@ func applyElementState(parent WalkState, props *ElementProperties) (WalkState, e
 // 入参: page 已加载页面, rootTransform 遍历根变换
 // 返回: []WalkClip 页面根裁切栈
 func walkPageRootClips(page *Page, rootTransform Matrix) []WalkClip {
-	if page == nil || !geometryFinite(page.Width, page.Height) || page.Width <= 0 || page.Height <= 0 {
+	if !geometryFinite(page.Width, page.Height) || page.Width <= 0 || page.Height <= 0 {
 		return nil
 	}
 	return []WalkClip{{Geometry: renderBoxGeometry(Rect{Width: page.Width, Height: page.Height}), Matrix: rootTransform}}

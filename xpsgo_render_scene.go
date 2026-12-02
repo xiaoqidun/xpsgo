@@ -1141,9 +1141,6 @@ func acquireSceneWorker() *sceneWorkerState {
 // releaseSceneWorker 清理并归还工作状态，超大临时缓冲交由GC回收
 // 入参: state 工作状态
 func releaseSceneWorker(state *sceneWorkerState) {
-	if state == nil {
-		return
-	}
 	for i, surface := range state.isolated {
 		releaseRenderSurface(surface)
 		state.isolated[i] = nil
@@ -2565,9 +2562,6 @@ func (r *sceneRenderer) acquireSurface(bounds image.Rectangle) (*renderSurface, 
 // releaseSurface 归还图块表面到对象池并按原始预留容量精确释放存活像素预算
 // 入参: surface 待释放的表面
 func (r *sceneRenderer) releaseSurface(surface *renderSurface) {
-	if surface == nil {
-		return
-	}
 	count := surface.reserved
 	surface.reserved = 0
 	releaseRenderSurface(surface)
@@ -2592,9 +2586,6 @@ func (r *sceneRenderer) releaseLive(count int) {
 // registerCleanup 线程安全地登记单次绘制结束时执行的资源与存活像素预算清理回调
 // 入参: fn 清理回调
 func (r *sceneRenderer) registerCleanup(fn func()) {
-	if fn == nil {
-		return
-	}
 	if r.concurrent {
 		r.budgetMu.Lock()
 		r.cleanups = append(r.cleanups, fn)
