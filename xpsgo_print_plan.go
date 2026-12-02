@@ -1903,7 +1903,13 @@ func (r *Reader) RenderPrintSide(ctx context.Context, side *PrintSide, options *
 		return nil, err
 	}
 	defer r.mu.RUnlock()
-	return r.renderPrintSide(ctx, side, options, nil)
+	view, flush := r.bufferedWarningView()
+	img, err := view.renderPrintSide(ctx, side, options, nil)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return img, nil
 }
 
 // renderPrintSide 共用纸面场景、签名、水印及预算，设备转换只替代最终输出编码
@@ -2078,7 +2084,14 @@ func (r *Reader) renderPrintSide(ctx context.Context, side *PrintSide, options *
 	if colorExecution {
 		settings.printPlan[root] = nil
 	}
-	return r.renderLoadedElementsFonts([]Element{root}, transform, bounds, watermarks.remainingSettings(settings), watermarks.fonts)
+	result, err := r.renderLoadedElementsFonts([]Element{root}, transform, bounds, watermarks.remainingSettings(settings), watermarks.fonts)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // countPrintElements 在组合多个页面前约束场景节点数量，避免只在所有页面加载后才发现超限

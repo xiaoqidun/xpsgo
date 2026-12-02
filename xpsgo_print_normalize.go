@@ -650,7 +650,7 @@ func (n *printNormalizer) resolveCrossFeatureConflicts(features, capElements []P
 			return false
 		}
 		for _, child := range features[idx].Children {
-			if child.Kind == PrintSettingOption && printOptionScoredInt(child, "PagesPerSheet", paramValues) > 1 {
+			if child.Kind == PrintSettingOption && printOptionScoredInt(child, "PagesPerSheet", paramValues, 0) > 1 {
 				return true
 			}
 		}
@@ -661,7 +661,7 @@ func (n *printNormalizer) resolveCrossFeatureConflicts(features, capElements []P
 			return false
 		}
 		for _, child := range features[idx].Children {
-			if child.Kind == PrintSettingOption && printOptionScoredInt(child, "SheetsPerPage", paramValues) > 1 {
+			if child.Kind == PrintSettingOption && printOptionScoredInt(child, "SheetsPerPage", paramValues, 0) > 1 {
 				return true
 			}
 		}
@@ -683,13 +683,13 @@ func (n *printNormalizer) resolveCrossFeatureConflicts(features, capElements []P
 	}
 	dropNUp := func(nupIdx int, rival string) {
 		fallback := findCapOption(features[nupIdx], func(o PrintSetting) bool {
-			return printOptionScoredInt(o, "PagesPerSheet", paramValues) == 1
+			return printOptionScoredInt(o, "PagesPerSheet", paramValues, 0) == 1
 		})
 		replaceOrDrop(nupIdx, fallback, fmt.Sprintf("conflicting print Feature %s resolved in favor of %s", features[nupIdx].Name.Local, rival))
 	}
 	dropPoster := func(posterIdx int, rival string) {
 		fallback := findCapOption(features[posterIdx], func(o PrintSetting) bool {
-			return printOptionScoredInt(o, "SheetsPerPage", paramValues) == 1
+			return printOptionScoredInt(o, "SheetsPerPage", paramValues, 0) == 1
 		})
 		replaceOrDrop(posterIdx, fallback, fmt.Sprintf("conflicting print Feature %s resolved in favor of %s", features[posterIdx].Name.Local, rival))
 	}

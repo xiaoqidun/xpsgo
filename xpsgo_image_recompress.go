@@ -406,6 +406,9 @@ func rasterImageToLosslessGoImage(source *rasterImage) (image.Image, bool, error
 	if n64, ok := source.pixels.(*image.NRGBA64); ok {
 		bounds := n64.Bounds()
 		w, h := bounds.Dx(), bounds.Dy()
+		if source.colorSpace == ImageColorGray && source.hasAlpha {
+			return nil, false, fmt.Errorf("%w: grayscale alpha TIFF lossless recompression", ErrUnsupported)
+		}
 		if source.colorSpace == ImageColorGray && !source.hasAlpha {
 			if source.bitDepth <= 8 {
 				dst := image.NewGray(image.Rect(0, 0, w, h))
@@ -537,6 +540,10 @@ func recompressJXRLossless(ctx context.Context, data []byte, maxPixels uint64, p
 	}
 	if decoded.dpi.X > 0 && decoded.dpi.Y > 0 {
 		opts.Resolution = &jxrgo.Resolution{X: decoded.dpi.X, Y: decoded.dpi.Y}
+	}
+	if info.ColorHint != jxrgo.ColorHintNone {
+		hint := info.ColorHint
+		opts.ColorHint = &hint
 	}
 	var out bytes.Buffer
 	counted := packageOutput{writer: &out, context: ctx, limit: int64(len(data) - 1)}
@@ -803,7 +810,8 @@ func recompressImageLossy(ctx context.Context, media string, data []byte, maxPix
 	}
 	var encoded []byte
 	targetMedia := "image/png"
-	if !hasAlpha && newDPIX <= 65535 && newDPIY <= 65535 {
+	keepGray := req != nil && req.externalProfile && srcSpace == ImageColorGray
+	if !hasAlpha && !keepGray && newDPIX <= 65535 && newDPIY <= 65535 {
 		targetMedia = "image/jpeg"
 		encoded, err = encodeGoImageJPEG(ctx, encImg, quality, newDPIX, newDPIY, nil, int64(len(data)-1))
 		if err != nil && !errors.Is(err, ErrLimit) {

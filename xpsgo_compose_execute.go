@@ -283,7 +283,7 @@ func executeCompositionPlan(plan *compositionPlan, names *compositionNames, root
 						return nil, err
 					}
 				} else if source.sourceFormat == FormatOpenXPS && plan.format == FormatXPS {
-					data, err := normalizeCompositionDocumentLinkTargets(source.parts[part], document, plan, names)
+					data, err := normalizeCompositionDocumentLinkTargets(source.parts[part], document, plan, names, x.pageGeometries)
 					if err != nil {
 						return nil, err
 					}

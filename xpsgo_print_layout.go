@@ -1095,32 +1095,68 @@ func printStripPrivateExtensions(settings *PrintSettings) *PrintSettings {
 	if settings == nil {
 		return nil
 	}
-	result := &PrintSettings{Version: settings.Version, Elements: make([]PrintSetting, len(settings.Elements))}
-	for index, element := range settings.Elements {
-		result.Elements[index] = printStripPrivateSetting(element)
+	elements := make([]PrintSetting, 0, len(settings.Elements))
+	for _, element := range settings.Elements {
+		if stripped, keep := printStripPrivateSetting(element); keep {
+			elements = append(elements, stripped)
+		}
 	}
-	return result
+	return &PrintSettings{Version: settings.Version, Elements: elements}
 }
 
-// printStripPrivateSetting 递归剔除Feature内私有子Feature及Option/ScoredProperty内私有ScoredProperty
+// printStripPrivateSetting 递归剔除Feature内私有子Feature及Option/ScoredProperty内私有ScoredProperty，并清除剥离后残留的空壳容器
 // 入参: setting 原设置节点
-// 返回: PrintSetting 独立过滤后的节点
-func printStripPrivateSetting(setting PrintSetting) PrintSetting {
+// 返回: PrintSetting 独立过滤后的节点, bool 是否保留当前节点
+func printStripPrivateSetting(setting PrintSetting) (PrintSetting, bool) {
 	if len(setting.Children) == 0 {
-		return setting
+		return setting, true
 	}
+	hadOption := false
+	hadDirectValue := false
 	children := make([]PrintSetting, 0, len(setting.Children))
 	for _, child := range setting.Children {
+		if setting.Kind == PrintSettingFeature && child.Kind == PrintSettingOption {
+			hadOption = true
+		}
+		if setting.Kind == PrintSettingScoredProperty && (child.Kind == PrintSettingValue || child.Kind == PrintSettingParameterRef) {
+			hadDirectValue = true
+		}
 		if setting.Kind == PrintSettingFeature && child.Kind == PrintSettingFeature && !printPublicKeywordSpace(child.Name.Space) {
 			continue
 		}
 		if (setting.Kind == PrintSettingOption || setting.Kind == PrintSettingScoredProperty) && child.Kind == PrintSettingScoredProperty && !printPublicKeywordSpace(child.Name.Space) {
 			continue
 		}
-		children = append(children, printStripPrivateSetting(child))
+		if stripped, keep := printStripPrivateSetting(child); keep {
+			children = append(children, stripped)
+		}
+	}
+	if setting.Kind == PrintSettingFeature && !hadOption {
+		hasSubFeature := false
+		for _, child := range children {
+			if child.Kind == PrintSettingFeature {
+				hasSubFeature = true
+				break
+			}
+		}
+		if !hasSubFeature {
+			return PrintSetting{}, false
+		}
+	}
+	if setting.Kind == PrintSettingScoredProperty && !hadDirectValue {
+		hasSubScored := false
+		for _, child := range children {
+			if child.Kind == PrintSettingScoredProperty {
+				hasSubScored = true
+				break
+			}
+		}
+		if !hasSubScored {
+			return PrintSetting{}, false
+		}
 	}
 	setting.Children = children
-	return setting
+	return setting, true
 }
 
 // scale 计算内容坐标空间内的缩放和位置，参数偏移不随缩放再次放大

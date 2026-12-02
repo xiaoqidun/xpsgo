@@ -3409,6 +3409,9 @@ func transformCompositionPageMarkup(original []byte, format Format, transform co
 	var current *pageSpan
 	depth := 0
 	pageDepth := 0
+	mcDepth := 0
+	mcSawRes := false
+	mcSawOther := false
 	_, err = parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(input), data: input}, encoding, budget.limits, func(token xml.Token, node *xmlElement, start, end int64) error {
 		if err := budget.step(1); err != nil {
 			return err
@@ -3429,20 +3432,43 @@ func transformCompositionPageMarkup(original []byte, format Format, transform co
 				selfClosing := len(tag) >= 2 && tag[len(tag)-2] == '/' && tag[len(tag)-1] == '>'
 				current = &pageSpan{node: node, start: int(start), startEnd: int(end), selfClosing: selfClosing, prefix: prefix}
 				pageDepth = depth
+				mcDepth = 0
 				pages = append(pages, current)
-			} else if current != nil && depth == pageDepth+1 {
-				if node.Name != (xml.Name{Space: namespace, Local: "FixedPage.Resources"}) {
-					current.hasBody = true
+			} else if current != nil {
+				if depth == pageDepth+1 {
+					if node.Name == (xml.Name{Space: namespace, Local: "FixedPage.Resources"}) {
+					} else if !current.hasBody && node.Name == (xml.Name{Space: mcNamespace, Local: "AlternateContent"}) {
+						mcDepth, mcSawRes, mcSawOther = depth, false, false
+					} else {
+						current.hasBody = true
+					}
+				} else if mcDepth != 0 && depth == mcDepth+2 {
+					if node.Name == (xml.Name{Space: namespace, Local: "FixedPage.Resources"}) {
+						mcSawRes = true
+					} else {
+						mcSawOther = true
+					}
 				}
 			}
 		case xml.EndElement:
 			if current != nil {
-				if depth == pageDepth+1 && node.Name == (xml.Name{Space: namespace, Local: "FixedPage.Resources"}) {
+				if mcDepth != 0 && depth == mcDepth {
+					if mcSawRes && mcSawOther {
+						return fmt.Errorf("%w: mixed FixedPage.Resources and body in AlternateContent", ErrUnsupported)
+					}
+					if mcSawRes {
+						current.resourcesEnd = int(end)
+					} else if mcSawOther {
+						current.hasBody = true
+					}
+					mcDepth = 0
+				} else if depth == pageDepth+1 && node.Name == (xml.Name{Space: namespace, Local: "FixedPage.Resources"}) {
 					current.resourcesEnd = int(end)
 				} else if depth == pageDepth {
 					current.endStart = int(start)
 					current = nil
 					pageDepth = 0
+					mcDepth = 0
 				}
 			}
 			depth--

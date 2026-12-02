@@ -2244,7 +2244,7 @@ func collectFontUsage(ctx context.Context, r *Reader, options *OptimizationOptio
 			return nil, nil, err
 		}
 		c.fonts.remaining -= int64(len(data))
-		checker := fontUsageMCEChecker{tracker: newResourceMarkupScopeTracker(r.format, r.format == FormatOpenXPS, ctx)}
+		checker := fontUsageMCEChecker{tracker: newResourceMarkupScopeTracker(r.format, r.format == FormatOpenXPS, ctx).withRelaxStructure(r.warning != nil)}
 		_, err = decodeXMLVisit(data, r.limits, func(token xml.Token, node *xmlElement) error {
 			if _, start := token.(xml.StartElement); start {
 				if err := c.charge(1); err != nil {

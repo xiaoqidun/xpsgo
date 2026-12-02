@@ -244,6 +244,18 @@ func (r *Reader) readLock() error {
 	return nil
 }
 
+// bufferedWarningView 为持有读锁的调用构造绑定独立警告暂存缓冲的临时阅读器视图与提交回调
+// 返回: *Reader 独立警告缓冲阅读器视图, func() 成功后统一刷出警告的回调
+func (r *Reader) bufferedWarningView() (*Reader, func()) {
+	if r.warning == nil {
+		return r, func() {}
+	}
+	collect, flush := newWarningBuffer(r.warning)
+	pkg := *r.pkg
+	pkg.warning = collect
+	return &Reader{pkg: &pkg, format: r.format, limits: r.limits, warning: collect, sequence: r.sequence, documents: r.documents, pages: r.pages, fixedXML: r.fixedXML}, flush
+}
+
 // Close 关闭阅读器，等待正在进行的读取结束后释放自有文件
 // 返回: error 错误信息
 func (r *Reader) Close() error {

@@ -840,8 +840,14 @@ func (r *Reader) materializeWalkWatermarkCanvas(ctx context.Context, part string
 	settings.fonts = defaultWalkMaxFonts
 	settings.fontBytes = min(int64(defaultWalkMaxFontBytes), limits.MaxPackageBytes)
 	scoped := r.scopedWalkReader(limits)
-	renderer := newPrintWatermarkRenderer(scoped, options, settings)
-	return renderer.watermarkCanvas(part, watermark)
+	view, flush := scoped.bufferedWarningView()
+	renderer := newPrintWatermarkRenderer(view, options, settings)
+	canvas, layer, err := renderer.watermarkCanvas(part, watermark)
+	if err != nil {
+		return nil, PrintWatermarkLayerUnknown, err
+	}
+	flush()
+	return canvas, layer, nil
 }
 
 // resolveWalkPlacement 在读锁保护下解析纸面放置指向的页面部件及全局、文档、局部页码索引

@@ -1511,8 +1511,9 @@ func (r *Reader) renderElementMapped(ctx context.Context, part string, element E
 		}
 		current = planCanvas
 	}
-	fonts := &fontCache{pkg: r.pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: settings.fontBytes, maxFaces: settings.fonts}
-	r.attachSceneCaches(&settings, fonts)
+	view, flush := r.bufferedWarningView()
+	fonts := &fontCache{pkg: view.pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: settings.fontBytes, maxFaces: settings.fonts}
+	view.attachSceneCaches(&settings, fonts)
 	sr := sceneRenderer{options: settings, active: make(map[Element]bool), elements: settings.elements, edges: settings.edges, work: settings.work, glyphs: settings.glyphs, exact: rasterMaxExact}
 	defer sr.cleanup()
 	if len(settings.printPlan) != 0 {
@@ -1571,6 +1572,7 @@ func (r *Reader) renderElementMapped(ctx context.Context, part string, element E
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
+	flush()
 	return &RenderedElement{
 		Image:       output,
 		PageRect:    pageRect,

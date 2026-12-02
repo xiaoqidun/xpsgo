@@ -187,9 +187,15 @@ func (r *Reader) Render(ctx context.Context, pageIndex int, options *RenderOptio
 		return nil, err
 	}
 	defer r.mu.RUnlock()
-	return r.renderSelectedPage(ctx, options, func(ctx context.Context) (*Page, error) {
-		return r.readPageHeader(pageIndex, nil, ctx)
+	view, flush := r.bufferedWarningView()
+	img, err := view.renderSelectedPage(ctx, options, func(ctx context.Context) (*Page, error) {
+		return view.readPageHeader(pageIndex, nil, ctx)
 	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return img, nil
 }
 
 // RenderPart 按包内部件URI绘制固定页面（含主索引外辅助页），并发安全并沿用Render的参数与预算
@@ -202,9 +208,15 @@ func (r *Reader) RenderPart(ctx context.Context, part string, options *RenderOpt
 		return nil, err
 	}
 	defer r.mu.RUnlock()
-	return r.renderSelectedPage(ctx, options, func(ctx context.Context) (*Page, error) {
-		return r.readPagePartHeader(part, nil, ctx)
+	view, flush := r.bufferedWarningView()
+	img, err := view.renderSelectedPage(ctx, options, func(ctx context.Context) (*Page, error) {
+		return view.readPagePartHeader(part, nil, ctx)
 	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return img, nil
 }
 
 // renderSelectedPage 在分配像素前验证页面头和输出范围，索引与部件入口共用绘制流程
@@ -407,10 +419,16 @@ func (r *Reader) RenderDevice(ctx context.Context, pageIndex int, device *Device
 	if err != nil {
 		return nil, err
 	}
-	_, err = r.renderSelectedPage(ctx, &configuration, func(ctx context.Context) (*Page, error) {
-		return r.readPageHeader(pageIndex, nil, ctx)
+	view, flush := r.bufferedWarningView()
+	_, err = view.renderSelectedPage(ctx, &configuration, func(ctx context.Context) (*Page, error) {
+		return view.readPageHeader(pageIndex, nil, ctx)
 	}, state)
-	return state.output(err)
+	result, err := state.output(err)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return result, nil
 }
 
 // RenderPartDevice 按包内部件URI绘制辅助页面，与RenderDevice共用目标编码及预算
@@ -427,10 +445,16 @@ func (r *Reader) RenderPartDevice(ctx context.Context, part string, device *Devi
 	if err != nil {
 		return nil, err
 	}
-	_, err = r.renderSelectedPage(ctx, &configuration, func(ctx context.Context) (*Page, error) {
-		return r.readPagePartHeader(part, nil, ctx)
+	view, flush := r.bufferedWarningView()
+	_, err = view.renderSelectedPage(ctx, &configuration, func(ctx context.Context) (*Page, error) {
+		return view.readPagePartHeader(part, nil, ctx)
 	}, state)
-	return state.output(err)
+	result, err := state.output(err)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return result, nil
 }
 
 // deviceRenderConfiguration 复制绘制配置并为设备输出选择缺省线性合成空间

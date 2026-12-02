@@ -182,13 +182,17 @@ type streamOpenPart struct {
 
 // StreamJXRImageWriter 提供面向StreamWriter的推式JPEG XR逐行图像写入句柄，使用完毕须调用Close提交至底层流
 type StreamJXRImageWriter struct {
-	writer  *StreamWriter
-	part    string
-	pattern string
-	media   string
-	sink    *streamPieceSink
-	enc     *jxrgo.RowEncoder
-	closed  bool
+	writer   *StreamWriter
+	part     string
+	pattern  string
+	media    string
+	info     jxrgo.Info
+	rowStep  int
+	rows     int
+	sink     *streamPieceSink
+	enc      *jxrgo.RowEncoder
+	closed   bool
+	closeErr error
 }
 
 // StreamPNGImageWriter 提供面向StreamWriter的推式PNG逐行图像写入句柄，使用完毕须调用Close提交至底层流
@@ -198,9 +202,11 @@ type StreamPNGImageWriter struct {
 	pattern  string
 	media    string
 	rowBytes int
+	rows     int
 	sink     *streamPieceSink
 	enc      *pngRowEncoder
 	closed   bool
+	closeErr error
 }
 
 // streamDeferredFont 保存已预登记待后置非紧凑子集化落盘的延迟字体原始字节、字形缓存及累计用字集合
@@ -703,10 +709,39 @@ func (w *StreamWriter) RegisterDeferredFont(ctx context.Context, data []byte, op
 	if err != nil {
 		return "", err
 	}
+	depKey := strings.ToLower(prep.part)
+	hasPriorRef := false
+	for _, pd := range w.pageDeps {
+		for _, ref := range pd.deps {
+			if strings.EqualFold(ref.part, prep.part) {
+				hasPriorRef = true
+				break
+			}
+		}
+		if hasPriorRef {
+			break
+		}
+	}
+	if !hasPriorRef {
+		for _, refs := range w.dictDeps {
+			for _, ref := range refs {
+				if strings.EqualFold(ref.part, prep.part) {
+					hasPriorRef = true
+					break
+				}
+			}
+			if hasPriorRef {
+				break
+			}
+		}
+	}
+	if hasPriorRef {
+		clear(df.subsettable)
+	}
 	w.registry.register(prep.part)
 	w.commitNameLocked(prep.pattern, prep.part)
 	w.recordRestrictedFaceIndicesLocked(prep.part, prep.restrictedFaces)
-	w.deferredFonts[strings.ToLower(prep.part)] = df
+	w.deferredFonts[depKey] = df
 	flush()
 	return prep.uri, nil
 }
@@ -1406,7 +1441,7 @@ func (w *StreamWriter) BeginJXRImage(ctx context.Context, info jxrgo.Info, optio
 	}
 	sink.ctx = nil
 	w.activeStreamPart = part
-	return &StreamJXRImageWriter{writer: w, part: part, pattern: pattern, media: media, sink: sink, enc: enc}, nil
+	return &StreamJXRImageWriter{writer: w, part: part, pattern: pattern, media: media, info: enc.Info(), rowStep: enc.RowStep(), sink: sink, enc: enc}, nil
 }
 
 // Part 返回推式JPEG XR图像写入句柄对应的规范部件URI
@@ -1421,28 +1456,30 @@ func (h *StreamJXRImageWriter) Part() string {
 // Info 返回底层JPEG XR行编码器的目标图像头信息
 // 返回: jxrgo.Info 图像头信息
 func (h *StreamJXRImageWriter) Info() jxrgo.Info {
-	if h == nil || h.enc == nil {
+	if h == nil {
 		return jxrgo.Info{}
 	}
-	return h.enc.Info()
+	return h.info
 }
 
 // RowStep 返回每次行写入推进的像素行数
 // 返回: int 单步推进像素行数
 func (h *StreamJXRImageWriter) RowStep() int {
-	if h == nil || h.enc == nil {
+	if h == nil {
 		return 0
 	}
-	return h.enc.RowStep()
+	return h.rowStep
 }
 
 // WrittenRows 返回已提交给底层JPEG XR编码器的累计像素行数
 // 返回: int 已写入像素行数
 func (h *StreamJXRImageWriter) WrittenRows() int {
-	if h == nil || h.enc == nil {
+	if h == nil || h.writer == nil {
 		return 0
 	}
-	return h.enc.WrittenRows()
+	h.writer.mu.Lock()
+	defer h.writer.mu.Unlock()
+	return h.rows
 }
 
 // runWrite 在互斥锁保护下为推式JPEG XR句柄绑定本次调用Context并执行编码写入操作
@@ -1453,7 +1490,7 @@ func (h *StreamJXRImageWriter) runWrite(ctx context.Context, fn func(context.Con
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	if h == nil || h.writer == nil || h.enc == nil {
+	if h == nil || h.writer == nil {
 		return fmt.Errorf("%w: nil stream JXR image writer", ErrInvalid)
 	}
 	h.writer.mu.Lock()
@@ -1464,6 +1501,9 @@ func (h *StreamJXRImageWriter) runWrite(ctx context.Context, fn func(context.Con
 	if h.writer.failed != nil {
 		return h.writer.failed
 	}
+	if h.enc == nil {
+		return fmt.Errorf("%w: nil stream JXR image writer", ErrInvalid)
+	}
 	h.sink.ctx = ctx
 	h.writer.counted.context = ctx
 	h.writer.archive.context = ctx
@@ -1471,11 +1511,13 @@ func (h *StreamJXRImageWriter) runWrite(ctx context.Context, fn func(context.Con
 		h.sink.ctx = nil
 	}()
 	if err := fn(ctx); err != nil {
+		h.rows = h.enc.WrittenRows()
 		if h.sink.touched {
 			h.writer.failed = err
 		}
 		return err
 	}
+	h.rows = h.enc.WrittenRows()
 	return nil
 }
 
@@ -1581,17 +1623,25 @@ func (h *StreamJXRImageWriter) Close(ctx context.Context) error {
 	h.writer.mu.Lock()
 	defer h.writer.mu.Unlock()
 	if h.closed {
-		return nil
+		return h.closeErr
 	}
 	h.closed = true
 	if h.writer.activeStreamPart == h.part {
 		h.writer.activeStreamPart = ""
 	}
 	if h.writer.closed {
-		return ErrClosed
+		h.enc = nil
+		h.closeErr = ErrClosed
+		return h.closeErr
 	}
 	if h.writer.failed != nil {
-		return h.writer.failed
+		h.enc = nil
+		h.closeErr = h.writer.failed
+		return h.closeErr
+	}
+	if h.enc == nil {
+		h.closeErr = fmt.Errorf("%w: nil stream JXR image writer", ErrInvalid)
+		return h.closeErr
 	}
 	h.sink.ctx = ctx
 	h.writer.counted.context = ctx
@@ -1600,18 +1650,22 @@ func (h *StreamJXRImageWriter) Close(ctx context.Context) error {
 		h.sink.ctx = nil
 	}()
 	if err := h.enc.CloseContext(ctx); err != nil {
+		h.rows = h.enc.WrittenRows()
 		h.enc = nil
 		if h.sink.touched {
 			h.writer.failed = err
 		}
-		return err
+		h.closeErr = err
+		return h.closeErr
 	}
+	h.rows = h.enc.WrittenRows()
 	h.enc = nil
 	if err := h.sink.finish(); err != nil {
 		if h.sink.touched {
 			h.writer.failed = err
 		}
-		return err
+		h.closeErr = err
+		return h.closeErr
 	}
 	h.writer.registerPartMetaLocked(h.part, h.media, h.sink.written)
 	h.writer.commitNameLocked(h.pattern, h.part)
@@ -1630,6 +1684,7 @@ func (h *StreamJXRImageWriter) Abort() error {
 		return nil
 	}
 	h.closed = true
+	h.closeErr = ErrClosed
 	if h.writer.activeStreamPart == h.part {
 		h.writer.activeStreamPart = ""
 	}
@@ -1701,10 +1756,12 @@ func (h *StreamPNGImageWriter) RowBytes() int {
 // WrittenRows 返回已写入的累计像素行数
 // 返回: int 已写入像素行数
 func (h *StreamPNGImageWriter) WrittenRows() int {
-	if h == nil || h.enc == nil {
+	if h == nil || h.writer == nil {
 		return 0
 	}
-	return h.enc.rows
+	h.writer.mu.Lock()
+	defer h.writer.mu.Unlock()
+	return h.rows
 }
 
 // WriteRow 向推式PNG图像句柄写入单行原始像素数据，16位样本须按大端字节序排列
@@ -1715,7 +1772,7 @@ func (h *StreamPNGImageWriter) WriteRow(ctx context.Context, row []byte) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	if h == nil || h.writer == nil || h.enc == nil {
+	if h == nil || h.writer == nil {
 		return fmt.Errorf("%w: nil stream PNG image writer", ErrInvalid)
 	}
 	h.writer.mu.Lock()
@@ -1726,6 +1783,9 @@ func (h *StreamPNGImageWriter) WriteRow(ctx context.Context, row []byte) error {
 	if h.writer.failed != nil {
 		return h.writer.failed
 	}
+	if h.enc == nil {
+		return fmt.Errorf("%w: nil stream PNG image writer", ErrInvalid)
+	}
 	h.sink.ctx = ctx
 	h.writer.counted.context = ctx
 	h.writer.archive.context = ctx
@@ -1733,11 +1793,13 @@ func (h *StreamPNGImageWriter) WriteRow(ctx context.Context, row []byte) error {
 		h.sink.ctx = nil
 	}()
 	if err := h.enc.writeRow(ctx, row); err != nil {
+		h.rows = h.enc.rows
 		if h.sink.touched {
 			h.writer.failed = err
 		}
 		return err
 	}
+	h.rows = h.enc.rows
 	return nil
 }
 
@@ -1752,17 +1814,31 @@ func (h *StreamPNGImageWriter) Close(ctx context.Context) error {
 	h.writer.mu.Lock()
 	defer h.writer.mu.Unlock()
 	if h.closed {
-		return nil
+		return h.closeErr
 	}
 	h.closed = true
 	if h.writer.activeStreamPart == h.part {
 		h.writer.activeStreamPart = ""
 	}
 	if h.writer.closed {
-		return ErrClosed
+		if h.enc != nil {
+			h.enc.closed = true
+			h.enc = nil
+		}
+		h.closeErr = ErrClosed
+		return h.closeErr
 	}
 	if h.writer.failed != nil {
-		return h.writer.failed
+		if h.enc != nil {
+			h.enc.closed = true
+			h.enc = nil
+		}
+		h.closeErr = h.writer.failed
+		return h.closeErr
+	}
+	if h.enc == nil {
+		h.closeErr = fmt.Errorf("%w: nil stream PNG image writer", ErrInvalid)
+		return h.closeErr
 	}
 	h.sink.ctx = ctx
 	h.writer.counted.context = ctx
@@ -1771,18 +1847,22 @@ func (h *StreamPNGImageWriter) Close(ctx context.Context) error {
 		h.sink.ctx = nil
 	}()
 	if err := h.enc.close(ctx); err != nil {
+		h.rows = h.enc.rows
 		h.enc = nil
 		if h.sink.touched {
 			h.writer.failed = err
 		}
-		return err
+		h.closeErr = err
+		return h.closeErr
 	}
+	h.rows = h.enc.rows
 	h.enc = nil
 	if err := h.sink.finish(); err != nil {
 		if h.sink.touched {
 			h.writer.failed = err
 		}
-		return err
+		h.closeErr = err
+		return h.closeErr
 	}
 	h.writer.registerPartMetaLocked(h.part, h.media, h.sink.written)
 	h.writer.commitNameLocked(h.pattern, h.part)
@@ -1801,6 +1881,7 @@ func (h *StreamPNGImageWriter) Abort() error {
 		return nil
 	}
 	h.closed = true
+	h.closeErr = ErrClosed
 	if h.writer.activeStreamPart == h.part {
 		h.writer.activeStreamPart = ""
 	}
@@ -2547,12 +2628,36 @@ func (w *StreamWriter) AddPage(ctx context.Context, page *Page) (string, error) 
 		if err != nil {
 			return "", err
 		}
-		if !implicitDoc {
+		extraBytes := int64(len(data)) + int64(len(pageContentXML)) + w.pendingReadyPageRelClosingBytesLocked()
+		if implicitDoc {
+			if err := w.validateEarlyContentTypeLocked(docPart, fixedContentType("fixeddocument")); err != nil {
+				return "", err
+			}
+			ns := formatNamespace(w.format)
+			docSrc, err := relativePart(w.sequence, docPart)
+			if err != nil {
+				return "", err
+			}
+			refNode := createdNode(ns, "DocumentReference")
+			refNode.Attr = []xml.Attr{{Name: xml.Name{Local: "Source"}, Value: docSrc}}
+			refXML, err := encodeStreamChildXML(ctx, refNode, w.limits.MaxPartBytes)
+			if err != nil {
+				return "", err
+			}
+			opening := `<FixedDocument xmlns="` + ns + `">`
+			if err := w.checkAppendStreamBudgetLocked(w.sequence, int64(len(refXML))); err != nil {
+				return "", err
+			}
+			if int64(len(opening))+int64(len(pageContentXML))+int64(len(`</FixedDocument>`)) > w.limits.MaxPartBytes {
+				return "", fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
+			}
+			extraBytes += int64(len(refXML)) + int64(len(opening))
+		} else {
 			if err := w.checkAppendStreamBudgetLocked(docPart, int64(len(pageContentXML))); err != nil {
 				return "", err
 			}
 		}
-		if int64(len(data))+int64(len(pageContentXML)) > w.limits.MaxPackageBytes-w.partBytes {
+		if extraBytes > w.limits.MaxPackageBytes-w.partBytes {
 			return "", fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
 		}
 	} else if int64(len(data)) > w.limits.MaxPackageBytes-w.partBytes {

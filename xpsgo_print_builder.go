@@ -358,6 +358,7 @@ func buildPrintCapabilitiesElements(spec PrintCapabilitiesSpec, isPDC bool) ([]P
 		mediaSeen := make(map[xml.Name]bool)
 		stdSeen := make(map[string]bool)
 		defaultIdx := -1
+		hasDefaultMedia := false
 		var defaultW, defaultH int64
 		var defaultMargins [4]int64
 		hasHeightParam := false
@@ -406,12 +407,13 @@ func buildPrintCapabilitiesElements(spec PrintCapabilitiesSpec, isPDC bool) ([]P
 			}
 			opt := PrintSetting{Kind: PrintSettingOption, Name: optName, Children: optChildren, Constraint: item.Constrained}
 			if item.Default {
-				if defaultIdx >= 0 {
+				if hasDefaultMedia {
 					return nil, nil, fmt.Errorf("%w: multiple default media options", ErrInvalid)
 				}
 				if item.Constrained != PrintConstraintUnknown && item.Constrained != PrintConstraintNone {
 					return nil, nil, fmt.Errorf("%w: constrained media option cannot be default", ErrInvalid)
 				}
+				hasDefaultMedia = true
 				defaultIdx = len(mediaOptions)
 				defaultW, defaultH, defaultMargins = w, h, item.Margins
 			} else if defaultIdx < 0 && (item.Constrained == PrintConstraintUnknown || item.Constrained == PrintConstraintNone) && defaultW == 0 {
@@ -459,12 +461,13 @@ func buildPrintCapabilitiesElements(spec PrintCapabilitiesSpec, isPDC bool) ([]P
 				return nil, nil, fmt.Errorf("%w: invalid roll media margins for %s", ErrInvalid, item.StandardName)
 			}
 			if item.Default {
-				if defaultIdx >= 0 {
+				if hasDefaultMedia {
 					return nil, nil, fmt.Errorf("%w: multiple default media options", ErrInvalid)
 				}
 				if item.Constrained != PrintConstraintUnknown && item.Constrained != PrintConstraintNone {
 					return nil, nil, fmt.Errorf("%w: constrained roll media option cannot be default", ErrInvalid)
 				}
+				hasDefaultMedia = true
 			}
 			pendingRolls = append(pendingRolls, printPendingRoll{name: optName, width: w, margins: item.Margins, isDefault: item.Default, constrained: item.Constrained})
 			if need := item.Margins[1] + item.Margins[3] + 1; need > minDynamicHeight {
@@ -2595,12 +2598,12 @@ func printApplyDeriveConstraints(feature *PrintSetting, state printDeriveState) 
 				constrained = true
 			}
 		case "JobNUpAllDocumentsContiguously":
-			pages := printOptionScoredInt(*opt, "PagesPerSheet", nil)
+			pages := printOptionScoredInt(*opt, "PagesPerSheet", nil, 0)
 			if state.hasDocNUp || (pages > 1 && (state.activeBooklet || state.activePoster > 1)) {
 				constrained = true
 			}
 		case "DocumentNUp":
-			pages := printOptionScoredInt(*opt, "PagesPerSheet", nil)
+			pages := printOptionScoredInt(*opt, "PagesPerSheet", nil, 0)
 			if state.hasJobNUp || (pages > 1 && (state.activeBooklet || state.activePoster > 1)) {
 				constrained = true
 			}
@@ -2633,7 +2636,7 @@ func printApplyDeriveConstraints(feature *PrintSetting, state printDeriveState) 
 				constrained = true
 			}
 		case "PagePoster":
-			sheets := printOptionScoredInt(*opt, "SheetsPerPage", nil)
+			sheets := printOptionScoredInt(*opt, "SheetsPerPage", nil, 0)
 			if sheets > 1 && (state.activeNUp > 1 || state.activeBooklet) {
 				constrained = true
 			}

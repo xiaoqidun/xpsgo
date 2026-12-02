@@ -95,7 +95,7 @@ type c14n11URI struct {
 }
 
 // SignatureInfo 保存签名XML中的算法、参数、引用及声明时间，不表示摘要、签名值或证书已经验证
-// Certificates保存KeyInfo内联与包内检索合并后的证书字节，未声明时回退至关联的独立证书部件
+// Certificates保存KeyInfo内联与包内检索合并后的证书字节，关联的独立证书部件可通过SignatureCertificates获取
 // PublicKeys保存KeyValue解析出的公钥，PSS保存RSA-PSS参数，InclusiveNamespaces保存Exc-C14N前缀列表
 type SignatureInfo struct {
 	Part                PartInfo

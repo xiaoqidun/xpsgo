@@ -1131,12 +1131,17 @@ func (p *Package) Write(ctx context.Context, output io.Writer, options *WriteOpt
 	if output == nil || !validPackageWriteOptions(options) {
 		return 0, fmt.Errorf("%w: package write parameters", ErrInvalid)
 	}
-	r, err := p.writeReader(ctx, options)
+	r, flush, err := p.writeReader(ctx, options)
 	if err != nil {
 		return 0, err
 	}
 	defer r.Close()
-	return r.Write(ctx, output, options)
+	written, err := r.Write(ctx, output, options)
+	if err != nil {
+		return written, err
+	}
+	flush()
+	return written, nil
 }
 
 // WriteFile 校验完整只读快照后写出到目标文件，写出或关闭失败时清理新建残缺文件
@@ -1147,7 +1152,7 @@ func (p *Package) WriteFile(ctx context.Context, path string, options *WriteOpti
 	if path == "" || !validPackageWriteOptions(options) {
 		return fmt.Errorf("%w: package write parameters", ErrInvalid)
 	}
-	r, err := p.writeReader(ctx, options)
+	r, flush, err := p.writeReader(ctx, options)
 	if err != nil {
 		return err
 	}
@@ -1166,6 +1171,7 @@ func (p *Package) WriteFile(ctx context.Context, path string, options *WriteOpti
 		_ = os.Remove(path)
 		return closeErr
 	}
+	flush()
 	return nil
 }
 
@@ -1179,27 +1185,40 @@ func validPackageWriteOptions(options *WriteOptions) bool {
 	return options.Compression <= CompressionOptimize && options.MaxBytes >= 0 && options.InterleaveBytes >= 0 && options.InterleaveBytes <= compressionBufferLimit && (options.InterleaveBytes != 0 || len(options.PartOrder) == 0)
 }
 
-// writeReader 为包写出准备已校验只读快照，启用SubsetFonts时在独立副本上执行子集化并直接复用已校验快照
+// writeReader 为包写出准备已校验只读快照并暂存阶段警告，启用SubsetFonts时在独立副本上执行子集化并复用快照
 // 入参: ctx 取消Context, options 写出选项
-// 返回: *Reader 独立只读快照, error 校验、子集化或取消错误
-func (p *Package) writeReader(ctx context.Context, options *WriteOptions) (*Reader, error) {
+// 返回: *Reader 独立只读快照, func() 写出成功后统一刷出警告的回调, error 校验、子集化或取消错误
+func (p *Package) writeReader(ctx context.Context, options *WriteOptions) (*Reader, func(), error) {
 	if err := checkContext(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if options == nil || !options.SubsetFonts {
-		return p.Reader(ctx)
+		if err := p.lock(); err != nil {
+			return nil, nil, err
+		}
+		snapshot := p.snapshot()
+		p.mu.Unlock()
+		collect, flush := newWarningBuffer(snapshot.warning)
+		snapshot.warning = collect
+		r, _, err := snapshot.assembleAndValidate(ctx, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		return r, flush, nil
 	}
 	if err := p.lock(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	clone := p.storyCopy()
 	p.mu.Unlock()
+	collect, flush := newWarningBuffer(clone.warning)
+	clone.warning = collect
 	cfg := FontSubsetOptions{MaxBytes: clone.limits.MaxPartBytes, MaxWork: 1 << 20, CompactGIDs: options.CompactFontGIDs}
 	_, view, err := clone.subsetFontsWithReader(ctx, nil, cfg, true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return view, nil
+	return view, flush, nil
 }
 
 // WriteTo 将当前模型写入输出流，不关闭调用方输出流
@@ -1226,7 +1245,7 @@ func (p *Package) lock() error {
 // snapshot 在调用方持有包锁时构造独立的浅拷贝快照，共享不可变部件字节
 // 返回: *Package 独立快照
 func (p *Package) snapshot() *Package {
-	snapshot := &Package{format: p.format, limits: p.limits, warning: p.warning, sequence: p.sequence, maxImagePixels: p.maxImagePixels, compact: p.compact, parts: maps.Clone(p.parts), relations: maps.Clone(p.relations), documents: slices.Clone(p.documents), original: p.original, originalRels: p.originalRels, comment: p.comment, dirty: maps.Clone(p.dirty), dirtyRels: maps.Clone(p.dirtyRels)}
+	snapshot := &Package{format: p.format, limits: p.limits, warning: p.warning, sequence: p.sequence, maxImagePixels: p.maxImagePixels, compact: p.compact, parts: maps.Clone(p.parts), relations: maps.Clone(p.relations), documents: slices.Clone(p.documents), original: p.original, originalRels: p.originalRels, comment: p.comment, dirty: maps.Clone(p.dirty), dirtyRels: maps.Clone(p.dirtyRels), deleted: maps.Clone(p.deleted)}
 	for index := range snapshot.documents {
 		snapshot.documents[index].Pages = slices.Clone(snapshot.documents[index].Pages)
 	}
@@ -3158,7 +3177,9 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 	}
 	pkg.warning = p.warning
 	r.warning = p.warning
-	warnFlush()
+	if !collect {
+		warnFlush()
+	}
 	return r, diagnostics, nil
 }
 

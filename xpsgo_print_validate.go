@@ -1763,8 +1763,8 @@ func (p *PrintCapabilities) SummaryWithOptions(ctx context.Context, options *Pri
 				if printPublicKeywordSpace(child.Name.Space) {
 					media.StandardName = child.Name.Local
 				}
-				media.WidthMicrons = printOptionScoredInt64(child, "MediaSizeWidth", paramDefaults)
-				media.HeightMicrons = printOptionScoredInt64(child, "MediaSizeHeight", paramDefaults)
+				media.WidthMicrons = printOptionScoredInt64(child, "MediaSizeWidth", paramDefaults, configuration.MaxNumericDigits)
+				media.HeightMicrons = printOptionScoredInt64(child, "MediaSizeHeight", paramDefaults, configuration.MaxNumericDigits)
 				if (media.WidthMicrons == 0 || media.HeightMicrons == 0) && media.StandardName != "" {
 					if dims, ok := printMediaSizes[media.StandardName]; ok {
 						if media.WidthMicrons == 0 {
@@ -1800,8 +1800,8 @@ func (p *PrintCapabilities) SummaryWithOptions(ctx context.Context, options *Pri
 				}
 				summary.Resolutions = append(summary.Resolutions, PrintResolutionSummary{
 					Name:        child.Name,
-					X:           printOptionScoredInt(child, "ResolutionX", paramDefaults),
-					Y:           printOptionScoredInt(child, "ResolutionY", paramDefaults),
+					X:           printOptionScoredInt(child, "ResolutionX", paramDefaults, configuration.MaxNumericDigits),
+					Y:           printOptionScoredInt(child, "ResolutionY", paramDefaults, configuration.MaxNumericDigits),
 					Qualitative: printOptionScoredKeyword(child, "QualitativeResolution", paramDefaults),
 					Default:     optIdx == defaultIdx,
 					Constrained: child.Constraint,
@@ -1843,7 +1843,7 @@ func (p *PrintCapabilities) SummaryWithOptions(ctx context.Context, options *Pri
 				if child.Kind != PrintSettingOption || !printOptionUnconstrained(child) {
 					continue
 				}
-				if count := printOptionScoredInt(child, "PagesPerSheet", paramDefaults); count > 0 && !slices.Contains(summary.NUpCounts, count) {
+				if count := printOptionScoredInt(child, "PagesPerSheet", paramDefaults, configuration.MaxNumericDigits); count > 0 && !slices.Contains(summary.NUpCounts, count) {
 					summary.NUpCounts = append(summary.NUpCounts, count)
 				}
 			}
@@ -1852,7 +1852,7 @@ func (p *PrintCapabilities) SummaryWithOptions(ctx context.Context, options *Pri
 				if child.Kind != PrintSettingOption || !printOptionUnconstrained(child) {
 					continue
 				}
-				if count := printOptionScoredInt(child, "SheetsPerPage", paramDefaults); count > 0 && !slices.Contains(summary.PosterCounts, count) {
+				if count := printOptionScoredInt(child, "SheetsPerPage", paramDefaults, configuration.MaxNumericDigits); count > 0 && !slices.Contains(summary.PosterCounts, count) {
 					summary.PosterCounts = append(summary.PosterCounts, count)
 				}
 			}
@@ -2115,9 +2115,9 @@ func printOptionScoredValue(option PrintSetting, local string, paramValues map[x
 }
 
 // printOptionScoredInt64 读取Option指定公共ScoredProperty的64位整数值，支持ParameterRef、xs:integer及xs:decimal数值
-// 入参: option 选项节点, local 公共关键字本地名称, paramValues 参数值映射，可为nil
+// 入参: option 选项节点, local 公共关键字本地名称, paramValues 参数值映射，可为nil, maxDigits 允许的最大数字长度
 // 返回: int64 数值结果，不可解析或超限时为0
-func printOptionScoredInt64(option PrintSetting, local string, paramValues map[xml.Name]*PrintValue) int64 {
+func printOptionScoredInt64(option PrintSetting, local string, paramValues map[xml.Name]*PrintValue, maxDigits int) int64 {
 	val := printOptionScoredValue(option, local, paramValues)
 	if val == nil || (val.Type != (xml.Name{Space: printValueNS, Local: "integer"}) && val.Type != (xml.Name{Space: printValueNS, Local: "decimal"})) {
 		return 0
@@ -2126,10 +2126,13 @@ func printOptionScoredInt64(option PrintSetting, local string, paramValues map[x
 	if trimmed == "" {
 		return 0
 	}
+	if maxDigits <= 0 {
+		maxDigits = DefaultPrintSettingsOptions().MaxNumericDigits
+	}
 	if parsed, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
 		return parsed
 	}
-	if len(trimmed) > DefaultPrintSettingsOptions().MaxNumericDigits+2 || !printDecimal(trimmed) {
+	if len(trimmed) > maxDigits+2 || !printDecimal(trimmed) {
 		return 0
 	}
 	rat, ok := new(big.Rat).SetString(trimmed)
@@ -2148,10 +2151,10 @@ func printOptionScoredInt64(option PrintSetting, local string, paramValues map[x
 }
 
 // printOptionScoredInt 读取Option指定公共ScoredProperty的int数值，支持ParameterRef、xs:integer及xs:decimal
-// 入参: option 选项节点, local 公共关键字本地名称, paramValues 参数值映射，可为nil
+// 入参: option 选项节点, local 公共关键字本地名称, paramValues 参数值映射，可为nil, maxDigits 允许的最大数字长度
 // 返回: int 数值结果，不可解析或超限时为0
-func printOptionScoredInt(option PrintSetting, local string, paramValues map[xml.Name]*PrintValue) int {
-	v := printOptionScoredInt64(option, local, paramValues)
+func printOptionScoredInt(option PrintSetting, local string, paramValues map[xml.Name]*PrintValue, maxDigits int) int {
+	v := printOptionScoredInt64(option, local, paramValues, maxDigits)
 	if v < int64(math.MinInt) || v > int64(math.MaxInt) {
 		return 0
 	}

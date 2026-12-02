@@ -2489,7 +2489,7 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 		if !matchStandardContentType(q.format, part.media, fixedContentType("fixedpage")) && !matchStandardContentType(q.format, part.media, resourceDictionaryContentType) {
 			continue
 		}
-		rewritten, changed, err := rewriteSubsetFontGlyphIndices(part.name, part.data, q.format, q.limits, remaps, ctx)
+		rewritten, changed, err := rewriteSubsetFontGlyphIndices(part.name, part.data, q.format, q.limits, remaps, q.warning != nil, ctx)
 		if err != nil {
 			return nil, nil, &PartError{Part: part.name, Err: err}
 		}
@@ -2540,11 +2540,11 @@ func fontSubsetHasNonIdentityRemap(gidMaps map[uint32]map[uint16]uint16) bool {
 }
 
 // rewriteSubsetFontGlyphIndices 重写FixedPage或ResourceDictionary中引用紧凑重映射字体的Glyphs.Indices属性
-// 入参: partName 当前标记部件URI, original 原始XML字节, format 文档方言, limits 资源上限, remaps 字体部件及面索引对应的旧新GID映射, ctx 取消Context
+// 入参: partName 当前标记部件URI, original 原始XML字节, format 文档方言, limits 资源上限, remaps 字体部件及面索引对应的旧新GID映射, relaxStructure 是否容忍跨方言结构命名空间, ctx 取消Context
 // 返回: []byte 重写后XML字节, bool 是否发生修改, error XML、解析或映射缺失错误
-func rewriteSubsetFontGlyphIndices(partName string, original []byte, format Format, limits Limits, remaps map[string]map[uint32]map[uint16]uint16, ctx context.Context) ([]byte, bool, error) {
+func rewriteSubsetFontGlyphIndices(partName string, original []byte, format Format, limits Limits, remaps map[string]map[uint32]map[uint16]uint16, relaxStructure bool, ctx context.Context) ([]byte, bool, error) {
 	namespace := formatNamespace(format)
-	tracker := newResourceMarkupIgnoreTracker(format, format == FormatOpenXPS, ctx)
+	tracker := newResourceMarkupIgnoreTracker(format, format == FormatOpenXPS, ctx).withRelaxStructure(relaxStructure)
 	filter := func(token xml.Token, node *xmlElement) (bool, error) {
 		skip, _, err := tracker.visit(token, node)
 		return skip, err

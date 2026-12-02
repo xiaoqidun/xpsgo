@@ -160,6 +160,10 @@ func (r *Reader) ColorProfileFrom(ctx context.Context, basePart, profileURI stri
 // 入参: ctx 取消Context，nil采用Background, brush 线性或径向渐变画刷, basePart 相对资源解析基准部件URI, state 当前图形状态, options 可选解算参数
 // 返回: *ResolvedGradient 规范化渐变模型, error 参数、色彩、几何、数值、关闭或取消错误
 func (r *Reader) ResolveGradientStops(ctx context.Context, brush *Brush, basePart string, state WalkState, options *GradientResolveOptions) (*ResolvedGradient, error) {
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	r.mu.RUnlock()
 	return ResolveGradientStops(ctx, r, brush, basePart, state, options)
 }
 

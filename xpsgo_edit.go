@@ -1262,6 +1262,9 @@ func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, e
 		configuration.Compact = options.Compact
 		configuration.Warning = mergeWarning(configuration.Warning, options.Warning)
 	}
+	finalWarning := configuration.Warning
+	collect, flush := newWarningBuffer(finalWarning)
+	configuration.Warning = collect
 	p, err := NewPackage(r.format, &configuration)
 	if err != nil {
 		return nil, err
@@ -1350,6 +1353,8 @@ func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, e
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
+	p.warning = finalWarning
+	flush()
 	return p, nil
 }
 
@@ -3324,6 +3329,9 @@ func (r *Reader) ExtractDocument(ctx context.Context, docIndex int, options *Pac
 		configuration.Compact = options.Compact
 		configuration.Warning = mergeWarning(configuration.Warning, options.Warning)
 	}
+	finalWarning := configuration.Warning
+	collect, flush := newWarningBuffer(finalWarning)
+	configuration.Warning = collect
 	p, err := NewPackage(r.format, &configuration)
 	if err != nil {
 		return nil, err
@@ -3400,6 +3408,8 @@ func (r *Reader) ExtractDocument(ctx context.Context, docIndex int, options *Pac
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
+	p.warning = finalWarning
+	flush()
 	return p, nil
 }
 

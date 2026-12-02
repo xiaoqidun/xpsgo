@@ -491,6 +491,13 @@ func normalizeStreamReadOptions(ctx context.Context, input io.Reader, options *S
 	return ctx, configuration, nil
 }
 
+// hasStreamReadCallbacks 判断流式读取选项是否注册了任意流中增量回调
+// 入参: o 已规范化的流式读取选项
+// 返回: bool 是否至少注册了一项流中回调
+func hasStreamReadCallbacks(o StreamReadOptions) bool {
+	return o.OnPart != nil || o.OnPage != nil || o.OnDiscard != nil || o.OnXML != nil || o.OnCoreProperties != nil || o.OnDocumentStructure != nil || o.OnStoryFragments != nil || o.OnJobPrintTicket != nil || o.OnDocumentStart != nil || o.OnDocumentEnd != nil
+}
+
 // Read 从前向输入流式消费XPS或OpenXPS，在完整校验目录与载荷后返回支持随机读取的Reader，失败时返回nil
 // 压缩容器保留于存储按需解压，不关闭输入与外部存储；回调交付均为临时结果，外部存储须在Reader期间保持不变
 // 入参: ctx 取消Context，nil采用Background, input 前向输入, options 存储、预算及回调参数，nil采用默认值
@@ -499,6 +506,13 @@ func Read(ctx context.Context, input io.Reader, options *StreamReadOptions) (*Re
 	ctx, configuration, err := normalizeStreamReadOptions(ctx, input, options)
 	if err != nil {
 		return nil, err
+	}
+	finalWarning := configuration.Warning
+	topFlush := func() {}
+	if finalWarning != nil && !hasStreamReadCallbacks(configuration) {
+		var topCollect func(Diagnostic)
+		topCollect, topFlush = newWarningBuffer(finalWarning)
+		configuration.Warning = topCollect
 	}
 	var owned *streamMemory
 	storage := configuration.Storage
@@ -530,7 +544,8 @@ func Read(ctx context.Context, input io.Reader, options *StreamReadOptions) (*Re
 	if err := feed.flush(); err != nil {
 		return nil, err
 	}
-	r, err := NewReader(ctx, storage, feed.count, &ReaderOptions{Limits: configuration.Limits, Warning: configuration.Warning})
+	readerCollect, readerFlush := newWarningBuffer(configuration.Warning)
+	r, err := NewReader(ctx, storage, feed.count, &ReaderOptions{Limits: configuration.Limits, Warning: readerCollect})
 	if err != nil {
 		return nil, err
 	}
@@ -549,6 +564,10 @@ func Read(ctx context.Context, input io.Reader, options *StreamReadOptions) (*Re
 	if owned != nil {
 		r.closer = owned
 	}
+	r.warning = finalWarning
+	r.pkg.warning = finalWarning
+	readerFlush()
+	topFlush()
 	success, valid = true, true
 	return r, nil
 }
@@ -568,6 +587,12 @@ func consumeStreamInternal(ctx context.Context, input io.Reader, options *Stream
 	ctx, configuration, err := normalizeStreamReadOptions(ctx, input, options)
 	if err != nil {
 		return err
+	}
+	topFlush := func() {}
+	if configuration.Warning != nil && !hasStreamReadCallbacks(configuration) && hooks == nil {
+		var topCollect func(Diagnostic)
+		topCollect, topFlush = newWarningBuffer(configuration.Warning)
+		configuration.Warning = topCollect
 	}
 	var owned *streamMemory
 	storage := configuration.Storage
@@ -612,7 +637,11 @@ func consumeStreamInternal(ctx context.Context, input io.Reader, options *Stream
 		return normalizeStreamError(ctx, err)
 	}
 	if p.centralVerified {
-		return p.finishConsume()
+		if err := p.finishConsume(); err != nil {
+			return err
+		}
+		topFlush()
+		return nil
 	}
 	if p.reclaimed {
 		return fmt.Errorf("%w: streamed input requires random access after memory reclamation", ErrUnsupported)
@@ -620,7 +649,8 @@ func consumeStreamInternal(ctx context.Context, input io.Reader, options *Stream
 	if err := feed.flush(); err != nil {
 		return err
 	}
-	r, err := NewReader(ctx, storage, feed.count, &ReaderOptions{Limits: configuration.Limits, Warning: configuration.Warning})
+	readerCollect, readerFlush := newWarningBuffer(configuration.Warning)
+	r, err := NewReader(ctx, storage, feed.count, &ReaderOptions{Limits: configuration.Limits, Warning: readerCollect})
 	if err != nil {
 		return err
 	}
@@ -636,7 +666,12 @@ func consumeStreamInternal(ctx context.Context, input io.Reader, options *Stream
 			return err
 		}
 	}
-	return checkContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	readerFlush()
+	topFlush()
+	return nil
 }
 
 // finalizeRandomAccess 在随机访问回退构造Reader后完成目录核对、关系与XML校验及剩余回调收尾

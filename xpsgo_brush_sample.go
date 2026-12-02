@@ -1783,6 +1783,7 @@ func (r *Reader) RenderBrushTileWithState(ctx context.Context, brush *Brush, bas
 		settings.negative = map[*Canvas]bool{negCanvas: true}
 		root = negCanvas
 	}
+	view, flush := r.bufferedWarningView()
 	var output *image.NRGBA
 	bounds := image.Rect(0, 0, pixelW, pixelH)
 	if state.PrintColorPlan != nil {
@@ -1790,9 +1791,9 @@ func (r *Reader) RenderBrushTileWithState(ctx context.Context, brush *Brush, bas
 		if err := attachPrintColorPlanPreview(ctx, &settings, configuration, planCanvas, state.PrintColorPlan); err != nil {
 			return nil, Rect{}, err
 		}
-		output, err = r.renderLoadedElementsPrintPreview([]Element{planCanvas}, tileTransform, bounds, settings)
+		output, err = view.renderLoadedElementsPrintPreview([]Element{planCanvas}, tileTransform, bounds, settings)
 	} else {
-		output, err = r.renderLoadedElements([]Element{root}, tileTransform, bounds, settings)
+		output, err = view.renderLoadedElements([]Element{root}, tileTransform, bounds, settings)
 	}
 	if err != nil {
 		return nil, Rect{}, err
@@ -1800,6 +1801,7 @@ func (r *Reader) RenderBrushTileWithState(ctx context.Context, brush *Brush, bas
 	if err := checkContext(ctx); err != nil {
 		return nil, Rect{}, err
 	}
+	flush()
 	return output, viewport, nil
 }
 

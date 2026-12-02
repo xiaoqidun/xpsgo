@@ -2150,6 +2150,9 @@ func (r *Reader) elementBoundsRecursive(ctx context.Context, pagePart string, el
 	}
 	local := parent
 	if applySelf && props.RenderTransform != nil {
+		if !geometryFillMatrixFinite(*props.RenderTransform) {
+			return Rect{}, false, fmt.Errorf("%w: element render transform", ErrInvalid)
+		}
 		local = strokePathCompose(parent, *props.RenderTransform)
 		if !geometryFillMatrixFinite(local) {
 			return Rect{}, false, fmt.Errorf("%w: element bounds transform overflow", ErrLimit)
@@ -2191,6 +2194,9 @@ func (r *Reader) elementBoundsRecursive(ctx context.Context, pagePart string, el
 	if hasBox && props.Clip != nil {
 		clipMatrix := local
 		if props.Clip.Transform != nil {
+			if !geometryFillMatrixFinite(*props.Clip.Transform) {
+				return Rect{}, false, fmt.Errorf("%w: element clip transform", ErrInvalid)
+			}
 			clipMatrix = strokePathCompose(local, *props.Clip.Transform)
 			if !geometryFillMatrixFinite(clipMatrix) {
 				return Rect{}, false, fmt.Errorf("%w: clip transform overflow", ErrLimit)
@@ -2214,7 +2220,7 @@ func (r *Reader) elementBoundsRecursive(ctx context.Context, pagePart string, el
 func (r *Reader) glyphsElementBounds(ctx context.Context, pagePart string, glyphs *Glyphs, local Matrix, fonts *fontCache) (Rect, bool, error) {
 	resolved := *glyphs
 	if resolved.FontPart == "" && resolved.FontURI != "" {
-		uri, face, hasFace, err := ParseFontURI(strings.TrimSpace(resolved.FontURI))
+		uri, face, hasFace, err := ParseFontURI(strings.Trim(resolved.FontURI, " \t\r\n"))
 		if err != nil {
 			return Rect{}, false, err
 		}
@@ -2222,7 +2228,10 @@ func (r *Reader) glyphsElementBounds(ctx context.Context, pagePart string, glyph
 		if err != nil {
 			return Rect{}, false, err
 		}
-		resolved.FontPart, resolved.CollectionIndex, resolved.HasCollectionIndex = part, face, hasFace
+		resolved.FontPart = part
+		if hasFace {
+			resolved.CollectionIndex, resolved.HasCollectionIndex = face, true
+		}
 	}
 	source, err := fonts.load(&resolved)
 	if err != nil {
@@ -2626,7 +2635,7 @@ func pathElementBounds(path *Path, local Matrix) (Rect, bool, error) {
 	geomMatrix := local
 	if data.Transform != nil {
 		if !geometryFillMatrixFinite(*data.Transform) {
-			return Rect{}, false, fmt.Errorf("%w: path data transform overflow", ErrLimit)
+			return Rect{}, false, fmt.Errorf("%w: path data transform", ErrInvalid)
 		}
 		dataMat = *data.Transform
 		geomMatrix = strokePathCompose(local, dataMat)
@@ -2634,11 +2643,17 @@ func pathElementBounds(path *Path, local Matrix) (Rect, bool, error) {
 			return Rect{}, false, fmt.Errorf("%w: path data transform overflow", ErrLimit)
 		}
 	}
+	if path.Stroke != nil && (!geometryFinite(path.StrokeThickness) || path.StrokeThickness < 0) {
+		return Rect{}, false, fmt.Errorf("%w: path stroke thickness", ErrInvalid)
+	}
 	if path.Stroke == nil || path.StrokeThickness <= 0 {
 		if path.Fill == nil && path.Stroke != nil {
 			return Rect{}, false, nil
 		}
 		return transformedGeometryBounds(data, geomMatrix)
+	}
+	if !geometryFinite(path.StrokeMiterLimit) {
+		return Rect{}, false, fmt.Errorf("%w: path stroke miter limit", ErrInvalid)
 	}
 	var fillBox Rect
 	hasFill := false

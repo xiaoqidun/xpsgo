@@ -184,7 +184,13 @@ func (r *Reader) RenderPrint(ctx context.Context, pageIndex int, options *PrintR
 		return nil, err
 	}
 	defer r.mu.RUnlock()
-	return r.renderPrint(ctx, pageIndex, options, nil)
+	view, flush := r.bufferedWarningView()
+	img, err := view.renderPrint(ctx, pageIndex, options, nil)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return img, nil
 }
 
 // renderPrint 在调用方持有读锁时共用打印场景，设备输出不改写预览契约
@@ -297,7 +303,14 @@ func (r *Reader) renderPrint(ctx context.Context, pageIndex int, options *PrintR
 		settings.negative = map[*Canvas]bool{content: true}
 	}
 	media := &Canvas{ElementProperties: ElementProperties{Part: page.Part, Opacity: 1, Clip: renderBoxGeometry(layout.MediaClip)}, Elements: []Element{content}}
-	return r.renderLoadedElementsFonts([]Element{media}, transform, bounds, watermarks.remainingSettings(settings), watermarks.fonts)
+	result, err := r.renderLoadedElementsFonts([]Element{media}, transform, bounds, watermarks.remainingSettings(settings), watermarks.fonts)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // RenderPrintDevice 按打印布局将单页编码至目标ICC设备图像，未支持的票据Feature返回ErrUnsupported
@@ -319,8 +332,14 @@ func (r *Reader) RenderPrintDevice(ctx context.Context, pageIndex int, device *D
 	if err != nil {
 		return nil, err
 	}
-	_, err = r.renderPrint(ctx, pageIndex, &configuration, state)
-	return state.output(err)
+	view, flush := r.bufferedWarningView()
+	_, err = view.renderPrint(ctx, pageIndex, &configuration, state)
+	result, err := state.output(err)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return result, nil
 }
 
 // RenderPrintSideDevice 将完整拼版纸面的高精度合成结果编码至指定目标ICC，共享全部源页资源预算
@@ -342,8 +361,14 @@ func (r *Reader) RenderPrintSideDevice(ctx context.Context, side *PrintSide, dev
 	if err != nil {
 		return nil, err
 	}
-	_, err = r.renderPrintSide(ctx, side, &configuration, state)
-	return state.output(err)
+	view, flush := r.bufferedWarningView()
+	_, err = view.renderPrintSide(ctx, side, &configuration, state)
+	result, err := state.output(err)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return result, nil
 }
 
 // scenePart 按严格包内URI加载普通页或辅助页，沿用相同的类型、资源及累计预算校验

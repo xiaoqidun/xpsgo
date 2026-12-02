@@ -731,6 +731,9 @@ func xmlUTF8WithLimit(data []byte, maxBytes int64) ([]byte, error) {
 	}
 	if !wide {
 		data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
+		if maxBytes > 0 && int64(len(data)) > maxBytes {
+			return nil, fmt.Errorf("%w: decoded XML exceeds MaxPartBytes", ErrLimit)
+		}
 		if !utf8.Valid(data) {
 			return nil, fmt.Errorf("%w: invalid UTF-8", ErrInvalid)
 		}

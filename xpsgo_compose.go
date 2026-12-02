@@ -1741,10 +1741,10 @@ func projectCompositionPartMCEWithSigDef(part packagePart, source, target Format
 	return result, nil
 }
 
-// normalizeCompositionDocumentLinkTargets 在跨方言整文档保留路径中按实际页面名称映射与去重表规范化LinkTarget，空容器的保留扩展提升至PageContent
-// 入参: part 已切换命名空间的原固定文档部件, document 目标文档实例, plan 组合规划, names 已确定的页面名称映射与去重集合
+// normalizeCompositionDocumentLinkTargets 在跨方言整文档保留路径中按实际页面名称映射、几何尺寸与去重表规范化LinkTarget，空容器的保留扩展提升至PageContent
+// 入参: part 已切换命名空间的原固定文档部件, document 目标文档实例, plan 组合规划, names 已确定的页面名称映射与去重集合, geometries 发生单页几何变换后的目标页面尺寸表
 // 返回: []byte 规范化后的文档XML, error 解析、编码、预算或取消错误
-func normalizeCompositionDocumentLinkTargets(part packagePart, document compositionDocumentInstance, plan *compositionPlan, names *compositionNames) ([]byte, error) {
+func normalizeCompositionDocumentLinkTargets(part packagePart, document compositionDocumentInstance, plan *compositionPlan, names *compositionNames, geometries map[int]compositionPageGeometry) ([]byte, error) {
 	budget := plan.budget
 	if err := budget.scan(int64(len(part.data))); err != nil {
 		return nil, err
@@ -1772,10 +1772,22 @@ func normalizeCompositionDocumentLinkTargets(part packagePart, document composit
 		if err != nil {
 			return nil, err
 		}
+		geom, hasGeom := geometries[pageInst]
 		for i := range pageNode.Attr {
-			if pageNode.Attr[i].Name.Space == "" && pageNode.Attr[i].Name.Local == "Source" {
+			if pageNode.Attr[i].Name.Space != "" {
+				continue
+			}
+			switch pageNode.Attr[i].Name.Local {
+			case "Source":
 				pageNode.Attr[i].Value = relSource
-				break
+			case "Width":
+				if hasGeom {
+					pageNode.Attr[i].Value = encodeNumber(geom.newWidth)
+				}
+			case "Height":
+				if hasGeom {
+					pageNode.Attr[i].Value = encodeNumber(geom.newHeight)
+				}
 			}
 		}
 		mapping := names.pages[pageInst]
