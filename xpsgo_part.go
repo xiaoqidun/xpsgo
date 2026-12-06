@@ -244,7 +244,7 @@ func opcURI(value string) (*url.URL, error) {
 // 入参: c 待检查字节
 // 返回: bool 是否属于未保留字符
 func opcUnreserved(c byte) bool {
-	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-._~", rune(c))
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~'
 }
 
 // opcHex 将十六进制字符转换为数值

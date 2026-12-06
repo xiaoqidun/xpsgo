@@ -85,7 +85,7 @@ var printSurfacePool sync.Pool
 // renderPrintColorLinearTable 保存八位sRGB的线性解码值，初始化后只读，供目标页像素转换共享
 var renderPrintColorLinearTable = newRenderPrintColorLinearTable()
 
-// printWorkingSRGB 与 printWorkingScRGB 保存无ICC内建只读工作空间，避免逐像素反相或灰度转换产生堆分配
+// printWorkingSRGB和printWorkingScRGB保存无ICC内建只读工作空间，避免逐像素反相或灰度转换产生堆分配
 var (
 	printWorkingSRGB  = &printWorkingSpace{space: ColorSRGB, channels: 3}
 	printWorkingScRGB = &printWorkingSpace{space: ColorScRGB, channels: 3}

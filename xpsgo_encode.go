@@ -53,8 +53,16 @@ type pageEncoder struct {
 	work            int
 	bytes           int64
 	scope           map[string]string
+	refCache        map[pageRefKey]string
+	relCache        map[string]string
 	hasResourceKeys bool
 	hasRemoteDict   bool
+}
+
+// pageRefKey 按来源部件与目标引用缓存页面相对URI
+type pageRefKey struct {
+	source string
+	uri    string
 }
 
 // DefaultEncodeOptions 返回默认编码选项
@@ -664,11 +672,45 @@ func (p *pageEncoder) source(part string) string {
 // 入参: part 模型定义部件，空值使用页面地址, uri 模型资源引用
 // 返回: string 页面相对引用, error 定义地址或资源引用错误
 func (p *pageEncoder) reference(part, uri string) (string, error) {
-	target, err := resolvePart(p.source(part), uri)
+	key := pageRefKey{source: p.source(part), uri: uri}
+	if p.refCache != nil {
+		if cached, ok := p.refCache[key]; ok {
+			return cached, nil
+		}
+	}
+	target, err := resolvePart(key.source, uri)
 	if err != nil {
 		return "", err
 	}
-	return relativePart(p.part, target)
+	rel, err := p.relative(target)
+	if err != nil {
+		return "", err
+	}
+	if p.refCache == nil {
+		p.refCache = make(map[pageRefKey]string, 8)
+	}
+	p.refCache[key] = rel
+	return rel, nil
+}
+
+// relative 缓存目标部件相对于当前页面的URI以减少重复解析与拼接
+// 入参: target 已规范化的目标部件URI
+// 返回: string 页面相对引用, error 相对路径计算错误
+func (p *pageEncoder) relative(target string) (string, error) {
+	if p.relCache != nil {
+		if cached, ok := p.relCache[target]; ok {
+			return cached, nil
+		}
+	}
+	rel, err := relativePart(p.part, target)
+	if err != nil {
+		return "", err
+	}
+	if p.relCache == nil {
+		p.relCache = make(map[string]string, 8)
+	}
+	p.relCache[target] = rel
+	return rel, nil
 }
 
 // encodeNumber 输出无多余精度损失的标准实数，将负零规范为零以适配无符号类型
@@ -1353,7 +1395,7 @@ func (p *pageEncoder) glyphs(node *xmlElement, value *Glyphs, depth int) error {
 	index, present := value.CollectionIndex, value.HasCollectionIndex
 	var err error
 	if font != "" {
-		font, err = relativePart(p.part, font)
+		font, err = p.relative(font)
 	} else {
 		var uriIndex uint32
 		var uriPresent bool

@@ -293,6 +293,16 @@ type StreamWriter struct {
 	copyBuf            []byte
 }
 
+// PreparedPage 保存已完成模型校验与XML序列化的流式页面预备结果，可并发预备后按序写入StreamWriter
+type PreparedPage struct {
+	page            Page
+	encodedPart     string
+	root            *xmlElement
+	data            []byte
+	pageTargetNames []string
+	pageNavs        []string
+}
+
 // String 返回逐行流式图像色彩模型的可读名称
 // 返回: string 色彩模型名称
 func (m StreamImageColorModel) String() string {
@@ -2454,6 +2464,66 @@ func (w *StreamWriter) addPartLocked(ctx context.Context, canonical, media strin
 	return nil
 }
 
+// PreparePage 无锁执行页面模型校验与XML序列化，可在多Goroutine中并发预备后由AddPreparedPage按序落盘
+// 页面Part预先指定时直接按目标部件计算资源相对路径，未指定时AddPreparedPage会在分配最终部件名后按需重编码
+// 入参: ctx 取消Context，nil采用Background, page 页面模型
+// 返回: *PreparedPage 预备页面结果, error 模型、预算或取消错误
+func (w *StreamWriter) PreparePage(ctx context.Context, page *Page) (*PreparedPage, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if w == nil || w.archive == nil {
+		return nil, fmt.Errorf("%w: nil stream writer", ErrInvalid)
+	}
+	if page == nil {
+		return nil, fmt.Errorf("%w: nil stream page", ErrInvalid)
+	}
+	value := *page
+	encodedPart := ""
+	if value.Part != "" {
+		part, err := opcPartName(value.Part)
+		if err != nil {
+			return nil, err
+		}
+		value.Part = part
+		encodedPart = part
+	}
+	root, data, err := encodePageTree(ctx, &value, &EncodeOptions{Format: w.format, Limits: w.limits, Compact: w.compact})
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > w.limits.MaxPartBytes {
+		return nil, fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
+	}
+	return &PreparedPage{
+		page:            value,
+		encodedPart:     encodedPart,
+		root:            root,
+		data:            data,
+		pageTargetNames: createdPageTargets(root),
+		pageNavs:        collectStreamNodeNavigateURIs(root),
+	}, nil
+}
+
+// AddPreparedPage 将PreparePage生成的预备页面按序落盘至底层流，避免锁内重复执行XML序列化
+// 入参: ctx 取消Context，nil采用Background, prepared 预备页面结果
+// 返回: string 写入的固定页面部件URI, error 模型、链接目标、编码、预算、取消或写出错误
+func (w *StreamWriter) AddPreparedPage(ctx context.Context, prepared *PreparedPage) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if prepared == nil || prepared.root == nil {
+		return "", fmt.Errorf("%w: nil prepared stream page", ErrInvalid)
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	defer w.mu.Unlock()
+	return w.addPageCoreLocked(ctx, prepared.page, prepared)
+}
+
 // AddPage 编码单页模型并立即落盘至底层流，写前完成全部可预判预算校验，复用编码树记录依赖、名称与导航引用并推进交错索引
 // 入参: ctx 取消Context，nil采用Background, page 页面模型，Part为空时自动分配
 // 返回: string 写入的固定页面部件URI, error 模型、链接目标、编码、预算、取消或写出错误
@@ -2465,10 +2535,32 @@ func (w *StreamWriter) AddPage(ctx context.Context, page *Page) (string, error) 
 	if page == nil {
 		return "", fmt.Errorf("%w: nil stream page", ErrInvalid)
 	}
+	if page.Part != "" {
+		if err := w.lock(ctx); err != nil {
+			return "", err
+		}
+		if len(w.allPages) >= w.limits.MaxPageCount {
+			w.mu.Unlock()
+			return "", fmt.Errorf("%w: stream page count", ErrLimit)
+		}
+		w.mu.Unlock()
+		prepared, err := w.PreparePage(ctx, page)
+		if err != nil {
+			return "", err
+		}
+		return w.AddPreparedPage(ctx, prepared)
+	}
 	if err := w.lock(ctx); err != nil {
 		return "", err
 	}
 	defer w.mu.Unlock()
+	return w.addPageCoreLocked(ctx, *page, nil)
+}
+
+// addPageCoreLocked 在持有互斥锁时完成页面部件分配、预算校验、依赖记录与流式写盘，预备编码匹配目标部件时直接复用
+// 入参: ctx 已规范化取消Context, value 页面模型快照, prepared 可选预备页面结果
+// 返回: string 写入的固定页面部件URI, error 模型、链接目标、编码、预算、取消或写出错误
+func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepared *PreparedPage) (string, error) {
 	if len(w.allPages) >= w.limits.MaxPageCount {
 		return "", fmt.Errorf("%w: stream page count", ErrLimit)
 	}
@@ -2486,7 +2578,6 @@ func (w *StreamWriter) AddPage(ctx context.Context, page *Page) (string, error) 
 		docIdx = w.currentDoc
 		docPart = w.documents[docIdx].Part
 	}
-	value := *page
 	pattern := ""
 	if value.Part == "" {
 		base := docPart[:strings.LastIndexByte(docPart, '/')+1]
@@ -2508,14 +2599,26 @@ func (w *StreamWriter) AddPage(ctx context.Context, page *Page) (string, error) 
 		return "", err
 	}
 	value.Part = part
-	root, data, err := encodePageTree(ctx, &value, &EncodeOptions{Format: w.format, Limits: w.limits, Compact: w.compact})
-	if err != nil {
-		return "", err
+	var root *xmlElement
+	var data []byte
+	var pageTargetNames []string
+	var pageNavs []string
+	if prepared != nil && prepared.encodedPart == part {
+		root = prepared.root
+		data = prepared.data
+		pageTargetNames = prepared.pageTargetNames
+		pageNavs = prepared.pageNavs
+	} else {
+		root, data, err = encodePageTree(ctx, &value, &EncodeOptions{Format: w.format, Limits: w.limits, Compact: w.compact})
+		if err != nil {
+			return "", err
+		}
+		if int64(len(data)) > w.limits.MaxPartBytes {
+			return "", fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
+		}
+		pageTargetNames = createdPageTargets(root)
+		pageNavs = collectStreamNodeNavigateURIs(root)
 	}
-	if int64(len(data)) > w.limits.MaxPartBytes {
-		return "", fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-	}
-	pageTargetNames := createdPageTargets(root)
 	targets, err := validateExplicitLinkTargetsForPage(w.format, w.documents, value.LinkTargets, pageTargetNames, docIdx, -1)
 	if err != nil {
 		return "", err
@@ -2637,7 +2740,6 @@ func (w *StreamWriter) AddPage(ctx context.Context, page *Page) (string, error) 
 	} else if int64(len(data)) > w.limits.MaxPackageBytes-w.partBytes {
 		return "", fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
 	}
-	pageNavs := collectStreamNodeNavigateURIs(root)
 	if implicitDoc {
 		if docIdx, err = w.beginDocumentLocked(ctx); err != nil {
 			return "", err

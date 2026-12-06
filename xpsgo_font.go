@@ -1375,6 +1375,19 @@ func decodeFontNameUTF16BE(raw []byte) string {
 // 入参: fontURI XML解码后的相对URI或包内绝对路径
 // 返回: string 保留转义的部件URI, uint32 集合索引，省略时为零, bool 是否显式指定索引, error 错误信息
 func ParseFontURI(fontURI string) (partURI string, collectionIndex uint32, hasCollectionIndex bool, err error) {
+	if len(fontURI) >= 2 && fontURI[0] == '/' && fontURI[1] != '/' && fontURI[len(fontURI)-1] != '/' {
+		simple := true
+		for i := 1; i < len(fontURI); i++ {
+			c := fontURI[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '/' || c == '.' || c == '-' || c == '_') {
+				simple = false
+				break
+			}
+		}
+		if simple {
+			return fontURI, 0, false, nil
+		}
+	}
 	for _, r := range fontURI {
 		if r <= ' ' || r == '\\' || r == 0x7f {
 			return "", 0, false, fmt.Errorf("%w: invalid whitespace or character in font URI", ErrInvalid)

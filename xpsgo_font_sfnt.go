@@ -51,7 +51,7 @@ const (
 // fontBitmapMaxScaleRecords 限制位图缩放记录的解析数量上限
 const fontBitmapMaxScaleRecords = 65536
 
-// fontBitmapFlagHorizontal 与 fontBitmapFlagVertical 表示EBLC BitmapSizeTable的横竖排标志
+// fontBitmapFlagHorizontal和fontBitmapFlagVertical表示EBLC BitmapSizeTable的横竖排标志
 const (
 	fontBitmapFlagHorizontal = 0x01
 	fontBitmapFlagVertical   = 0x02
