@@ -17,6 +17,7 @@ package xpsgo
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -741,8 +742,31 @@ func (s *renderSurface) paintBinarySolid(mask *image.Alpha, fg renderColor) erro
 				sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
 				maskRow := mask.Pix[mOff : mOff+width]
 				dstRow := s.pixels[sOff : sOff+width]
-				for col, alpha := range maskRow {
-					if alpha != 0 {
+				col := 0
+				for ; col+8 <= width; col += 8 {
+					word := binary.LittleEndian.Uint64(maskRow[col:])
+					if word == 0 {
+						continue
+					}
+					if word == 0xFFFFFFFFFFFFFFFF {
+						dstRow[col] = fg
+						dstRow[col+1] = fg
+						dstRow[col+2] = fg
+						dstRow[col+3] = fg
+						dstRow[col+4] = fg
+						dstRow[col+5] = fg
+						dstRow[col+6] = fg
+						dstRow[col+7] = fg
+						continue
+					}
+					for k := range 8 {
+						if maskRow[col+k] != 0 {
+							dstRow[col+k] = fg
+						}
+					}
+				}
+				for ; col < width; col++ {
+					if maskRow[col] != 0 {
 						dstRow[col] = fg
 					}
 				}
@@ -754,8 +778,20 @@ func (s *renderSurface) paintBinarySolid(mask *image.Alpha, fg renderColor) erro
 			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
 			maskRow := mask.Pix[mOff : mOff+width]
 			dstRow := s.pixels[sOff : sOff+width]
-			for col, alpha := range maskRow {
-				if alpha != 0 {
+			col := 0
+			for ; col+8 <= width; col += 8 {
+				if binary.LittleEndian.Uint64(maskRow[col:]) == 0 {
+					continue
+				}
+				for k := range 8 {
+					if maskRow[col+k] != 0 {
+						d := dstRow[col+k]
+						dstRow[col+k] = renderColor{fg.r + d.r*rem, fg.g + d.g*rem, fg.b + d.b*rem, fg.a + d.a*rem}
+					}
+				}
+			}
+			for ; col < width; col++ {
+				if maskRow[col] != 0 {
 					d := dstRow[col]
 					dstRow[col] = renderColor{fg.r + d.r*rem, fg.g + d.g*rem, fg.b + d.b*rem, fg.a + d.a*rem}
 				}

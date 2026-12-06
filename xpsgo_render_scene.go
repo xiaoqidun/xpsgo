@@ -174,6 +174,8 @@ type sceneWorkerState struct {
 	imageCache    imageSampleCache
 	isolated      []*renderSurface
 	printIsolated []*printSurfaceBuffer
+	workLocal     uint64
+	ctxTick       uint32
 }
 
 // sceneRenderer 保存一次绘制的独立状态及共享预算
@@ -183,6 +185,9 @@ type sceneRenderer struct {
 	elements         int
 	edges            int
 	work             uint64
+	workAtomic       atomic.Uint64
+	workAtomicMode   bool
+	workerCount      uint64
 	live             int
 	glyphs           int
 	exact            int
@@ -1141,6 +1146,8 @@ func acquireSceneWorker() *sceneWorkerState {
 // releaseSceneWorker 清理并归还工作状态，超大临时缓冲交由GC回收
 // 入参: state 工作状态
 func releaseSceneWorker(state *sceneWorkerState) {
+	state.workLocal = 0
+	state.ctxTick = 0
 	for i, surface := range state.isolated {
 		releaseRenderSurface(surface)
 		state.isolated[i] = nil
@@ -1743,6 +1750,19 @@ func runPreparedTiles[S any](r *sceneRenderer, nodes []*sceneNode, bounds image.
 		acquired++
 	}
 	r.concurrent = true
+	r.workAtomic.Store(r.work)
+	r.workerCount = uint64(workers)
+	r.workAtomicMode = true
+	defer func() {
+		var returned uint64
+		for i := range acquired {
+			returned += states[i].workLocal
+			states[i].workLocal = 0
+		}
+		r.work = r.workAtomic.Load() + returned
+		r.workAtomicMode = false
+		r.concurrent = false
+	}()
 	return runXPSWorkerSlots(r.options.context, workers, tileCount, func(runCtx context.Context, slot, task int) error {
 		if err := runCtx.Err(); err != nil {
 			r.cancelled.Store(true)
@@ -1756,6 +1776,10 @@ func runPreparedTiles[S any](r *sceneRenderer, nodes []*sceneNode, bounds image.
 		if err := render(surfaces[slot], tile, states[slot]); err != nil {
 			r.cancelled.Store(true)
 			return err
+		}
+		if states[slot].workLocal > 0 && r.workAtomic.Load() < 65536 {
+			r.workAtomic.Add(states[slot].workLocal)
+			states[slot].workLocal = 0
 		}
 		return nil
 	})
@@ -2136,6 +2160,9 @@ func (r *sceneRenderer) charge(count uint64) error {
 		if count == 0 {
 			return nil
 		}
+		if r.workAtomicMode {
+			return r.consumeWorkAtomic(count)
+		}
 		r.budgetMu.Lock()
 		if count > r.work {
 			r.budgetMu.Unlock()
@@ -2150,6 +2177,64 @@ func (r *sceneRenderer) charge(count uint64) error {
 	}
 	r.work -= count
 	return nil
+}
+
+// consumeWorkAtomic 无锁原子扣减共享工作预算
+// 入参: count 待扣减工作量
+// 返回: error 预算不足错误
+func (r *sceneRenderer) consumeWorkAtomic(count uint64) error {
+	for {
+		cur := r.workAtomic.Load()
+		if count > cur {
+			return fmt.Errorf("%w: scene work budget", ErrLimit)
+		}
+		if r.workAtomic.CompareAndSwap(cur, cur-count) {
+			return nil
+		}
+	}
+}
+
+// chargeWorker 使用工作Goroutine本地批量预支预算，消除并发图块渲染的锁竞争与高频取消检查
+// 入参: worker 工作Goroutine状态, count 待扣减工作量
+// 返回: error 取消或预算不足错误
+func (r *sceneRenderer) chargeWorker(worker *sceneWorkerState, count uint64) error {
+	if worker == nil || !r.concurrent || !r.workAtomicMode {
+		return r.charge(count)
+	}
+	if r.cancelled.Load() {
+		return context.Canceled
+	}
+	worker.ctxTick++
+	if worker.ctxTick&63 == 0 && r.options.context != nil {
+		if err := r.options.context.Err(); err != nil {
+			r.cancelled.Store(true)
+			return err
+		}
+	}
+	if count == 0 {
+		return nil
+	}
+	if worker.workLocal >= count {
+		worker.workLocal -= count
+		return nil
+	}
+	need := count - worker.workLocal
+	for {
+		cur := r.workAtomic.Load()
+		if need > cur {
+			return fmt.Errorf("%w: scene work budget", ErrLimit)
+		}
+		take := min(cur, max(need, uint64(4096)))
+		if capShare := cur / (r.workerCount * 2); capShare > need && capShare < take {
+			take = capShare
+		} else if capShare <= need {
+			take = need
+		}
+		if r.workAtomic.CompareAndSwap(cur, cur-take) {
+			worker.workLocal = take - need
+			return nil
+		}
+	}
 }
 
 // prepare 按声明顺序准备绘制元素，复用资源按各自使用位置解析状态
@@ -2680,11 +2765,11 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 	width := bounds.Dx()
 	tilePixels := uint64(width) * uint64(bounds.Dy())
 	if !hasContent {
-		if err := r.charge(tilePixels); err != nil {
+		if err := r.chargeWorker(worker, tilePixels); err != nil {
 			return err
 		}
 		if r.options.outputColor == PrintColorGrayscale || r.options.outputColor == PrintColorMonochrome {
-			if err := r.charge(tilePixels); err != nil {
+			if err := r.chargeWorker(worker, tilePixels); err != nil {
 				return err
 			}
 		}
@@ -2694,7 +2779,7 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 			if hi != 0 {
 				return fmt.Errorf("%w: scene work budget", ErrLimit)
 			}
-			if err := r.charge(lo); err != nil {
+			if err := r.chargeWorker(worker, lo); err != nil {
 				return err
 			}
 			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
@@ -2748,11 +2833,11 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 			return err
 		}
 	}
-	if err := r.charge(uint64(len(surface.pixels))); err != nil {
+	if err := r.chargeWorker(worker, uint64(len(surface.pixels))); err != nil {
 		return err
 	}
 	if r.options.outputColor == PrintColorGrayscale || r.options.outputColor == PrintColorMonochrome {
-		if err := r.charge(tilePixels); err != nil {
+		if err := r.chargeWorker(worker, tilePixels); err != nil {
 			return err
 		}
 	}
@@ -2763,7 +2848,7 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 		if hi != 0 {
 			return fmt.Errorf("%w: scene work budget", ErrLimit)
 		}
-		if err := r.charge(lo); err != nil {
+		if err := r.chargeWorker(worker, lo); err != nil {
 			return err
 		}
 		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
@@ -2796,6 +2881,10 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 	if scRGBTonePeak == 0 {
 		scRGBTonePeak = math.Float64frombits(r.sceneHDRPeakNits.Load())
 	}
+	pixels := surface.pixels
+	var lastC renderColor
+	var lastOut color.NRGBA
+	hasLast := false
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		rowBase := (y - bounds.Min.Y) * samples * surfStride
 		outOff := (y-output.Rect.Min.Y)*output.Stride + (bounds.Min.X-output.Rect.Min.X)*4
@@ -2803,11 +2892,41 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 		for col := range width {
 			colBase := col * samples
 			var c renderColor
-			if samples == 1 {
-				c = surface.pixels[rowBase+colBase]
-			} else {
+			switch samples {
+			case 1:
+				c = pixels[rowBase+colBase]
+			case 4:
+				r0 := pixels[rowBase+colBase : rowBase+colBase+4]
+				r1 := pixels[rowBase+surfStride+colBase : rowBase+surfStride+colBase+4]
+				r2 := pixels[rowBase+2*surfStride+colBase : rowBase+2*surfStride+colBase+4]
+				r3 := pixels[rowBase+3*surfStride+colBase : rowBase+3*surfStride+colBase+4]
+				p0 := r0[0]
+				if p0 == r0[1] && p0 == r0[2] && p0 == r0[3] &&
+					p0 == r1[0] && p0 == r1[1] && p0 == r1[2] && p0 == r1[3] &&
+					p0 == r2[0] && p0 == r2[1] && p0 == r2[2] && p0 == r2[3] &&
+					p0 == r3[0] && p0 == r3[1] && p0 == r3[2] && p0 == r3[3] {
+					c = p0
+				} else {
+					c.r = (r0[0].r + r0[1].r + r0[2].r + r0[3].r +
+						r1[0].r + r1[1].r + r1[2].r + r1[3].r +
+						r2[0].r + r2[1].r + r2[2].r + r2[3].r +
+						r3[0].r + r3[1].r + r3[2].r + r3[3].r) * 0.0625
+					c.g = (r0[0].g + r0[1].g + r0[2].g + r0[3].g +
+						r1[0].g + r1[1].g + r1[2].g + r1[3].g +
+						r2[0].g + r2[1].g + r2[2].g + r2[3].g +
+						r3[0].g + r3[1].g + r3[2].g + r3[3].g) * 0.0625
+					c.b = (r0[0].b + r0[1].b + r0[2].b + r0[3].b +
+						r1[0].b + r1[1].b + r1[2].b + r1[3].b +
+						r2[0].b + r2[1].b + r2[2].b + r2[3].b +
+						r3[0].b + r3[1].b + r3[2].b + r3[3].b) * 0.0625
+					c.a = (r0[0].a + r0[1].a + r0[2].a + r0[3].a +
+						r1[0].a + r1[1].a + r1[2].a + r1[3].a +
+						r2[0].a + r2[1].a + r2[2].a + r2[3].a +
+						r3[0].a + r3[1].a + r3[2].a + r3[3].a) * 0.0625
+				}
+			default:
 				for j := range samples {
-					row := surface.pixels[rowBase+j*surfStride+colBase : rowBase+j*surfStride+colBase+samples]
+					row := pixels[rowBase+j*surfStride+colBase : rowBase+j*surfStride+colBase+samples]
 					for _, p := range row {
 						c.r += p.r * factor
 						c.g += p.g * factor
@@ -2820,48 +2939,57 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 				continue
 			}
 			var outColor color.NRGBA
-			if fastSRGB {
-				if err := c.validate(); err != nil {
-					return err
-				}
-				alpha := uint8(math.Floor(c.a*255 + 0.5))
-				if alpha == 0 {
-					continue
-				}
-				rv, gv, bv := c.r, c.g, c.b
-				if rv <= 0 {
-					rv = 0
-				} else if rv >= c.a {
-					rv = 1
-				} else {
-					rv /= c.a
-				}
-				if gv <= 0 {
-					gv = 0
-				} else if gv >= c.a {
-					gv = 1
-				} else {
-					gv /= c.a
-				}
-				if bv <= 0 {
-					bv = 0
-				} else if bv >= c.a {
-					bv = 1
-				} else {
-					bv /= c.a
-				}
-				outColor = color.NRGBA{
-					R: uint8(math.Floor(colorClamp(rv)*255 + 0.5)),
-					G: uint8(math.Floor(colorClamp(gv)*255 + 0.5)),
-					B: uint8(math.Floor(colorClamp(bv)*255 + 0.5)),
-					A: alpha,
-				}
+			if hasLast && c == lastC {
+				outColor = lastOut
 			} else {
-				var err error
-				outColor, err = r.resolveOutputColor(c, scRGBTonePeak)
-				if err != nil {
-					return err
+				if fastSRGB {
+					if err := c.validate(); err != nil {
+						return err
+					}
+					alpha := uint8(math.Floor(c.a*255 + 0.5))
+					if alpha == 0 {
+						continue
+					}
+					rv, gv, bv := c.r, c.g, c.b
+					if c.a != 1 {
+						if rv <= 0 {
+							rv = 0
+						} else if rv >= c.a {
+							rv = 1
+						} else {
+							rv /= c.a
+						}
+						if gv <= 0 {
+							gv = 0
+						} else if gv >= c.a {
+							gv = 1
+						} else {
+							gv /= c.a
+						}
+						if bv <= 0 {
+							bv = 0
+						} else if bv >= c.a {
+							bv = 1
+						} else {
+							bv /= c.a
+						}
+					}
+					outColor = color.NRGBA{
+						R: uint8(math.Floor(colorClamp(rv)*255 + 0.5)),
+						G: uint8(math.Floor(colorClamp(gv)*255 + 0.5)),
+						B: uint8(math.Floor(colorClamp(bv)*255 + 0.5)),
+						A: alpha,
+					}
+				} else {
+					var err error
+					outColor, err = r.resolveOutputColor(c, scRGBTonePeak)
+					if err != nil {
+						return err
+					}
 				}
+				lastC = c
+				lastOut = outColor
+				hasLast = true
 			}
 			dstOff := col * 4
 			outRow[dstOff] = outColor.R
@@ -3007,7 +3135,7 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 			err = wrapPartError(node.part, node.kind, err)
 		}
 	}()
-	if err := r.charge(1); err != nil {
+	if err := r.chargeWorker(worker, 1); err != nil {
 		return err
 	}
 	nodeTile := node.bounds.Intersect(bounds)
@@ -3037,7 +3165,7 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 			if node.aliased {
 				minY, maxY = float64(nodeTile.Min.Y), float64(nodeTile.Max.Y)
 			}
-			if err := r.charge(uint64(clipSub.Dx())*uint64(clipSub.Dy()) + sceneRegionEdgeCost(*node.clip, minY, maxY)); err != nil {
+			if err := r.chargeWorker(worker, uint64(clipSub.Dx())*uint64(clipSub.Dy())+sceneRegionEdgeCost(*node.clip, minY, maxY)); err != nil {
 				return err
 			}
 			for len(worker.clipStack) <= clipDepth {
@@ -3106,7 +3234,7 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 		for _, region := range regions {
 			edgeCost += sceneRegionEdgeCost(region, minY, maxY)
 		}
-		if err := r.charge(uint64(subBounds.Dx())*uint64(subBounds.Dy()) + edgeCost); err != nil {
+		if err := r.chargeWorker(worker, uint64(subBounds.Dx())*uint64(subBounds.Dy())+edgeCost); err != nil {
 			return err
 		}
 		mask, err := r.coverageScratch(regions, paint.aliased, subBounds, &worker.mask, worker)
@@ -3257,7 +3385,7 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 		}
 		cost += sceneRegionEdgeCost(*node.clip, minY, maxY)
 	}
-	if err := r.charge(cost); err != nil {
+	if err := r.chargeWorker(worker, cost); err != nil {
 		return err
 	}
 	var clip *image.Alpha
