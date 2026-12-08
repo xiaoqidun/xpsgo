@@ -567,7 +567,7 @@ func (g *contentGraph) bitmapGlyphYMax(font *fontSource, glyphs *Glyphs, transfo
 				x, y = y, x
 			}
 			x, y = x*glyphs.FontRenderingEmSize, y*glyphs.FontRenderingEmSize
-			if geometryFinite(x, y) && x > 0 && y > 0 {
+			if finite2(x, y) && x > 0 && y > 0 {
 				px, py := math.Round(x), math.Round(y)
 				if px >= 1 && py >= 1 && px <= 255 && py <= 255 && math.Abs(x-px) <= 1e-9 && math.Abs(y-py) <= 1e-9 {
 					selected, present, err := font.selectBitmapStrikeWithWork(uint16(px), uint16(py), glyphs.IsSideways, g.charge)
@@ -594,7 +594,7 @@ func (g *contentGraph) bitmapGlyphYMax(font *fontSource, glyphs *Glyphs, transfo
 						wantFlag = fontBitmapFlagVertical
 					}
 					best, bestDist := -1, math.Inf(1)
-					hasTarget := geometryFinite(x, y) && x > 0 && y > 0
+					hasTarget := finite2(x, y) && x > 0 && y > 0
 					for _, matchDirection := range []bool{true, false} {
 						for i, candidate := range font.bitmaps.strikes {
 							if candidate.ppemX == 0 || candidate.ppemY == 0 {
@@ -670,7 +670,7 @@ func contentGlyphPosition(glyph positionedGlyph, transform Matrix, rtl, sideways
 		verticalOrigin = glyph.matrix.E - glyph.origin.X
 	}
 	position := GlyphPosition{Index: glyph.gid, Cluster: glyph.cluster, TextStart: glyph.clusterStart, TextEnd: glyph.clusterEnd, ExplicitIndex: glyph.explicitIndex, ExplicitAdvance: glyph.explicitAdvance, Nominal: nominal, Origin: origin, LocalOrigin: glyph.origin, VerticalOrigin: verticalOrigin, Advance: Point{X: transform.A * advance, Y: transform.B * advance}, Transform: strokePathCompose(transform, glyph.matrix)}
-	if !geometryFinite(position.Nominal.X, position.Nominal.Y, position.Origin.X, position.Origin.Y, position.LocalOrigin.X, position.LocalOrigin.Y, position.VerticalOrigin, position.Advance.X, position.Advance.Y) || !geometryFillMatrixFinite(position.Transform) {
+	if !(finite6(position.Nominal.X, position.Nominal.Y, position.Origin.X, position.Origin.Y, position.LocalOrigin.X, position.LocalOrigin.Y) && finite3(position.VerticalOrigin, position.Advance.X, position.Advance.Y)) || !geometryFillMatrixFinite(position.Transform) {
 		return GlyphPosition{}, fmt.Errorf("%w: content glyph position range", ErrLimit)
 	}
 	return position, nil
@@ -1386,10 +1386,10 @@ func ValidateGlyphIndices(clusters []GlyphCluster, rawUnicodeString string) erro
 			if !glyph.HasIndex && (unicodeString == "" || len(cluster.Glyphs) != 1) {
 				return fmt.Errorf("%w: cluster %d: glyph index cannot be inferred", ErrInvalid, i)
 			}
-			if glyph.HasAdvanceWidth && (!geometryFinite(glyph.AdvanceWidth) || glyph.AdvanceWidth < 0) {
+			if glyph.HasAdvanceWidth && (!finite1(glyph.AdvanceWidth) || glyph.AdvanceWidth < 0) {
 				return fmt.Errorf("%w: cluster %d: invalid advance width", ErrInvalid, i)
 			}
-			if glyph.HasUOffset && !geometryFinite(glyph.UOffset) || glyph.HasVOffset && !geometryFinite(glyph.VOffset) {
+			if glyph.HasUOffset && !finite1(glyph.UOffset) || glyph.HasVOffset && !finite1(glyph.VOffset) {
 				return fmt.Errorf("%w: cluster %d: invalid offset", ErrInvalid, i)
 			}
 		}
@@ -1429,7 +1429,21 @@ func ValidateGlyphIndices(clusters []GlyphCluster, rawUnicodeString string) erro
 // 入参: text 不含前导零的十进制计数
 // 返回: int 正整数, error 错误信息
 func parseGlyphClusterCount(text string) (int, error) {
-	if !linkPageNumber(text) || text[0] == '0' {
+	if len(text) == 0 || text[0] < '1' || text[0] > '9' {
+		return 0, fmt.Errorf("%w: invalid positive decimal count %q", ErrInvalid, text)
+	}
+	if len(text) <= 9 {
+		var n int
+		for i := range len(text) {
+			c := text[i]
+			if c < '0' || c > '9' {
+				return 0, fmt.Errorf("%w: invalid positive decimal count %q", ErrInvalid, text)
+			}
+			n = n*10 + int(c-'0')
+		}
+		return n, nil
+	}
+	if !linkPageNumber(text) {
 		return 0, fmt.Errorf("%w: invalid positive decimal count %q", ErrInvalid, text)
 	}
 	n, err := strconv.ParseUint(text, 10, strconv.IntSize-1)
@@ -1439,55 +1453,122 @@ func parseGlyphClusterCount(text string) (int, error) {
 	return int(n), nil
 }
 
+// parseGlyphIndexValue 解析十六位无符号字形索引，拒绝非十进制字符与范围溢出
+// 入参: text 非空字形索引文本
+// 返回: uint16 字形编号, error 语法或范围错误
+func parseGlyphIndexValue(text string) (uint16, error) {
+	var val uint32
+	for i := range len(text) {
+		c := text[i]
+		if c < '0' || c > '9' {
+			return 0, fmt.Errorf("%w: invalid glyph index %q", ErrInvalid, text)
+		}
+		if val <= 65535 {
+			val = val*10 + uint32(c-'0')
+		}
+	}
+	if val > 65535 {
+		_, err := strconv.ParseUint(text, 10, 16)
+		return 0, fmt.Errorf("%w: glyph index out of range: %w", ErrInvalid, err)
+	}
+	return uint16(val), nil
+}
+
+// parseGlyphMetricValue 校验并解析单个字形度量数值，纯整数走零误差整数快路径
+// 入参: field 非空度量文本, allowNegative 是否允许负号
+// 返回: float64 有限度量值, error 词法或范围错误
+func parseGlyphMetricValue(field string, allowNegative bool) (float64, error) {
+	if !allowNegative && field[0] == '-' {
+		return 0, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, field)
+	}
+	neg := false
+	s := field
+	if s[0] == '+' || s[0] == '-' {
+		neg = s[0] == '-'
+		s = s[1:]
+	}
+	if len(s) > 0 && len(s) <= 15 {
+		var iv uint64
+		allDigits := true
+		for i := range len(s) {
+			c := s[i]
+			if c < '0' || c > '9' {
+				allDigits = false
+				break
+			}
+			iv = iv*10 + uint64(c-'0')
+		}
+		if allDigits {
+			v := float64(iv)
+			if neg {
+				v = -v
+			}
+			return v, nil
+		}
+	}
+	if !glyphMetricSyntax(field) {
+		return 0, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, field)
+	}
+	value, err := strconv.ParseFloat(field, 64)
+	if err != nil || !finite1(value) {
+		return 0, fmt.Errorf("%w: glyph metric out of range %q", ErrInvalid, field)
+	}
+	return value, nil
+}
+
 // parseGlyphIndex 解析去除簇前缀后的单个字形条目
 // 入参: text 索引及最多三个逗号分隔的度量
 // 返回: GlyphIndex 保留省略状态的条目, error 错误信息
 func parseGlyphIndex(text string) (GlyphIndex, error) {
 	var glyph GlyphIndex
-	var fields [4]string
-	n := 0
-	for {
-		field, remaining, more := strings.Cut(text, ",")
-		fields[n] = field
-		n++
-		if !more {
-			break
-		}
-		if n == len(fields) {
-			return glyph, fmt.Errorf("%w: too many glyph metric fields", ErrInvalid)
-		}
-		text = remaining
-	}
-	if fields[0] != "" {
-		if !linkPageNumber(fields[0]) {
-			return glyph, fmt.Errorf("%w: invalid glyph index %q", ErrInvalid, fields[0])
-		}
-		index, err := strconv.ParseUint(fields[0], 10, 16)
+	field, rest, more := strings.Cut(text, ",")
+	if field != "" {
+		index, err := parseGlyphIndexValue(field)
 		if err != nil {
-			return glyph, fmt.Errorf("%w: glyph index out of range: %w", ErrInvalid, err)
+			return glyph, err
 		}
-		glyph.Index = uint16(index)
+		glyph.Index = index
 		glyph.HasIndex = true
 	}
-	values := []*float64{&glyph.AdvanceWidth, &glyph.UOffset, &glyph.VOffset}
-	flags := []*bool{&glyph.HasAdvanceWidth, &glyph.HasUOffset, &glyph.HasVOffset}
-	for i, field := range fields[1:n] {
-		if field == "" {
-			if i == 2 {
-				return glyph, fmt.Errorf("%w: vOffset cannot be empty after its comma", ErrInvalid)
-			}
-			continue
-		}
-		if !glyphMetricSyntax(field) || i == 0 && field[0] == '-' {
-			return glyph, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, field)
-		}
-		value, err := strconv.ParseFloat(field, 64)
-		if err != nil || !geometryFinite(value) {
-			return glyph, fmt.Errorf("%w: glyph metric out of range %q", ErrInvalid, field)
-		}
-		*values[i] = value
-		*flags[i] = true
+	if !more {
+		return glyph, nil
 	}
+	field, rest, more = strings.Cut(rest, ",")
+	if field != "" {
+		value, err := parseGlyphMetricValue(field, false)
+		if err != nil {
+			return glyph, err
+		}
+		glyph.AdvanceWidth = value
+		glyph.HasAdvanceWidth = true
+	}
+	if !more {
+		return glyph, nil
+	}
+	field, rest, more = strings.Cut(rest, ",")
+	if field != "" {
+		value, err := parseGlyphMetricValue(field, true)
+		if err != nil {
+			return glyph, err
+		}
+		glyph.UOffset = value
+		glyph.HasUOffset = true
+	}
+	if !more {
+		return glyph, nil
+	}
+	if strings.IndexByte(rest, ',') >= 0 {
+		return glyph, fmt.Errorf("%w: too many glyph metric fields", ErrInvalid)
+	}
+	if rest == "" {
+		return glyph, fmt.Errorf("%w: vOffset cannot be empty after its comma", ErrInvalid)
+	}
+	value, err := parseGlyphMetricValue(rest, true)
+	if err != nil {
+		return glyph, err
+	}
+	glyph.VOffset = value
+	glyph.HasVOffset = true
 	return glyph, nil
 }
 

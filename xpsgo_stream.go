@@ -18,7 +18,6 @@ import (
 	"archive/zip"
 	"bufio"
 	"bytes"
-	"compress/flate"
 	"container/list"
 	"context"
 	"encoding/binary"
@@ -1701,7 +1700,7 @@ func (p *streamPackage) readEntry(offset int64, buffer []byte) (*streamEntry, bo
 	}
 	var decoder io.ReadCloser
 	if header.Method == zip.Deflate {
-		decoder = flate.NewReader(source)
+		decoder = openPooledFlateReader(source)
 		defer decoder.Close()
 		source = decoder
 	}
@@ -2300,7 +2299,7 @@ func (s *streamLogicalReader) Read(output []byte) (int, error) {
 			if entry.header.Method == zip.Store {
 				s.current = io.NopCloser(raw)
 			} else {
-				s.current = flate.NewReader(raw)
+				s.current = openPooledFlateReader(raw)
 			}
 		}
 		n, err := s.current.Read(output)
@@ -2540,7 +2539,7 @@ func validateStreamPayload(record packageZIPLocal, storage StreamStorage, buffer
 	raw := bufio.NewReaderSize(io.NewSectionReader(storage, record.data, record.end-record.data), streamBufferBytes)
 	var source io.Reader = raw
 	if record.file.Method == zip.Deflate {
-		decoder := flate.NewReader(raw)
+		decoder := openPooledFlateReader(raw)
 		defer decoder.Close()
 		source = decoder
 	}
@@ -4184,6 +4183,7 @@ func (p *streamPackage) bindVerifiedZIPFiles() error {
 	if err != nil {
 		return err
 	}
+	zr.RegisterDecompressor(zip.Deflate, openPooledFlateReader)
 	if len(zr.File) != len(p.entries) {
 		return fmt.Errorf("%w: streamed zip file binding mismatch", ErrInvalid)
 	}

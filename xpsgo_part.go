@@ -761,11 +761,12 @@ func collectRequiredResources(graph *resourceGraph, format Format) ([]requiredRe
 	var result []requiredResource
 	seen := make(map[string]bool)
 	for _, node := range graph.Nodes {
-		if node == nil || node.Name.Space != formatNamespace(format) || graph.Parts[node] == "" {
+		nodePart := graph.partOf(node)
+		if node == nil || node.Name.Space != formatNamespace(format) || nodePart == "" {
 			return nil, fmt.Errorf("%w: missing resource definition provenance", ErrInvalid)
 		}
 		add := func(uri string, kind requiredResourceKind, attribute string) error {
-			dependency := requiredResource{Kind: kind, SourcePart: graph.Parts[node], Element: node.Name.Local, Attribute: attribute}
+			dependency := requiredResource{Kind: kind, SourcePart: nodePart, Element: node.Name.Local, Attribute: attribute}
 			part, err := resolvePart(dependency.SourcePart, uri)
 			if err != nil {
 				return requiredResourceError(dependency, err)
@@ -787,7 +788,7 @@ func collectRequiredResources(graph *resourceGraph, format Format) ([]requiredRe
 		}
 		if mandatory != "" {
 			if _, present := node.attribute(mandatory); !present {
-				return nil, resourceError(graph.Parts[node], node, "missing "+mandatory)
+				return nil, resourceError(nodePart, node, "missing "+mandatory)
 			}
 		}
 		for _, attr := range node.Attr {
@@ -796,7 +797,7 @@ func collectRequiredResources(graph *resourceGraph, format Format) ([]requiredRe
 			}
 			references, err := resourceAttributeReferences(node, attr)
 			if err != nil {
-				return nil, &PartError{Part: graph.Parts[node], Element: node.Name.Local, Err: fmt.Errorf("%s: %w", attr.Name.Local, err)}
+				return nil, &PartError{Part: nodePart, Element: node.Name.Local, Err: fmt.Errorf("%s: %w", attr.Name.Local, err)}
 			}
 			for _, reference := range references {
 				if err := add(reference.uri, reference.kind, attr.Name.Local); err != nil {

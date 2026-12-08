@@ -1510,11 +1510,11 @@ func printBuildQNameScored(local string, value xml.Name) PrintSetting {
 // 入参: units 九十六分之一英寸坐标或长度
 // 返回: int64 精确微米整数, error 非有限或溢出错误
 func printUnitsToMicronsChecked(units float64) (int64, error) {
-	if !geometryFinite(units) {
+	if !finite1(units) {
 		return 0, fmt.Errorf("%w: non-finite print micron value", ErrInvalid)
 	}
 	scaled := math.Round(units / printMicronUnit)
-	if !geometryFinite(scaled) || scaled < float64(math.MinInt64) || scaled >= float64(math.MaxInt64) {
+	if !finite1(scaled) || scaled < float64(math.MinInt64) || scaled >= float64(math.MaxInt64) {
 		return 0, fmt.Errorf("%w: print micron conversion overflows int64", ErrInvalid)
 	}
 	return int64(scaled), nil
@@ -1737,7 +1737,7 @@ func BuildPrintTicket(spec PrintTicketSpec) (*PrintSettings, error) {
 		addIntParam("PageMediaSizeMediaSizeHeight", spec.CustomHeightMicrons)
 	}
 	if spec.Resolution != nil {
-		if !geometryFinite(spec.Resolution.X, spec.Resolution.Y) || spec.Resolution.X <= 0 || spec.Resolution.Y <= 0 || spec.Resolution.X > float64(math.MaxInt64/2) || spec.Resolution.Y > float64(math.MaxInt64/2) {
+		if !finite2(spec.Resolution.X, spec.Resolution.Y) || spec.Resolution.X <= 0 || spec.Resolution.Y <= 0 || spec.Resolution.X > float64(math.MaxInt64/2) || spec.Resolution.Y > float64(math.MaxInt64/2) {
 			return nil, fmt.Errorf("%w: invalid ticket resolution", ErrInvalid)
 		}
 		if spec.Resolution.Qualitative != "" && !xmlNCName(spec.Resolution.Qualitative) {
@@ -1970,11 +1970,11 @@ func BuildPrintTicket(spec PrintTicketSpec) (*PrintSettings, error) {
 	}
 	if spec.Watermark != nil {
 		wm := spec.Watermark
-		if wm.Text == "" || utf8.RuneCountInString(wm.Text) > printWatermarkTextLimit || !geometryFinite(wm.Origin.X, wm.Origin.Y, wm.FontSize, wm.Angle, wm.Transparency) || wm.FontSize <= 0 || wm.Angle < 0 || wm.Angle > 359 || wm.Transparency < 0 || wm.Transparency > 100 {
+		if wm.Text == "" || utf8.RuneCountInString(wm.Text) > printWatermarkTextLimit || !(finite4(wm.Origin.X, wm.Origin.Y, wm.FontSize, wm.Angle) && finite1(wm.Transparency)) || wm.FontSize <= 0 || wm.Angle < 0 || wm.Angle > 359 || wm.Transparency < 0 || wm.Transparency > 100 {
 			return nil, fmt.Errorf("%w: invalid ticket watermark", ErrInvalid)
 		}
 		scaledPt := math.Round(wm.FontSize * 72 / 96.0)
-		if !geometryFinite(scaledPt) || scaledPt >= float64(math.MaxInt64) {
+		if !finite1(scaledPt) || scaledPt >= float64(math.MaxInt64) {
 			return nil, fmt.Errorf("%w: invalid ticket watermark font size", ErrInvalid)
 		}
 		fontSizePt := int64(scaledPt)
@@ -2143,7 +2143,7 @@ func BuildPrintTicket(spec PrintTicketSpec) (*PrintSettings, error) {
 		})
 	}
 	if spec.Finishing != nil {
-		if spec.Finishing.Binding > PrintBindingTrim || !geometryFinite(spec.Finishing.Gutter) || spec.Finishing.Gutter < 0 {
+		if spec.Finishing.Binding > PrintBindingTrim || !finite1(spec.Finishing.Gutter) || spec.Finishing.Gutter < 0 {
 			return nil, fmt.Errorf("%w: invalid ticket finishing", ErrInvalid)
 		}
 		featName := "DocumentBinding"

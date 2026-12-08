@@ -2149,7 +2149,7 @@ func printOptionScoredInt64(option PrintSetting, local string, paramValues map[x
 		return 0
 	}
 	f, _ := rat.Float64()
-	if !geometryFinite(f) {
+	if !finite1(f) {
 		return 0
 	}
 	rounded := math.Round(f)

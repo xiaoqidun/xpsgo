@@ -439,7 +439,7 @@ func (p PrintSignaturePolicy) String() string {
 // 正反面页面布局保持正常阅读方向，虚拟打印机驱动可左乘此矩阵完成长边、短边或小册子折脊背面翻转
 // 返回: Matrix 恒等或一百八十度旋转矩阵
 func (s PrintSheet) BackFlipTransform() Matrix {
-	if s.Back == nil || s.Duplex == PrintSimplex || !geometryFinite(s.Back.Width, s.Back.Height) || s.Back.Width <= 0 || s.Back.Height <= 0 {
+	if s.Back == nil || s.Duplex == PrintSimplex || !finite2(s.Back.Width, s.Back.Height) || s.Back.Width <= 0 || s.Back.Height <= 0 {
 		return IdentityMatrix()
 	}
 	duplex := s.Duplex
@@ -1610,7 +1610,7 @@ func (p *printSheetPacker) bookletSide(pages []printPlanPage, slots [2]int, ref 
 			Color:         clonePrintColorPlan(page.colorPlan),
 			Resolution:    clonePrintResolution(page.resolution),
 		}
-		if factor <= 0 || !geometryFillMatrixFinite(placement.Transform) || !geometryFinite(placement.MediaClip.X, placement.MediaClip.Y, placement.MediaClip.Width, placement.MediaClip.Height) {
+		if factor <= 0 || !geometryFillMatrixFinite(placement.Transform) || !finite4(placement.MediaClip.X, placement.MediaClip.Y, placement.MediaClip.Width, placement.MediaClip.Height) {
 			return PrintSide{}, fmt.Errorf("%w: print booklet mapping", ErrLimit)
 		}
 		side.Resolution = printMergeSideResolution(side.Resolution, page.resolution)
@@ -1766,7 +1766,7 @@ func (p *printSheetPacker) add(page printPlanPage, document printPlanDocument) e
 		}
 		placement.Transform = mapping.Mul(layout.Transform)
 		placement.MediaClip = printClampBox(printTransformBox(layout.MediaClip, mapping), cell)
-		if factor <= 0 || !geometryFillMatrixFinite(placement.Transform) || !geometryFinite(placement.MediaClip.X, placement.MediaClip.Y, placement.MediaClip.Width, placement.MediaClip.Height) {
+		if factor <= 0 || !geometryFillMatrixFinite(placement.Transform) || !finite4(placement.MediaClip.X, placement.MediaClip.Y, placement.MediaClip.Width, placement.MediaClip.Height) {
 			return fmt.Errorf("%w: print NUp mapping", ErrLimit)
 		}
 	}
@@ -1828,7 +1828,7 @@ func printNUpCell(index, count int, area Rect, direction string) Rect {
 // 纸面、留白或放置几何非法、无放置页或均落于有效区域之外时返回零值矩形；零值placement.MediaClip沿用纸面MediaClip
 // 返回: Rect 物理纸面坐标中的有效内容框
 func (s PrintSide) ContentBounds() Rect {
-	if len(s.Pages) == 0 || !geometryFinite(s.Width, s.Height) || s.Width <= 0 || s.Height <= 0 || !printBoxWithin(s.MediaClip, Rect{Width: s.Width, Height: s.Height}) || s.MediaClip.Width <= 0 || s.MediaClip.Height <= 0 {
+	if len(s.Pages) == 0 || !finite2(s.Width, s.Height) || s.Width <= 0 || s.Height <= 0 || !printBoxWithin(s.MediaClip, Rect{Width: s.Width, Height: s.Height}) || s.MediaClip.Width <= 0 || s.MediaClip.Height <= 0 {
 		return Rect{}
 	}
 	visible, ok := printSideVisibleRegions(s.MediaClip, s.Gutter)
@@ -1838,11 +1838,11 @@ func (s PrintSide) ContentBounds() Rect {
 	found := false
 	var minX, minY, maxX, maxY float64
 	for _, placement := range s.Pages {
-		if !geometryFillMatrixFinite(placement.Transform) || !geometryFinite(placement.PageClip.X, placement.PageClip.Y, placement.PageClip.Width, placement.PageClip.Height, placement.PageClip.X+placement.PageClip.Width, placement.PageClip.Y+placement.PageClip.Height) || placement.PageClip.Width < 0 || placement.PageClip.Height < 0 || !printBoxWithin(placement.MediaClip, Rect{Width: s.Width, Height: s.Height}) {
+		if !geometryFillMatrixFinite(placement.Transform) || !finite6(placement.PageClip.X, placement.PageClip.Y, placement.PageClip.Width, placement.PageClip.Height, placement.PageClip.X+placement.PageClip.Width, placement.PageClip.Y+placement.PageClip.Height) || placement.PageClip.Width < 0 || placement.PageClip.Height < 0 || !printBoxWithin(placement.MediaClip, Rect{Width: s.Width, Height: s.Height}) {
 			return Rect{}
 		}
 		mapped := printTransformBox(placement.PageClip, placement.Transform)
-		if !geometryFinite(mapped.X, mapped.Y, mapped.Width, mapped.Height, mapped.X+mapped.Width, mapped.Y+mapped.Height) {
+		if !finite6(mapped.X, mapped.Y, mapped.Width, mapped.Height, mapped.X+mapped.Width, mapped.Y+mapped.Height) {
 			return Rect{}
 		}
 		if placement.PageClip.Width == 0 || placement.PageClip.Height == 0 || mapped.Width <= 0 || mapped.Height <= 0 {
@@ -1924,7 +1924,7 @@ func (r *Reader) renderPrintSide(ctx context.Context, side *PrintSide, options *
 			configuration.MaxXMLNodes = r.limits.MaxXMLNodes
 		}
 	}
-	if side == nil || configuration.MaxPages < 1 || configuration.MaxPageBytes < 1 || configuration.MaxResourceBytes < 1 || configuration.MaxXMLNodes < 1 || configuration.Render.Transform != nil || !geometryFinite(side.Width, side.Height) || side.Width <= 0 || side.Height <= 0 {
+	if side == nil || configuration.MaxPages < 1 || configuration.MaxPageBytes < 1 || configuration.MaxResourceBytes < 1 || configuration.MaxXMLNodes < 1 || configuration.Render.Transform != nil || !finite2(side.Width, side.Height) || side.Width <= 0 || side.Height <= 0 {
 		return nil, fmt.Errorf("%w: print side options or media", ErrInvalid)
 	}
 	if len(side.Pages) > configuration.MaxPages {
@@ -2015,11 +2015,11 @@ func (r *Reader) renderPrintSide(ctx context.Context, side *PrintSide, options *
 		if err != nil {
 			return nil, err
 		}
-		if !geometryFillMatrixFinite(placement.Transform) || !geometryFinite(placement.PageClip.X, placement.PageClip.Y, placement.PageClip.Width, placement.PageClip.Height, placement.PageClip.X+placement.PageClip.Width, placement.PageClip.Y+placement.PageClip.Height) || placement.PageClip.Width < 0 || placement.PageClip.Height < 0 || !printBoxWithin(placement.MediaClip, Rect{Width: side.Width, Height: side.Height}) {
+		if !geometryFillMatrixFinite(placement.Transform) || !finite6(placement.PageClip.X, placement.PageClip.Y, placement.PageClip.Width, placement.PageClip.Height, placement.PageClip.X+placement.PageClip.Width, placement.PageClip.Y+placement.PageClip.Height) || placement.PageClip.Width < 0 || placement.PageClip.Height < 0 || !printBoxWithin(placement.MediaClip, Rect{Width: side.Width, Height: side.Height}) {
 			return nil, fmt.Errorf("%w: print placement", ErrInvalid)
 		}
 		mapped := printTransformBox(placement.PageClip, placement.Transform)
-		if !geometryFinite(mapped.X, mapped.Y, mapped.Width, mapped.Height, mapped.X+mapped.Width, mapped.Y+mapped.Height) {
+		if !finite6(mapped.X, mapped.Y, mapped.Width, mapped.Height, mapped.X+mapped.Width, mapped.Y+mapped.Height) {
 			return nil, fmt.Errorf("%w: print placement transform range", ErrInvalid)
 		}
 		key := strings.ToLower(part)
@@ -2158,7 +2158,7 @@ func renderNegativeColor(value renderColor, space renderColorSpace) (renderColor
 	} else {
 		result = renderColor{r: value.a - value.r, g: value.a - value.g, b: value.a - value.b, a: value.a}
 	}
-	if !geometryFinite(result.r, result.g, result.b) {
+	if !finite3(result.r, result.g, result.b) {
 		return renderColor{}, fmt.Errorf("%w: negative color arithmetic", ErrLimit)
 	}
 	return result, nil
@@ -2347,7 +2347,7 @@ func (s *printLayoutSettings) watermark() (*PrintWatermark, error) {
 	result.Origin.X *= printMicronUnit
 	result.Origin.Y *= printMicronUnit
 	result.FontSize *= 96.0 / 72
-	if !geometryFinite(result.Origin.X, result.Origin.Y, result.FontSize) {
+	if !finite3(result.Origin.X, result.Origin.Y, result.FontSize) {
 		return nil, fmt.Errorf("%w: watermark coordinate range", ErrLimit)
 	}
 	return result, checkContext(s.options.context)
@@ -3196,7 +3196,7 @@ func (s *printLayoutSettings) resolutionNumber(option *PrintSetting, name string
 		return 0, true, fmt.Errorf("%w: print resolution must be positive %s", ErrInvalid, name)
 	}
 	result, _ := number.Float64()
-	if !geometryFinite(result) || result <= 0 {
+	if !finite1(result) || result <= 0 {
 		return 0, true, fmt.Errorf("%w: print resolution range %s", ErrLimit, name)
 	}
 	return result, true, nil
@@ -3330,7 +3330,7 @@ func printCloneRectPtr(src *Rect) *Rect {
 // 入参: mediaClip 纸面可打印区域, gutter 可选装订留白区域
 // 返回: []Rect 互补可见子区域切片, bool 纸面与留白几何是否合法
 func printSubtractGutter(mediaClip Rect, gutter *Rect) ([]Rect, bool) {
-	if !geometryFinite(mediaClip.X, mediaClip.Y, mediaClip.Width, mediaClip.Height, mediaClip.X+mediaClip.Width, mediaClip.Y+mediaClip.Height) || mediaClip.Width < 0 || mediaClip.Height < 0 {
+	if !finite6(mediaClip.X, mediaClip.Y, mediaClip.Width, mediaClip.Height, mediaClip.X+mediaClip.Width, mediaClip.Y+mediaClip.Height) || mediaClip.Width < 0 || mediaClip.Height < 0 {
 		return nil, false
 	}
 	if gutter != nil && !printBoxWithin(*gutter, mediaClip) {
@@ -3416,7 +3416,7 @@ func (p *PrintPlan) MapPage(sourcePage int) []PrintPageMapping {
 // 入参: point 源页面空间坐标点, placementIndex 纸面内放置索引
 // 返回: Point 纸面空间坐标点, bool 映射后点在纸面有效可打印区域内是否可见
 func (s *PrintSide) MapPoint(point Point, placementIndex int) (Point, bool) {
-	if s == nil || placementIndex < 0 || placementIndex >= len(s.Pages) || !geometryFinite(s.Width, s.Height) || s.Width <= 0 || s.Height <= 0 || !printBoxWithin(s.MediaClip, Rect{Width: s.Width, Height: s.Height}) {
+	if s == nil || placementIndex < 0 || placementIndex >= len(s.Pages) || !finite2(s.Width, s.Height) || s.Width <= 0 || s.Height <= 0 || !printBoxWithin(s.MediaClip, Rect{Width: s.Width, Height: s.Height}) {
 		return Point{}, false
 	}
 	visible, ok := printSideVisibleRegions(s.MediaClip, s.Gutter)
@@ -3443,7 +3443,7 @@ func (s *PrintSide) MapPoint(point Point, placementIndex int) (Point, bool) {
 // 入参: rect 源页面空间矩形, placementIndex 纸面内放置索引
 // 返回: Rect 扣除不可打印边距与装订留白后的纸面可见外接矩形, bool 裁切后是否非空可见
 func (s *PrintSide) MapRect(rect Rect, placementIndex int) (Rect, bool) {
-	if s == nil || placementIndex < 0 || placementIndex >= len(s.Pages) || !geometryFinite(s.Width, s.Height) || s.Width <= 0 || s.Height <= 0 || !printBoxWithin(s.MediaClip, Rect{Width: s.Width, Height: s.Height}) {
+	if s == nil || placementIndex < 0 || placementIndex >= len(s.Pages) || !finite2(s.Width, s.Height) || s.Width <= 0 || s.Height <= 0 || !printBoxWithin(s.MediaClip, Rect{Width: s.Width, Height: s.Height}) {
 		return Rect{}, false
 	}
 	visible, ok := printSideVisibleRegions(s.MediaClip, s.Gutter)
@@ -3502,21 +3502,21 @@ func (m PrintPageMapping) MapRect(rect Rect) (Rect, bool) {
 // 入参: point 源页面空间坐标点
 // 返回: Point 纸面空间坐标点, bool 映射后点是否可见
 func (p PrintPlacement) MapPoint(point Point) (Point, bool) {
-	if !geometryFinite(point.X, point.Y) || !geometryFillMatrixFinite(p.Transform) {
+	if !finite2(point.X, point.Y) || !geometryFillMatrixFinite(p.Transform) {
 		return Point{}, false
 	}
-	if !geometryFinite(p.PageClip.X, p.PageClip.Y, p.PageClip.Width, p.PageClip.Height, p.PageClip.X+p.PageClip.Width, p.PageClip.Y+p.PageClip.Height) || p.PageClip.Width <= 0 || p.PageClip.Height <= 0 {
+	if !finite6(p.PageClip.X, p.PageClip.Y, p.PageClip.Width, p.PageClip.Height, p.PageClip.X+p.PageClip.Width, p.PageClip.Y+p.PageClip.Height) || p.PageClip.Width <= 0 || p.PageClip.Height <= 0 {
 		return Point{}, false
 	}
 	if point.X < p.PageClip.X || point.X > p.PageClip.X+p.PageClip.Width || point.Y < p.PageClip.Y || point.Y > p.PageClip.Y+p.PageClip.Height {
 		return Point{}, false
 	}
 	mapped := p.Transform.Transform(point)
-	if !geometryFinite(mapped.X, mapped.Y) {
+	if !finite2(mapped.X, mapped.Y) {
 		return Point{}, false
 	}
 	if p.MediaClip != (Rect{}) {
-		if !geometryFinite(p.MediaClip.X, p.MediaClip.Y, p.MediaClip.Width, p.MediaClip.Height, p.MediaClip.X+p.MediaClip.Width, p.MediaClip.Y+p.MediaClip.Height) || p.MediaClip.Width <= 0 || p.MediaClip.Height <= 0 {
+		if !finite6(p.MediaClip.X, p.MediaClip.Y, p.MediaClip.Width, p.MediaClip.Height, p.MediaClip.X+p.MediaClip.Width, p.MediaClip.Y+p.MediaClip.Height) || p.MediaClip.Width <= 0 || p.MediaClip.Height <= 0 {
 			return Point{}, false
 		}
 		if mapped.X < p.MediaClip.X || mapped.X > p.MediaClip.X+p.MediaClip.Width || mapped.Y < p.MediaClip.Y || mapped.Y > p.MediaClip.Y+p.MediaClip.Height {
@@ -3530,13 +3530,13 @@ func (p PrintPlacement) MapPoint(point Point) (Point, bool) {
 // 入参: rect 源页面空间矩形
 // 返回: Rect 纸面空间可见外接矩形, bool 裁切后是否非空可见
 func (p PrintPlacement) MapRect(rect Rect) (Rect, bool) {
-	if !geometryFinite(rect.X, rect.Y, rect.Width, rect.Height, rect.X+rect.Width, rect.Y+rect.Height) || rect.Width <= 0 || rect.Height <= 0 {
+	if !finite6(rect.X, rect.Y, rect.Width, rect.Height, rect.X+rect.Width, rect.Y+rect.Height) || rect.Width <= 0 || rect.Height <= 0 {
 		return Rect{}, false
 	}
 	if !geometryFillMatrixFinite(p.Transform) {
 		return Rect{}, false
 	}
-	if !geometryFinite(p.PageClip.X, p.PageClip.Y, p.PageClip.Width, p.PageClip.Height, p.PageClip.X+p.PageClip.Width, p.PageClip.Y+p.PageClip.Height) || p.PageClip.Width <= 0 || p.PageClip.Height <= 0 {
+	if !finite6(p.PageClip.X, p.PageClip.Y, p.PageClip.Width, p.PageClip.Height, p.PageClip.X+p.PageClip.Width, p.PageClip.Y+p.PageClip.Height) || p.PageClip.Width <= 0 || p.PageClip.Height <= 0 {
 		return Rect{}, false
 	}
 	clipped := printClampBox(rect, p.PageClip)
@@ -3544,11 +3544,11 @@ func (p PrintPlacement) MapRect(rect Rect) (Rect, bool) {
 		return Rect{}, false
 	}
 	mapped := printTransformBox(clipped, p.Transform)
-	if !geometryFinite(mapped.X, mapped.Y, mapped.Width, mapped.Height, mapped.X+mapped.Width, mapped.Y+mapped.Height) || mapped.Width <= 0 || mapped.Height <= 0 {
+	if !finite6(mapped.X, mapped.Y, mapped.Width, mapped.Height, mapped.X+mapped.Width, mapped.Y+mapped.Height) || mapped.Width <= 0 || mapped.Height <= 0 {
 		return Rect{}, false
 	}
 	if p.MediaClip != (Rect{}) {
-		if !geometryFinite(p.MediaClip.X, p.MediaClip.Y, p.MediaClip.Width, p.MediaClip.Height, p.MediaClip.X+p.MediaClip.Width, p.MediaClip.Y+p.MediaClip.Height) || p.MediaClip.Width <= 0 || p.MediaClip.Height <= 0 {
+		if !finite6(p.MediaClip.X, p.MediaClip.Y, p.MediaClip.Width, p.MediaClip.Height, p.MediaClip.X+p.MediaClip.Width, p.MediaClip.Y+p.MediaClip.Height) || p.MediaClip.Width <= 0 || p.MediaClip.Height <= 0 {
 			return Rect{}, false
 		}
 		mapped = printClampBox(mapped, p.MediaClip)

@@ -20,6 +20,7 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
+	"slices"
 	"sort"
 )
 
@@ -166,25 +167,333 @@ type strokePathPiece struct {
 	positive    bool
 }
 
-// strokeDashSpansWithBounds 切分虚线并可选返回精确端点的浮点包围，不以舍入值判断原始端点
+// strokeDashFloatRun 保存浮点快路径下单个虚线段的精确起始区间与周期范围
+type strokeDashFloatRun struct {
+	start float64
+	end   float64
+	first int64
+	count int
+}
+
+// strokeDashFloatSpan 保存浮点快路径下精确无舍入误差的单个虚线区间及截断状态
+type strokeDashFloatSpan struct {
+	start        float64
+	end          float64
+	startClipped bool
+	endClipped   bool
+}
+
+// strokeCancelEdge 保存用于排序抵消反向共享边的规范化无向端点、方向符号与原始序号
+type strokeCancelEdge struct {
+	a   Point
+	b   Point
+	dir int8
+	seq int
+}
+
+// strokeOutEdge 保存出边起点及在filtered切片中的边下标
+type strokeOutEdge struct {
+	start Point
+	idx   int
+}
+
+// strokeOutNode 保存压缩邻接表中单个唯一起点对应的出边游标范围
+type strokeOutNode struct {
+	pt   Point
+	next int
+	end  int
+}
+
+// StrokeOutline 将路径描边展开为非零绕数规则的闭合多边形填充几何，用于无损导出复杂端帽、虚线、局部不描边段与非均匀缩放描边
+// options为nil或零值字段采用默认容限0.25与边数上限200000，NominalWidth大于零时在StrokeThickness为零时按该标称细线宽展开轮廓
+// 入参: ctx 用于取消操作的Context, path 路径元素, transform 有效仿射变换矩阵, options 可选展开容限、边数预算与标称细线宽
+// 返回: *Geometry 非零规则闭合填充几何, error 参数、样式、数值、预算或取消错误
+func StrokeOutline(ctx context.Context, path *Path, transform Matrix, options *StrokeOutlineOptions) (*Geometry, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if path == nil || path.Data == nil || !geometryFillMatrixFinite(transform) {
+		return nil, fmt.Errorf("%w: stroke outline parameters", ErrInvalid)
+	}
+	tolerance := defaultStrokeOutlineTolerance
+	maxEdges := defaultStrokeOutlineMaxEdges
+	nominalWidth := 0.0
+	if options != nil {
+		if options.Tolerance != 0 {
+			if !finite1(options.Tolerance) || options.Tolerance < 0 {
+				return nil, fmt.Errorf("%w: stroke outline tolerance", ErrInvalid)
+			}
+			tolerance = options.Tolerance
+		}
+		if options.MaxEdges < 0 {
+			return nil, fmt.Errorf("%w: stroke outline max edges", ErrInvalid)
+		}
+		if options.MaxEdges > 0 {
+			maxEdges = options.MaxEdges
+		}
+		if options.NominalWidth != 0 {
+			if !finite1(options.NominalWidth) || options.NominalWidth < 0 {
+				return nil, fmt.Errorf("%w: stroke outline nominal width", ErrInvalid)
+			}
+			nominalWidth = options.NominalWidth
+		}
+	}
+	normalized := *path
+	if normalized.Stroke == nil {
+		normalized.Stroke = &Brush{Kind: BrushSolidColor, Opacity: 1}
+	}
+	normalizePathStrokeDefaults(&normalized)
+	edges, err := pathStrokeEdgesContext(ctx, &normalized, transform, tolerance, maxEdges, nominalWidth)
+	if err != nil {
+		return nil, err
+	}
+	return edgesToClosedGeometryContext(ctx, edges, true)
+}
+
+// strokeFloatExactAdd 执行带TwoSum精确误差检测的浮点加法，无舍入损失时返回精确和与true
+// 入参: a, b 有限浮点操作数
+// 返回: float64 浮点结果, bool 是否数学完全精确无舍入
+func strokeFloatExactAdd(a, b float64) (float64, bool) {
+	s := a + b
+	if !finite1(s) {
+		return 0, false
+	}
+	bb := s - a
+	if (a-(s-bb))+(b-bb) != 0 {
+		return 0, false
+	}
+	return s, true
+}
+
+// strokeFloatExactMul 执行基于FMA误差检测的浮点乘法，无舍入损失时返回精确积与true
+// 入参: a, b 有限浮点操作数
+// 返回: float64 浮点结果, bool 是否数学完全精确无舍入
+func strokeFloatExactMul(a, b float64) (float64, bool) {
+	p := a * b
+	if !finite1(p) || math.FMA(a, b, -p) != 0 {
+		return 0, false
+	}
+	return p, true
+}
+
+// tryStrokeDashSpansFloat 使用严格误差界限与无舍入检测的float64快速滤网展开虚线区间，仅在临界不确定时回退有理数路径
+// 入参: length 连续段弧长, thickness 描边厚度, pattern 已校验非负虚线数组, offset 序列偏移, maxSpans 区间上限, bounds 可选端点范围输出
+// 返回: []strokeDashSpan 闭合虚线区间, bool 是否由快速滤网精确判定（false表示需回退big.Rat）, error 确定性预算或精度错误
+func tryStrokeDashSpansFloat(length, thickness float64, pattern []float64, offset float64, maxSpans int, bounds *[]strokeDashBounds) ([]strokeDashSpan, bool, error) {
+	period := 0.0
+	for _, value := range pattern {
+		var ok bool
+		period, ok = strokeFloatExactAdd(period, value)
+		if !ok {
+			return nil, false, nil
+		}
+	}
+	if period == 0 {
+		if maxSpans == 0 {
+			return nil, true, fmt.Errorf("%w: stroke dash span budget", ErrLimit)
+		}
+		if bounds != nil {
+			*bounds = []strokeDashBounds{{start: strokeDistanceRange{0, 0}, end: strokeDistanceRange{length, length}, startClipped: true, endClipped: true}}
+		}
+		return []strokeDashSpan{{0, length}}, true, nil
+	}
+	if thickness == 0 {
+		return nil, true, fmt.Errorf("%w: zero-thickness dash requires a device stroke policy", ErrUnsupported)
+	}
+	c := strokeMiterInterval{}.constant
+	periodI := c(period)
+	extentI := c(length).quo(c(thickness))
+	if !finite2(extentI.low, extentI.high) {
+		return nil, false, nil
+	}
+	cyclesI := c(offset).quo(periodI)
+	if !finite2(cyclesI.low, cyclesI.high) {
+		return nil, false, nil
+	}
+	cLo, cHi := math.Floor(cyclesI.low), math.Floor(cyclesI.high)
+	if cLo != cHi || math.Abs(cLo) > 1<<50 {
+		return nil, false, nil
+	}
+	cyclesMul, ok := strokeFloatExactMul(cLo, period)
+	if !ok {
+		return nil, false, nil
+	}
+	phase, ok := strokeFloatExactAdd(offset, -cyclesMul)
+	if !ok || phase < 0 || phase >= period {
+		return nil, false, nil
+	}
+	var runs []strokeDashFloatRun
+	total := 0
+	prefix := 0.0
+	for i := 0; i < len(pattern); i += 2 {
+		start, ok := strokeFloatExactAdd(prefix, -phase)
+		if !ok {
+			return nil, false, nil
+		}
+		end, ok := strokeFloatExactAdd(start, pattern[i])
+		if !ok {
+			return nil, false, nil
+		}
+		firstI := c(-end).quo(periodI)
+		lastI := extentI.sub(c(start)).quo(periodI)
+		if !finite4(firstI.low, firstI.high, lastI.low, lastI.high) {
+			return nil, false, nil
+		}
+		fLo, fHi := math.Ceil(firstI.low), math.Ceil(firstI.high)
+		lLo, lHi := math.Floor(lastI.low), math.Floor(lastI.high)
+		if fLo != fHi || lLo != lHi || math.Abs(fLo) > 1<<50 || math.Abs(lLo) > 1<<50 {
+			return nil, false, nil
+		}
+		first, last := int64(fLo), int64(lLo)
+		if last >= first {
+			count := last - first + 1
+			if count > int64(maxSpans-total) {
+				return nil, true, fmt.Errorf("%w: stroke dash span budget", ErrLimit)
+			}
+			n := int(count)
+			total += n
+			if total > (strokeDashMaxWork-2*len(pattern))/(2+bits.Len(uint(total))) {
+				return nil, true, fmt.Errorf("%w: stroke dash work budget", ErrLimit)
+			}
+			runs = append(runs, strokeDashFloatRun{start: start, end: end, first: first, count: n})
+		}
+		prefix, ok = strokeFloatExactAdd(prefix, pattern[i])
+		if !ok {
+			return nil, false, nil
+		}
+		prefix, ok = strokeFloatExactAdd(prefix, pattern[i+1])
+		if !ok {
+			return nil, false, nil
+		}
+	}
+	if total == 0 {
+		return nil, true, nil
+	}
+	exact := make([]strokeDashFloatSpan, 0, total)
+	for _, run := range runs {
+		shift, ok := strokeFloatExactMul(float64(run.first), period)
+		if !ok {
+			return nil, false, nil
+		}
+		curStart, ok := strokeFloatExactAdd(run.start, shift)
+		if !ok {
+			return nil, false, nil
+		}
+		curEnd, ok := strokeFloatExactAdd(run.end, shift)
+		if !ok {
+			return nil, false, nil
+		}
+		for range run.count {
+			aRaw, bRaw := curStart, curEnd
+			startClipped := aRaw < 0
+			var endClipped bool
+			if bRaw > extentI.high {
+				endClipped = true
+			} else if bRaw < extentI.low || bRaw == extentI.low && extentI.low == extentI.high {
+				endClipped = false
+			} else {
+				return nil, false, nil
+			}
+			var aDist, bDist float64
+			if startClipped {
+				aDist = 0
+			} else {
+				aDist, ok = strokeFloatExactMul(aRaw, thickness)
+				if !ok {
+					return nil, false, nil
+				}
+				if aRaw > 0 && aDist == 0 || aRaw < extentI.low && aDist == length {
+					return nil, false, nil
+				}
+				if aRaw > extentI.low && aRaw < extentI.high {
+					return nil, false, nil
+				}
+			}
+			if endClipped {
+				bDist = length
+			} else {
+				bDist, ok = strokeFloatExactMul(bRaw, thickness)
+				if !ok {
+					return nil, false, nil
+				}
+				if bRaw > 0 && bDist == 0 || bRaw < extentI.low && bDist == length {
+					return nil, false, nil
+				}
+			}
+			exact = append(exact, strokeDashFloatSpan{start: aDist, end: bDist, startClipped: startClipped, endClipped: endClipped})
+			curStart, ok = strokeFloatExactAdd(curStart, period)
+			if !ok {
+				return nil, false, nil
+			}
+			curEnd, ok = strokeFloatExactAdd(curEnd, period)
+			if !ok {
+				return nil, false, nil
+			}
+		}
+	}
+	slices.SortFunc(exact, func(a, b strokeDashFloatSpan) int {
+		if a.start < b.start {
+			return -1
+		}
+		if a.start > b.start {
+			return 1
+		}
+		if a.end < b.end {
+			return -1
+		}
+		if a.end > b.end {
+			return 1
+		}
+		return 0
+	})
+	spans := make([]strokeDashSpan, total)
+	var outputBounds []strokeDashBounds
+	if bounds != nil {
+		outputBounds = make([]strokeDashBounds, total)
+	}
+	for i, span := range exact {
+		spans[i] = strokeDashSpan{start: span.start, end: span.end}
+		if bounds != nil {
+			outputBounds[i] = strokeDashBounds{
+				start:        strokeDistanceRange{span.start, span.start},
+				end:          strokeDistanceRange{span.end, span.end},
+				startClipped: span.startClipped,
+				endClipped:   span.endClipped,
+			}
+		}
+	}
+	if bounds != nil {
+		*bounds = outputBounds
+	}
+	return spans, true, nil
+}
+
+// strokeDashSpansWithBounds 用自适应浮点滤网与精确有理数回退展开连续段上的虚线区间，可选返回舍入端点范围
 // 入参: length 连续段近似弧长, thickness 描边厚度, pattern 虚线数组, offset 序列偏移, maxSpans 区间上限, bounds 可选端点范围输出
 // 返回: []strokeDashSpan 闭合虚线区间, error 参数或资源及精度错误
 func strokeDashSpansWithBounds(length, thickness float64, pattern []float64, offset float64, maxSpans int, bounds *[]strokeDashBounds) ([]strokeDashSpan, error) {
 	if bounds != nil {
 		*bounds = nil
 	}
-	if !geometryFinite(length, thickness, offset) || length < 0 || thickness < 0 || len(pattern)%2 != 0 || maxSpans < 0 {
+	if !finite3(length, thickness, offset) || length < 0 || thickness < 0 || len(pattern)%2 != 0 || maxSpans < 0 {
 		return nil, fmt.Errorf("%w: invalid stroke dash parameters", ErrInvalid)
 	}
 	if len(pattern) > strokeDashMaxPattern {
 		return nil, fmt.Errorf("%w: stroke dash pattern size", ErrLimit)
 	}
-	period := new(big.Rat)
 	for _, value := range pattern {
-		if !geometryFinite(value) || value < 0 {
+		if !finite1(value) || value < 0 {
 			return nil, fmt.Errorf("%w: invalid stroke dash entry", ErrInvalid)
 		}
-		period.Add(period, new(big.Rat).SetFloat64(value))
+	}
+	if fast, ok, err := tryStrokeDashSpansFloat(length, thickness, pattern, offset, maxSpans, bounds); ok {
+		return fast, err
+	}
+	period := new(big.Rat)
+	var tmp big.Rat
+	for _, value := range pattern {
+		period.Add(period, tmp.SetFloat64(value))
 	}
 	if period.Sign() == 0 {
 		if maxSpans == 0 {
@@ -202,16 +511,16 @@ func strokeDashSpansWithBounds(length, thickness float64, pattern []float64, off
 	distance := new(big.Rat).SetFloat64(length)
 	extent := new(big.Rat).Quo(distance, width)
 	phase := new(big.Rat).SetFloat64(offset)
-	cycles := strokeDashInteger(new(big.Rat).Quo(phase, period), false)
-	phase.Sub(phase, new(big.Rat).Mul(new(big.Rat).SetInt(cycles), period))
+	cycles := strokeDashInteger(tmp.Quo(phase, period), false)
+	phase.Sub(phase, tmp.Mul(tmp.SetInt(cycles), period))
 	prefix := new(big.Rat)
 	var runs []strokeDashRun
 	total := 0
 	for i := 0; i < len(pattern); i += 2 {
 		start := new(big.Rat).Sub(prefix, phase)
-		end := new(big.Rat).Add(start, new(big.Rat).SetFloat64(pattern[i]))
-		first := strokeDashInteger(new(big.Rat).Quo(new(big.Rat).Neg(end), period), true)
-		last := strokeDashInteger(new(big.Rat).Quo(new(big.Rat).Sub(extent, start), period), false)
+		end := new(big.Rat).Add(start, tmp.SetFloat64(pattern[i]))
+		first := strokeDashInteger(tmp.Quo(tmp.Neg(end), period), true)
+		last := strokeDashInteger(tmp.Quo(tmp.Sub(extent, start), period), false)
 		count := new(big.Int).Sub(last, first)
 		count.Add(count, big.NewInt(1))
 		if count.Sign() > 0 {
@@ -225,19 +534,20 @@ func strokeDashSpansWithBounds(length, thickness float64, pattern []float64, off
 			}
 			runs = append(runs, strokeDashRun{start, end, first, n})
 		}
-		prefix.Add(prefix, new(big.Rat).SetFloat64(pattern[i]))
-		prefix.Add(prefix, new(big.Rat).SetFloat64(pattern[i+1]))
+		prefix.Add(prefix, tmp.SetFloat64(pattern[i]))
+		prefix.Add(prefix, tmp.SetFloat64(pattern[i+1]))
 	}
 	if total == 0 {
 		return nil, nil
 	}
 	exact := make([]strokeDashExactSpan, 0, total)
+	var shift, curStart, curEnd big.Rat
 	for _, run := range runs {
-		shift := new(big.Rat).Mul(new(big.Rat).SetInt(run.first), period)
-		start := new(big.Rat).Add(run.start, shift)
-		end := new(big.Rat).Add(run.end, shift)
+		shift.Mul(tmp.SetInt(run.first), period)
+		curStart.Add(run.start, &shift)
+		curEnd.Add(run.end, &shift)
 		for i := 0; i < run.count; i++ {
-			a, b := new(big.Rat).Set(start), new(big.Rat).Set(end)
+			a, b := new(big.Rat).Set(&curStart), new(big.Rat).Set(&curEnd)
 			startClipped, endClipped := a.Sign() < 0, b.Cmp(extent) > 0
 			if a.Sign() < 0 {
 				a.SetInt64(0)
@@ -246,8 +556,8 @@ func strokeDashSpansWithBounds(length, thickness float64, pattern []float64, off
 				b.Set(extent)
 			}
 			exact = append(exact, strokeDashExactSpan{a.Mul(a, width), b.Mul(b, width), startClipped, endClipped})
-			start.Add(start, period)
-			end.Add(end, period)
+			curStart.Add(&curStart, period)
+			curEnd.Add(&curEnd, period)
 		}
 	}
 	sort.Slice(exact, func(i, j int) bool {
@@ -322,7 +632,7 @@ func strokeDashInteger(value *big.Rat, ceiling bool) *big.Int {
 // 返回: float64 舍入距离, error 端点精度限制错误
 func strokeDashCoordinate(value, extent *big.Rat, length float64) (float64, error) {
 	f, _ := value.Float64()
-	if !geometryFinite(f) || value.Sign() > 0 && f == 0 || value.Cmp(extent) < 0 && f == length {
+	if !finite1(f) || value.Sign() > 0 && f == 0 || value.Cmp(extent) < 0 && f == length {
 		return 0, fmt.Errorf("%w: stroke dash endpoint contact lost to rounding", ErrLimit)
 	}
 	return f, nil
@@ -344,7 +654,7 @@ func strokeDistanceBounds(value, errorBound float64) strokeDistanceRange {
 func strokePathChordLength(a, b Point) (float64, float64, error) {
 	x, y := b.X-a.X, b.Y-a.Y
 	length := math.Hypot(x, y)
-	if !geometryFinite(x, y, length) {
+	if !finite3(x, y, length) {
 		return 0, 0, fmt.Errorf("%w: stroke chord length range", ErrLimit)
 	}
 	errorBound := strokeCurveUp(strokeCurveSumError(b.X, -a.X, x) + strokeCurveSumError(b.Y, -a.Y, y))
@@ -354,7 +664,7 @@ func strokePathChordLength(a, b Point) (float64, float64, error) {
 	xx, yy := x*x, y*y
 	square := xx + yy
 	scaled := math.Abs(x) >= 0x1p-450 && math.Abs(y) >= 0x1p-450 && math.Abs(x) <= 0x1p450 && math.Abs(y) <= 0x1p450
-	exact := errorBound == 0 && scaled && geometryFinite(square) && math.FMA(x, x, -xx) == 0 && math.FMA(y, y, -yy) == 0 && strokeCurveSumError(xx, yy, square) == 0 && math.FMA(length, length, -square) == 0
+	exact := errorBound == 0 && scaled && finite1(square) && math.FMA(x, x, -xx) == 0 && math.FMA(y, y, -yy) == 0 && strokeCurveSumError(xx, yy, square) == 0 && math.FMA(length, length, -square) == 0
 	if !exact {
 		errorBound = strokeCurveUp(errorBound + strokeCurveRound(length))
 	}
@@ -375,7 +685,7 @@ func strokePathMeasure(run *strokePathRun) error {
 		}
 		previous := run.distance[i-1]
 		next := previous + length
-		if !geometryFinite(next) || length > 0 && next <= previous {
+		if !finite1(next) || length > 0 && next <= previous {
 			return fmt.Errorf("%w: stroke centerline length precision", ErrLimit)
 		}
 		arithmetic = strokeCurveUp(strokeCurveUp(arithmetic+rounding) + strokeCurveSumError(previous, length, next))
@@ -386,7 +696,7 @@ func strokePathMeasure(run *strokePathRun) error {
 		bounds := strokeDistanceBounds(next, errorBound)
 		bounds.lower = max(bounds.lower, run.lengthBounds[i-1].lower)
 		bounds.upper = max(bounds.upper, run.lengthBounds[i-1].upper)
-		if !geometryFinite(bounds.lower, bounds.upper) {
+		if !finite2(bounds.lower, bounds.upper) {
 			return fmt.Errorf("%w: stroke length interval range", ErrLimit)
 		}
 		run.distance[i], run.lengthBounds[i] = next, bounds
@@ -496,7 +806,7 @@ func strokePathDashEndpoint(run strokePathRun, target strokeDistanceRange, dista
 // 入参: run 描边连续段, distance 输出距离, outgoing 单侧方向选择, point 待验证坐标, tolerance 局部位置误差预算
 // 返回: error 插值坐标无法满足误差预算的错误
 func strokePathPositionCheck(run strokePathRun, distance float64, outgoing bool, point Point, tolerance float64) error {
-	if !geometryFinite(point.X, point.Y) {
+	if !finite2(point.X, point.Y) {
 		return fmt.Errorf("%w: stroke dash interpolation range", ErrLimit)
 	}
 	i := strokePathPositionIndex(run, distance, outgoing)
@@ -510,7 +820,7 @@ func strokePathPositionCheck(run strokePathRun, distance float64, outgoing bool,
 		a, b, value := values[0], values[1], values[2]
 		interval := c(a).mul(c(1).sub(fraction)).add(c(b).mul(fraction))
 		bound := strokeCurveUp(max(value-interval.low, interval.high-value))
-		if geometryFinite(bound) && bound <= tolerance/2 {
+		if finite1(bound) && bound <= tolerance/2 {
 			continue
 		}
 		ratio := new(big.Rat).Sub(new(big.Rat).SetFloat64(distance), new(big.Rat).SetFloat64(d0))
@@ -538,7 +848,7 @@ func strokeOutlineCapValid(cap LineCap) bool {
 // 返回: Point 单位方向
 func strokeOutlineDirection(p, q Point) Point {
 	x, y := q.X-p.X, q.Y-p.Y
-	if !geometryFinite(x, y) {
+	if !finite2(x, y) {
 		x, y = geometryHalfDifference(q.X, p.X), geometryHalfDifference(q.Y, p.Y)
 	}
 	scale := max(math.Abs(x), math.Abs(y))
@@ -552,7 +862,7 @@ func strokeOutlineDirection(p, q Point) Point {
 // 返回: error 数值表示或边数预算错误
 func (b *strokeOutlineBuilder) polygon(center Point, points []Point, scale float64) error {
 	for _, p := range points {
-		if !geometryFinite(p.X, p.Y) {
+		if !finite2(p.X, p.Y) {
 			return fmt.Errorf("%w: stroke outline coordinate overflow", ErrLimit)
 		}
 	}
@@ -598,7 +908,7 @@ func strokeOutlineTriangleSign(points [3]Point) int {
 	a, b, c := points[0], points[1], points[2]
 	x, y := (b.X-a.X)*(c.Y-a.Y), (b.Y-a.Y)*(c.X-a.X)
 	bound := (math.Abs(x)+math.Abs(y))*8*(math.Nextafter(1, 2)-1) + 16*math.SmallestNonzeroFloat64
-	if geometryFinite(x, y, bound, x-y) && math.Abs(x-y) > bound {
+	if finite4(x, y, bound, x-y) && math.Abs(x-y) > bound {
 		if x > y {
 			return 1
 		}
@@ -616,7 +926,7 @@ func strokeOutlineTriangleSign(points [3]Point) int {
 // 入参: center 局部圆心, from 单位起始半径, to 单位终止半径
 // 返回: error 数值表示或预算错误
 func (b *strokeOutlineBuilder) round(center, from, to Point) error {
-	if !geometryFinite(center.X, center.Y, from.X, from.Y, to.X, to.Y, b.radius) || from == (Point{}) || to == (Point{}) || b.radius < 0 {
+	if !(finite6(center.X, center.Y, from.X, from.Y, to.X, to.Y) && finite1(b.radius)) || from == (Point{}) || to == (Point{}) || b.radius < 0 {
 		return fmt.Errorf("%w: stroke round parameters", ErrInvalid)
 	}
 	turn := 0
@@ -759,11 +1069,11 @@ func (b *strokeOutlineBuilder) outlineCombination(center, offset, extra Point, s
 		interval := x.mul(constant(a)).add(y.mul(constant(c))).add(constant(e))
 		anchor := geometryLinearCombination(e, a, center.X, c, center.Y)
 		value := math.NaN()
-		if geometryFinite(anchor, combined.X*scale, combined.Y*scale) {
+		if finite3(anchor, combined.X*scale, combined.Y*scale) {
 			value = geometryLinearCombination(anchor, a, combined.X*scale, c, combined.Y*scale)
 		}
 		bound := math.Nextafter(max(value-interval.low, interval.high-value), math.Inf(1))
-		if underflow || !geometryFinite(value, bound) || bound > b.fill.tolerance/4 {
+		if underflow || !finite2(value, bound) || bound > b.fill.tolerance/4 {
 			xo := new(big.Rat).Add(new(big.Rat).SetFloat64(offset.X), new(big.Rat).SetFloat64(extra.X))
 			yo := new(big.Rat).Add(new(big.Rat).SetFloat64(offset.Y), new(big.Rat).SetFloat64(extra.Y))
 			xr := new(big.Rat).Add(new(big.Rat).SetFloat64(center.X), xo.Mul(xo, new(big.Rat).SetFloat64(scale)))
@@ -772,7 +1082,7 @@ func (b *strokeOutlineBuilder) outlineCombination(center, offset, extra Point, s
 			yr.Mul(yr, new(big.Rat).SetFloat64(c))
 			xr.Add(xr, yr).Add(xr, new(big.Rat).SetFloat64(e))
 			value, _ = xr.Float64()
-			if !geometryFinite(value) {
+			if !finite1(value) {
 				return Point{}, fmt.Errorf("%w: stroke outline coordinate overflow", ErrLimit)
 			}
 			xr.Sub(xr, new(big.Rat).SetFloat64(value)).Abs(xr)
@@ -836,7 +1146,7 @@ func (v strokeMiterInterval) upperAbs() float64 {
 // 返回: bool 是否获得误差证书
 func (v strokeMiterInterval) near(value, tolerance float64) bool {
 	bound := math.Nextafter(max(value-v.low, v.high-value), math.Inf(1))
-	return geometryFinite(v.low, v.high, value, bound) && bound <= tolerance
+	return finite4(v.low, v.high, value, bound) && bound <= tolerance
 }
 
 // atLeast 检查高精度区间下界是否达到指定阈值
@@ -867,7 +1177,7 @@ func (v strokeMiterWide) upperAbs() float64 {
 // 入参: value 既有设备坐标, tolerance 坐标轴误差预算
 // 返回: bool 是否获得误差证书
 func (v strokeMiterWide) near(value, tolerance float64) bool {
-	if v.low == nil || !geometryFinite(value) {
+	if v.low == nil || !finite1(value) {
 		return false
 	}
 	x := new(big.Float).SetFloat64(value)
@@ -908,7 +1218,7 @@ func (b *strokeRoundBuilder[T]) device(vector [2]T, relative bool) [2]T {
 func (b *strokeRoundBuilder[T]) point(vector [2]T, approximate Point) (Point, bool) {
 	device := b.device(vector, false)
 	tolerance := b.source.fill.tolerance / 8
-	if geometryFinite(approximate.X, approximate.Y) {
+	if finite2(approximate.X, approximate.Y) {
 		candidate, err := b.source.outlinePoint(b.center, approximate, b.source.radius)
 		if err == nil && device[0].near(candidate.X, tolerance) && device[1].near(candidate.Y, tolerance) {
 			return candidate, true
@@ -932,7 +1242,7 @@ func (b *strokeRoundBuilder[T]) arc(u, v [2]T, approximateU, approximateV, last 
 		delta := b.device([2]T{sum[0].mul(factor), sum[1].mul(factor)}, true)
 		for _, component := range delta {
 			uncertainty := component.sub(component).upperAbs()
-			if !geometryFinite(uncertainty) || uncertainty > max(b.source.fill.tolerance/32, component.upperAbs()*0x1p-32) {
+			if !finite1(uncertainty) || uncertainty > max(b.source.fill.tolerance/32, component.upperAbs()*0x1p-32) {
 				return false, nil
 			}
 		}
@@ -1081,7 +1391,7 @@ func (v strokeMiterInterval) minimum(w strokeMiterInterval) strokeMiterInterval 
 func (v strokeMiterInterval) coordinate(tolerance float64) (float64, bool) {
 	value := v.low/2 + v.high/2
 	errorBound := math.Nextafter(max(value-v.low, v.high-value), math.Inf(1))
-	return value, geometryFinite(v.low, v.high, value, errorBound) && v.low <= v.high && errorBound <= tolerance
+	return value, finite4(v.low, v.high, value, errorBound) && v.low <= v.high && errorBound <= tolerance
 }
 
 // constant 在当前精度构造精确的二进制浮点常量
@@ -1211,7 +1521,7 @@ func (v strokeMiterWide) coordinate(tolerance float64) (float64, bool) {
 	mid := new(big.Float).SetPrec(v.precision).Add(v.low, v.high)
 	mid.Quo(mid, new(big.Float).SetInt64(2))
 	value, _ := mid.Float64()
-	if !geometryFinite(value) {
+	if !finite1(value) {
 		return 0, false
 	}
 	x := new(big.Float).SetFloat64(value)
@@ -1266,7 +1576,7 @@ func strokeMiterCoordinates[T strokeMiterNumber[T]](number T, center, incoming, 
 // 入参: p 连接点, incoming 入射方向, outgoing 出射方向, limit 有效尖角限制
 // 返回: error 无法证明设备误差或边数预算不足的错误
 func (b *strokeOutlineBuilder) miter(p, incoming, outgoing Point, limit float64) error {
-	if !geometryFinite(p.X, p.Y, incoming.X, incoming.Y, outgoing.X, outgoing.Y, limit, b.radius) || incoming == (Point{}) || outgoing == (Point{}) || limit < 1 || b.radius < 0 {
+	if !(finite6(p.X, p.Y, incoming.X, incoming.Y, outgoing.X, outgoing.Y) && finite2(limit, b.radius)) || incoming == (Point{}) || outgoing == (Point{}) || limit < 1 || b.radius < 0 {
 		return fmt.Errorf("%w: stroke miter parameters", ErrInvalid)
 	}
 	turn := strokeOutlineTriangleSign([3]Point{{}, incoming, outgoing})
@@ -1292,14 +1602,14 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	if path == nil || path.Data == nil || !geometryFillMatrixFinite(transform) || !geometryFinite(tolerance, nominalWidth) || tolerance <= 0 || maxEdges < 0 || nominalWidth < 0 {
+	if path == nil || path.Data == nil || !geometryFillMatrixFinite(transform) || !finite2(tolerance, nominalWidth) || tolerance <= 0 || maxEdges < 0 || nominalWidth < 0 {
 		return nil, fmt.Errorf("%w: stroke path parameters", ErrInvalid)
 	}
 	if maxEdges > int(^uint(0)>>1)/4 {
 		return nil, fmt.Errorf("%w: stroke max edges", ErrLimit)
 	}
 	style := strokeOutlineStyle{path.StrokeThickness, path.StrokeStartLineCap, path.StrokeEndLineCap, path.StrokeLineJoin, path.StrokeMiterLimit}
-	if !geometryFinite(style.thickness, style.miter, path.StrokeDashOffset) || style.thickness < 0 || style.miter < 1 || !strokeOutlineCapValid(style.startCap) || !strokeOutlineCapValid(style.endCap) || !strokeOutlineCapValid(path.StrokeDashCap) || style.join != LineJoinMiter && style.join != LineJoinBevel && style.join != LineJoinRound {
+	if !finite3(style.thickness, style.miter, path.StrokeDashOffset) || style.thickness < 0 || style.miter < 1 || !strokeOutlineCapValid(style.startCap) || !strokeOutlineCapValid(style.endCap) || !strokeOutlineCapValid(path.StrokeDashCap) || style.join != LineJoinMiter && style.join != LineJoinBevel && style.join != LineJoinRound {
 		return nil, fmt.Errorf("%w: stroke path style", ErrInvalid)
 	}
 	dashed, dashNominal, err := strokePathDashMode(path.StrokeDashArray, path.StrokeDashOffset)
@@ -1327,7 +1637,7 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		if !geometryFinite(figure.StartPoint.X, figure.StartPoint.Y) {
+		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
 			return nil, fmt.Errorf("%w: stroke figure start", ErrInvalid)
 		}
 		if segments >= segmentLimit || len(figure.Segments) > segmentLimit-1-segments {
@@ -1358,7 +1668,7 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 		return nil, nil
 	}
 	scale := math.Hypot(math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D))
-	if !geometryFinite(scale) {
+	if !finite1(scale) {
 		return nil, fmt.Errorf("%w: stroke metric tolerance", ErrLimit)
 	}
 	lengthTolerance := 1.0
@@ -1406,7 +1716,7 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 	curveAngle := angularTolerance
 	if dashed {
 		norm := strokeCurveUp(math.Hypot(math.Hypot(metric.A, metric.B), math.Hypot(metric.C, metric.D)) * (1 + 0x1p-45))
-		if !geometryFinite(norm) {
+		if !finite1(norm) {
 			return nil, fmt.Errorf("%w: stroke dash metric range", ErrLimit)
 		}
 		metric = Matrix{A: norm, D: norm}
@@ -1497,14 +1807,14 @@ func strokePathAngleBudgetWidth(radius float64, transform Matrix, tolerance floa
 			}
 			inverseScale := math.Hypot(math.Hypot(inverse.A, inverse.B), math.Hypot(inverse.C, inverse.D))
 			condition := scale * inverseScale
-			if !geometryFinite(condition) || condition == 0 {
+			if !finite1(condition) || condition == 0 {
 				return 0, fmt.Errorf("%w: nominal stroke direction range", ErrLimit)
 			}
 			angle = min(angle, strokePathRadiusAngle(tolerance, nominalRadius*2, condition))
 			angle = min(angle, 2*math.Asin(math.Sin(math.Pi/16)/condition/2))
 		}
 	}
-	if angle <= 0 || !geometryFinite(angle) {
+	if angle <= 0 || !finite1(angle) {
 		return 0, fmt.Errorf("%w: stroke angular precision", ErrLimit)
 	}
 	return angle, nil
@@ -1542,14 +1852,14 @@ func strokePathSolidAngleBudgetWidth(radius float64, transform Matrix, tolerance
 			}
 			inverseScale := math.Hypot(math.Hypot(inverse.A, inverse.B), math.Hypot(inverse.C, inverse.D))
 			condition := scale * inverseScale
-			if !geometryFinite(condition) || condition == 0 {
+			if !finite1(condition) || condition == 0 {
 				return 0, fmt.Errorf("%w: nominal stroke direction range", ErrLimit)
 			}
 			angle = min(angle, strokePathSolidRadiusAngle(tolerance, nominalRadius*2, condition))
 			angle = min(angle, 2*math.Asin(math.Sin(math.Pi/16)/condition/2))
 		}
 	}
-	if angle <= 0 || !geometryFinite(angle) {
+	if angle <= 0 || !finite1(angle) {
 		return 0, fmt.Errorf("%w: stroke angular precision", ErrLimit)
 	}
 	return angle, nil
@@ -1703,7 +2013,7 @@ func geometryMatrixSingular(m Matrix) bool {
 func geometryMatrixOrientation(m Matrix) int {
 	p, q := m.A*m.D, m.B*m.C
 	bound := (math.Abs(p) + math.Abs(q)) * 8 * (math.Nextafter(1, 2) - 1)
-	if geometryFinite(p, q, bound) && math.Abs(p-q) > bound {
+	if finite3(p, q, bound) && math.Abs(p-q) > bound {
 		if p > q {
 			return 1
 		}
@@ -1775,7 +2085,7 @@ func strokePathDeviceDirection(direction Point, transform Matrix) (Point, error)
 	}
 	x := geometryLinearCombination(0, transform.A, direction.X, transform.C, direction.Y)
 	y := geometryLinearCombination(0, transform.B, direction.X, transform.D, direction.Y)
-	if !geometryFinite(x, y) || x == 0 && y == 0 {
+	if !finite2(x, y) || x == 0 && y == 0 {
 		return Point{}, fmt.Errorf("%w: nominal stroke tangent precision", ErrLimit)
 	}
 	return strokeOutlineDirection(Point{}, Point{x, y}), nil
@@ -1785,7 +2095,7 @@ func strokePathDeviceDirection(direction Point, transform Matrix) (Point, error)
 // 入参: pattern 原始虚线数组, offset 原始偏移
 // 返回: bool 是否存在非零间隙, bool 是否使用标称线宽约定, error 数组或资源限制错误
 func strokePathDashMode(pattern []float64, offset float64) (bool, bool, error) {
-	if len(pattern)%2 != 0 || !geometryFinite(offset) {
+	if len(pattern)%2 != 0 || !finite1(offset) {
 		return false, false, fmt.Errorf("%w: stroke dash mode", ErrInvalid)
 	}
 	if len(pattern) > strokeDashMaxPattern {
@@ -1794,7 +2104,7 @@ func strokePathDashMode(pattern []float64, offset float64) (bool, bool, error) {
 	period := new(big.Rat)
 	dashed := false
 	for i, value := range pattern {
-		if !geometryFinite(value) || value < 0 {
+		if !finite1(value) || value < 0 {
 			return false, false, fmt.Errorf("%w: stroke dash entry", ErrInvalid)
 		}
 		period.Add(period, new(big.Rat).SetFloat64(value))
@@ -2279,53 +2589,6 @@ func (b *strokeOutlineBuilder) pathPieceContext(ctx context.Context, piece strok
 	return b.cap(piece.points[len(piece.points)-1], piece.endDir, piece.endCap)
 }
 
-// StrokeOutline 将路径描边展开为非零绕数规则的闭合多边形填充几何，用于无损导出复杂端帽、虚线、局部不描边段与非均匀缩放描边
-// options为nil或零值字段采用默认容限0.25与边数上限200000，NominalWidth大于零时在StrokeThickness为零时按该标称细线宽展开轮廓
-// 入参: ctx 用于取消操作的Context, path 路径元素, transform 有效仿射变换矩阵, options 可选展开容限、边数预算与标称细线宽
-// 返回: *Geometry 非零规则闭合填充几何, error 参数、样式、数值、预算或取消错误
-func StrokeOutline(ctx context.Context, path *Path, transform Matrix, options *StrokeOutlineOptions) (*Geometry, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if path == nil || path.Data == nil || !geometryFillMatrixFinite(transform) {
-		return nil, fmt.Errorf("%w: stroke outline parameters", ErrInvalid)
-	}
-	tolerance := defaultStrokeOutlineTolerance
-	maxEdges := defaultStrokeOutlineMaxEdges
-	nominalWidth := 0.0
-	if options != nil {
-		if options.Tolerance != 0 {
-			if !geometryFinite(options.Tolerance) || options.Tolerance < 0 {
-				return nil, fmt.Errorf("%w: stroke outline tolerance", ErrInvalid)
-			}
-			tolerance = options.Tolerance
-		}
-		if options.MaxEdges < 0 {
-			return nil, fmt.Errorf("%w: stroke outline max edges", ErrInvalid)
-		}
-		if options.MaxEdges > 0 {
-			maxEdges = options.MaxEdges
-		}
-		if options.NominalWidth != 0 {
-			if !geometryFinite(options.NominalWidth) || options.NominalWidth < 0 {
-				return nil, fmt.Errorf("%w: stroke outline nominal width", ErrInvalid)
-			}
-			nominalWidth = options.NominalWidth
-		}
-	}
-	normalized := *path
-	if normalized.Stroke == nil {
-		normalized.Stroke = &Brush{Kind: BrushSolidColor, Opacity: 1}
-	}
-	normalizePathStrokeDefaults(&normalized)
-	edges, err := pathStrokeEdgesContext(ctx, &normalized, transform, tolerance, maxEdges, nominalWidth)
-	if err != nil {
-		return nil, err
-	}
-	return edgesToClosedGeometryContext(ctx, edges, true)
-}
-
 // normalizePathStrokeDefaults 为未显式指定的路径描边端帽、连接样式与斜接上限补齐ECMA-388默认值
 // 入参: path 待补齐默认描边属性的路径
 func normalizePathStrokeDefaults(path *Path) {
@@ -2346,7 +2609,46 @@ func normalizePathStrokeDefaults(path *Path) {
 	}
 }
 
-// edgesToClosedGeometryContext 将有向边集还原为非零规则闭合多边形子路径几何，可选先执行反向共享边抵消与Context取消检查
+// strokePointCompare 按字典序比较两个二维有限点坐标，供排序切片去重与邻接表二分查找使用
+// 入参: a, b 待比较二维点
+// 返回: int 小于返回-1，相等返回0，大于返回1
+func strokePointCompare(a, b Point) int {
+	if a.X < b.X {
+		return -1
+	}
+	if a.X > b.X {
+		return 1
+	}
+	if a.Y < b.Y {
+		return -1
+	}
+	if a.Y > b.Y {
+		return 1
+	}
+	return 0
+}
+
+// strokeFindOutNode 在按坐标排序的压缩邻接节点数组中二分定位指定起点
+// 入参: nodes 有序顶点切片, pt 待查起点
+// 返回: int 节点下标，未命中返回-1
+func strokeFindOutNode(nodes []strokeOutNode, pt Point) int {
+	lo, hi := 0, len(nodes)-1
+	for lo <= hi {
+		mid := int(uint(lo+hi) >> 1)
+		cmp := strokePointCompare(nodes[mid].pt, pt)
+		if cmp == 0 {
+			return mid
+		}
+		if cmp < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return -1
+}
+
+// edgesToClosedGeometryContext 使用排序切片抵消反向共享边与压缩排序邻接表拼接闭合几何，消除大map分配
 // 入参: ctx 可选取消Context, edges 输入有向边切片, cancelReverse 是否检查有限性并抵消反向共享边
 // 返回: *Geometry 非零规则闭合几何, error 非有限坐标或取消错误
 func edgesToClosedGeometryContext(ctx context.Context, edges []geometryEdge, cancelReverse bool) (*Geometry, error) {
@@ -2359,47 +2661,76 @@ func edgesToClosedGeometryContext(ctx context.Context, edges []geometryEdge, can
 	}
 	filtered := edges
 	if cancelReverse {
-		counts := make(map[geometryEdge]int, len(edges))
+		canon := make([]strokeCancelEdge, 0, len(edges))
 		for i, edge := range edges {
 			if i&255 == 0 {
 				if err := checkContext(ctx); err != nil {
 					return nil, err
 				}
 			}
-			if !geometryFinite(edge.start.X, edge.start.Y, edge.end.X, edge.end.Y) {
+			if !finite4(edge.start.X, edge.start.Y, edge.end.X, edge.end.Y) {
 				return nil, fmt.Errorf("%w: non-finite stroke outline edge", ErrLimit)
 			}
 			if edge.start == edge.end {
 				continue
 			}
-			reverse := geometryEdge{start: edge.end, end: edge.start}
-			if counts[reverse] > 0 {
-				counts[reverse]--
+			if strokePointCompare(edge.start, edge.end) < 0 {
+				canon = append(canon, strokeCancelEdge{a: edge.start, b: edge.end, dir: 1, seq: i})
 			} else {
-				counts[edge]++
+				canon = append(canon, strokeCancelEdge{a: edge.end, b: edge.start, dir: -1, seq: i})
 			}
 		}
-		filtered = make([]geometryEdge, 0, len(edges))
-		emitted := make(map[geometryEdge]int, len(counts))
-		for i, edge := range edges {
+		if len(canon) == 0 {
+			return result, nil
+		}
+		slices.SortFunc(canon, func(x, y strokeCancelEdge) int {
+			if cmp := strokePointCompare(x.a, y.a); cmp != 0 {
+				return cmp
+			}
+			if cmp := strokePointCompare(x.b, y.b); cmp != 0 {
+				return cmp
+			}
+			return x.seq - y.seq
+		})
+		keepSeq := make([]int, 0, len(canon))
+		for i := 0; i < len(canon); {
 			if i&255 == 0 {
 				if err := checkContext(ctx); err != nil {
 					return nil, err
 				}
 			}
-			if edge.start == edge.end {
-				continue
+			j := i + 1
+			net := int(canon[i].dir)
+			for j < len(canon) && canon[j].a == canon[i].a && canon[j].b == canon[i].b {
+				net += int(canon[j].dir)
+				j++
 			}
-			if emitted[edge] < counts[edge] {
-				emitted[edge]++
-				filtered = append(filtered, edge)
+			if net != 0 {
+				wantDir := int8(1)
+				need := net
+				if net < 0 {
+					wantDir = -1
+					need = -net
+				}
+				for k := i; k < j && need > 0; k++ {
+					if canon[k].dir == wantDir {
+						keepSeq = append(keepSeq, canon[k].seq)
+						need--
+					}
+				}
 			}
+			i = j
 		}
-		if len(filtered) == 0 {
+		if len(keepSeq) == 0 {
 			return result, nil
 		}
+		slices.Sort(keepSeq)
+		filtered = make([]geometryEdge, len(keepSeq))
+		for i, seq := range keepSeq {
+			filtered[i] = edges[seq]
+		}
 	}
-	outgoing := make(map[Point][]int, len(filtered))
+	outEdges := make([]strokeOutEdge, 0, len(filtered))
 	used := make([]bool, len(filtered))
 	for i, edge := range filtered {
 		if i&255 == 0 {
@@ -2411,7 +2742,28 @@ func edgesToClosedGeometryContext(ctx context.Context, edges []geometryEdge, can
 			used[i] = true
 			continue
 		}
-		outgoing[edge.start] = append(outgoing[edge.start], i)
+		outEdges = append(outEdges, strokeOutEdge{start: edge.start, idx: i})
+	}
+	if len(outEdges) == 0 {
+		return result, nil
+	}
+	slices.SortFunc(outEdges, func(a, b strokeOutEdge) int {
+		if cmp := strokePointCompare(a.start, b.start); cmp != 0 {
+			return cmp
+		}
+		return a.idx - b.idx
+	})
+	nodes := make([]strokeOutNode, 0, len(outEdges))
+	adj := make([]int, len(outEdges))
+	for i := 0; i < len(outEdges); {
+		j := i
+		pt := outEdges[i].start
+		for j < len(outEdges) && outEdges[j].start == pt {
+			adj[j] = outEdges[j].idx
+			j++
+		}
+		nodes = append(nodes, strokeOutNode{pt: pt, next: i, end: j})
+		i = j
 	}
 	for i, edge := range filtered {
 		if i&255 == 0 {
@@ -2434,17 +2786,19 @@ func edgesToClosedGeometryContext(ctx context.Context, edges []geometryEdge, can
 					return nil, err
 				}
 			}
-			list := outgoing[current]
+			nodeIdx := strokeFindOutNode(nodes, current)
 			nextIdx := -1
-			for len(list) > 0 {
-				candidate := list[0]
-				list = list[1:]
-				if !used[candidate] {
-					nextIdx = candidate
-					break
+			if nodeIdx >= 0 {
+				node := &nodes[nodeIdx]
+				for node.next < node.end {
+					candidate := adj[node.next]
+					node.next++
+					if !used[candidate] {
+						nextIdx = candidate
+						break
+					}
 				}
 			}
-			outgoing[current] = list
 			if nextIdx < 0 {
 				break
 			}

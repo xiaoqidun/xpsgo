@@ -666,7 +666,7 @@ func (r *printWatermarkRenderer) materialize(part string, mark PrintWatermark, w
 	if r.options.FontURI != "" && len(r.options.FontData) > 0 {
 		return nil, nil, fmt.Errorf("%w: watermark options cannot specify both FontURI and FontData", ErrInvalid)
 	}
-	if !geometryFinite(r.options.ImageableOrigin.X, r.options.ImageableOrigin.Y) || (r.options.FontURI != "" && !utf8.ValidString(r.options.FontURI)) {
+	if !finite2(r.options.ImageableOrigin.X, r.options.ImageableOrigin.Y) || (r.options.FontURI != "" && !utf8.ValidString(r.options.FontURI)) {
 		return nil, nil, fmt.Errorf("%w: watermark configuration", ErrInvalid)
 	}
 	if r.options.Layout == nil {
@@ -782,7 +782,7 @@ func (r *printWatermarkRenderer) materialize(part string, mark PrintWatermark, w
 		}
 		geometry.Figures = figures
 		left := glyph.matrix.Transform(Point{X: minX, Y: maxY})
-		if !geometryFinite(left.X, left.Y) {
+		if !finite2(left.X, left.Y) {
 			return nil, nil, fmt.Errorf("%w: watermark ink position", ErrLimit)
 		}
 		if !hasInk {
@@ -859,7 +859,7 @@ func (r *printWatermarkRenderer) materialize(part string, mark PrintWatermark, w
 // 入参: mark 标量水印描述，字号和原点已换算为内容单位
 // 返回: error 非有限数值、范围、字符或层次错误
 func validatePrintWatermarkDescriptor(mark PrintWatermark) error {
-	if !geometryFinite(mark.Origin.X, mark.Origin.Y, mark.FontSize, mark.Angle, mark.Transparency) || mark.FontSize <= 0 || mark.Angle < 0 || mark.Angle > 359 || math.Trunc(mark.Angle) != mark.Angle || mark.Transparency < 0 || mark.Transparency > 100 || math.Trunc(mark.Transparency) != mark.Transparency {
+	if !(finite4(mark.Origin.X, mark.Origin.Y, mark.FontSize, mark.Angle) && finite1(mark.Transparency)) || mark.FontSize <= 0 || mark.Angle < 0 || mark.Angle > 359 || math.Trunc(mark.Angle) != mark.Angle || mark.Transparency < 0 || mark.Transparency > 100 || math.Trunc(mark.Transparency) != mark.Transparency {
 		return fmt.Errorf("%w: watermark numeric descriptor", ErrInvalid)
 	}
 	if mark.Layer != PrintWatermarkOverlay && mark.Layer != PrintWatermarkUnderlay {
@@ -999,7 +999,7 @@ func (r *printWatermarkRenderer) outline(source *fontSource, gid uint16) (Geomet
 // 入参: source 已加载纯位图字体, size 九十六dpi内容字号, sideways 是否采用竖排方向标志
 // 返回: fontBitmapSelection 选中的strike与比例, error 尺寸、字体或预算错误
 func (r *printWatermarkRenderer) bitmapStrike(source *fontSource, size float64, sideways bool) (fontBitmapSelection, error) {
-	if !geometryFinite(size) || size <= 0 {
+	if !finite1(size) || size <= 0 {
 		return fontBitmapSelection{}, fmt.Errorf("%w: bitmap watermark requires positive finite size", ErrUnsupported)
 	}
 	if err := r.charge(uint64(source.face.tables["EBLC"].length) + uint64(source.face.tables["EBSC"].length) + 1); err != nil {
@@ -1162,7 +1162,7 @@ func (r *printWatermarkRenderer) bitmapGlyphPaths(source *fontSource, selection 
 			pixelTransform.Transform(Point{X: float64(maxX), Y: float64(maxY)}),
 		}
 		for i, corner := range corners {
-			if !geometryFinite(corner.X, corner.Y) {
+			if !finite2(corner.X, corner.Y) {
 				return nil, Point{}, false, fmt.Errorf("%w: watermark bitmap pixel overflow", ErrLimit)
 			}
 			if i == 0 {

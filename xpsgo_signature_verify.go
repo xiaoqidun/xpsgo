@@ -36,9 +36,11 @@ import (
 	"math/big"
 	"mime"
 	"net/url"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // signatureMaxCertificates 限制单个签名的候选证书数量，避免无界的解析和公钥验证
@@ -165,7 +167,169 @@ func (s SignatureStatus) String() string {
 	}
 }
 
-// prepare 验证所有引用摘要并生成同一次输入的SignedInfo，不执行公钥或证书信任判断
+// signatureTransformsCacheKey 将有序变换链序列化为无碰撞规范缓存键，用于跨签名共享摘要与关系规范化结果
+// 入参: transforms 引用声明的有序变换切片
+// 返回: string 规范化缓存键
+func signatureTransformsCacheKey(transforms []SignatureTransform) string {
+	if len(transforms) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, tr := range transforms {
+		b.WriteString(tr.Algorithm)
+		b.WriteByte('\x01')
+		for _, inc := range tr.InclusiveNamespaces {
+			b.WriteString(inc)
+			b.WriteByte('\x02')
+		}
+		b.WriteByte('\x03')
+		for _, id := range tr.RelationshipIDs {
+			b.WriteString(id)
+			b.WriteByte('\x02')
+		}
+		b.WriteByte('\x03')
+		for _, typ := range tr.RelationshipTypes {
+			b.WriteString(typ)
+			b.WriteByte('\x02')
+		}
+		b.WriteByte('\x00')
+	}
+	return b.String()
+}
+
+// computePartDigestStateless 计算单个包部件引用在指定Context与预算上限下的实际摘要与处理字节数，支持并发与跨签名共享缓存
+// 入参: ctx 取消Context, graph 共享签名图与缓存, limits 校验上限, workLimit 单部件处理字节上限, reference 已校验包部件引用
+// 返回: []byte 实际摘要字节, int64 本次引用的逻辑工作字节数, error 读取、算法、变换、预算或取消错误
+func computePartDigestStateless(ctx context.Context, graph *signaturePartGraph, limits Limits, workLimit int64, reference SignatureReference) ([]byte, int64, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, 0, err
+	}
+	h, _, err := signatureHash(reference.DigestMethod)
+	if err != nil {
+		return nil, 0, err
+	}
+	partKey := strings.ToLower(reference.Part)
+	trKey := signatureTransformsCacheKey(reference.Transforms)
+	digestKey := signatureDigestKey{part: partKey, digestMethod: reference.DigestMethod, transformKey: trKey}
+	if graph.cache != nil {
+		graph.cache.mu.Lock()
+		cached, ok := graph.cache.digests[digestKey]
+		graph.cache.mu.Unlock()
+		if ok {
+			if cached.work > workLimit {
+				return nil, 0, fmt.Errorf("%w: signature processing byte budget", ErrLimit)
+			}
+			return cached.digest, cached.work, nil
+		}
+	}
+	if len(reference.Transforms) == 0 {
+		size, err := graph.pkg.partSize(partKey)
+		if err != nil {
+			return nil, 0, err
+		}
+		if size > uint64(workLimit) {
+			return nil, 0, fmt.Errorf("%w: signature part digest work", ErrLimit)
+		}
+		media, _, _ := mime.ParseMediaType(reference.ContentType)
+		if err := signatureHashPartAndMCE(ctx, graph.pkg, reference.Part, media, h, graph.cache, limits); err != nil {
+			return nil, 0, err
+		}
+		digest := h.Sum(nil)
+		work := int64(size)
+		if graph.cache != nil {
+			graph.cache.mu.Lock()
+			graph.cache.digests[digestKey] = signatureDigestCacheEntry{digest: digest, work: work}
+			graph.cache.mu.Unlock()
+		}
+		return digest, work, nil
+	}
+	relsKey := signatureRelsKey{part: partKey, transformKey: trKey}
+	var transformed []byte
+	var work int64
+	relsHit := false
+	if graph.cache != nil {
+		graph.cache.mu.Lock()
+		if cached, ok := graph.cache.rels[relsKey]; ok {
+			transformed, work, relsHit = cached.data, cached.work, true
+		}
+		graph.cache.mu.Unlock()
+	}
+	if !relsHit {
+		media, _, err := mime.ParseMediaType(reference.ContentType)
+		if err != nil {
+			return nil, 0, fmt.Errorf("%w: signed part media: %w", ErrInvalid, err)
+		}
+		limit := signaturePartByteLimit(reference.Part, media, limits)
+		data, err := graph.pkg.readItemsContext(ctx, partKey, limit)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) && signatureReferenceHasRelationshipTransform(reference) {
+				data = []byte(opcEmptyRelationshipsXML)
+			} else {
+				return nil, 0, err
+			}
+		}
+		localWork := workLimit
+		chargeLocal := func(n int64) error {
+			if err := checkContext(ctx); err != nil {
+				return err
+			}
+			if n < 0 || n > localWork {
+				return fmt.Errorf("%w: signature processing byte budget", ErrLimit)
+			}
+			localWork -= n
+			work += n
+			return nil
+		}
+		for _, transform := range reference.Transforms {
+			if transform.Algorithm == signatureRelationships {
+				if err = chargeLocal(int64(len(data))); err != nil {
+					return nil, 0, err
+				}
+				data, err = signatureRelationshipXML(data, transform, limits, ctx)
+			} else {
+				if !signatureCanonicalMethod(transform.Algorithm) {
+					return nil, 0, fmt.Errorf("%w: signature canonicalization algorithm", ErrUnsupported)
+				}
+				if err = chargeLocal(int64(len(data))); err != nil {
+					return nil, 0, err
+				}
+				data, err = signatureCanonicalXML(data, signatureCanonicalOptions{
+					limits:    limits,
+					maxBytes:  limit,
+					algorithm: transform.Algorithm,
+					comments:  signatureCanonicalComments(transform.Algorithm),
+					inclusive: signatureInclusiveSet(transform.InclusiveNamespaces),
+					context:   ctx,
+				})
+			}
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		transformed = data
+		if graph.cache != nil {
+			graph.cache.mu.Lock()
+			graph.cache.rels[relsKey] = signatureRelsCacheEntry{data: transformed, work: work}
+			graph.cache.mu.Unlock()
+		}
+	}
+	totalWork := work + int64(len(transformed))
+	if totalWork < work || totalWork > workLimit {
+		return nil, 0, fmt.Errorf("%w: signature processing byte budget", ErrLimit)
+	}
+	if err := signatureHashBytes(ctx, h, transformed); err != nil {
+		return nil, 0, err
+	}
+	digest := h.Sum(nil)
+	if graph.cache != nil {
+		graph.cache.mu.Lock()
+		graph.cache.digests[digestKey] = signatureDigestCacheEntry{digest: digest, work: totalWork}
+		graph.cache.mu.Unlock()
+	}
+	return digest, totalWork, nil
+}
+
+// prepare 验证所有引用摘要并生成同一次输入的SignedInfo，对独立包部件启用多核并发解压哈希与跨签名共享缓存
 // 入参: info 已解析的声明, data 原始签名XML
 // 返回: []byte 规范化SignedInfo, error 引用、摘要、变换、预算或取消错误
 func (v *signatureVerifier) prepare(info *SignatureInfo, data []byte) ([]byte, error) {
@@ -174,9 +338,49 @@ func (v *signatureVerifier) prepare(info *SignatureInfo, data []byte) ([]byte, e
 			return nil, &PartError{Part: info.Part.Name, Element: "Reference", Err: err}
 		}
 	}
-	for _, reference := range info.Parts {
-		if err := v.partDigest(reference); err != nil {
-			return nil, &PartError{Part: reference.Part, Element: "Reference", Err: err}
+	workers := min(len(info.Parts), runtime.GOMAXPROCS(0))
+	if len(info.Parts) > 1 && workers > 1 && v.graph.pkg.open == nil {
+		type partDigestOut struct {
+			digest []byte
+			work   int64
+			err    error
+		}
+		outs := make([]partDigestOut, len(info.Parts))
+		workLimit := v.work
+		jobs := make(chan int, len(info.Parts))
+		for i := range info.Parts {
+			jobs <- i
+		}
+		close(jobs)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for i := range jobs {
+					digest, work, err := computePartDigestStateless(v.graph.context, v.graph, v.limits, workLimit, info.Parts[i])
+					outs[i] = partDigestOut{digest: digest, work: work, err: err}
+				}
+			}()
+		}
+		wg.Wait()
+		for i, reference := range info.Parts {
+			out := outs[i]
+			if out.err != nil {
+				return nil, &PartError{Part: reference.Part, Element: "Reference", Err: out.err}
+			}
+			if err := v.charge(out.work); err != nil {
+				return nil, &PartError{Part: reference.Part, Element: "Reference", Err: err}
+			}
+			if err := signatureDigestMatch(out.digest, reference); err != nil {
+				return nil, &PartError{Part: reference.Part, Element: "Reference", Err: err}
+			}
+		}
+	} else {
+		for _, reference := range info.Parts {
+			if err := v.partDigest(reference); err != nil {
+				return nil, &PartError{Part: reference.Part, Element: "Reference", Err: err}
+			}
 		}
 	}
 	canonical, err := v.canonicalExclusive(data, info.Canonicalization, info.InclusiveNamespaces, signatureCanonicalComments(info.Canonicalization), v.limits.MaxMetadataBytes, func(node *xmlElement, path []xml.Name) bool {
@@ -252,66 +456,18 @@ func (v *signatureVerifier) elementDigest(data []byte, reference SignatureRefere
 	return v.digestBytes(converted, reference)
 }
 
-// computePartDigest 计算原始部件或声明关系变换后的摘要，原始字节采用分块读取
+// computePartDigest 计算原始部件或声明关系变换后的摘要，复用跨签名共享缓存并在单遍中同步完成无DOM的XML MCE快检
 // 入参: reference 已通过内容类型及引用校验的包部件声明
 // 返回: []byte 实际摘要字节, error 读取、算法、变换、预算或取消错误
 func (v *signatureVerifier) computePartDigest(reference SignatureReference) ([]byte, error) {
-	if err := checkContext(v.graph.context); err != nil {
-		return nil, err
-	}
-	h, _, err := signatureHash(reference.DigestMethod)
+	digest, work, err := computePartDigestStateless(v.graph.context, v.graph, v.limits, v.work, reference)
 	if err != nil {
 		return nil, err
 	}
-	if len(reference.Transforms) == 0 {
-		size, err := v.graph.pkg.partSize(strings.ToLower(reference.Part))
-		if err != nil {
-			return nil, err
-		}
-		if size > uint64(v.work) {
-			return nil, fmt.Errorf("%w: signature part digest work", ErrLimit)
-		}
-		if err := v.charge(int64(size)); err != nil {
-			return nil, err
-		}
-		if err := signatureHashPart(v.graph.context, v.graph.pkg, reference.Part, h); err != nil {
-			return nil, err
-		}
-		return h.Sum(nil), nil
-	}
-	media, _, err := mime.ParseMediaType(reference.ContentType)
-	if err != nil {
-		return nil, fmt.Errorf("%w: signed part media: %w", ErrInvalid, err)
-	}
-	limit := signaturePartByteLimit(reference.Part, media, v.limits)
-	data, err := v.graph.pkg.readItemsContext(v.graph.context, strings.ToLower(reference.Part), limit)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) && signatureReferenceHasRelationshipTransform(reference) {
-			data = []byte(opcEmptyRelationshipsXML)
-		} else {
-			return nil, err
-		}
-	}
-	for _, transform := range reference.Transforms {
-		if transform.Algorithm == signatureRelationships {
-			if err = v.charge(int64(len(data))); err != nil {
-				return nil, err
-			}
-			data, err = signatureRelationshipXML(data, transform, v.limits, v.graph.context)
-		} else {
-			data, err = v.canonicalExclusive(data, transform.Algorithm, transform.InclusiveNamespaces, signatureCanonicalComments(transform.Algorithm), limit, nil)
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := v.charge(int64(len(data))); err != nil {
+	if err := v.charge(work); err != nil {
 		return nil, err
 	}
-	if err := signatureHashBytes(v.graph.context, h, data); err != nil {
-		return nil, err
-	}
-	return h.Sum(nil), nil
+	return digest, nil
 }
 
 // partDigest 验证包部件的摘要，原始字节引用采用分块读取，不把关系变换当作普通XML规范化
@@ -1270,7 +1426,7 @@ func (r *Reader) VerifySignatures(ctx context.Context, options *SignatureVerifyO
 	if err := validateSignatureVerifyOptions(ctx, configuration, r.limits); err != nil {
 		return nil, err
 	}
-	g := signaturePartGraph{context: ctx, remaining: r.limits.MaxPackageBytes, maximum: r.limits.MaxPartCount}
+	g := signaturePartGraph{context: ctx, remaining: r.limits.MaxPackageBytes, maximum: r.limits.MaxPartCount, cache: newSignatureVerifyCache()}
 	pkg := *r.pkg
 	pkg.beforeRead, g.pkg = g.readAllowance, &pkg
 	requests, err := g.definitions(r.documents, r.format, r.limits)

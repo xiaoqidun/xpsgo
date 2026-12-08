@@ -292,6 +292,7 @@ type sceneWalker struct {
 	fontData            map[string][]byte
 	fontFaces           map[fontCacheKey]*fontSource
 	imageExtents        map[string]walkImageExtent
+	glyphRun            glyphRun
 	warnCollect         func(Diagnostic)
 	warnFlush           func()
 	ownedPage           bool
@@ -428,12 +429,12 @@ func (e WalkGlyphsEvent) FontMetrics() (unitsPerEm, ascender, descender float64)
 // 空字形列表或无效字号返回零矩形
 // 返回: Rect 页面或纸面坐标系中的文字外包矩形
 func (e WalkGlyphsEvent) Bounds() Rect {
-	if len(e.Glyphs) == 0 || !geometryFinite(e.FontSize) || e.FontSize <= 0 {
+	if len(e.Glyphs) == 0 || !finite1(e.FontSize) || e.FontSize <= 0 {
 		return Rect{}
 	}
 	em := e.unitsPerEm
 	asc, desc := e.ascender, e.descender
-	if !geometryFinite(em, asc, desc) || em <= 0 || (asc == 0 && desc == 0) {
+	if !finite3(em, asc, desc) || em <= 0 || (asc == 0 && desc == 0) {
 		em, asc, desc = 1000, 850, -150
 	}
 	fallbackMatrix := e.State.Matrix
@@ -443,7 +444,7 @@ func (e WalkGlyphsEvent) Bounds() Rect {
 	have := false
 	var minX, minY, maxX, maxY float64
 	for _, g := range e.Glyphs {
-		if !geometryFinite(g.Origin.X, g.Origin.Y, g.Advance.X, g.Advance.Y) {
+		if !finite4(g.Origin.X, g.Origin.Y, g.Advance.X, g.Advance.Y) {
 			continue
 		}
 		base0 := g.Origin
@@ -477,7 +478,7 @@ func (e WalkGlyphsEvent) Bounds() Rect {
 			{X: base1.X + v1.X, Y: base1.Y + v1.Y},
 		}
 		for _, pt := range corners {
-			if !geometryFinite(pt.X, pt.Y) {
+			if !finite2(pt.X, pt.Y) {
 				continue
 			}
 			if !have {
@@ -492,7 +493,7 @@ func (e WalkGlyphsEvent) Bounds() Rect {
 		return Rect{}
 	}
 	width, height := maxX-minX, maxY-minY
-	if !geometryFinite(width, height) {
+	if !finite2(width, height) {
 		return Rect{}
 	}
 	return Rect{X: minX, Y: minY, Width: width, Height: height}
@@ -681,7 +682,7 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 	if side == nil {
 		return fmt.Errorf("%w: nil print side", ErrInvalid)
 	}
-	if !geometryFinite(side.Width, side.Height) || side.Width <= 0 || side.Height <= 0 {
+	if !finite2(side.Width, side.Height) || side.Width <= 0 || side.Height <= 0 {
 		return fmt.Errorf("%w: print side dimensions", ErrInvalid)
 	}
 	if !printBoxWithin(side.MediaClip, Rect{Width: side.Width, Height: side.Height}) {
@@ -709,11 +710,11 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
-		if !geometryFillMatrixFinite(placement.Transform) || !geometryFinite(placement.PageClip.X, placement.PageClip.Y, placement.PageClip.Width, placement.PageClip.Height, placement.PageClip.X+placement.PageClip.Width, placement.PageClip.Y+placement.PageClip.Height) || placement.PageClip.Width < 0 || placement.PageClip.Height < 0 || !printBoxWithin(placement.MediaClip, Rect{Width: side.Width, Height: side.Height}) {
+		if !geometryFillMatrixFinite(placement.Transform) || !finite6(placement.PageClip.X, placement.PageClip.Y, placement.PageClip.Width, placement.PageClip.Height, placement.PageClip.X+placement.PageClip.Width, placement.PageClip.Y+placement.PageClip.Height) || placement.PageClip.Width < 0 || placement.PageClip.Height < 0 || !printBoxWithin(placement.MediaClip, Rect{Width: side.Width, Height: side.Height}) {
 			return fmt.Errorf("%w: print placement", ErrInvalid)
 		}
 		mapped := printTransformBox(placement.PageClip, placement.Transform)
-		if !geometryFinite(mapped.X, mapped.Y, mapped.Width, mapped.Height, mapped.X+mapped.Width, mapped.Y+mapped.Height) {
+		if !finite6(mapped.X, mapped.Y, mapped.Width, mapped.Height, mapped.X+mapped.Width, mapped.Y+mapped.Height) {
 			return fmt.Errorf("%w: print placement transform range", ErrInvalid)
 		}
 		effectiveMatrix := strokePathCompose(config.rootTransform, placement.Transform)
@@ -860,7 +861,7 @@ func (r *Reader) walkConfig(options *WalkOptions) (walkConfiguration, error) {
 		config.resolveGlyphOutlines = options.ResolveGlyphOutlines
 		config.includeInvisible = options.IncludeInvisible
 		if options.RenderFallbackDPI != 0 {
-			if !geometryFinite(options.RenderFallbackDPI) || options.RenderFallbackDPI < 0 {
+			if !finite1(options.RenderFallbackDPI) || options.RenderFallbackDPI < 0 {
 				return walkConfiguration{}, fmt.Errorf("%w: invalid render fallback DPI", ErrInvalid)
 			}
 			config.fallbackDPI = options.RenderFallbackDPI
@@ -995,15 +996,21 @@ func (r *Reader) scopedWalkReader(limits Limits) *Reader {
 	pkg := *r.pkg
 	pkg.limits = limits
 	return &Reader{
-		pkg:       &pkg,
-		format:    r.format,
-		limits:    limits,
-		warning:   r.warning,
-		sequence:  r.sequence,
-		documents: r.documents,
-		pages:     r.pages,
-		fixedXML:  r.fixedXML,
-		fontCache: r.fontCache,
+		pkg:              &pkg,
+		format:           r.format,
+		limits:           limits,
+		warning:          r.warning,
+		sequence:         r.sequence,
+		documents:        r.documents,
+		pages:            r.pages,
+		namedLinkPage:    r.namedLinkPage,
+		docNamedLinkPage: r.docNamedLinkPage,
+		pageIndexByPart:  r.pageIndexByPart,
+		docRangeByPart:   r.docRangeByPart,
+		fixedXML:         r.fixedXML,
+		fontCache:        r.fontCache,
+		linkCache:        r.linkCache,
+		imageExtentCache: r.imageExtentCache,
 	}
 }
 
@@ -1011,6 +1018,13 @@ func (r *Reader) scopedWalkReader(limits Limits) *Reader {
 // 入参: part 页面部件URI
 // 返回: int 全局页号, int 文档序号, int 文档内局部页号，辅助页面返回-1, -1, -1
 func (r *Reader) walkLocationForPart(part string) (int, int, int) {
+	if r.pageIndexByPart != nil {
+		if globalIndex, ok := r.pageIndexByPart[strings.ToLower(part)]; ok {
+			_, docIndex, localIndex := r.pageLocation(globalIndex)
+			return globalIndex, docIndex, localIndex
+		}
+		return -1, -1, -1
+	}
 	offset := 0
 	for docIndex, doc := range r.documents {
 		for localIndex, ref := range doc.Pages {
@@ -1062,8 +1076,6 @@ func newSceneWalker(r *Reader, visitor *SceneVisitor, config walkConfiguration) 
 		remainingBoldExact: rasterMaxExact,
 		maxFonts:           defaultWalkMaxFonts,
 		maxDepth:           config.limits.MaxXMLDepth,
-		activeElements:     make(map[Element]bool),
-		activeBrushes:      make(map[*Brush]bool),
 		fontData:           make(map[string][]byte),
 		fontFaces:          make(map[fontCacheKey]*fontSource),
 		imageExtents:       make(map[string]walkImageExtent),
@@ -1112,42 +1124,64 @@ func (w *sceneWalker) walkElement(ctx context.Context, element Element, parent W
 	if props == nil {
 		return fmt.Errorf("%w: nil or unknown scene element", ErrInvalid)
 	}
-	if w.activeElements[element] {
-		return fmt.Errorf("%w: cyclic visual tree", ErrInvalid)
-	}
-	w.activeElements[element] = true
-	defer delete(w.activeElements, element)
-	if canvas, ok := element.(*Canvas); ok {
-		switch canvas.EdgeMode {
+	trackCycle := false
+	switch node := element.(type) {
+	case *Canvas:
+		trackCycle = true
+		switch node.EdgeMode {
 		case "":
 		case EdgeModeAliased:
 			parent.EdgeMode = EdgeModeAliased
 		default:
 			return wrapPartError(parent.PagePart, "Canvas", fmt.Errorf("%w: canvas edge mode", ErrInvalid))
 		}
+	case *Path:
+		trackCycle = node.Fill != nil && node.Fill.Kind == BrushVisual
+	}
+	if trackCycle {
+		if w.activeElements[element] {
+			return fmt.Errorf("%w: cyclic visual tree", ErrInvalid)
+		}
+		if w.activeElements == nil {
+			w.activeElements = make(map[Element]bool, 8)
+		}
+		w.activeElements[element] = true
 	}
 	state, err := applyElementState(parent, props)
 	if err != nil {
+		if trackCycle {
+			delete(w.activeElements, element)
+		}
 		return wrapPartError(parent.PagePart, "", err)
 	}
 	if geometryMatrixSingular(state.Matrix) {
+		if trackCycle {
+			delete(w.activeElements, element)
+		}
 		return nil
 	}
 	if props.Opacity == 0 || state.Opacity == 0 {
 		if !w.config.includeInvisible || !w.elementHasInvisibleMetadata(element, state.NavigateURI, depth) {
+			if trackCycle {
+				delete(w.activeElements, element)
+			}
 			return nil
 		}
 	}
 	switch node := element.(type) {
 	case *Canvas:
-		return w.walkCanvas(ctx, node, state, depth, brushDepth)
+		err = w.walkCanvas(ctx, node, state, depth, brushDepth)
 	case *Path:
-		return w.walkPath(ctx, node, state, depth, brushDepth)
+		err = w.walkPath(ctx, node, state, depth, brushDepth)
 	case *Glyphs:
-		return w.walkGlyphs(ctx, node, state)
+		err = w.walkGlyphs(ctx, node, state)
 	default:
-		return fmt.Errorf("%w: unknown scene element", ErrInvalid)
+		err = fmt.Errorf("%w: unknown scene element", ErrInvalid)
 	}
+	if trackCycle {
+		delete(w.activeElements, element)
+	}
+	return err
 }
 
 // elementHasInvisibleMetadata 判断透明元素及其子树是否携带超链接、命名锚点、无障碍属性或隐藏文本元数据
@@ -1302,7 +1336,7 @@ func (w *sceneWalker) imageBrushViewboxFallback(ctx context.Context, brush *Brus
 	if brush == nil || brush.Kind != BrushImage {
 		return FallbackNone, nil
 	}
-	if !geometryFinite(brush.Viewbox.X, brush.Viewbox.Y, brush.Viewbox.Width, brush.Viewbox.Height, brush.Viewport.X, brush.Viewport.Y, brush.Viewport.Width, brush.Viewport.Height) || brush.Viewbox.Width <= 0 || brush.Viewbox.Height <= 0 || brush.Viewport.Width <= 0 || brush.Viewport.Height <= 0 {
+	if !(finite6(brush.Viewbox.X, brush.Viewbox.Y, brush.Viewbox.Width, brush.Viewbox.Height, brush.Viewport.X, brush.Viewport.Y) && finite2(brush.Viewport.Width, brush.Viewport.Height)) || brush.Viewbox.Width <= 0 || brush.Viewbox.Height <= 0 || brush.Viewport.Width <= 0 || brush.Viewport.Height <= 0 {
 		return FallbackImageViewbox, nil
 	}
 	basePart := brush.Part
@@ -1491,7 +1525,7 @@ func (w *sceneWalker) emitImageBrush(ctx context.Context, path *Path, state Walk
 		brushFallback = true
 	}
 	brushOpacity := 1.0
-	validOpacity := geometryFinite(brush.Opacity) && brush.Opacity >= 0 && brush.Opacity <= 1
+	validOpacity := finite1(brush.Opacity) && brush.Opacity >= 0 && brush.Opacity <= 1
 	if !validOpacity {
 		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "ImageBrush", Attribute: "Opacity", Message: "image brush opacity out of range"})
 		brushFallback = true
@@ -1546,7 +1580,7 @@ func (w *sceneWalker) emitImageBrush(ctx context.Context, path *Path, state Walk
 			brushFallback = true
 			transformOK = false
 		}
-		if !geometryFinite(brush.Viewbox.X, brush.Viewbox.Y, brush.Viewbox.Width, brush.Viewbox.Height, brush.Viewport.X, brush.Viewport.Y, brush.Viewport.Width, brush.Viewport.Height) || brush.Viewbox.Width <= 0 || brush.Viewbox.Height <= 0 || brush.Viewport.Width <= 0 || brush.Viewport.Height <= 0 {
+		if !(finite6(brush.Viewbox.X, brush.Viewbox.Y, brush.Viewbox.Width, brush.Viewbox.Height, brush.Viewport.X, brush.Viewport.Y) && finite2(brush.Viewport.Width, brush.Viewport.Height)) || brush.Viewbox.Width <= 0 || brush.Viewbox.Height <= 0 || brush.Viewport.Width <= 0 || brush.Viewport.Height <= 0 {
 			w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "ImageBrush", Attribute: "Viewbox", Message: "degenerate image brush viewbox or viewport"})
 			brushFallback = true
 			reasons |= FallbackImageViewbox
@@ -1572,7 +1606,7 @@ func (w *sceneWalker) emitImageBrush(ctx context.Context, path *Path, state Walk
 	}
 	imgState := state.clone()
 	if viewportClip && !keepStroke {
-		imgState.Clip = append(imgState.Clip, WalkClip{Geometry: renderBoxGeometry(brush.Viewport), Matrix: brushMatrix, Aliased: state.EdgeMode == EdgeModeAliased})
+		imgState.Clip = appendWalkClip(imgState.Clip, WalkClip{Geometry: renderBoxGeometry(brush.Viewport), Matrix: brushMatrix, Aliased: state.EdgeMode == EdgeModeAliased})
 	}
 	localOpacity := path.Opacity
 	if !keepStroke {
@@ -1619,6 +1653,13 @@ func (w *sceneWalker) imagePhysicalExtent(ctx context.Context, imagePart string)
 	if cached, ok := w.imageExtents[key]; ok {
 		return cached, nil
 	}
+	useShared := w.reader.imageExtentCache != nil && w.reader.warning == nil && w.config.limits.MaxPartBytes >= w.reader.limits.MaxPartBytes
+	if useShared {
+		if cached, ok := w.reader.imageExtentCache.get(key); ok {
+			w.imageExtents[key] = cached
+			return cached, nil
+		}
+	}
 	info, err := w.reader.readWalkImageInfo(ctx, imagePart, w.config.limits, w.warnCollect)
 	if err != nil {
 		if cerr := walkContextError(ctx, err); cerr != nil {
@@ -1628,14 +1669,23 @@ func (w *sceneWalker) imagePhysicalExtent(ctx context.Context, imagePart string)
 			return walkImageExtent{}, err
 		}
 		w.imageExtents[key] = walkImageExtent{}
+		if useShared {
+			w.reader.imageExtentCache.set(key, walkImageExtent{})
+		}
 		return walkImageExtent{}, nil
 	}
-	if info == nil || info.Width <= 0 || info.Height <= 0 || !geometryFinite(info.DPIX, info.DPIY) || info.DPIX <= 0 || info.DPIY <= 0 {
+	if info == nil || info.Width <= 0 || info.Height <= 0 || !finite2(info.DPIX, info.DPIY) || info.DPIX <= 0 || info.DPIY <= 0 {
 		w.imageExtents[key] = walkImageExtent{}
+		if useShared {
+			w.reader.imageExtentCache.set(key, walkImageExtent{})
+		}
 		return walkImageExtent{}, nil
 	}
 	extent := walkImageExtent{width: float64(info.Width) * 96 / info.DPIX, height: float64(info.Height) * 96 / info.DPIY, ok: true}
 	w.imageExtents[key] = extent
+	if useShared {
+		w.reader.imageExtentCache.set(key, extent)
+	}
 	return extent, nil
 }
 
@@ -1733,7 +1783,7 @@ func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *
 		}
 		return true, FallbackNone, nil
 	}
-	if !geometryFinite(brush.Viewbox.X, brush.Viewbox.Y, brush.Viewbox.Width, brush.Viewbox.Height, brush.Viewport.X, brush.Viewport.Y, brush.Viewport.Width, brush.Viewport.Height) || brush.Viewbox.Width <= 0 || brush.Viewbox.Height <= 0 || brush.Viewport.Width <= 0 || brush.Viewport.Height <= 0 {
+	if !(finite6(brush.Viewbox.X, brush.Viewbox.Y, brush.Viewbox.Width, brush.Viewbox.Height, brush.Viewport.X, brush.Viewport.Y) && finite2(brush.Viewport.Width, brush.Viewport.Height)) || brush.Viewbox.Width <= 0 || brush.Viewbox.Height <= 0 || brush.Viewport.Width <= 0 || brush.Viewport.Height <= 0 {
 		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "VisualBrush", Attribute: "Viewbox", Message: "degenerate visual brush viewbox or viewport"})
 		return false, baseReason, nil
 	}
@@ -1746,7 +1796,7 @@ func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *
 		mapping := Matrix{A: sx, D: sy, E: brush.Viewport.X - brush.Viewbox.X*sx, F: brush.Viewport.Y - brush.Viewbox.Y*sy}
 		walkMatrix = strokePathCompose(brushMatrix, mapping)
 	}
-	if !geometryFillMatrixFinite(walkMatrix) || geometryMatrixSingular(walkMatrix) || !geometryFinite(brush.Opacity) || brush.Opacity < 0 || brush.Opacity > 1 {
+	if !geometryFillMatrixFinite(walkMatrix) || geometryMatrixSingular(walkMatrix) || !finite1(brush.Opacity) || brush.Opacity < 0 || brush.Opacity > 1 {
 		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "VisualBrush", Message: "visual brush mapping or opacity out of range"})
 		return false, baseReason, nil
 	}
@@ -1758,9 +1808,9 @@ func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *
 		return true, FallbackNone, nil
 	}
 	clipAliased := state.EdgeMode == EdgeModeAliased
-	groupClips := slices.Clone(state.Clip)
+	groupClips := state.Clip
 	if path.Data != nil {
-		groupClips = append(groupClips, WalkClip{Geometry: path.Data, Matrix: state.Matrix, Aliased: clipAliased})
+		groupClips = appendWalkClip(groupClips, WalkClip{Geometry: path.Data, Matrix: state.Matrix, Aliased: clipAliased})
 	}
 	groupState := state
 	groupState.Clip = groupClips
@@ -1781,7 +1831,7 @@ func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *
 		walkState.NavigateURI = ""
 		walkState.Name = ""
 	} else {
-		groupState.Clip = append(groupState.Clip, WalkClip{Geometry: renderBoxGeometry(brush.Viewport), Matrix: brushMatrix, Aliased: clipAliased})
+		groupState.Clip = appendWalkClip(groupState.Clip, WalkClip{Geometry: renderBoxGeometry(brush.Viewport), Matrix: brushMatrix, Aliased: clipAliased})
 		groupState.Matrix = walkMatrix
 		walkState = groupState
 	}
@@ -1796,6 +1846,9 @@ func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *
 		NeedsRasterFallback: w.forceRasterFallback,
 		FallbackReasons:     w.inheritedReasons,
 		FallbackDPI:         w.config.fallbackDPI,
+	}
+	if w.activeBrushes == nil {
+		w.activeBrushes = make(map[*Brush]bool, 4)
 	}
 	w.activeBrushes[brush] = true
 	defer delete(w.activeBrushes, brush)
@@ -1976,10 +2029,13 @@ func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs
 		usedCmap = true
 		return source.glyphIndex(ch)
 	}
-	run, err := resolveGlyphRunWithStep(glyphs, source.metrics, lookupGlyph, yMax, count, func() error {
-		return checkContext(ctx)
-	})
-	if err != nil {
+	var stepFn func() error
+	if ctx != nil && ctx.Done() != nil {
+		stepFn = func() error {
+			return checkContext(ctx)
+		}
+	}
+	if err := resolveGlyphRunInto(&w.glyphRun, glyphs, source.metrics, lookupGlyph, yMax, count, stepFn); err != nil {
 		if cerr := walkContextError(ctx, err); cerr != nil {
 			return cerr
 		}
@@ -1990,11 +2046,12 @@ func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs
 		event.NeedsRasterFallback = true
 		return nil
 	}
+	run := &w.glyphRun
 	if usedCmap {
 		source.replayCmapWarnings(w.warnCollect)
 	}
 	w.remainingGlyphs -= len(run.glyphs)
-	positions := make([]GlyphPosition, 0, len(run.glyphs))
+	positions := make([]GlyphPosition, len(run.glyphs))
 	var outlines []*Geometry
 	if w.config.resolveGlyphOutlines {
 		outlines = make([]*Geometry, len(run.glyphs))
@@ -2010,7 +2067,7 @@ func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs
 		if err != nil {
 			return wrapPartError(state.PagePart, "Glyphs", err)
 		}
-		positions = append(positions, pos)
+		positions[i] = pos
 		if w.config.resolveGlyphOutlines && !bitmapOnly {
 			cachedOutline, outlineErr := source.glyphOutlineCached(glyph.gid)
 			if outlineErr != nil {
@@ -2073,7 +2130,7 @@ func (w *sceneWalker) bitmapGlyphYMax(ctx context.Context, source *fontSource, g
 	var strike *fontBitmapStrike
 	scaleY := 1.0
 	var ppemY uint8
-	hasTarget := geometryFinite(x, y) && x > 0 && y > 0
+	hasTarget := finite2(x, y) && x > 0 && y > 0
 	if hasTarget {
 		px, py := math.Round(x), math.Round(y)
 		if px >= 1 && py >= 1 && px <= 255 && py <= 255 && math.Abs(x-px) <= 1e-9 && math.Abs(y-py) <= 1e-9 {
@@ -2194,19 +2251,31 @@ func (w *sceneWalker) reportDiagnostic(diag Diagnostic) {
 	}
 }
 
-// clone 返回带独立裁切切片副本的状态快照
-// 返回: WalkState 独立状态副本
+// appendWalkClip 以写时复制语义追加单层裁切并截断容量，保证共享父切片与事件切片互不污染
+// 入参: parent 原只读裁切切片, item 新增裁切项
+// 返回: []WalkClip 独立且容量精确等于长度的裁切切片
+func appendWalkClip(parent []WalkClip, item WalkClip) []WalkClip {
+	n := len(parent) + 1
+	clips := make([]WalkClip, n)
+	copy(clips, parent)
+	clips[n-1] = item
+	return clips[:n:n]
+}
+
+// clone 返回共享只读CoW裁切切片的状态快照，裁切切片已截断容量确保追加时写时复制
+// 返回: WalkState 状态快照
 func (s WalkState) clone() WalkState {
-	copyState := s
-	copyState.Clip = slices.Clone(s.Clip)
-	return copyState
+	if len(s.Clip) > 0 && cap(s.Clip) > len(s.Clip) {
+		s.Clip = s.Clip[:len(s.Clip):len(s.Clip)]
+	}
+	return s
 }
 
 // applyElementState 将当前元素的局部变换、裁切、不透明度、蒙版、语言和超链接合并到父状态
 // 入参: parent 父级累计状态, props 当前元素局部属性
 // 返回: WalkState 当前元素有效状态, error 数值范围或非法属性错误
 func applyElementState(parent WalkState, props *ElementProperties) (WalkState, error) {
-	if !geometryFinite(props.Opacity) || props.Opacity < 0 || props.Opacity > 1 {
+	if !finite1(props.Opacity) || props.Opacity < 0 || props.Opacity > 1 {
 		return WalkState{}, fmt.Errorf("%w: element opacity", ErrInvalid)
 	}
 	state := parent
@@ -2229,9 +2298,7 @@ func applyElementState(parent WalkState, props *ElementProperties) (WalkState, e
 		}
 	}
 	if props.Clip != nil {
-		clips := slices.Clone(parent.Clip)
-		clips = append(clips, WalkClip{Geometry: props.Clip, Matrix: state.Matrix, Aliased: state.EdgeMode == EdgeModeAliased})
-		state.Clip = clips
+		state.Clip = appendWalkClip(parent.Clip, WalkClip{Geometry: props.Clip, Matrix: state.Matrix, Aliased: state.EdgeMode == EdgeModeAliased})
 	}
 	return state, nil
 }
@@ -2240,7 +2307,7 @@ func applyElementState(parent WalkState, props *ElementProperties) (WalkState, e
 // 入参: page 已加载页面, rootTransform 遍历根变换
 // 返回: []WalkClip 页面根裁切栈
 func walkPageRootClips(page *Page, rootTransform Matrix) []WalkClip {
-	if !geometryFinite(page.Width, page.Height) || page.Width <= 0 || page.Height <= 0 {
+	if !finite2(page.Width, page.Height) || page.Width <= 0 || page.Height <= 0 {
 		return nil
 	}
 	return []WalkClip{{Geometry: renderBoxGeometry(Rect{Width: page.Width, Height: page.Height}), Matrix: rootTransform}}
@@ -2258,7 +2325,7 @@ func walkPrintPlacementClips(sideClip *Geometry, placement PrintPlacement, rootT
 		clips = append(clips, WalkClip{Geometry: renderBoxGeometry(placement.MediaClip), Matrix: rootTransform})
 	}
 	clips = append(clips, WalkClip{Geometry: renderBoxGeometry(placement.PageClip), Matrix: effectiveMatrix})
-	return clips
+	return clips[:len(clips):len(clips)]
 }
 
 // walkContextError 优先返回取消或超时错误，确保Context中止不会被PartError包装

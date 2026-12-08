@@ -1369,7 +1369,7 @@ func (r *ImageResource) AlphaMask(ctx context.Context) (*image.Gray, error) {
 				at := ((y-native.bounds.Min.Y)*native.bounds.Dx() + x - native.bounds.Min.X) * stride
 				if native.floating != nil {
 					v := native.floating[at+native.channels]
-					if !geometryFinite(v) {
+					if !finite1(v) {
 						return nil, fmt.Errorf("%w: non-finite alpha sample", ErrUnsupported)
 					}
 					mask.Pix[rowOff+x-bounds.Min.X] = colorQuantize8(colorClamp(v))
@@ -1401,7 +1401,7 @@ func validateImageConvertOptionsWithDefault(opts *ImageConvertOptions, defaultMa
 	if opts != nil {
 		cfg = *opts
 	}
-	if cfg.Intent > IntentAbsoluteColorimetric || cfg.ColorMode > PrintColorMonochrome || !geometryFinite(cfg.HDRPeakNits) || cfg.HDRPeakNits < 0 {
+	if cfg.Intent > IntentAbsoluteColorimetric || cfg.ColorMode > PrintColorMonochrome || !finite1(cfg.HDRPeakNits) || cfg.HDRPeakNits < 0 {
 		return ImageConvertOptions{}, 0, fmt.Errorf("%w: image convert options", ErrInvalid)
 	}
 	if cfg.Limits.MaxPartBytes < 0 || cfg.Limits.MaxPackageBytes < 0 || cfg.Limits.MaxMetadataBytes < 0 || cfg.Limits.MaxPartCount < 0 || cfg.Limits.MaxXMLDepth < 0 || cfg.Limits.MaxXMLNodes < 0 || cfg.Limits.MaxXMLBindings < 0 || cfg.Limits.MaxPageCount < 0 {
@@ -1594,7 +1594,7 @@ func (r *ImageResource) convertJXRDisplayRows(ctx context.Context, bounds image.
 // 入参: r, g, b, a 非预乘线性RGBA分量, toneMapPeak 额外BT.2446峰值亮度，零禁用, hasBG 是否启用背景合成, bgLinear 线性背景色, bgAlpha 背景Alpha, negative 是否反相, mode 打印色彩模式
 // 返回: [3]float64 输出线性RGB分量, float64 输出归一化透明度, error 非有限像素或数值范围错误
 func finishLinearPixel(r, g, b, a, toneMapPeak float64, hasBG bool, bgLinear [3]float64, bgAlpha float64, negative bool, mode PrintColorMode) ([3]float64, float64, error) {
-	if !geometryFinite(r, g, b, a) {
+	if !finite4(r, g, b, a) {
 		return [3]float64{}, 0, fmt.Errorf("%w: non-finite linear image pixel", ErrUnsupported)
 	}
 	alpha := colorClamp(a)
@@ -2643,7 +2643,7 @@ func imageEmbeddedProfileBytes(source *rasterImage, maxBytes uint64) ([]byte, er
 // 返回: *imageSampler 线性scRGB输出采样器, error 配置解析、通道不匹配或管线错误
 func prepareImageConvertSampler(r *ImageResource, cfg ImageConvertOptions, maxBytes uint64) (*imageSampler, error) {
 	view := *r.source
-	if !geometryFinite(view.dpi.X, view.dpi.Y) || view.dpi.X <= 0 || view.dpi.Y <= 0 {
+	if !finite2(view.dpi.X, view.dpi.Y) || view.dpi.X <= 0 || view.dpi.Y <= 0 {
 		view.dpi = Point{96, 96}
 	}
 	if len(cfg.Profile) > 0 {
@@ -2815,7 +2815,7 @@ func exportDirectCMYK(ctx context.Context, source *rasterImage, bounds image.Rec
 					return nil, err
 				}
 				for ch := range 4 {
-					if !geometryFinite(components[ch]) {
+					if !finite1(components[ch]) {
 						return nil, fmt.Errorf("%w: non-finite CMYK sample", ErrUnsupported)
 					}
 				}
@@ -2851,7 +2851,7 @@ func exportDirectCMYK(ctx context.Context, source *rasterImage, bounds image.Rec
 				if native.floating != nil {
 					if native.alpha {
 						av := native.floating[at+native.channels]
-						if !geometryFinite(av) {
+						if !finite1(av) {
 							return nil, fmt.Errorf("%w: non-finite CMYK alpha", ErrUnsupported)
 						}
 						a8 = colorQuantize8(colorClamp(av))
@@ -2859,7 +2859,7 @@ func exportDirectCMYK(ctx context.Context, source *rasterImage, bounds image.Rec
 					var c4 [4]uint8
 					for ch := range 4 {
 						v := native.floating[at+ch]
-						if !geometryFinite(v) {
+						if !finite1(v) {
 							return nil, fmt.Errorf("%w: non-finite CMYK sample", ErrUnsupported)
 						}
 						c4[ch] = colorQuantize8(v)
@@ -3384,17 +3384,18 @@ func inflatePNGProfile(data []byte, limit int64) ([]byte, error) {
 	if limit < 0 || limit >= int64(^uint(0)>>1) {
 		return nil, fmt.Errorf("%w: PNG ICC byte budget", ErrLimit)
 	}
-	input := bytes.NewReader(data)
-	decoder, err := zlib.NewReader(input)
+	p, err := acquireTIFFZlibBytesReader(data)
 	if err != nil {
 		return nil, fmt.Errorf("%w: PNG ICC compression: %w", ErrInvalid, err)
 	}
-	defer decoder.Close()
-	profile, err := io.ReadAll(io.LimitReader(decoder, limit+1))
+	profile, err := io.ReadAll(io.LimitReader(p.zr, limit+1))
+	closeErr := p.zr.Close()
+	trailing := p.src.Len()
+	releaseTIFFZlibBytesReader(p)
 	if int64(len(profile)) > limit {
 		return nil, fmt.Errorf("%w: PNG ICC byte budget", ErrLimit)
 	}
-	if err != nil || input.Len() != 0 {
+	if err != nil || closeErr != nil || trailing != 0 {
 		return nil, fmt.Errorf("%w: PNG ICC stream", ErrInvalid)
 	}
 	return profile, nil
@@ -3648,7 +3649,7 @@ func (p *Package) RecompressImages(ctx context.Context, options *OptimizationOpt
 		configuration.Quality = options.Quality
 		configuration.MaxDPI = options.MaxDPI
 	}
-	if configuration.MaxBytes < 1 || configuration.MaxWork < 1 || configuration.Quality < 0 || configuration.Quality > 100 || !geometryFinite(configuration.MaxDPI) || configuration.MaxDPI < 0 {
+	if configuration.MaxBytes < 1 || configuration.MaxWork < 1 || configuration.Quality < 0 || configuration.Quality > 100 || !finite1(configuration.MaxDPI) || configuration.MaxDPI < 0 {
 		return nil, fmt.Errorf("%w: image recompression limits", ErrInvalid)
 	}
 	quality := configuration.Quality

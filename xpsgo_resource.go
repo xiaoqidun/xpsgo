@@ -65,6 +65,8 @@ type resourceLoader func(part string) (*xmlElement, error)
 // resourceParser 保存单页资源图的解析状态与累计限制
 type resourceParser struct {
 	format     Format
+	ns         string
+	keyNS      string
 	limits     Limits
 	context    context.Context
 	load       resourceLoader
@@ -194,24 +196,40 @@ func parseResourceGraphContext(part string, root *xmlElement, format Format, lim
 	return parseResourceGraphMode(part, root, format, limits, load, ctx, false)
 }
 
+// partOf 返回指定XML元素所属部件URI，未显式覆盖的节点直接回退PagePart
+// 入参: node 资源图内的XML元素
+// 返回: string 所属部件URI
+func (g *resourceGraph) partOf(node *xmlElement) string {
+	if g == nil {
+		return ""
+	}
+	if g.Parts != nil {
+		if part, ok := g.Parts[node]; ok {
+			return part
+		}
+	}
+	return g.PagePart
+}
+
 // parseResourceGraphMode 按可选跳过远程字典模式建立单页资源图，skipRemote为真时仅校验远程字典Source与本地可解析绑定
 // 入参: part 页面URI, root 预处理页面, format 格式, limits 单页资源图上限, load 字典读取器, ctx 取消Context, skipRemote 是否跳过未加载的远程字典
 // 返回: *resourceGraph 独立资源图, error 结构、引用、预算或取消错误
 func parseResourceGraphMode(part string, root *xmlElement, format Format, limits Limits, load resourceLoader, ctx context.Context, skipRemote bool) (*resourceGraph, error) {
-	if formatNamespace(format) == "" || limits.MaxXMLNodes < 1 || limits.MaxXMLDepth < 1 || limits.MaxPartCount < 1 {
+	ns := formatNamespace(format)
+	if ns == "" || limits.MaxXMLNodes < 1 || limits.MaxXMLDepth < 1 || limits.MaxPartCount < 1 {
 		return nil, fmt.Errorf("%w: invalid resource parser configuration", ErrInvalid)
 	}
 	canonical, err := opcPartName(part)
 	if err != nil {
 		return nil, err
 	}
-	if root == nil || root.Name != (xml.Name{Space: formatNamespace(format), Local: "FixedPage"}) {
+	if root == nil || root.Name != (xml.Name{Space: ns, Local: "FixedPage"}) {
 		return nil, fmt.Errorf("%w: resource graph requires a FixedPage", ErrInvalid)
 	}
 	p := &resourceParser{
-		format: format, limits: limits, load: load, context: ctx, skipRemote: skipRemote,
-		graph:  &resourceGraph{PagePart: canonical, Bindings: make(map[*xmlElement]map[string]*resourceDefinition), Parts: make(map[*xmlElement]string)},
-		remote: make(map[string]*resourceScope),
+		format: format, ns: ns, keyNS: ns + "/resourcedictionary-key",
+		limits: limits, load: load, context: ctx, skipRemote: skipRemote,
+		graph: &resourceGraph{PagePart: canonical},
 	}
 	if err := p.walk(root, canonical, nil, false, false, 1); err != nil {
 		return nil, err
@@ -256,13 +274,18 @@ func (p *resourceParser) enter(node *xmlElement, part string, depth int) error {
 	if depth > p.limits.MaxXMLDepth || p.nodes > p.limits.MaxXMLNodes {
 		return &PartError{Part: part, Element: node.Name.Local, Err: fmt.Errorf("%w: resource graph complexity", ErrLimit)}
 	}
-	if node.Name.Space != formatNamespace(p.format) {
+	if node.Name.Space != p.ns {
 		return &PartError{Part: part, Element: node.Name.Local, Err: fmt.Errorf("%w: resource namespace %q", ErrUnsupported, node.Name.Space)}
 	}
 	if !xmlWhitespace(node.Text) {
 		return &PartError{Part: part, Element: node.Name.Local, Err: fmt.Errorf("%w: text in resource markup", ErrInvalid)}
 	}
-	p.graph.Parts[node] = part
+	if part != p.graph.PagePart {
+		if p.graph.Parts == nil {
+			p.graph.Parts = make(map[*xmlElement]string)
+		}
+		p.graph.Parts[node] = part
+	}
 	p.graph.Nodes = append(p.graph.Nodes, node)
 	return nil
 }
@@ -274,7 +297,7 @@ func (p *resourceParser) walk(node *xmlElement, part string, scope *resourceScop
 	if err := p.enter(node, part, depth); err != nil {
 		return err
 	}
-	key, keyed := node.attributeNS(formatNamespace(p.format)+"/resourcedictionary-key", "Key")
+	key, keyed := node.attributeNS(p.keyNS, "Key")
 	if keyed != definition || keyed && !fixedNamePattern(key) {
 		return resourceError(part, node, "Key must occur exactly on a dictionary definition and match the key pattern")
 	}
@@ -291,7 +314,7 @@ func (p *resourceParser) walk(node *xmlElement, part string, scope *resourceScop
 	}
 	for _, attr := range node.Attr {
 		if attr.Name.Space != "" {
-			if attr.Name.Local == "Key" && attr.Name.Space != formatNamespace(p.format)+"/resourcedictionary-key" {
+			if attr.Name.Local == "Key" && attr.Name.Space != p.keyNS {
 				return resourceError(part, node, "Key uses an unsupported namespace")
 			}
 			continue
@@ -323,13 +346,16 @@ func (p *resourceParser) walk(node *xmlElement, part string, scope *resourceScop
 		if resourceKind(value.Kind) != expected {
 			return resourceError(part, node, "unresolved or incompatible resource "+key+" for "+attr.Name.Local)
 		}
+		if p.graph.Bindings == nil {
+			p.graph.Bindings = make(map[*xmlElement]map[string]*resourceDefinition)
+		}
 		if p.graph.Bindings[node] == nil {
 			p.graph.Bindings[node] = make(map[string]*resourceDefinition)
 		}
 		p.graph.Bindings[node][attr.Name.Local] = value
 	}
 	childScope := scope
-	properties := make(map[string]bool)
+	var propMask uint8
 	for i, child := range node.Children {
 		if child == nil {
 			return resourceError(part, node, "nil child element")
@@ -356,13 +382,13 @@ func (p *resourceParser) walk(node *xmlElement, part string, scope *resourceScop
 			continue
 		}
 		if isProperty {
-			expected := resourcePropertyKind(owner, property)
+			expected, bit := resourcePropertyKindAndBit(owner, property)
 			if expected != "" {
 				_, attribute := node.attribute(property)
-				if owner != node.Name.Local || properties[property] || attribute || len(child.Children) != 1 || child.Children[0] == nil || resourceKind(child.Children[0].Name.Local) != expected {
+				if owner != node.Name.Local || propMask&bit != 0 || attribute || len(child.Children) != 1 || child.Children[0] == nil || resourceKind(child.Children[0].Name.Local) != expected {
 					return resourceError(part, child, "invalid or duplicate resource-valued property")
 				}
-				properties[property] = true
+				propMask |= bit
 				if err := resourceContainerAttributes(child, false); err != nil {
 					return &PartError{Part: part, Element: child.Name.Local, Err: err}
 				}
@@ -403,6 +429,9 @@ func (p *resourceParser) dictionary(node *xmlElement, part string, parent *resou
 					return nil, &PartError{Part: target, Err: fmt.Errorf("%w: remote dictionary count or depth", ErrLimit)}
 				}
 				p.graph.RemoteParts = append(p.graph.RemoteParts, target)
+				if p.remote == nil {
+					p.remote = make(map[string]*resourceScope)
+				}
 				p.remote[key] = &resourceScope{remote: true}
 			}
 			return &resourceScope{Parent: parent, remote: true}, nil
@@ -413,12 +442,12 @@ func (p *resourceParser) dictionary(node *xmlElement, part string, parent *resou
 		}
 		return &resourceScope{Parent: parent, Entries: loaded.Entries}, nil
 	}
-	scope := &resourceScope{Parent: parent, Entries: make(map[string]*resourceDefinition)}
+	scope := &resourceScope{Parent: parent, Entries: make(map[string]*resourceDefinition, len(node.Children))}
 	for _, child := range node.Children {
 		if child == nil {
 			return nil, resourceError(part, node, "nil resource definition")
 		}
-		key, present := child.attributeNS(formatNamespace(p.format)+"/resourcedictionary-key", "Key")
+		key, present := child.attributeNS(p.keyNS, "Key")
 		if !present || !fixedNamePattern(key) || scope.Entries[key] != nil {
 			return nil, resourceError(part, child, "missing, invalid or duplicate resource Key")
 		}
@@ -458,6 +487,9 @@ func (p *resourceParser) loadRemote(part string, depth int) (*resourceScope, err
 	if err != nil {
 		return nil, err
 	}
+	if p.remote == nil {
+		p.remote = make(map[string]*resourceScope)
+	}
 	p.remote[key] = scope
 	return scope, nil
 }
@@ -486,10 +518,11 @@ func (r *Reader) ResourceDictionary(ctx context.Context, part string) (*Resource
 	load := func(target string) (*xmlElement, error) {
 		return r.readResourceDictionaryLoader(target, nil, ctx)
 	}
+	ns := formatNamespace(r.format)
+	keyNS := ns + "/resourcedictionary-key"
 	parser := &resourceParser{
-		format: r.format, limits: r.limits, load: load, context: ctx,
-		graph:  &resourceGraph{PagePart: canonical, Bindings: make(map[*xmlElement]map[string]*resourceDefinition), Parts: make(map[*xmlElement]string)},
-		remote: make(map[string]*resourceScope),
+		format: r.format, ns: ns, keyNS: keyNS, limits: r.limits, load: load, context: ctx,
+		graph: &resourceGraph{PagePart: canonical},
 	}
 	if _, err := parser.dictionary(root, canonical, nil, true, 1); err != nil {
 		return nil, err
@@ -498,7 +531,6 @@ func (r *Reader) ResourceDictionary(ctx context.Context, part string) (*Resource
 	if err := scene.parseDefinitions(ctx); err != nil {
 		return nil, err
 	}
-	keyNS := formatNamespace(r.format) + "/resourcedictionary-key"
 	entries := make([]ResourceEntry, 0, len(root.Children))
 	for _, child := range root.Children {
 		if err := checkContext(ctx); err != nil {
@@ -595,41 +627,49 @@ func resourceKind(element string) string {
 	return ""
 }
 
-// resourcePropertyKind 返回允许静态资源引用的属性所需类型
+// resourcePropertyKindAndBit 返回允许静态资源引用的属性所需类型及去重位掩码
 // 入参: element 所属元素本地名称, property 属性本地名称
-// 返回: string 所需资源类型，不支持引用的属性返回空字符串
-func resourcePropertyKind(element, property string) string {
+// 返回: string 所需资源类型, uint8 对应属性去重位掩码
+func resourcePropertyKindAndBit(element, property string) (string, uint8) {
 	switch element {
 	case "Canvas", "Path", "Glyphs":
 		switch property {
 		case "RenderTransform":
-			return "matrix"
+			return "matrix", 1 << 0
 		case "Clip":
-			return "geometry"
+			return "geometry", 1 << 1
 		case "OpacityMask":
-			return "brush"
+			return "brush", 1 << 2
 		case "Fill":
 			if element != "Canvas" {
-				return "brush"
+				return "brush", 1 << 3
 			}
 		case "Stroke":
 			if element == "Path" {
-				return "brush"
+				return "brush", 1 << 4
 			}
 		case "Data":
 			if element == "Path" {
-				return "geometry"
+				return "geometry", 1 << 5
 			}
 		}
 	case "ImageBrush", "VisualBrush", "LinearGradientBrush", "RadialGradientBrush", "PathGeometry":
 		if property == "Transform" {
-			return "matrix"
+			return "matrix", 1 << 6
 		}
 		if element == "VisualBrush" && property == "Visual" {
-			return "visual"
+			return "visual", 1 << 7
 		}
 	}
-	return ""
+	return "", 0
+}
+
+// resourcePropertyKind 返回允许静态资源引用的属性所需类型
+// 入参: element 所属元素本地名称, property 属性本地名称
+// 返回: string 所需资源类型，不支持引用的属性返回空字符串
+func resourcePropertyKind(element, property string) string {
+	kind, _ := resourcePropertyKindAndBit(element, property)
+	return kind
 }
 
 // resourceContainerAttributes 校验字典和资源属性容器的属性集合

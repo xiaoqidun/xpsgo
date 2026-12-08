@@ -113,20 +113,68 @@ type readerFontCache struct {
 	closed    bool
 }
 
+// namedLinkAnchor 保存单页内单个已声明命名锚点的只读元素、累计页面变换与按需缓存包围盒
+type namedLinkAnchor struct {
+	element     Element
+	transform   Matrix
+	boundsMu    sync.Mutex
+	boundsReady bool
+	bounds      Rect
+	hasBounds   bool
+}
+
+// namedLinkPageEntry 保存单个固定页面一次扫描后的页元数据及全部已声明命名锚点映射
+type namedLinkPageEntry struct {
+	part       string
+	pageName   string
+	pageWidth  float64
+	pageHeight float64
+	anchors    map[string]*namedLinkAnchor
+	walkErr    error
+}
+
+// namedLinkPageCall 协调并发解析同一页面命名锚点的singleflight单次执行状态
+type namedLinkPageCall struct {
+	done  chan struct{}
+	entry *namedLinkPageEntry
+	err   error
+}
+
+// readerLinkCache 为Reader提供受RWMutex与singleflight保护的按页命名锚点并发缓存
+type readerLinkCache struct {
+	mu       sync.RWMutex
+	pages    map[int]*namedLinkPageEntry
+	inflight map[int]*namedLinkPageCall
+	closed   bool
+}
+
+// readerImageExtentCache 为Reader提供受RWMutex保护的跨页图像96DPI物理尺寸只读缓存
+type readerImageExtentCache struct {
+	mu      sync.RWMutex
+	entries map[string]walkImageExtent
+	closed  bool
+}
+
 // Reader 持有文档结构和封装资源，支持并发读取
 type Reader struct {
-	mu        sync.RWMutex
-	pkg       *packageReader
-	closer    io.Closer
-	closed    bool
-	format    Format
-	limits    Limits
-	warning   func(Diagnostic)
-	sequence  string
-	documents []Document
-	pages     []PageReference
-	fixedXML  func(string) (*xmlElement, bool, error)
-	fontCache *readerFontCache
+	mu               sync.RWMutex
+	pkg              *packageReader
+	closer           io.Closer
+	closed           bool
+	format           Format
+	limits           Limits
+	warning          func(Diagnostic)
+	sequence         string
+	documents        []Document
+	pages            []PageReference
+	namedLinkPage    map[string]int
+	docNamedLinkPage []map[string]int
+	pageIndexByPart  map[string]int
+	docRangeByPart   map[string][2]int
+	fixedXML         func(string) (*xmlElement, bool, error)
+	fontCache        *readerFontCache
+	linkCache        *readerLinkCache
+	imageExtentCache *readerImageExtentCache
 }
 
 // ReaderOptions 设置打开文档时的读取选项，Limits中的零值字段采用DefaultLimits
@@ -257,42 +305,19 @@ func NewReader(ctx context.Context, input io.ReaderAt, size int64, options *Read
 	if err != nil {
 		return nil, err
 	}
-	r := &Reader{pkg: pkg, limits: limits, warning: warning, fontCache: newReaderFontCache(defaultReaderFontCacheBytes, warning)}
+	r := &Reader{
+		pkg:              pkg,
+		limits:           limits,
+		warning:          warning,
+		fontCache:        newReaderFontCache(defaultReaderFontCacheBytes, warning),
+		linkCache:        &readerLinkCache{},
+		imageExtentCache: &readerImageExtentCache{},
+	}
 	if err := r.readSequenceContext(ctx); err != nil {
 		return nil, err
 	}
 	pkg.emitDiagnostics()
 	return r, nil
-}
-
-// readLock 校验阅读器状态并获取读锁，成功返回后调用方须立即通过Defer释放读锁
-// 返回: error 空、已关闭或未初始化错误
-func (r *Reader) readLock() error {
-	if r == nil {
-		return fmt.Errorf("%w: nil reader", ErrInvalid)
-	}
-	r.mu.RLock()
-	if r.closed {
-		r.mu.RUnlock()
-		return ErrClosed
-	}
-	if r.pkg == nil {
-		r.mu.RUnlock()
-		return fmt.Errorf("%w: uninitialized reader", ErrInvalid)
-	}
-	return nil
-}
-
-// bufferedWarningView 为持有读锁的调用构造绑定独立警告暂存缓冲的临时阅读器视图与提交回调
-// 返回: *Reader 独立警告缓冲阅读器视图, func() 成功后统一刷出警告的回调
-func (r *Reader) bufferedWarningView() (*Reader, func()) {
-	if r.warning == nil {
-		return r, func() {}
-	}
-	collect, flush := newWarningBuffer(r.warning)
-	pkg := *r.pkg
-	pkg.warning = collect
-	return &Reader{pkg: &pkg, format: r.format, limits: r.limits, warning: collect, sequence: r.sequence, documents: r.documents, pages: r.pages, fixedXML: r.fixedXML, fontCache: r.fontCache}, flush
 }
 
 // Close 关闭阅读器，等待正在进行的读取结束后释放自有文件
@@ -312,6 +337,14 @@ func (r *Reader) Close() error {
 	if r.fontCache != nil {
 		r.fontCache.clear()
 		r.fontCache = nil
+	}
+	if r.linkCache != nil {
+		r.linkCache.clear()
+		r.linkCache = nil
+	}
+	if r.imageExtentCache != nil {
+		r.imageExtentCache.clear()
+		r.imageExtentCache = nil
 	}
 	closer := r.closer
 	r.closer = nil
@@ -409,6 +442,99 @@ func (r *Reader) Relationships(ctx context.Context, source string) ([]Relationsh
 	return r.pkg.relationshipsContext(ctx, source)
 }
 
+// Deadline 返回主副Context中更早的截止时间
+// 返回: time.Time 截止时间, bool 是否存在截止时间
+func (m *mergedContext) Deadline() (time.Time, bool) {
+	pDeadline, pOK := m.primary.Deadline()
+	sDeadline, sOK := m.secondary.Deadline()
+	if !pOK {
+		return sDeadline, sOK
+	}
+	if !sOK || !sDeadline.Before(pDeadline) {
+		return pDeadline, true
+	}
+	return sDeadline, true
+}
+
+// Done 返回任一Context取消时关闭的Channel
+// 返回: <-chan struct{} 取消信号Channel
+func (m *mergedContext) Done() <-chan struct{} {
+	if m.delegate != nil {
+		return m.delegate.Done()
+	}
+	return m.done
+}
+
+// Err 在Done关闭前恒返回nil，关闭后恒返回首次冻结的取消错误
+// 返回: error 取消错误
+func (m *mergedContext) Err() error {
+	if m.delegate != nil {
+		return m.delegate.Err()
+	}
+	select {
+	case <-m.done:
+		return m.err
+	default:
+		return nil
+	}
+}
+
+// Value 优先从主Context读取键值，未命中时回落副Context
+// 入参: key 查询键
+// 返回: any 对应键值
+func (m *mergedContext) Value(key any) any {
+	if value := m.primary.Value(key); value != nil {
+		return value
+	}
+	return m.secondary.Value(key)
+}
+
+// readLock 校验阅读器状态并获取读锁，成功返回后调用方须立即通过Defer释放读锁
+// 返回: error 空、已关闭或未初始化错误
+func (r *Reader) readLock() error {
+	if r == nil {
+		return fmt.Errorf("%w: nil reader", ErrInvalid)
+	}
+	r.mu.RLock()
+	if r.closed {
+		r.mu.RUnlock()
+		return ErrClosed
+	}
+	if r.pkg == nil {
+		r.mu.RUnlock()
+		return fmt.Errorf("%w: uninitialized reader", ErrInvalid)
+	}
+	return nil
+}
+
+// bufferedWarningView 为持有读锁的调用构造绑定独立警告暂存缓冲的临时阅读器视图与提交回调
+// 返回: *Reader 独立警告缓冲阅读器视图, func() 成功后统一刷出警告的回调
+func (r *Reader) bufferedWarningView() (*Reader, func()) {
+	if r.warning == nil {
+		return r, func() {}
+	}
+	collect, flush := newWarningBuffer(r.warning)
+	pkg := *r.pkg
+	pkg.warning = collect
+	return &Reader{
+		pkg:              &pkg,
+		format:           r.format,
+		limits:           r.limits,
+		warning:          collect,
+		sequence:         r.sequence,
+		documents:        r.documents,
+		pages:            r.pages,
+		namedLinkPage:    r.namedLinkPage,
+		docNamedLinkPage: r.docNamedLinkPage,
+		pageIndexByPart:  r.pageIndexByPart,
+		docRangeByPart:   r.docRangeByPart,
+		fixedXML:         r.fixedXML,
+		fontCache:        r.fontCache,
+		linkCache:        r.linkCache,
+		imageExtentCache: r.imageExtentCache,
+	}, flush
+}
+
 // newReaderFontCache 创建指定字节预算上限的阅读器共享只读字体缓存
 // 入参: maxBytes 缓存字节上限, warning 阅读器顶层持久警告回调
 // 返回: *readerFontCache 字体缓存实例
@@ -434,10 +560,73 @@ func (c *readerFontCache) clear() {
 	c.mu.Unlock()
 }
 
+// clear 清空所有缓存页锚点并标记关闭，在Reader.Close期间调用
+func (c *readerLinkCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.pages = nil
+	c.inflight = nil
+	c.mu.Unlock()
+}
+
+// clear 清空跨页图像物理尺寸缓存并标记关闭，在Reader.Close期间调用
+func (c *readerImageExtentCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.entries = nil
+	c.mu.Unlock()
+}
+
+// get 查询已缓存的图像96DPI物理尺寸
+// 入参: key 小写规范部件键
+// 返回: walkImageExtent 缓存尺寸, bool 是否命中
+func (c *readerImageExtentCache) get(key string) (walkImageExtent, bool) {
+	if c == nil {
+		return walkImageExtent{}, false
+	}
+	c.mu.RLock()
+	if c.closed || c.entries == nil {
+		c.mu.RUnlock()
+		return walkImageExtent{}, false
+	}
+	v, ok := c.entries[key]
+	c.mu.RUnlock()
+	return v, ok
+}
+
+// set 写入指定图像的96DPI物理尺寸缓存
+// 入参: key 小写规范部件键, extent 图像物理尺寸
+func (c *readerImageExtentCache) set(key string, extent walkImageExtent) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if !c.closed {
+		if c.entries == nil {
+			c.entries = make(map[string]walkImageExtent)
+		}
+		c.entries[key] = extent
+	}
+	c.mu.Unlock()
+}
+
 // loadCachedFontSource 通过跨页有界共享缓存与singleflight获取只读fontSource，仅未命中时短暂持读锁读取与解混淆
 // 入参: ctx 取消Context, part 字体部件URI, index 字体集合索引, maxBytes 本次调用允许的字节预算上限
 // 返回: *fontSource 共享只读字体源, bool 原字体部件是否为ODTTF混淆格式, error 读取、解析、预算、关闭或取消错误
 func (r *Reader) loadCachedFontSource(ctx context.Context, part string, index uint32, maxBytes int64) (*fontSource, bool, error) {
+	return r.loadCachedFontSourceMode(ctx, part, index, maxBytes, false)
+}
+
+// loadCachedFontSourceMode 按调用方是否已持读锁复用跨页共享只读字体缓存，避免sync.RWMutex递归读锁
+// 入参: ctx 取消Context, part 字体部件URI, index 字体集合索引, maxBytes 本次调用允许的字节预算上限, locked 调用方是否已持Reader读锁
+// 返回: *fontSource 共享只读字体源, bool 原字体部件是否为ODTTF混淆格式, error 读取、解析、预算、关闭或取消错误
+func (r *Reader) loadCachedFontSourceMode(ctx context.Context, part string, index uint32, maxBytes int64, locked bool) (*fontSource, bool, error) {
 	canonical, err := opcPartName(part)
 	if err != nil {
 		return nil, false, wrapPartError(part, "", err)
@@ -447,6 +636,9 @@ func (r *Reader) loadCachedFontSource(ctx context.Context, part string, index ui
 	key := readerFontKey{part: partKey, index: index, lenient: lenient}
 	cache := r.fontCache
 	if cache == nil {
+		if locked {
+			return r.loadUncachedFontSourceLocked(ctx, canonical, index, maxBytes, r.warning, lenient)
+		}
 		return r.loadUncachedFontSource(ctx, canonical, index, maxBytes, r.warning, lenient)
 	}
 	for {
@@ -542,7 +734,11 @@ func (r *Reader) loadCachedFontSource(ctx context.Context, part string, index ui
 				loadedObf = cachedData.obfuscated
 				return
 			}
-			loadedSrc, loadedObf, loadErr = r.loadUncachedFontSource(ctx, canonical, index, maxBytes, cache.warning, key.lenient)
+			if locked {
+				loadedSrc, loadedObf, loadErr = r.loadUncachedFontSourceLocked(ctx, canonical, index, maxBytes, cache.warning, key.lenient)
+			} else {
+				loadedSrc, loadedObf, loadErr = r.loadUncachedFontSource(ctx, canonical, index, maxBytes, cache.warning, key.lenient)
+			}
 		}()
 		if loadErr != nil {
 			return nil, false, loadErr
@@ -597,6 +793,13 @@ func (r *Reader) loadUncachedFontSource(ctx context.Context, canonical string, i
 		return nil, false, err
 	}
 	defer r.mu.RUnlock()
+	return r.loadUncachedFontSourceLocked(ctx, canonical, index, maxBytes, warn, lenient)
+}
+
+// loadUncachedFontSourceLocked 在调用方已持读锁时直接读取、解混淆并构造只读字体源
+// 入参: ctx 取消Context, canonical 规范化字体部件URI, index 字体集合索引, maxBytes 字节预算上限, warn 持久警告回调, lenient 是否启用宽松cmap解析
+// 返回: *fontSource 只读字体源, bool 是否原为ODTTF混淆格式, error 读取、解析、预算、关闭或取消错误
+func (r *Reader) loadUncachedFontSourceLocked(ctx context.Context, canonical string, index uint32, maxBytes int64, warn func(Diagnostic), lenient bool) (*fontSource, bool, error) {
 	if maxBytes >= 0 {
 		size, err := r.pkg.partSize(strings.ToLower(canonical))
 		if err != nil {
@@ -728,53 +931,6 @@ func validateLimits(limits Limits) error {
 		return fmt.Errorf("%w: limits must be positive", ErrInvalid)
 	}
 	return nil
-}
-
-// Deadline 返回主副Context中更早的截止时间
-// 返回: time.Time 截止时间, bool 是否存在截止时间
-func (m *mergedContext) Deadline() (time.Time, bool) {
-	pDeadline, pOK := m.primary.Deadline()
-	sDeadline, sOK := m.secondary.Deadline()
-	if !pOK {
-		return sDeadline, sOK
-	}
-	if !sOK || !sDeadline.Before(pDeadline) {
-		return pDeadline, true
-	}
-	return sDeadline, true
-}
-
-// Done 返回任一Context取消时关闭的Channel
-// 返回: <-chan struct{} 取消信号Channel
-func (m *mergedContext) Done() <-chan struct{} {
-	if m.delegate != nil {
-		return m.delegate.Done()
-	}
-	return m.done
-}
-
-// Err 在Done关闭前恒返回nil，关闭后恒返回首次冻结的取消错误
-// 返回: error 取消错误
-func (m *mergedContext) Err() error {
-	if m.delegate != nil {
-		return m.delegate.Err()
-	}
-	select {
-	case <-m.done:
-		return m.err
-	default:
-		return nil
-	}
-}
-
-// Value 优先从主Context读取键值，未命中时回落副Context
-// 入参: key 查询键
-// 返回: any 对应键值
-func (m *mergedContext) Value(key any) any {
-	if value := m.primary.Value(key); value != nil {
-		return value
-	}
-	return m.secondary.Value(key)
 }
 
 // makeClosedContextDone 创建并立即关闭共享取消信号Channel

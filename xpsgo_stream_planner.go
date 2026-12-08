@@ -455,7 +455,7 @@ func (p *StreamPrintPlanner) pushPageWithColorPlan(ctx context.Context, page Str
 	if page.PageIndex < 0 || page.DocumentIndex < 0 || page.DocumentPageIndex < 0 {
 		return nil, nil, fmt.Errorf("%w: negative stream plan page index", ErrInvalid)
 	}
-	if !geometryFinite(page.Width, page.Height) || page.Width <= 0 || page.Height <= 0 {
+	if !finite2(page.Width, page.Height) || page.Width <= 0 || page.Height <= 0 {
 		return nil, nil, fmt.Errorf("%w: stream plan page dimensions", ErrInvalid)
 	}
 	if p.totalPushed >= p.settings.Limits.MaxPageCount {
@@ -1175,14 +1175,14 @@ func streamPlanPageHeader(page StreamPlanPage) (*Page, error) {
 	}
 	if page.HasContentBox {
 		box := page.ContentBox
-		if !geometryFinite(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) || box.Width < 0 || box.Height < 0 {
+		if !finite6(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) || box.Width < 0 || box.Height < 0 {
 			return nil, fmt.Errorf("%w: stream plan page ContentBox", ErrInvalid)
 		}
 		result.ContentBox = box
 	}
 	if page.HasBleedBox {
 		box := page.BleedBox
-		if !geometryFinite(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) || box.Width < 0 || box.Height < 0 {
+		if !finite6(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) || box.Width < 0 || box.Height < 0 {
 			return nil, fmt.Errorf("%w: stream plan page BleedBox", ErrInvalid)
 		}
 		result.BleedBox = box

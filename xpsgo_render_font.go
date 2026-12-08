@@ -162,7 +162,7 @@ func (r *sceneRenderer) glyphBitmapStrike(source *fontSource, glyphs *Glyphs, tr
 		x, y = y, x
 	}
 	x, y = x*glyphs.FontRenderingEmSize, y*glyphs.FontRenderingEmSize
-	if !geometryFinite(x, y) || x <= 0 || y <= 0 {
+	if !finite2(x, y) || x <= 0 || y <= 0 {
 		return fontBitmapSelection{}, false, fmt.Errorf("%w: bitmap glyph requires positive finite device ppem", ErrUnsupported)
 	}
 	if err := r.charge(uint64(source.face.tables["EBLC"].length) + uint64(source.face.tables["EBSC"].length) + 1); err != nil {
@@ -442,7 +442,7 @@ func (b sceneBitmapGlyph) coverage(r *sceneRenderer, point Point) (uint8, error)
 		return 0, err
 	}
 	p := b.inverse.Transform(point)
-	if !geometryFinite(p.X, p.Y) {
+	if !finite2(p.X, p.Y) {
 		return 0, fmt.Errorf("%w: bitmap sample coordinates", ErrLimit)
 	}
 	if p.X < -b.radiusX || p.Y < -b.radiusY || p.X >= float64(b.width)+b.radiusX || p.Y >= float64(b.height)+b.radiusY {
@@ -472,18 +472,18 @@ func (b sceneBitmapGlyph) coverage(r *sceneRenderer, point Point) (uint8, error)
 // 入参: geometry 字体设计单位轮廓, radius 设计单位扩张半径, transform 有效设备变换, aliased 是否保留设备像素坐标
 // 返回: rasterRegion 独立粗体区域, error 几何、数值或资源错误
 func (r *sceneRenderer) bold(geometry *Geometry, radius float64, transform Matrix, aliased bool) (rasterRegion, error) {
-	if !geometryFinite(radius) || radius <= 0 || !geometryFillMatrixFinite(transform) {
+	if !finite1(radius) || radius <= 0 || !geometryFillMatrixFinite(transform) {
 		return rasterRegion{}, fmt.Errorf("%w: bold geometry parameters", ErrInvalid)
 	}
 	if err := r.geometryWork(geometry); err != nil {
 		return rasterRegion{}, err
 	}
 	scale := math.Hypot(math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D))
-	if !geometryFinite(scale) || scale == 0 {
+	if !finite1(scale) || scale == 0 {
 		return rasterRegion{}, fmt.Errorf("%w: bold geometry scale", ErrLimit)
 	}
 	tolerance := r.options.tolerance / scale / 2
-	if !geometryFinite(tolerance) || tolerance <= 0 {
+	if !finite1(tolerance) || tolerance <= 0 {
 		return rasterRegion{}, fmt.Errorf("%w: bold geometry tolerance", ErrLimit)
 	}
 	edges, err := geometryFillEdges(geometry, IdentityMatrix(), tolerance, r.edges)
@@ -532,7 +532,7 @@ func (r *sceneRenderer) bold(geometry *Geometry, radius float64, transform Matri
 		if upper.exact != nil {
 			hi, _ = upper.exact.Float64()
 		}
-		if !geometryFinite(lo, hi) || hi <= lo || left.lo > right.lo || left.hi > right.hi {
+		if !finite2(lo, hi) || hi <= lo || left.lo > right.lo || left.hi > right.hi {
 			return fmt.Errorf("%w: bold span numerical range", ErrLimit)
 		}
 		if lo == 0 {

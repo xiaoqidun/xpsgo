@@ -28,6 +28,21 @@ import (
 	"math/bits"
 )
 
+// tiffBit1GrayTable 保存一位二值字节按黑白极性展开为八个灰度字节的查找表
+var tiffBit1GrayTable = func() [2][256][8]byte {
+	var table [2][256][8]byte
+	for b := range 256 {
+		for bit := range 8 {
+			if (b>>uint(7-bit))&1 != 0 {
+				table[1][b][bit] = 255
+			} else {
+				table[0][b][bit] = 255
+			}
+		}
+	}
+	return table
+}()
+
 // tiffDirectory 保存首个图像目录及原始字节或按需随机读取器，不读取后续目录
 type tiffDirectory struct {
 	data  []byte
@@ -145,6 +160,55 @@ type tiffDecodeSpec struct {
 	jpegTables  tiffJPEGTable
 	legacy      tiffLegacyJPEG
 	legacyExtra tiffLegacyExtraJPEG
+}
+
+// tiffPaletteIs8Bit 检查调色板全部十六位条目是否均由八位通道复制扩展而成
+// 入参: palette TIFF调色板原始字节, order 文件字节序
+// 返回: bool 是否可无损表示为八位调色板
+func tiffPaletteIs8Bit(palette []byte, order binary.ByteOrder) bool {
+	for i := 0; i+1 < len(palette); i += 2 {
+		v := order.Uint16(palette[i:])
+		if v>>8 != v&0xff {
+			return false
+		}
+	}
+	return true
+}
+
+// tiffCompactPixelKind 根据TIFF采样布局选择零精度损失的最紧凑标准图像类别，返回每像素字节数
+// 入参: format TIFF像素格式, jpegCompression 是否为JPEG压缩
+// 返回: uint8 像素类别（1=Gray,2=Gray16,4=NRGBA,8=NRGBA64）
+func tiffCompactPixelKind(format *tiffPixelFormat, jpegCompression bool) uint8 {
+	bits8 := format.bits == 1 || format.bits == 2 || format.bits == 4 || format.bits == 8
+	simpleRange := format.sampleFormat == 1 || (format.sampleFormat == 2 && !format.hasSMin && !format.hasSMax)
+	if (format.photo == 0 || format.photo == 1) && format.alpha == 0 {
+		if bits8 && simpleRange {
+			return 1
+		}
+		return 2
+	}
+	if bits8 && simpleRange && format.alpha != 1 {
+		if format.photo == 0 || format.photo == 1 || format.photo == 2 || (format.photo == 3 && tiffPaletteIs8Bit(format.palette, format.order)) {
+			return 4
+		}
+	}
+	return 8
+}
+
+// allocateTIFFPixelImage 按源位深与色彩通道分配零精度损失的紧凑标准图像缓冲
+// 入参: bounds 图像边界, format TIFF像素格式, jpegCompression 是否为JPEG压缩
+// 返回: image.Image 紧凑像素图像, uint64 每像素字节数
+func allocateTIFFPixelImage(bounds image.Rectangle, format *tiffPixelFormat, jpegCompression bool) (image.Image, uint64) {
+	switch tiffCompactPixelKind(format, jpegCompression) {
+	case 1:
+		return image.NewGray(bounds), 1
+	case 2:
+		return image.NewGray16(bounds), 2
+	case 4:
+		return image.NewNRGBA(bounds), 4
+	default:
+		return image.NewNRGBA64(bounds), 8
+	}
 }
 
 // readTIFFDirectory 读取经典TIFF头及首个目录，限制目录项数量
@@ -776,7 +840,7 @@ func parseTIFFDecodeSpec(data []byte, maxPixels, profileLimit uint64, allowJPEG 
 			hasSMax = true
 		}
 		for i := range int(channels) {
-			if !geometryFinite(sMin[i], sMax[i]) || sMax[i] <= sMin[i] {
+			if !finite2(sMin[i], sMax[i]) || sMax[i] <= sMin[i] {
 				return nil, fmt.Errorf("%w: TIFF signed sample range", ErrInvalid)
 			}
 		}
@@ -951,7 +1015,7 @@ func decodeTIFFImageWithWarning(data []byte, maxPixels uint64, part string, warn
 		orientation: 1,
 	}
 	bounds := image.Rect(0, 0, int(width), int(height))
-	var out *image.NRGBA64
+	var out64 *image.NRGBA64
 	if sampleFormat == 3 {
 		result.native, err = newTIFFFloatComponents(bounds, hdr.colorChannels, alpha != 0, maxPixels)
 		if err != nil {
@@ -963,9 +1027,10 @@ func decodeTIFFImageWithWarning(data []byte, maxPixels uint64, part string, warn
 		if err != nil {
 			return nil, err
 		}
+	} else if jpegCompression && photo == 6 && layout.count == 1 && layout.region(0) == bounds && channels == base {
 	} else {
-		out = image.NewNRGBA64(bounds)
-		result.pixels = out
+		result.pixels, _ = allocateTIFFPixelImage(bounds, &format, jpegCompression)
+		out64, _ = result.pixels.(*image.NRGBA64)
 	}
 	var buffer, combined, floatScratch, reverseScratch []byte
 	if !jpegCompression {
@@ -1034,7 +1099,7 @@ func decodeTIFFImageWithWarning(data []byte, maxPixels uint64, part string, warn
 		}
 		if subsampledYCbCr {
 			for y := range visible.Dy() {
-				format.writeSubsampledYCbCrRow(out, visible.Min.X, visible.Min.Y+y, visible.Dx(), y, layout, buffer, planeOffsets)
+				format.writeSubsampledYCbCrRow(out64, visible.Min.X, visible.Min.Y+y, visible.Dx(), y, layout, buffer, planeOffsets)
 			}
 			continue
 		}
@@ -1063,7 +1128,7 @@ func decodeTIFFImageWithWarning(data []byte, maxPixels uint64, part string, warn
 			} else if result.native != nil {
 				format.writeComponentRange(result.native, visible.Min.X, visible.Min.Y+y, visible.Dx(), row)
 			} else {
-				format.writeRowRange(out, visible.Min.X, visible.Min.Y+y, visible.Dx(), row)
+				format.writeRowImage(result.pixels, visible.Min.X, visible.Min.Y+y, visible.Dx(), row)
 			}
 		}
 	}
@@ -1125,7 +1190,7 @@ func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, maxPixels,
 	}
 	peakMem := uint64(layout.blockBufferSize())
 	if layout.tiled {
-		pixelBytes := uint64(8)
+		pixelBytes := uint64(tiffCompactPixelKind(&format, false))
 		if sampleFormat == 3 {
 			stride := uint64(hdr.colorChannels)
 			if alpha != 0 {
@@ -1155,7 +1220,7 @@ func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, maxPixels,
 		floating:    sampleFormat == 3,
 		orientation: 1,
 	}
-	var bandOut *image.NRGBA64
+	var bandOut64 *image.NRGBA64
 	if sampleFormat == 3 {
 		bandRaster.native, err = newTIFFFloatComponents(bandBounds, hdr.colorChannels, alpha != 0, maxPixels)
 		if err != nil {
@@ -1168,8 +1233,8 @@ func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, maxPixels,
 			return false, err
 		}
 	} else {
-		bandOut = image.NewNRGBA64(bandBounds)
-		bandRaster.pixels = bandOut
+		bandRaster.pixels, _ = allocateTIFFPixelImage(bandBounds, &format, false)
+		bandOut64, _ = bandRaster.pixels.(*image.NRGBA64)
 	}
 	sampler, err := prepareImageConvertSampler(&ImageResource{source: bandRaster}, cfg, profileBudget)
 	if err != nil {
@@ -1214,7 +1279,7 @@ func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, maxPixels,
 				}
 				if subsampledYCbCr {
 					for y := range visH {
-						format.writeSubsampledYCbCrRow(bandOut, visX, y, visW, y, layout, buffer, planeOffsets)
+						format.writeSubsampledYCbCrRow(bandOut64, visX, y, visW, y, layout, buffer, planeOffsets)
 					}
 					continue
 				}
@@ -1243,7 +1308,7 @@ func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, maxPixels,
 					} else if bandRaster.native != nil {
 						format.writeComponentRange(bandRaster.native, visX, y, visW, row)
 					} else {
-						format.writeRowRange(bandOut, visX, y, visW, row)
+						format.writeRowImage(bandRaster.pixels, visX, y, visW, row)
 					}
 				}
 			}
@@ -1282,7 +1347,7 @@ func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, maxPixels,
 				return true, err
 			}
 			if subsampledYCbCr {
-				format.writeSubsampledYCbCrRow(bandOut, 0, 0, int(width), y, layout, buffer, planeOffsets)
+				format.writeSubsampledYCbCrRow(bandOut64, 0, 0, int(width), y, layout, buffer, planeOffsets)
 			} else {
 				for plane := range layout.planes {
 					row := buffer[planeOffsets[plane]+y*layout.rowBytes : planeOffsets[plane]+(y+1)*layout.rowBytes]
@@ -1307,7 +1372,7 @@ func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, maxPixels,
 				} else if bandRaster.native != nil {
 					format.writeComponentRange(bandRaster.native, 0, 0, int(width), row)
 				} else {
-					format.writeRowRange(bandOut, 0, 0, int(width), row)
+					format.writeRowImage(bandRaster.pixels, 0, 0, int(width), row)
 				}
 			}
 			if err := convertSamplerRowToNRGBA(ctx, sampler, &jxrCache, 0, 0, int(width), false, hasBG, bgLinear, bgAlpha, cfg.Negative, cfg.ColorMode, rowBuf); err != nil {
@@ -1394,7 +1459,7 @@ func (d *tiffDirectory) sampleRange(tag uint16, channels int) ([]float64, error)
 		case 12:
 			v = math.Float64frombits(d.order.Uint64(slice))
 		}
-		if !geometryFinite(v) {
+		if !finite1(v) {
 			return nil, fmt.Errorf("%w: TIFF sample range non-finite value", ErrInvalid)
 		}
 		result[i] = v
@@ -2234,6 +2299,8 @@ func (f *tiffPixelFormat) readSampleCode(buf []byte, offset int) float64 {
 func (f *tiffPixelFormat) writeSubsampledYCbCrRow(out *image.NRGBA64, x0, dstY, width, srcY int, layout tiffLayout, block []byte, planeOffsets [5]int) {
 	subX, subY := layout.ycbcrSubX, layout.ycbcrSubY
 	sampleBytes := int(f.bits / 8)
+	off := out.PixOffset(x0, dstY)
+	dst := out.Pix[off : off+width*8]
 	if layout.planes == 1 {
 		uy, ly := srcY/subY, srcY%subY
 		unitSamples := subX*subY + 2
@@ -2244,7 +2311,9 @@ func (f *tiffPixelFormat) writeSubsampledYCbCrRow(out *image.NRGBA64, x0, dstY, 
 			yCode := f.readSampleCode(block, unitOff+(ly*subX+lx)*sampleBytes)
 			cbCode := f.readSampleCode(block, unitOff+(subX*subY)*sampleBytes)
 			crCode := f.readSampleCode(block, unitOff+(subX*subY+1)*sampleBytes)
-			out.SetNRGBA64(x0+x, dstY, f.ycbcrToNRGBA64(yCode, cbCode, crCode, 65535))
+			pixel := f.ycbcrToNRGBA64(yCode, cbCode, crCode, 65535)
+			di := x * 8
+			dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(pixel.R>>8), byte(pixel.R), byte(pixel.G>>8), byte(pixel.G), byte(pixel.B>>8), byte(pixel.B), 255, 255
 		}
 		return
 	}
@@ -2257,13 +2326,225 @@ func (f *tiffPixelFormat) writeSubsampledYCbCrRow(out *image.NRGBA64, x0, dstY, 
 		yCode := f.readSampleCode(block, yRowOff+x*sampleBytes)
 		cbCode := f.readSampleCode(block, cbRowOff+cx*sampleBytes)
 		crCode := f.readSampleCode(block, crRowOff+cx*sampleBytes)
-		out.SetNRGBA64(x0+x, dstY, f.ycbcrToNRGBA64(yCode, cbCode, crCode, 65535))
+		pixel := f.ycbcrToNRGBA64(yCode, cbCode, crCode, 65535)
+		di := x * 8
+		dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(pixel.R>>8), byte(pixel.R), byte(pixel.G>>8), byte(pixel.G), byte(pixel.B>>8), byte(pixel.B), 255, 255
+	}
+}
+
+// writeRowImage 按目标紧凑图像类型将压缩块可见行直接写入像素行切片
+// 入参: out 目标紧凑图像, x0 目标起始列, y 目标行号, width 可见列数, row 完整存储行
+func (f *tiffPixelFormat) writeRowImage(out image.Image, x0, y, width int, row []byte) {
+	switch dst := out.(type) {
+	case *image.Gray:
+		f.writeRowGray(dst, x0, y, width, row)
+	case *image.Gray16:
+		f.writeRowGray16(dst, x0, y, width, row)
+	case *image.NRGBA:
+		f.writeRowNRGBA(dst, x0, y, width, row)
+	case *image.NRGBA64:
+		f.writeRowRange(dst, x0, y, width, row)
+	}
+}
+
+// writeRowGray 将1/2/4/8位灰度存储行按行切片直写至八位灰度图像，支持忽略未指定附加样本
+// 入参: out 目标灰度图像, x0 目标起始列, y 目标行号, width 可见列数, row 完整存储行
+func (f *tiffPixelFormat) writeRowGray(out *image.Gray, x0, y, width int, row []byte) {
+	off := out.PixOffset(x0, y)
+	dst := out.Pix[off : off+width]
+	invert := f.photo == 0
+	chCount := int(f.channels)
+	if chCount != 1 {
+		scale := uint8(255 / ((1 << f.bits) - 1))
+		for x := range width {
+			var g uint8
+			if f.bits == 8 {
+				raw := row[x*chCount]
+				if f.sampleFormat == 2 {
+					g = raw ^ 0x80
+				} else {
+					g = raw
+				}
+			} else {
+				bit := x * chCount * int(f.bits)
+				g = ((row[bit/8] >> uint(8-int(f.bits)-bit%8)) & uint8((1<<f.bits)-1)) * scale
+			}
+			if invert {
+				g = 255 - g
+			}
+			dst[x] = g
+		}
+		return
+	}
+	switch f.bits {
+	case 1:
+		table := &tiffBit1GrayTable[1]
+		if invert {
+			table = &tiffBit1GrayTable[0]
+		}
+		fullBytes := width / 8
+		for bx := range fullBytes {
+			copy(dst[bx*8:bx*8+8], table[row[bx]][:])
+		}
+		if rem := width & 7; rem != 0 {
+			copy(dst[fullBytes*8:], table[row[fullBytes]][:rem])
+		}
+	case 8:
+		if f.sampleFormat == 2 {
+			if invert {
+				for x := range width {
+					dst[x] = 255 - (row[x] ^ 0x80)
+				}
+			} else {
+				for x := range width {
+					dst[x] = row[x] ^ 0x80
+				}
+			}
+			return
+		}
+		if invert {
+			for x := range width {
+				dst[x] = 255 - row[x]
+			}
+			return
+		}
+		copy(dst, row[:width])
+	case 4:
+		for x := range width {
+			v := (row[x>>1] >> uint(4-(x&1)*4)) & 0x0f
+			g := v * 17
+			if invert {
+				g = 255 - g
+			}
+			dst[x] = g
+		}
+	case 2:
+		for x := range width {
+			v := (row[x>>2] >> uint(6-(x&3)*2)) & 0x03
+			g := v * 85
+			if invert {
+				g = 255 - g
+			}
+			dst[x] = g
+		}
+	}
+}
+
+// writeRowGray16 将灰度存储行按行切片直写至十六位大端灰度图像，支持忽略未指定附加样本
+// 入参: out 目标十六位灰度图像, x0 目标起始列, y 目标行号, width 可见列数, row 完整存储行
+func (f *tiffPixelFormat) writeRowGray16(out *image.Gray16, x0, y, width int, row []byte) {
+	off := out.PixOffset(x0, y)
+	dst := out.Pix[off : off+width*2]
+	invert := f.photo == 0
+	chCount := int(f.channels)
+	if chCount == 1 && f.bits == 16 && f.sampleFormat == 1 && !invert && f.order == binary.BigEndian {
+		copy(dst, row[:width*2])
+		return
+	}
+	scale := uint16(65535 / ((1 << f.bits) - 1))
+	for x := range width {
+		var v uint16
+		switch f.bits {
+		case 16:
+			raw := f.order.Uint16(row[x*chCount*2:])
+			if f.sampleFormat == 2 {
+				v = f.signedSample16(raw, 0, 1)
+			} else {
+				v = raw
+			}
+		case 8:
+			raw := uint16(row[x*chCount])
+			if f.sampleFormat == 2 {
+				v = f.signedSample16(raw, 0, scale)
+			} else {
+				v = raw * scale
+			}
+		default:
+			bit := x * chCount * int(f.bits)
+			v = (uint16(row[bit/8]>>uint(8-int(f.bits)-bit%8)) & uint16((1<<f.bits)-1)) * scale
+		}
+		if invert {
+			v = 65535 - v
+		}
+		dst[x*2], dst[x*2+1] = byte(v>>8), byte(v)
+	}
+}
+
+// writeRowNRGBA 将八位等价RGB、RGBA、灰度带透明或八位调色板存储行按行切片直写至NRGBA图像
+// 入参: out 目标八位非预乘图像, x0 目标起始列, y 目标行号, width 可见列数, row 完整存储行
+func (f *tiffPixelFormat) writeRowNRGBA(out *image.NRGBA, x0, y, width int, row []byte) {
+	off := out.PixOffset(x0, y)
+	dst := out.Pix[off : off+width*4]
+	if f.photo == 2 && f.bits == 8 && f.sampleFormat == 1 {
+		if f.channels == 4 && f.alpha != 0 {
+			copy(dst, row[:width*4])
+			return
+		}
+		if f.channels == 3 && f.alpha == 0 {
+			for x := range width {
+				si, di := x*3, x*4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = row[si], row[si+1], row[si+2], 255
+			}
+			return
+		}
+	}
+	chCount := int(f.channels)
+	if f.photo == 3 {
+		stride := 2 * (1 << f.bits)
+		mask := uint8((1 << f.bits) - 1)
+		hiOff := 0
+		if f.order == binary.LittleEndian {
+			hiOff = 1
+		}
+		for x := range width {
+			var idx int
+			if f.bits == 8 {
+				idx = int(row[x*chCount]) * 2
+			} else {
+				bit := x * chCount * int(f.bits)
+				idx = int((row[bit/8]>>uint(8-int(f.bits)-bit%8))&mask) * 2
+			}
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = f.palette[idx+hiOff], f.palette[stride+idx+hiOff], f.palette[2*stride+idx+hiOff], 255
+		}
+		return
+	}
+	scale := uint8(255 / ((1 << f.bits) - 1))
+	for x := range width {
+		var sample [5]uint8
+		for c := range chCount {
+			if f.bits == 8 {
+				raw := row[x*chCount+c]
+				if f.sampleFormat == 2 {
+					sample[c] = raw ^ 0x80
+				} else {
+					sample[c] = raw
+				}
+			} else {
+				bit := (x*chCount + c) * int(f.bits)
+				sample[c] = ((row[bit/8] >> uint(8-int(f.bits)-bit%8)) & uint8((1<<f.bits)-1)) * scale
+			}
+		}
+		if f.photo == 0 {
+			sample[0] = 255 - sample[0]
+		}
+		r, g, b, a := sample[0], sample[0], sample[0], uint8(255)
+		if f.photo == 2 {
+			g, b = sample[1], sample[2]
+		}
+		if f.alpha != 0 {
+			a = sample[chCount-1]
+		}
+		di := x * 4
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = r, g, b, a
 	}
 }
 
 // writeRowRange 将压缩块中的可见行区间转换为非预乘16位颜色，不读取边界填充
 // 入参: out 目标图像, x0 目标起始列, y 目标行号, width 可见列数, row 完整存储行
 func (f *tiffPixelFormat) writeRowRange(out *image.NRGBA64, x0, y, width int, row []byte) {
+	off := out.PixOffset(x0, y)
+	dst := out.Pix[off : off+width*8]
 	scale := uint16(65535 / ((1 << f.bits) - 1))
 	for x := range width {
 		var sample [4]uint16
@@ -2333,7 +2614,8 @@ func (f *tiffPixelFormat) writeRowRange(out *image.NRGBA64, x0, y, width int, ro
 				}
 			}
 		}
-		out.SetNRGBA64(x0+x, y, pixel)
+		di := x * 8
+		dst[di], dst[di+1], dst[di+2], dst[di+3], dst[di+4], dst[di+5], dst[di+6], dst[di+7] = byte(pixel.R>>8), byte(pixel.R), byte(pixel.G>>8), byte(pixel.G), byte(pixel.B>>8), byte(pixel.B), byte(pixel.A>>8), byte(pixel.A)
 	}
 }
 
@@ -2406,7 +2688,7 @@ func (f *tiffPixelFormat) writeFloatRange(out *imageComponents, x0, y, width int
 		alpha := 1.0
 		if f.alpha != 0 {
 			alpha = sample[f.channels-1]
-			if !geometryFinite(alpha) {
+			if !finite1(alpha) {
 				return fmt.Errorf("%w: TIFF non-finite alpha", ErrUnsupported)
 			}
 			alpha = colorClamp(alpha)
@@ -2414,7 +2696,7 @@ func (f *tiffPixelFormat) writeFloatRange(out *imageComponents, x0, y, width int
 		at := (y*out.bounds.Dx() + x0 + x) * stride
 		for channel := range out.channels {
 			value := sample[channel]
-			if !geometryFinite(value) {
+			if !finite1(value) {
 				return fmt.Errorf("%w: TIFF non-finite color", ErrUnsupported)
 			}
 			if f.alpha == 1 {
@@ -2422,7 +2704,7 @@ func (f *tiffPixelFormat) writeFloatRange(out *imageComponents, x0, y, width int
 					value = 0
 				} else {
 					value /= alpha
-					if !geometryFinite(value) {
+					if !finite1(value) {
 						return fmt.Errorf("%w: TIFF non-finite color", ErrUnsupported)
 					}
 					if f.photo == 0 {

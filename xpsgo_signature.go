@@ -15,6 +15,7 @@
 package xpsgo
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto"
@@ -37,6 +38,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -83,6 +85,9 @@ const (
 	signatureCoverageOptionalPart
 	signatureCoverageGroup
 )
+
+// errSignatureFoundMCE 标识前向流式XML校验遇到MCE控制命名空间，需回退完整MCE分析
+var errSignatureFoundMCE = errors.New("signature stream found mce")
 
 // c14n11URI 保存按RFC3986分解的URI结构组件，不含片段
 type c14n11URI struct {
@@ -175,14 +180,63 @@ type SignaturePart struct {
 	Certificates []PartInfo
 }
 
-// signaturePartGraph 保存单次签名关联读取的Context、累计解压预算及已解析证书缓存，不修改共享包索引
+// signatureDigestKey 按规范化部件键、摘要算法与完整变换序列标识跨签名共享摘要缓存项
+type signatureDigestKey struct {
+	part         string
+	digestMethod string
+	transformKey string
+}
+
+// signatureDigestCacheEntry 保存单个部件摘要缓存值与等价工作字节数
+type signatureDigestCacheEntry struct {
+	digest []byte
+	work   int64
+}
+
+// signatureRelsKey 按规范化部件键与完整变换序列标识跨签名共享变换输出缓存项
+type signatureRelsKey struct {
+	part         string
+	transformKey string
+}
+
+// signatureRelsCacheEntry 保存单个关系或XML变换链的规范化输出字节与等价工作字节数
+type signatureRelsCacheEntry struct {
+	data []byte
+	work int64
+}
+
+// signatureMCEKey 按小写部件键与媒体类型标识单次验签上下文内的XML MCE扫描缓存项
+type signatureMCEKey struct {
+	part  string
+	media string
+}
+
+// signatureMCEEntry 保存单遍流式XML MCE校验结论、可选完整结果映射与延迟抛出的XML错误
+type signatureMCEEntry struct {
+	noMCE    bool
+	needFull bool
+	xmlErr   error
+	byNS     map[string][]string
+}
+
+// signatureVerifyCache 保存单次验证上下文内跨签名共享的部件摘要、关系规范化与XML MCE校验并发安全缓存
+type signatureVerifyCache struct {
+	mu      sync.Mutex
+	digests map[signatureDigestKey]signatureDigestCacheEntry
+	rels    map[signatureRelsKey]signatureRelsCacheEntry
+	mce     map[signatureMCEKey]*signatureMCEEntry
+}
+
+// signaturePartGraph 保存单次签名关联读取的Context、累计解压预算、跨签名缓存及已解析证书缓存，不修改共享包索引
 type signaturePartGraph struct {
+	mu        sync.Mutex
 	pkg       *packageReader
 	context   context.Context
 	remaining int64
 	maximum   int
 	work      func(uint64) error
 	certs     map[[32]byte]*x509.Certificate
+	cache     *signatureVerifyCache
 }
 
 // SignatureCoverage 保存同一签名的部件及关系覆盖差异，不表示密码学验证或证书信任成立
@@ -258,6 +312,19 @@ type signatureCanonicalOptions struct {
 	selectElement func(*xmlElement, []xml.Name) bool
 }
 
+// signatureHashPartReader 将ZIP逻辑部件全部物理分片顺序读取并同步写入摘要计算器，支持同遍流式XML MCE校验
+type signatureHashPartReader struct {
+	ctx      context.Context
+	name     string
+	files    []*zip.File
+	index    int
+	current  io.ReadCloser
+	count    uint64
+	h        hash.Hash
+	readErr  error
+	finished bool
+}
+
 // ReadSignature 读取已通过签名源关联的XML签名声明，校验OPC结构、引用及声明时间，不执行密码学或信任验证
 // 关联与签名读取共用MaxPackageBytes预算，签名XML另受元数据及复杂度上限约束，失败时不返回部分结果
 // 入参: ctx 取消Context，nil采用Background, part 签名部件的包根URI
@@ -272,6 +339,194 @@ func (r *Reader) ReadSignature(ctx context.Context, part string) (*SignatureInfo
 	return result, err
 }
 
+// SignatureBindings 按SpotID与Signature.Id规则读取固定文档签署请求与签名的声明关联，不执行密码学或覆盖验证
+// 全部请求、签名与关系读取共用本次MaxPackageBytes预算，失败时不返回部分结果
+// 入参: ctx 取消Context，nil采用Background
+// 返回: []SignatureBinding 独立声明关联，失败无部分结果, error 关联、XML、能力、资源、关闭或取消错误
+func (r *Reader) SignatureBindings(ctx context.Context) ([]SignatureBinding, error) {
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	ctx = normalizeContext(ctx)
+	g := signaturePartGraph{context: ctx, remaining: r.limits.MaxPackageBytes, cache: newSignatureVerifyCache()}
+	pkg := *r.pkg
+	pkg.beforeRead, g.pkg = g.readAllowance, &pkg
+	requests, err := g.definitions(r.documents, r.format, r.limits)
+	if err != nil {
+		return nil, err
+	}
+	if len(requests) == 0 {
+		return nil, ctx.Err()
+	}
+	byID := make(map[string][]PartInfo)
+	for _, part := range requests {
+		for _, definition := range part.Definitions {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			byID[definition.ID] = nil
+		}
+	}
+	parts, err := g.read()
+	if err != nil {
+		return nil, err
+	}
+	for _, part := range parts {
+		data, err := pkg.readItemsContext(ctx, strings.ToLower(part.Part.Name), min(r.limits.MaxPartBytes, r.limits.MaxMetadataBytes))
+		if err != nil {
+			return nil, &PartError{Part: part.Part.Name, Err: err}
+		}
+		info, err := readPackageSignatureXML(data, r.limits, ctx, &g, part.Part.Name)
+		if err != nil {
+			return nil, &PartError{Part: part.Part.Name, Element: "Signature", Err: err}
+		}
+		if _, requested := byID[info.ID]; requested {
+			byID[info.ID] = append(byID[info.ID], part.Part)
+		}
+	}
+	var result []SignatureBinding
+	for _, part := range requests {
+		for _, definition := range part.Definitions {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			result = append(result, SignatureBinding{DefinitionPart: part.Part, ID: definition.ID, Signatures: slices.Clone(byID[definition.ID])})
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// SignatureParts 按OPC关系读取签名及独立证书部件索引，校验签名源唯一性与目标类型，不读取载荷或执行验证
+// 关系读取共用MaxPackageBytes预算，结果按部件URI排序并合并重复关系，失败时不返回部分结果
+// 入参: ctx 取消Context，nil采用Background
+// 返回: []SignaturePart 独立索引，无签名时为空，失败时不返回部分结果, error 结构、资源、关闭或取消错误
+func (r *Reader) SignatureParts(ctx context.Context) ([]SignaturePart, error) {
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	ctx = normalizeContext(ctx)
+	g := signaturePartGraph{context: ctx, remaining: r.limits.MaxPackageBytes, cache: newSignatureVerifyCache()}
+	pkg := *r.pkg
+	pkg.beforeRead = g.readAllowance
+	g.pkg = &pkg
+	return g.read()
+}
+
+// SignatureCoverage 检查单个签名声明是否覆盖当前文档要求的全部部件与关系，不合并多签名或执行密码学验证
+// 按当前方言规则处理缩略图，关系筛选保留原始OPC词元与大小写
+// 入参: ctx 取消Context，nil采用Background, part 已关联签名部件的包根URI
+// 返回: *SignatureCoverage 独立覆盖差异，结构或能力错误时为空, error 读取、结构、资源、关闭或取消错误
+func (r *Reader) SignatureCoverage(ctx context.Context, part string) (*SignatureCoverage, error) {
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	ctx = normalizeContext(ctx)
+	info, _, graph, err := r.loadSignature(ctx, part)
+	if err != nil {
+		return nil, err
+	}
+	return r.signatureCoverage(info, graph)
+}
+
+// Read 读取下一段解压字节、校验单分片声明长度并同步馈入哈希计算器
+// 入参: dst 目标字节切片
+// 返回: int 实际读取字节数, error 读取或EOF错误
+func (r *signatureHashPartReader) Read(dst []byte) (int, error) {
+	if r.readErr != nil {
+		return 0, r.readErr
+	}
+	for {
+		if err := checkContext(r.ctx); err != nil {
+			r.closeCurrent()
+			r.readErr = err
+			return 0, err
+		}
+		if r.current == nil {
+			if r.index >= len(r.files) {
+				r.finished = true
+				return 0, io.EOF
+			}
+			rc, err := r.files[r.index].Open()
+			if err != nil {
+				r.readErr = &packageReadError{err: fmt.Errorf("%w: signature part %s: %w", ErrInvalid, r.name, err)}
+				return 0, r.readErr
+			}
+			r.current = rc
+			r.count = 0
+		}
+		file := r.files[r.index]
+		n, err := r.current.Read(dst)
+		if uint64(n) > file.UncompressedSize64-r.count {
+			r.closeCurrent()
+			r.readErr = &packageReadError{err: fmt.Errorf("%w: signature part %s exceeds declared size", ErrInvalid, r.name)}
+			return 0, r.readErr
+		}
+		r.count += uint64(n)
+		if n > 0 {
+			if _, wErr := r.h.Write(dst[:n]); wErr != nil {
+				r.closeCurrent()
+				r.readErr = wErr
+				return 0, wErr
+			}
+		}
+		if err != nil {
+			closeErr := r.current.Close()
+			r.current = nil
+			if err != io.EOF {
+				r.readErr = &packageReadError{err: fmt.Errorf("%w: signature part %s: %w", ErrInvalid, r.name, err)}
+				return 0, r.readErr
+			}
+			if closeErr != nil {
+				r.readErr = &packageReadError{err: fmt.Errorf("%w: signature part %s: %w", ErrInvalid, r.name, closeErr)}
+				return 0, r.readErr
+			}
+			if r.count != file.UncompressedSize64 {
+				r.readErr = &packageReadError{err: fmt.Errorf("%w: signature part %s size or close", ErrInvalid, r.name)}
+				return 0, r.readErr
+			}
+			r.index++
+			if n > 0 {
+				return n, nil
+			}
+			continue
+		}
+		if n == 0 {
+			r.closeCurrent()
+			r.readErr = &packageReadError{err: fmt.Errorf("%w: signature part %s: %w", ErrInvalid, r.name, io.ErrNoProgress)}
+			return 0, r.readErr
+		}
+		return n, nil
+	}
+}
+
+// newSignatureVerifyCache 初始化单次验签上下文的跨签名共享缓存
+// 返回: *signatureVerifyCache 并发安全验签缓存
+func newSignatureVerifyCache() *signatureVerifyCache {
+	return &signatureVerifyCache{
+		digests: make(map[signatureDigestKey]signatureDigestCacheEntry),
+		rels:    make(map[signatureRelsKey]signatureRelsCacheEntry),
+		mce:     make(map[signatureMCEKey]*signatureMCEEntry),
+	}
+}
+
+// signatureNamespacesKey 将调用方附加理解的扩展命名空间编码为稳定缓存键
+// 入参: namespaces 调用方声明理解的扩展命名空间列表
+// 返回: string 稳定命名空间缓存键
+func signatureNamespacesKey(namespaces []string) string {
+	if len(namespaces) == 0 {
+		return ""
+	}
+	sorted := slices.Clone(namespaces)
+	slices.Sort(sorted)
+	return strings.Join(sorted, "\x00")
+}
+
 // loadSignature 在持有阅读器读锁时共用关联读取、原始XML及内容类型检查，返回同一次读取的验证输入
 // 入参: ctx 非nil取消Context, part 签名部件的包根URI
 // 返回: *SignatureInfo 声明信息, []byte 独立原始XML, *signaturePartGraph 本次读取预算, error 读取或声明错误
@@ -280,7 +535,7 @@ func (r *Reader) loadSignature(ctx context.Context, part string) (*SignatureInfo
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	g := signaturePartGraph{context: ctx, remaining: r.limits.MaxPackageBytes}
+	g := signaturePartGraph{context: ctx, remaining: r.limits.MaxPackageBytes, cache: newSignatureVerifyCache()}
 	pkg := *r.pkg
 	pkg.beforeRead, g.pkg = g.readAllowance, &pkg
 	parts, err := g.read()
@@ -534,69 +789,143 @@ func signatureAttributes(node *xmlElement, allowed ...string) (map[string]string
 	return attrs, nil
 }
 
-// SignatureBindings 按SpotID与Signature.Id规则读取固定文档签署请求与签名的声明关联，不执行密码学或覆盖验证
-// 全部请求、签名与关系读取共用本次MaxPackageBytes预算，失败时不返回部分结果
-// 入参: ctx 取消Context，nil采用Background
-// 返回: []SignatureBinding 独立声明关联，失败无部分结果, error 关联、XML、能力、资源、关闭或取消错误
-func (r *Reader) SignatureBindings(ctx context.Context) ([]SignatureBinding, error) {
-	if err := r.readLock(); err != nil {
-		return nil, err
+// closeCurrent 关闭当前打开的ZIP分片流
+func (r *signatureHashPartReader) closeCurrent() {
+	if r.current != nil {
+		_ = r.current.Close()
+		r.current = nil
 	}
-	defer r.mu.RUnlock()
-	ctx = normalizeContext(ctx)
-	g := signaturePartGraph{context: ctx, remaining: r.limits.MaxPackageBytes}
-	pkg := *r.pkg
-	pkg.beforeRead, g.pkg = g.readAllowance, &pkg
-	requests, err := g.definitions(r.documents, r.format, r.limits)
-	if err != nil {
-		return nil, err
-	}
-	if len(requests) == 0 {
-		return nil, ctx.Err()
-	}
-	byID := make(map[string][]PartInfo)
-	for _, part := range requests {
-		for _, definition := range part.Definitions {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			byID[definition.ID] = nil
-		}
-	}
-	parts, err := g.read()
-	if err != nil {
-		return nil, err
-	}
-	for _, part := range parts {
-		data, err := pkg.readItemsContext(ctx, strings.ToLower(part.Part.Name), min(r.limits.MaxPartBytes, r.limits.MaxMetadataBytes))
-		if err != nil {
-			return nil, &PartError{Part: part.Part.Name, Err: err}
-		}
-		info, err := readPackageSignatureXML(data, r.limits, ctx, &g, part.Part.Name)
-		if err != nil {
-			return nil, &PartError{Part: part.Part.Name, Element: "Signature", Err: err}
-		}
-		if _, requested := byID[info.ID]; requested {
-			byID[info.ID] = append(byID[info.ID], part.Part)
-		}
-	}
-	var result []SignatureBinding
-	for _, part := range requests {
-		for _, definition := range part.Definitions {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			result = append(result, SignatureBinding{DefinitionPart: part.Part, ID: definition.ID, Signatures: slices.Clone(byID[definition.ID])})
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return result, nil
 }
 
-// signatureHashPart 分块读取原始逻辑部件并验证每个ZIP分片的尺寸及CRC，不复制完整部件
-// 入参: ctx 取消Context, pkg 本次验证的包读取器, name 规范部件名称, h 标准摘要器
+// drain 读取并哈希剩余未消费分片字节，确保摘要与分片长度校验完整执行
+// 返回: error 读取、长度、CRC或取消错误
+func (r *signatureHashPartReader) drain() error {
+	if r.readErr != nil {
+		return r.readErr
+	}
+	if r.finished {
+		return checkContext(r.ctx)
+	}
+	buf := make([]byte, 32<<10)
+	for {
+		_, err := r.Read(buf)
+		if err != nil {
+			if err == io.EOF {
+				return checkContext(r.ctx)
+			}
+			return err
+		}
+	}
+}
+
+// scanSignatureStreamNoMCE 在不构建XML树的前提下前向校验XML流并检测是否存在MCE命名空间声明或使用
+// 入参: input XML字节输入流, limits XML资源上限, ctx 取消Context
+// 返回: bool 是否检测到MCE命名空间, error XML语法、预算或取消错误
+func scanSignatureStreamNoMCE(input io.Reader, limits Limits, ctx context.Context) (bool, error) {
+	err := scanXMLReader(input, limits, ctx, func(token xml.Token, node *xmlElement, _, _ int64) error {
+		if _, start := token.(xml.StartElement); !start {
+			return nil
+		}
+		if node.Name.Space == mcNamespace {
+			return errSignatureFoundMCE
+		}
+		for _, attr := range node.Attr {
+			if attr.Name.Space == mcNamespace {
+				return errSignatureFoundMCE
+			}
+			if (attr.Name.Space == xmlnsNamespace || attr.Name == (xml.Name{Local: "xmlns"})) && attr.Value == mcNamespace {
+				return errSignatureFoundMCE
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, errSignatureFoundMCE) {
+		return true, nil
+	}
+	return false, err
+}
+
+// signatureHashPartAndMCE 在解压计算部件摘要的同一遍中对XML部件流式执行无DOM的MCE预检并写入跨签名缓存
+// 入参: ctx 取消Context, pkg 包读取器, name 规范部件名, media 小写无参数媒体类型, h 目标哈希器, cache 可选跨签名缓存, limits XML上限
+// 返回: error 读取、解压、尺寸、预算或取消错误
+func signatureHashPartAndMCE(ctx context.Context, pkg *packageReader, name, media string, h hash.Hash, cache *signatureVerifyCache, limits Limits) error {
+	if cache == nil || !compositionXML(media) {
+		return signatureHashPart(ctx, pkg, name, h)
+	}
+	key := strings.ToLower(name)
+	mceKey := signatureMCEKey{part: key, media: strings.ToLower(media)}
+	cache.mu.Lock()
+	_, already := cache.mce[mceKey]
+	cache.mu.Unlock()
+	if already {
+		return signatureHashPart(ctx, pkg, name, h)
+	}
+	size, err := pkg.partSize(key)
+	if err != nil {
+		return err
+	}
+	limit := min(pkg.limits.MaxPartBytes, pkg.limits.MaxPackageBytes)
+	if opcRelationshipName(name) {
+		limit = min(limit, pkg.limits.MaxMetadataBytes)
+	}
+	if pkg.beforeRead != nil {
+		allowed, err := pkg.beforeRead(key, size, limit)
+		if err != nil {
+			return err
+		}
+		if allowed < 0 {
+			return fmt.Errorf("%w: signature part read allowance", ErrLimit)
+		}
+		limit = min(limit, allowed)
+	}
+	if size > uint64(limit) {
+		return fmt.Errorf("%w: signature raw part bytes", ErrLimit)
+	}
+	mceLimit := signaturePartByteLimit(name, media, limits)
+	recordMCE := func(entry *signatureMCEEntry) {
+		cache.mu.Lock()
+		if _, exists := cache.mce[mceKey]; !exists {
+			cache.mce[mceKey] = entry
+		}
+		cache.mu.Unlock()
+	}
+	if size > uint64(mceLimit) {
+		recordMCE(&signatureMCEEntry{xmlErr: fmt.Errorf("%w: signed XML namespace inspection bytes", ErrLimit)})
+		if data, present := pkg.data[key]; present {
+			return signatureHashBytes(ctx, h, data)
+		}
+		reader := &signatureHashPartReader{ctx: ctx, name: name, files: pkg.parts[key], h: h}
+		defer reader.closeCurrent()
+		return reader.drain()
+	}
+	scanLimits := limits
+	scanLimits.MaxPartBytes = min(limits.MaxPartBytes, mceLimit)
+	if data, present := pkg.data[key]; present {
+		if err := signatureHashBytes(ctx, h, data); err != nil {
+			return err
+		}
+		hasMCE, xmlErr := scanSignatureStreamNoMCE(bytes.NewReader(data), scanLimits, ctx)
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		recordMCE(&signatureMCEEntry{noMCE: !hasMCE && xmlErr == nil, needFull: hasMCE, xmlErr: xmlErr})
+		return nil
+	}
+	reader := &signatureHashPartReader{ctx: ctx, name: name, files: pkg.parts[key], h: h}
+	defer reader.closeCurrent()
+	hasMCE, xmlErr := scanSignatureStreamNoMCE(reader, scanLimits, ctx)
+	if reader.readErr != nil {
+		return reader.readErr
+	}
+	if err := reader.drain(); err != nil {
+		return err
+	}
+	recordMCE(&signatureMCEEntry{noMCE: !hasMCE && xmlErr == nil, needFull: hasMCE, xmlErr: xmlErr})
+	return nil
+}
+
+// signatureHashPart 按分片流式读取原始包部件并写入摘要计算器，受签名图累计字节预算与声明长度约束
+// 入参: ctx 取消Context, pkg 私有包读取器, name 规范部件URI, h 目标哈希器
 // 返回: error 读取、解压、尺寸、预算或取消错误
 func signatureHashPart(ctx context.Context, pkg *packageReader, name string, h hash.Hash) error {
 	key := strings.ToLower(name)
@@ -669,23 +998,6 @@ func signatureHashPart(ctx context.Context, pkg *packageReader, name string, h h
 		}
 	}
 	return checkContext(ctx)
-}
-
-// SignatureParts 按OPC关系读取签名及独立证书部件索引，校验签名源唯一性与目标类型，不读取载荷或执行验证
-// 关系读取共用MaxPackageBytes预算，结果按部件URI排序并合并重复关系，失败时不返回部分结果
-// 入参: ctx 取消Context，nil采用Background
-// 返回: []SignaturePart 独立索引，无签名时为空，失败时不返回部分结果, error 结构、资源、关闭或取消错误
-func (r *Reader) SignatureParts(ctx context.Context) ([]SignaturePart, error) {
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	ctx = normalizeContext(ctx)
-	g := signaturePartGraph{context: ctx, remaining: r.limits.MaxPackageBytes}
-	pkg := *r.pkg
-	pkg.beforeRead = g.readAllowance
-	g.pkg = &pkg
-	return g.read()
 }
 
 // read 校验签名源及所有声明签名的关联，证书部件可以共享或不随包提供
@@ -856,6 +1168,8 @@ func (g *signaturePartGraph) readAllowance(key string, size uint64, limit int64)
 	if err := g.context.Err(); err != nil {
 		return 0, err
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if size > uint64(g.remaining) {
 		return 0, fmt.Errorf("%w: signature graph part %s exceeds byte budget", ErrLimit, key)
 	}
@@ -866,23 +1180,6 @@ func (g *signaturePartGraph) readAllowance(key string, size uint64, limit int64)
 	}
 	g.remaining -= int64(size)
 	return min(limit, int64(size)), nil
-}
-
-// SignatureCoverage 检查单个签名声明是否覆盖当前文档要求的全部部件与关系，不合并多签名或执行密码学验证
-// 按当前方言规则处理缩略图，关系筛选保留原始OPC词元与大小写
-// 入参: ctx 取消Context，nil采用Background, part 已关联签名部件的包根URI
-// 返回: *SignatureCoverage 独立覆盖差异，结构或能力错误时为空, error 读取、结构、资源、关闭或取消错误
-func (r *Reader) SignatureCoverage(ctx context.Context, part string) (*SignatureCoverage, error) {
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	ctx = normalizeContext(ctx)
-	info, _, graph, err := r.loadSignature(ctx, part)
-	if err != nil {
-		return nil, err
-	}
-	return r.signatureCoverage(info, graph)
 }
 
 // signatureCoverage 在调用方持有读锁时复用已加载的签名与累计读取预算
@@ -1228,6 +1525,7 @@ func signatureNamespaces(info *SignatureInfo, data []byte, graph *signaturePartG
 		return nil, err
 	}
 	seen := make(map[string]bool)
+	nsKey := signatureNamespacesKey(namespaces)
 	for _, reference := range info.Parts {
 		if err := graph.context.Err(); err != nil {
 			return nil, err
@@ -1245,17 +1543,86 @@ func signatureNamespaces(info *SignatureInfo, data []byte, graph *signaturePartG
 			continue
 		}
 		partName := graph.pkg.names[key]
-		data, err := graph.pkg.readItemsContext(graph.context, key, signaturePartByteLimit(reference.Part, media, graph.pkg.limits))
+		if partName == "" {
+			partName = reference.Part
+		}
+		mceKey := signatureMCEKey{part: key, media: strings.ToLower(media)}
+		if graph.cache != nil {
+			graph.cache.mu.Lock()
+			cached := graph.cache.mce[mceKey]
+			var cachedUnknown []string
+			hasByNS := false
+			if cached != nil && cached.byNS != nil {
+				cachedUnknown, hasByNS = cached.byNS[nsKey]
+			}
+			graph.cache.mu.Unlock()
+			if cached != nil {
+				if cached.xmlErr != nil {
+					return nil, &PartError{Part: partName, Err: cached.xmlErr}
+				}
+				if cached.noMCE {
+					if graph.work != nil {
+						for _, namespace := range namespaces {
+							if err := checkContext(graph.context); err != nil {
+								return nil, err
+							}
+							if err := graph.work(uint64(len(namespace)) + 1); err != nil {
+								return nil, &PartError{Part: partName, Err: err}
+							}
+						}
+					}
+					continue
+				}
+				if hasByNS {
+					if graph.work != nil {
+						for _, namespace := range namespaces {
+							if err := checkContext(graph.context); err != nil {
+								return nil, err
+							}
+							if err := graph.work(uint64(len(namespace)) + 1); err != nil {
+								return nil, &PartError{Part: partName, Err: err}
+							}
+						}
+					}
+					for _, namespace := range cachedUnknown {
+						if len(result) >= graph.pkg.limits.MaxXMLNodes {
+							return nil, fmt.Errorf("%w: signature namespace evidence count", ErrLimit)
+						}
+						result = append(result, SignatureNamespace{Part: partName, Namespace: namespace})
+					}
+					continue
+				}
+			}
+		}
+		partData, err := graph.pkg.readItemsContext(graph.context, key, signaturePartByteLimit(reference.Part, media, graph.pkg.limits))
 		if err != nil {
 			if errors.Is(err, ErrNotFound) && signatureReferenceHasRelationshipTransform(reference) {
-				data = []byte(opcEmptyRelationshipsXML)
+				partData = []byte(opcEmptyRelationshipsXML)
 				partName = reference.Part
 			} else {
 				return nil, &PartError{Part: reference.Part, Err: err}
 			}
 		}
-		if err := inspect(partName, media, data, nil); err != nil {
+		beforeLen := len(result)
+		if err := inspect(partName, media, partData, nil); err != nil {
 			return nil, err
+		}
+		if graph.cache != nil {
+			found := make([]string, len(result)-beforeLen)
+			for i := range found {
+				found[i] = result[beforeLen+i].Namespace
+			}
+			graph.cache.mu.Lock()
+			entry := graph.cache.mce[mceKey]
+			if entry == nil {
+				entry = &signatureMCEEntry{}
+				graph.cache.mce[mceKey] = entry
+			}
+			if entry.byNS == nil {
+				entry.byNS = make(map[string][]string, 1)
+			}
+			entry.byNS[nsKey] = found
+			graph.cache.mu.Unlock()
 		}
 	}
 	slices.SortFunc(result, func(a, b SignatureNamespace) int {

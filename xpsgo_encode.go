@@ -33,6 +33,13 @@ const hexUpperDigits = "0123456789ABCDEF"
 // encodeBufPool 复用页面与XML直写字节缓冲区以降低频繁小对象分配
 var encodeBufPool = sync.Pool{New: func() any { return bytes.NewBuffer(make([]byte, 0, 4096)) }}
 
+// directPageEncoderPool 复用单遍页面直写编码器及其内部映射与临时字节切片以降低高频页面编码分配
+var directPageEncoderPool = sync.Pool{New: func() any {
+	d := &directPageEncoder{scratch: make([]byte, 0, 512)}
+	d.stepFn = d.step
+	return d
+}}
+
 // EncodeOptions 设置页面、资源字典或释放提示编码的方言、部件名、紧凑输出及资源上限，零值字段采用默认值
 // Format未指定时页面编码沿用Page.Format，缺省采用OpenXPS；Part用于EncodeDiscardControl或EncodeResourceDictionary
 // Compact启用后连ContextColor实色画刷也按属性简写输出；MaxPartBytes、MaxXMLDepth与MaxXMLNodes分别约束输出字节、嵌套深度与模型展开工作量
@@ -122,6 +129,7 @@ type directPageEncoder struct {
 	ctx             context.Context
 	buf             *bytes.Buffer
 	scratch         []byte
+	stepFn          func(int) error
 	active          map[any]bool
 	elemCount       map[Element]int
 	mainElemCount   map[Element]int
@@ -150,24 +158,6 @@ func DefaultEncodeOptions() EncodeOptions {
 	return EncodeOptions{Format: FormatOpenXPS, Limits: DefaultLimits()}
 }
 
-// acquireEncodeBuffer 从对象池借用并清空字节缓冲区
-// 返回: *bytes.Buffer 可写空缓冲区
-func acquireEncodeBuffer() *bytes.Buffer {
-	buf := encodeBufPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	return buf
-}
-
-// releaseEncodeBuffer 将容量受控的字节缓冲区清空后归还对象池
-// 入参: buf 待归还缓冲区
-func releaseEncodeBuffer(buf *bytes.Buffer) {
-	if buf == nil || buf.Cap() > 1<<20 {
-		return
-	}
-	buf.Reset()
-	encodeBufPool.Put(buf)
-}
-
 // EncodePage 将页面模型编码为UTF-8固定页面XML，不验证外部资源二进制内容，调用期间模型不得修改
 // 资源URI按所属模型Part转为页面相对路径，Page.Part为空时以包根为基准，FontPart非空时优先于FontURI
 // 入参: ctx 取消Context，nil采用Background, output 输出流, page 页面模型, options 编码选项，nil采用默认值
@@ -187,6 +177,94 @@ func EncodePage(ctx context.Context, output io.Writer, page *Page, options *Enco
 		return counted.count, err
 	}
 	return counted.count, checkContext(ctx)
+}
+
+// acquireDirectPageEncoder 从对象池借用并初始化单遍页面直写编码器
+// 返回: *directPageEncoder 可用编码器实例
+func acquireDirectPageEncoder() *directPageEncoder {
+	return directPageEncoderPool.Get().(*directPageEncoder)
+}
+
+// releaseDirectPageEncoder 清空单遍页面直写编码器引用并在容量受控时归还对象池
+// 入参: d 待归还编码器
+func releaseDirectPageEncoder(d *directPageEncoder) {
+	if d == nil {
+		return
+	}
+	d.ctx = nil
+	d.buf = nil
+	d.ns = ""
+	d.part = ""
+	d.pageTargetNames = nil
+	d.pageNavs = nil
+	d.deps = nil
+	d.glyphUsages = nil
+	if cap(d.scratch) > 64<<10 {
+		d.scratch = make([]byte, 0, 512)
+	} else {
+		d.scratch = d.scratch[:0]
+	}
+	if len(d.active) > 256 {
+		d.active = nil
+	} else {
+		clear(d.active)
+	}
+	if len(d.elemCount) > 256 {
+		d.elemCount = nil
+		d.mainElemCount = nil
+	} else {
+		clear(d.elemCount)
+		clear(d.mainElemCount)
+	}
+	if len(d.emittedName) > 256 {
+		d.emittedName = nil
+	} else {
+		clear(d.emittedName)
+	}
+	if len(d.seenNames) > 256 {
+		d.seenNames = nil
+	} else {
+		clear(d.seenNames)
+	}
+	if len(d.remoteSeen) > 256 {
+		d.remoteSeen = nil
+	} else {
+		clear(d.remoteSeen)
+	}
+	if len(d.refCache) > 256 {
+		d.refCache = nil
+	} else {
+		clear(d.refCache)
+	}
+	if len(d.relCache) > 256 {
+		d.relCache = nil
+	} else {
+		clear(d.relCache)
+	}
+	if len(d.depSeen) > 256 {
+		d.depSeen = nil
+	} else {
+		clear(d.depSeen)
+	}
+	directPageEncoderPool.Put(d)
+}
+
+// acquireEncodeBuffer 从对象池借用并清空字节缓冲区
+// 返回: *bytes.Buffer 可写空缓冲区
+func acquireEncodeBuffer() *bytes.Buffer {
+	buf := encodeBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+// releaseEncodeBuffer 将容量受控的字节缓冲区清空后归还对象池
+// 入参: buf 待归还缓冲区
+func releaseEncodeBuffer(buf *bytes.Buffer) {
+	if buf == nil || buf.Cap() > 1<<20 {
+		return
+	}
+	buf.Reset()
+	encodeBufPool.Put(buf)
 }
 
 // encodePageDirect 单遍校验页面模型并直写UTF-8 XML字节，同步收集目标名称、导航引用、直接依赖与字形使用列表
@@ -234,25 +312,34 @@ func encodePageDirectBuffer(ctx context.Context, page *Page, options *EncodeOpti
 		}
 	}
 	buf := acquireEncodeBuffer()
-	d := directPageEncoder{
-		format:      configuration.Format,
-		ns:          ns,
-		part:        part,
-		limits:      configuration.Limits,
-		compact:     configuration.Compact,
-		collectMeta: collectMeta,
-		ctx:         ctx,
-		buf:         buf,
-	}
+	d := acquireDirectPageEncoder()
+	d.format = configuration.Format
+	d.ns = ns
+	d.part = part
+	d.limits = configuration.Limits
+	d.compact = configuration.Compact
+	d.collectMeta = collectMeta
+	d.ctx = ctx
+	d.buf = buf
+	d.remoteCount = 0
+	d.inVisualBrush = 0
+	d.inResourceDict = 0
+	d.prescanWork = 0
+	d.work = 0
+	d.hasResourceKeys = false
+	d.hasRemoteDict = false
 	if err := d.prescanPage(page); err != nil {
+		releaseDirectPageEncoder(d)
 		releaseEncodeBuffer(buf)
 		return nil, Limits{}, nil, err
 	}
 	if err := d.writePage(page); err != nil {
+		releaseDirectPageEncoder(d)
 		releaseEncodeBuffer(buf)
 		return nil, Limits{}, nil, err
 	}
 	if err := checkContext(ctx); err != nil {
+		releaseDirectPageEncoder(d)
 		releaseEncodeBuffer(buf)
 		return nil, Limits{}, nil, err
 	}
@@ -265,6 +352,7 @@ func encodePageDirectBuffer(ctx context.Context, page *Page, options *EncodeOpti
 			glyphUsages:     d.glyphUsages,
 		}
 	}
+	releaseDirectPageEncoder(d)
 	return buf, configuration.Limits, res, nil
 }
 
@@ -403,10 +491,10 @@ func encodeResourceDictionaryRoot(ctx context.Context, dict *ResourceDictionary,
 	if err := validateFixedNames(root, p.format); err != nil {
 		return nil, Limits{}, err
 	}
+	ns := formatNamespace(p.format)
 	checker := &resourceParser{
-		format: p.format, limits: p.limits, context: ctx,
-		graph:  &resourceGraph{PagePart: part, Bindings: make(map[*xmlElement]map[string]*resourceDefinition), Parts: make(map[*xmlElement]string)},
-		remote: make(map[string]*resourceScope),
+		format: p.format, ns: ns, keyNS: ns + "/resourcedictionary-key", limits: p.limits, context: ctx,
+		graph: &resourceGraph{PagePart: part},
 	}
 	if _, err := checker.dictionary(root, part, nil, true, 1); err != nil {
 		return nil, Limits{}, err
@@ -1015,7 +1103,7 @@ func (d *directPageEncoder) writeNameAttr(raw, elemName string) error {
 // 入参: value 页面模型
 // 返回: error 模型、资源、命名、取消或预算错误
 func (d *directPageEncoder) writePage(value *Page) error {
-	if !geometryFinite(value.Width, value.Height) || value.Width < 1 || value.Height < 1 || !fixedLanguageTag(value.Language) {
+	if !finite2(value.Width, value.Height) || value.Width < 1 || value.Height < 1 || !fixedLanguageTag(value.Language) {
 		return fmt.Errorf("%w: page dimensions or language", ErrInvalid)
 	}
 	if err := d.step(1); err != nil {
@@ -1048,7 +1136,7 @@ func (d *directPageEncoder) writePage(value *Page) error {
 	}
 	if value.HasContentBox || value.ContentBox != (Rect{}) && value.ContentBox != (Rect{Width: value.Width, Height: value.Height}) {
 		b := value.ContentBox
-		if !geometryFinite(b.X, b.Y, b.Width, b.Height) || b.Width < 0 || b.Height < 0 || b.X < 0 || b.Y < 0 || b.X >= value.Width || b.Y >= value.Height || b.Width > value.Width-b.X || b.Height > value.Height-b.Y {
+		if !finite4(b.X, b.Y, b.Width, b.Height) || b.Width < 0 || b.Height < 0 || b.X < 0 || b.Y < 0 || b.X >= value.Width || b.Y >= value.Height || b.Width > value.Width-b.X || b.Height > value.Height-b.Y {
 			return fmt.Errorf("%w: invalid page ContentBox", ErrInvalid)
 		}
 		d.scratch = appendRect(d.scratch[:0], b)
@@ -1058,7 +1146,7 @@ func (d *directPageEncoder) writePage(value *Page) error {
 	}
 	if value.HasBleedBox || value.BleedBox != (Rect{}) && value.BleedBox != (Rect{Width: value.Width, Height: value.Height}) {
 		b := value.BleedBox
-		if !geometryFinite(b.X, b.Y, b.Width, b.Height) || b.Width < 0 || b.Height < 0 || b.X > 0 || b.Y > 0 || b.Width < value.Width-b.X || b.Height < value.Height-b.Y {
+		if !finite4(b.X, b.Y, b.Width, b.Height) || b.Width < 0 || b.Height < 0 || b.X > 0 || b.Y > 0 || b.Width < value.Width-b.X || b.Height < value.Height-b.Y {
 			return fmt.Errorf("%w: invalid page BleedBox", ErrInvalid)
 		}
 		d.scratch = appendRect(d.scratch[:0], b)
@@ -1448,7 +1536,7 @@ func (d *directPageEncoder) writeElement(value Element, depth int, scope *direct
 // 入参: owner 当前元素指针, elemName 元素名, value 共同属性, depth 元素深度, scope 当前资源作用域
 // 返回: bool Clip是否需属性元素, bool Clip属性元素是否允许缩写检查, bool OpacityMask是否需属性元素, error 校验或预算错误
 func (d *directPageEncoder) writeCommonAttrs(owner Element, elemName string, value ElementProperties, depth int, scope *directResourceScope) (bool, bool, bool, error) {
-	if !geometryFinite(value.Opacity) || value.Opacity < 0 || value.Opacity > 1 {
+	if !finite1(value.Opacity) || value.Opacity < 0 || value.Opacity > 1 {
 		return false, false, false, fmt.Errorf("%w: element opacity", ErrInvalid)
 	}
 	if value.Opacity != 1 {
@@ -1458,8 +1546,9 @@ func (d *directPageEncoder) writeCommonAttrs(owner Element, elemName string, val
 		}
 	}
 	if value.Name != "" {
-		emitName := d.elemCount[owner] <= 1
-		if !emitName && (d.emittedName == nil || !d.emittedName[owner]) {
+		shared := d.elemCount[owner] > 1
+		emitName := !shared
+		if shared && (d.emittedName == nil || !d.emittedName[owner]) {
 			if d.mainElemCount[owner] > 0 {
 				emitName = d.inVisualBrush == 0
 			} else {
@@ -1470,10 +1559,12 @@ func (d *directPageEncoder) writeCommonAttrs(owner Element, elemName string, val
 			if err := d.writeNameAttr(value.Name, elemName); err != nil {
 				return false, false, false, err
 			}
-			if d.emittedName == nil {
-				d.emittedName = make(map[Element]bool, 4)
+			if shared {
+				if d.emittedName == nil {
+					d.emittedName = make(map[Element]bool, 4)
+				}
+				d.emittedName[owner] = true
 			}
-			d.emittedName[owner] = true
 		}
 	}
 	if value.Language != nil {
@@ -1572,7 +1663,7 @@ func (d *directPageEncoder) writeGeometryAttr(attrName, elemName string, value *
 				d.scratch = append(d.scratch, "F1 "...)
 			}
 			maxLen := d.limits.MaxPartBytes - int64(d.buf.Len())
-			d.scratch, err = appendGeometryFigures(d.scratch, value.Figures, depth, d.step, maxLen)
+			d.scratch, err = appendGeometryFigures(d.scratch, value.Figures, depth, d.stepFn, maxLen)
 			if err != nil {
 				return false, false, err
 			}
@@ -1662,7 +1753,7 @@ func (d *directPageEncoder) writeBrushPropElement(propTag string, value *Brush, 
 // 入参: value 路径模型, depth 路径深度, scope 资源作用域
 // 返回: bool Fill属性元素, bool Stroke属性元素, bool Data属性元素, bool Data是否允许缩写, error 校验或预算错误
 func (d *directPageEncoder) writePathAttrs(value *Path, depth int, scope *directResourceScope) (bool, bool, bool, bool, error) {
-	if !geometryFinite(value.StrokeThickness) || value.StrokeThickness < 0 {
+	if !finite1(value.StrokeThickness) || value.StrokeThickness < 0 {
 		return false, false, false, false, fmt.Errorf("%w: invalid StrokeThickness", ErrInvalid)
 	}
 	if value.Stroke != nil && value.StrokeThickness != 1 || value.Stroke == nil && value.StrokeThickness != 0 && value.StrokeThickness != 1 {
@@ -1672,7 +1763,7 @@ func (d *directPageEncoder) writePathAttrs(value *Path, depth int, scope *direct
 		}
 	}
 	if value.StrokeMiterLimit != 0 {
-		if !geometryFinite(value.StrokeMiterLimit) || value.StrokeMiterLimit < 1 {
+		if !finite1(value.StrokeMiterLimit) || value.StrokeMiterLimit < 1 {
 			return false, false, false, false, fmt.Errorf("%w: invalid StrokeMiterLimit", ErrInvalid)
 		}
 		if value.StrokeMiterLimit != 10 {
@@ -1682,7 +1773,7 @@ func (d *directPageEncoder) writePathAttrs(value *Path, depth int, scope *direct
 			}
 		}
 	}
-	if !geometryFinite(value.StrokeDashOffset) {
+	if !finite1(value.StrokeDashOffset) {
 		return false, false, false, false, fmt.Errorf("%w: invalid StrokeDashOffset", ErrInvalid)
 	}
 	if value.StrokeDashOffset != 0 {
@@ -1754,7 +1845,7 @@ func (d *directPageEncoder) writePathAttrs(value *Path, depth int, scope *direct
 			if err := d.step(depth); err != nil {
 				return false, false, false, false, err
 			}
-			if !geometryFinite(item) || item < 0 {
+			if !finite1(item) || item < 0 {
 				return false, false, false, false, fmt.Errorf("%w: invalid dash length", ErrInvalid)
 			}
 			if i != 0 {
@@ -1788,7 +1879,7 @@ func (d *directPageEncoder) writePathAttrs(value *Path, depth int, scope *direct
 // 入参: value 字形模型, depth 节点深度, scope 资源作用域
 // 返回: bool Fill是否需作为属性元素写出, error 校验或预算错误
 func (d *directPageEncoder) writeGlyphsAttrs(value *Glyphs, depth int, scope *directResourceScope) (bool, error) {
-	if !geometryFinite(value.FontRenderingEmSize, value.Origin.X, value.Origin.Y) || value.FontRenderingEmSize < 0 {
+	if !finite3(value.FontRenderingEmSize, value.Origin.X, value.Origin.Y) || value.FontRenderingEmSize < 0 {
 		return false, fmt.Errorf("%w: invalid glyphs font size or origin", ErrInvalid)
 	}
 	if value.BidiLevel < 0 || value.BidiLevel > 61 || value.IsSideways && value.BidiLevel%2 != 0 {
@@ -1940,7 +2031,7 @@ func (d *directPageEncoder) writeGlyphsAttrs(value *Glyphs, depth int, scope *di
 // 入参: value 画刷模型, depth 节点深度, scope 资源作用域, resourceKey 字典定义r:Key
 // 返回: error 属性、资源、循环或预算错误
 func (d *directPageEncoder) writeBrush(value *Brush, depth int, scope *directResourceScope, resourceKey string) error {
-	if value == nil || value.Kind < BrushSolidColor || value.Kind > BrushVisual || !geometryFinite(value.Opacity) || value.Opacity < 0 || value.Opacity > 1 {
+	if value == nil || value.Kind < BrushSolidColor || value.Kind > BrushVisual || !finite1(value.Opacity) || value.Opacity < 0 || value.Opacity > 1 {
 		return fmt.Errorf("%w: brush model", ErrInvalid)
 	}
 	mayCycle := brushMayCycle(value)
@@ -2023,14 +2114,14 @@ func (d *directPageEncoder) writeBrush(value *Brush, depth int, scope *directRes
 	if value.TileMode > TileFlipXY {
 		return fmt.Errorf("%w: tile brush mode", ErrInvalid)
 	}
-	if !geometryFinite(value.Viewbox.X, value.Viewbox.Y, value.Viewbox.Width, value.Viewbox.Height) || value.Viewbox.Width < 0 || value.Viewbox.Height < 0 {
+	if !finite4(value.Viewbox.X, value.Viewbox.Y, value.Viewbox.Width, value.Viewbox.Height) || value.Viewbox.Width < 0 || value.Viewbox.Height < 0 {
 		return fmt.Errorf("%w: invalid brush Viewbox", ErrInvalid)
 	}
 	d.scratch = appendRect(d.scratch[:0], value.Viewbox)
 	if err := d.writeAttrRawBytes("Viewbox", d.scratch); err != nil {
 		return err
 	}
-	if !geometryFinite(value.Viewport.X, value.Viewport.Y, value.Viewport.Width, value.Viewport.Height) || value.Viewport.Width < 0 || value.Viewport.Height < 0 {
+	if !finite4(value.Viewport.X, value.Viewport.Y, value.Viewport.Width, value.Viewport.Height) || value.Viewport.Width < 0 || value.Viewport.Height < 0 {
 		return fmt.Errorf("%w: invalid brush Viewport", ErrInvalid)
 	}
 	d.scratch = appendRect(d.scratch[:0], value.Viewport)
@@ -2152,28 +2243,28 @@ func (d *directPageEncoder) writeGradientTail(name string, value *Brush, depth i
 		}
 	}
 	if value.Kind == BrushRadialGradient {
-		if !geometryFinite(value.RadiusX) || value.RadiusX < 0 {
+		if !finite1(value.RadiusX) || value.RadiusX < 0 {
 			return fmt.Errorf("%w: invalid gradient RadiusX", ErrInvalid)
 		}
 		d.scratch = appendNumber(d.scratch[:0], value.RadiusX)
 		if err := d.writeAttrRawBytes("RadiusX", d.scratch); err != nil {
 			return err
 		}
-		if !geometryFinite(value.RadiusY) || value.RadiusY < 0 {
+		if !finite1(value.RadiusY) || value.RadiusY < 0 {
 			return fmt.Errorf("%w: invalid gradient RadiusY", ErrInvalid)
 		}
 		d.scratch = appendNumber(d.scratch[:0], value.RadiusY)
 		if err := d.writeAttrRawBytes("RadiusY", d.scratch); err != nil {
 			return err
 		}
-		if !geometryFinite(value.Center.X, value.Center.Y) {
+		if !finite2(value.Center.X, value.Center.Y) {
 			return fmt.Errorf("%w: invalid gradient Center", ErrInvalid)
 		}
 		d.scratch = appendPoint(d.scratch[:0], value.Center)
 		if err := d.writeAttrRawBytes("Center", d.scratch); err != nil {
 			return err
 		}
-		if !geometryFinite(value.GradientOrigin.X, value.GradientOrigin.Y) {
+		if !finite2(value.GradientOrigin.X, value.GradientOrigin.Y) {
 			return fmt.Errorf("%w: invalid gradient GradientOrigin", ErrInvalid)
 		}
 		d.scratch = appendPoint(d.scratch[:0], value.GradientOrigin)
@@ -2181,14 +2272,14 @@ func (d *directPageEncoder) writeGradientTail(name string, value *Brush, depth i
 			return err
 		}
 	} else {
-		if !geometryFinite(value.StartPoint.X, value.StartPoint.Y) {
+		if !finite2(value.StartPoint.X, value.StartPoint.Y) {
 			return fmt.Errorf("%w: invalid gradient StartPoint", ErrInvalid)
 		}
 		d.scratch = appendPoint(d.scratch[:0], value.StartPoint)
 		if err := d.writeAttrRawBytes("StartPoint", d.scratch); err != nil {
 			return err
 		}
-		if !geometryFinite(value.EndPoint.X, value.EndPoint.Y) {
+		if !finite2(value.EndPoint.X, value.EndPoint.Y) {
 			return fmt.Errorf("%w: invalid gradient EndPoint", ErrInvalid)
 		}
 		d.scratch = appendPoint(d.scratch[:0], value.EndPoint)
@@ -2212,7 +2303,7 @@ func (d *directPageEncoder) writeGradientTail(name string, value *Brush, depth i
 		return err
 	}
 	for _, stop := range value.Stops {
-		if !geometryFinite(stop.Offset) {
+		if !finite1(stop.Offset) {
 			return fmt.Errorf("%w: invalid gradient stop offset", ErrInvalid)
 		}
 		if err := d.step(depth + 2); err != nil {
@@ -2312,7 +2403,7 @@ func (d *directPageEncoder) writeGeometry(value *Geometry, depth int, allowAbbre
 		if len(figure.Segments) == 0 {
 			return fmt.Errorf("%w: explicit PathFigure requires a segment", ErrInvalid)
 		}
-		if !geometryFinite(figure.StartPoint.X, figure.StartPoint.Y) {
+		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
 			return fmt.Errorf("%w: non-finite geometry StartPoint", ErrInvalid)
 		}
 		if err := d.step(depth + 1); err != nil {
@@ -2355,7 +2446,7 @@ func (d *directPageEncoder) writeGeometry(value *Geometry, depth int, allowAbbre
 // 入参: value 路径段, depth 段节点深度
 // 返回: error 参数或预算错误
 func (d *directPageEncoder) writeGeometrySegment(value GeometrySegment, depth int) error {
-	if !geometryFinite(value.Point.X, value.Point.Y) {
+	if !finite2(value.Point.X, value.Point.Y) {
 		return fmt.Errorf("%w: non-finite geometry point", ErrInvalid)
 	}
 	var name string
@@ -2365,7 +2456,7 @@ func (d *directPageEncoder) writeGeometrySegment(value GeometrySegment, depth in
 		name = "PolyLineSegment"
 		d.scratch = appendPoint(d.scratch, value.Point)
 	case GeometryCubic:
-		if !geometryFinite(value.Control1.X, value.Control1.Y, value.Control2.X, value.Control2.Y) {
+		if !finite4(value.Control1.X, value.Control1.Y, value.Control2.X, value.Control2.Y) {
 			return fmt.Errorf("%w: non-finite geometry control point", ErrInvalid)
 		}
 		name = "PolyBezierSegment"
@@ -2375,7 +2466,7 @@ func (d *directPageEncoder) writeGeometrySegment(value GeometrySegment, depth in
 		d.scratch = append(d.scratch, ' ')
 		d.scratch = appendPoint(d.scratch, value.Point)
 	case GeometryQuadratic:
-		if !geometryFinite(value.Control1.X, value.Control1.Y) {
+		if !finite2(value.Control1.X, value.Control1.Y) {
 			return fmt.Errorf("%w: non-finite geometry control point", ErrInvalid)
 		}
 		name = "PolyQuadraticBezierSegment"
@@ -2383,7 +2474,7 @@ func (d *directPageEncoder) writeGeometrySegment(value GeometrySegment, depth in
 		d.scratch = append(d.scratch, ' ')
 		d.scratch = appendPoint(d.scratch, value.Point)
 	case GeometryArc:
-		if !geometryFinite(value.RadiusX, value.RadiusY, value.RotationAngle) || value.RadiusX < 0 || value.RadiusY < 0 {
+		if !finite3(value.RadiusX, value.RadiusY, value.RotationAngle) || value.RadiusX < 0 || value.RadiusY < 0 {
 			return fmt.Errorf("%w: invalid geometry arc parameters", ErrInvalid)
 		}
 		name = "ArcSegment"
@@ -2798,7 +2889,7 @@ func (p *pageEncoder) attr(node *xmlElement, name, value string) error {
 // 入参: value 页面模型
 // 返回: *xmlElement 页面节点, error 模型或预算错误
 func (p *pageEncoder) page(value *Page) (*xmlElement, error) {
-	if !geometryFinite(value.Width, value.Height) || value.Width < 1 || value.Height < 1 || !fixedLanguageTag(value.Language) {
+	if !finite2(value.Width, value.Height) || value.Width < 1 || value.Height < 1 || !fixedLanguageTag(value.Language) {
 		return nil, fmt.Errorf("%w: page dimensions or language", ErrInvalid)
 	}
 	root, err := p.node("FixedPage", 1)
@@ -2836,7 +2927,7 @@ func (p *pageEncoder) page(value *Page) (*xmlElement, error) {
 			continue
 		}
 		b := box.value
-		valid := geometryFinite(b.X, b.Y, b.Width, b.Height) && b.Width >= 0 && b.Height >= 0
+		valid := finite4(b.X, b.Y, b.Width, b.Height) && b.Width >= 0 && b.Height >= 0
 		if box.name == "ContentBox" {
 			valid = valid && b.X >= 0 && b.Y >= 0 && b.X < value.Width && b.Y < value.Height && b.Width <= value.Width-b.X && b.Height <= value.Height-b.Y
 		} else {
@@ -3093,7 +3184,7 @@ func appendMatrix(dst []byte, value Matrix) []byte {
 // 入参: dst 目标缓冲, value 颜色模型, part 颜色定义部件, format 文档方言, resolveRef 解析ICC相对URI的回调
 // 返回: []byte 追加后的缓冲, error 颜色、通道数、范围或URI错误
 func appendColorFormatted(dst []byte, value Color, part string, format Format, resolveRef func(string, string) (string, error)) ([]byte, error) {
-	if !geometryFinite(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
+	if !finite1(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
 		return nil, fmt.Errorf("%w: color alpha", ErrInvalid)
 	}
 	switch value.Space {
@@ -3113,7 +3204,7 @@ func appendColorFormatted(dst []byte, value Color, part string, format Format, r
 		return nil, fmt.Errorf("%w: unknown color space", ErrInvalid)
 	}
 	for _, component := range value.Components {
-		if !geometryFinite(component) {
+		if !finite1(component) {
 			return nil, fmt.Errorf("%w: non-finite color component", ErrInvalid)
 		}
 	}
@@ -3178,7 +3269,7 @@ func appendGlyphIndices(dst []byte, values []GlyphCluster, depth int, step func(
 			if err := step(depth); err != nil {
 				return nil, err
 			}
-			if glyph.HasAdvanceWidth && (!geometryFinite(glyph.AdvanceWidth) || glyph.AdvanceWidth < 0) || glyph.HasUOffset && !geometryFinite(glyph.UOffset) || glyph.HasVOffset && !geometryFinite(glyph.VOffset) {
+			if glyph.HasAdvanceWidth && (!finite1(glyph.AdvanceWidth) || glyph.AdvanceWidth < 0) || glyph.HasUOffset && !finite1(glyph.UOffset) || glyph.HasVOffset && !finite1(glyph.VOffset) {
 				return nil, fmt.Errorf("%w: invalid glyph index metrics", ErrInvalid)
 			}
 			if entries != 0 {
@@ -3243,7 +3334,7 @@ func appendGeometryFigures(dst []byte, values []GeometryFigure, depth int, step 
 		if len(figure.Segments) == 0 {
 			return nil, fmt.Errorf("%w: geometry figure requires a segment", ErrInvalid)
 		}
-		if !geometryFinite(figure.StartPoint.X, figure.StartPoint.Y) {
+		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
 			return nil, fmt.Errorf("%w: non-finite geometry StartPoint", ErrInvalid)
 		}
 		if figIdx != 0 {
@@ -3255,14 +3346,14 @@ func appendGeometryFigures(dst []byte, values []GeometryFigure, depth int, step 
 			if err := step(depth); err != nil {
 				return nil, err
 			}
-			if !geometryFinite(segment.Point.X, segment.Point.Y) {
+			if !finite2(segment.Point.X, segment.Point.Y) {
 				return nil, fmt.Errorf("%w: non-finite geometry point", ErrInvalid)
 			}
 			switch segment.Kind {
 			case GeometryLine:
 				dst = append(dst, " L"...)
 			case GeometryCubic:
-				if !geometryFinite(segment.Control1.X, segment.Control1.Y, segment.Control2.X, segment.Control2.Y) {
+				if !finite4(segment.Control1.X, segment.Control1.Y, segment.Control2.X, segment.Control2.Y) {
 					return nil, fmt.Errorf("%w: non-finite geometry control point", ErrInvalid)
 				}
 				dst = append(dst, " C"...)
@@ -3271,14 +3362,14 @@ func appendGeometryFigures(dst []byte, values []GeometryFigure, depth int, step 
 				dst = appendPoint(dst, segment.Control2)
 				dst = append(dst, ' ')
 			case GeometryQuadratic:
-				if !geometryFinite(segment.Control1.X, segment.Control1.Y) {
+				if !finite2(segment.Control1.X, segment.Control1.Y) {
 					return nil, fmt.Errorf("%w: non-finite geometry control point", ErrInvalid)
 				}
 				dst = append(dst, " Q"...)
 				dst = appendPoint(dst, segment.Control1)
 				dst = append(dst, ' ')
 			case GeometryArc:
-				if !geometryFinite(segment.RadiusX, segment.RadiusY, segment.RotationAngle) || segment.RadiusX < 0 || segment.RadiusY < 0 {
+				if !finite3(segment.RadiusX, segment.RadiusY, segment.RotationAngle) || segment.RadiusX < 0 || segment.RadiusY < 0 {
 					return nil, fmt.Errorf("%w: invalid geometry arc parameters", ErrInvalid)
 				}
 				dst = append(dst, " A"...)
@@ -3424,7 +3515,7 @@ func (p *pageEncoder) color(value Color, part string) (string, error) {
 // 入参: value 画刷模型, depth 画刷节点深度
 // 返回: *xmlElement 画刷节点, error 属性、资源、循环或预算错误
 func (p *pageEncoder) brush(value *Brush, depth int) (*xmlElement, error) {
-	if value == nil || value.Kind < BrushSolidColor || value.Kind > BrushVisual || !geometryFinite(value.Opacity) || value.Opacity < 0 || value.Opacity > 1 {
+	if value == nil || value.Kind < BrushSolidColor || value.Kind > BrushVisual || !finite1(value.Opacity) || value.Opacity < 0 || value.Opacity > 1 {
 		return nil, fmt.Errorf("%w: brush model", ErrInvalid)
 	}
 	if brushMayCycle(value) {
@@ -3482,7 +3573,7 @@ func (p *pageEncoder) brush(value *Brush, depth int) (*xmlElement, error) {
 		name  string
 		value Rect
 	}{{"Viewbox", value.Viewbox}, {"Viewport", value.Viewport}} {
-		if !geometryFinite(box.value.X, box.value.Y, box.value.Width, box.value.Height) || box.value.Width < 0 || box.value.Height < 0 {
+		if !finite4(box.value.X, box.value.Y, box.value.Width, box.value.Height) || box.value.Width < 0 || box.value.Height < 0 {
 			return nil, fmt.Errorf("%w: invalid brush %s", ErrInvalid, box.name)
 		}
 		if err := p.attr(node, box.name, encodeRect(box.value)); err != nil {
@@ -3596,7 +3687,7 @@ func (p *pageEncoder) gradient(node *xmlElement, value *Brush, depth int) error 
 			name  string
 			value float64
 		}{{"RadiusX", value.RadiusX}, {"RadiusY", value.RadiusY}} {
-			if !geometryFinite(radius.value) || radius.value < 0 {
+			if !finite1(radius.value) || radius.value < 0 {
 				return fmt.Errorf("%w: invalid gradient %s", ErrInvalid, radius.name)
 			}
 			if err := p.attr(node, radius.name, encodeNumber(radius.value)); err != nil {
@@ -3605,7 +3696,7 @@ func (p *pageEncoder) gradient(node *xmlElement, value *Brush, depth int) error 
 		}
 	}
 	for _, point := range points {
-		if !geometryFinite(point.value.X, point.value.Y) {
+		if !finite2(point.value.X, point.value.Y) {
 			return fmt.Errorf("%w: invalid gradient %s", ErrInvalid, point.name)
 		}
 		if err := p.attr(node, point.name, encodePoint(point.value)); err != nil {
@@ -3617,7 +3708,7 @@ func (p *pageEncoder) gradient(node *xmlElement, value *Brush, depth int) error 
 		return err
 	}
 	for _, stop := range value.Stops {
-		if !geometryFinite(stop.Offset) {
+		if !finite1(stop.Offset) {
 			return fmt.Errorf("%w: invalid gradient stop offset", ErrInvalid)
 		}
 		child, err := p.node("GradientStop", depth+2)
@@ -3737,7 +3828,7 @@ func (p *pageEncoder) element(value Element, depth int) (*xmlElement, error) {
 // 入参: node 目标节点, owner 当前元素指针, value 局部属性, depth 节点深度
 // 返回: error 属性、循环或预算错误
 func (p *pageEncoder) properties(node *xmlElement, owner Element, value ElementProperties, depth int) error {
-	if !geometryFinite(value.Opacity) || value.Opacity < 0 || value.Opacity > 1 {
+	if !finite1(value.Opacity) || value.Opacity < 0 || value.Opacity > 1 {
 		return fmt.Errorf("%w: element opacity", ErrInvalid)
 	}
 	if value.Opacity != 1 {
@@ -3869,7 +3960,7 @@ func (p *pageEncoder) geometryProperty(node *xmlElement, name string, value *Geo
 // 入参: node 路径节点, value 路径模型, depth 节点深度
 // 返回: error 属性、几何或预算错误
 func (p *pageEncoder) path(node *xmlElement, value *Path, depth int) error {
-	if !geometryFinite(value.StrokeThickness) || value.StrokeThickness < 0 {
+	if !finite1(value.StrokeThickness) || value.StrokeThickness < 0 {
 		return fmt.Errorf("%w: invalid StrokeThickness", ErrInvalid)
 	}
 	if value.Stroke != nil && value.StrokeThickness != 1 || value.Stroke == nil && value.StrokeThickness != 0 && value.StrokeThickness != 1 {
@@ -3878,7 +3969,7 @@ func (p *pageEncoder) path(node *xmlElement, value *Path, depth int) error {
 		}
 	}
 	if value.StrokeMiterLimit != 0 {
-		if !geometryFinite(value.StrokeMiterLimit) || value.StrokeMiterLimit < 1 {
+		if !finite1(value.StrokeMiterLimit) || value.StrokeMiterLimit < 1 {
 			return fmt.Errorf("%w: invalid StrokeMiterLimit", ErrInvalid)
 		}
 		if value.StrokeMiterLimit != 10 {
@@ -3887,7 +3978,7 @@ func (p *pageEncoder) path(node *xmlElement, value *Path, depth int) error {
 			}
 		}
 	}
-	if !geometryFinite(value.StrokeDashOffset) {
+	if !finite1(value.StrokeDashOffset) {
 		return fmt.Errorf("%w: invalid StrokeDashOffset", ErrInvalid)
 	}
 	if value.StrokeDashOffset != 0 {
@@ -3941,7 +4032,7 @@ func (p *pageEncoder) path(node *xmlElement, value *Path, depth int) error {
 			if err := p.step(depth); err != nil {
 				return err
 			}
-			if !geometryFinite(item) || item < 0 {
+			if !finite1(item) || item < 0 {
 				return fmt.Errorf("%w: invalid dash length", ErrInvalid)
 			}
 			if i != 0 {
@@ -3966,7 +4057,7 @@ func (p *pageEncoder) path(node *xmlElement, value *Path, depth int) error {
 // 入参: node 字形节点, value 字形模型, depth 节点深度
 // 返回: error 字形、资源或预算错误
 func (p *pageEncoder) glyphs(node *xmlElement, value *Glyphs, depth int) error {
-	if !geometryFinite(value.FontRenderingEmSize, value.Origin.X, value.Origin.Y) || value.FontRenderingEmSize < 0 {
+	if !finite3(value.FontRenderingEmSize, value.Origin.X, value.Origin.Y) || value.FontRenderingEmSize < 0 {
 		return fmt.Errorf("%w: invalid glyphs font size or origin", ErrInvalid)
 	}
 	if value.BidiLevel < 0 || value.BidiLevel > 61 || value.IsSideways && value.BidiLevel%2 != 0 {
@@ -4151,7 +4242,7 @@ func (p *pageEncoder) geometryWithMode(value *Geometry, depth int, allowAbbrevia
 		if len(figure.Segments) == 0 {
 			return nil, fmt.Errorf("%w: explicit PathFigure requires a segment", ErrInvalid)
 		}
-		if !geometryFinite(figure.StartPoint.X, figure.StartPoint.Y) {
+		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
 			return nil, fmt.Errorf("%w: non-finite geometry StartPoint", ErrInvalid)
 		}
 		child, err := p.node("PathFigure", depth+1)
@@ -4223,7 +4314,7 @@ func (p *pageEncoder) geometryCanAbbreviate(figures []GeometryFigure, depth int)
 // 入参: value 路径段, depth 段节点深度
 // 返回: *xmlElement 段元素, error 类型或预算错误
 func (p *pageEncoder) geometrySegment(value GeometrySegment, depth int) (*xmlElement, error) {
-	if !geometryFinite(value.Point.X, value.Point.Y) {
+	if !finite2(value.Point.X, value.Point.Y) {
 		return nil, fmt.Errorf("%w: non-finite geometry point", ErrInvalid)
 	}
 	name := ""
@@ -4233,7 +4324,7 @@ func (p *pageEncoder) geometrySegment(value GeometrySegment, depth int) (*xmlEle
 		name = "PolyLineSegment"
 		p.scratch = appendPoint(p.scratch, value.Point)
 	case GeometryCubic:
-		if !geometryFinite(value.Control1.X, value.Control1.Y, value.Control2.X, value.Control2.Y) {
+		if !finite4(value.Control1.X, value.Control1.Y, value.Control2.X, value.Control2.Y) {
 			return nil, fmt.Errorf("%w: non-finite geometry control point", ErrInvalid)
 		}
 		name = "PolyBezierSegment"
@@ -4243,7 +4334,7 @@ func (p *pageEncoder) geometrySegment(value GeometrySegment, depth int) (*xmlEle
 		p.scratch = append(p.scratch, ' ')
 		p.scratch = appendPoint(p.scratch, value.Point)
 	case GeometryQuadratic:
-		if !geometryFinite(value.Control1.X, value.Control1.Y) {
+		if !finite2(value.Control1.X, value.Control1.Y) {
 			return nil, fmt.Errorf("%w: non-finite geometry control point", ErrInvalid)
 		}
 		name = "PolyQuadraticBezierSegment"
@@ -4251,7 +4342,7 @@ func (p *pageEncoder) geometrySegment(value GeometrySegment, depth int) (*xmlEle
 		p.scratch = append(p.scratch, ' ')
 		p.scratch = appendPoint(p.scratch, value.Point)
 	case GeometryArc:
-		if !geometryFinite(value.RadiusX, value.RadiusY, value.RotationAngle) || value.RadiusX < 0 || value.RadiusY < 0 {
+		if !finite3(value.RadiusX, value.RadiusY, value.RotationAngle) || value.RadiusX < 0 || value.RadiusY < 0 {
 			return nil, fmt.Errorf("%w: invalid geometry arc parameters", ErrInvalid)
 		}
 		name = "ArcSegment"

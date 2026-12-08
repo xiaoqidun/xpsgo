@@ -453,7 +453,7 @@ func validateJXRFiniteComponent(ctx context.Context, component jxrgo.Component, 
 			return jxrImageError(err)
 		}
 		for _, value := range row {
-			if !geometryFinite(value) {
+			if !finite1(value) {
 				return fmt.Errorf("%w: %s", ErrUnsupported, label)
 			}
 		}
@@ -465,14 +465,14 @@ func validateJXRFiniteComponent(ctx context.Context, component jxrgo.Component, 
 // 入参: value 源颜色分量, alpha 已校验的单位区间透明度, preserveExtended 是否保留超单位区间分量
 // 返回: float64 非预乘颜色分量, error 非有限颜色错误
 func jxrUnpremultiply(value, alpha float64, preserveExtended bool) (float64, error) {
-	if !geometryFinite(value) {
+	if !finite1(value) {
 		return 0, fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
 	}
 	if alpha == 0 {
 		return 0, nil
 	}
 	unpremultiplied := value / alpha
-	if !geometryFinite(unpremultiplied) {
+	if !finite1(unpremultiplied) {
 		return 0, fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
 	}
 	if preserveExtended {
@@ -538,7 +538,7 @@ func jxrSampleComponent(comp jxrgo.Component, x, y int, bounds image.Rectangle) 
 		if err != nil {
 			return 0, jxrImageError(err)
 		}
-		if !geometryFinite(v) {
+		if !finite1(v) {
 			return 0, fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
 		}
 		values[idx] = v
@@ -619,10 +619,10 @@ func (source *jxrImage) sampleRow4(read func(context.Context, int, []float64) er
 	at := (x - source.bounds.Min.X) * 4
 	r, g, b, alpha := row[at], row[at+1], row[at+2], row[at+3]
 	source.rowPool.Put(holder)
-	if !geometryFinite(alpha) {
+	if !finite1(alpha) {
 		return 0, fmt.Errorf("%w: JPEG XR non-finite alpha", ErrUnsupported)
 	}
-	if !geometryFinite(r, g, b) {
+	if !finite3(r, g, b) {
 		return 0, fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
 	}
 	components[0], components[1], components[2] = r, g, b
@@ -668,10 +668,10 @@ func (source *jxrImage) readRow4(read func(context.Context, int, []float64) erro
 	for x := range width {
 		at := x * 4
 		r, g, b, alpha := buf.rgba[at], buf.rgba[at+1], buf.rgba[at+2], buf.rgba[at+3]
-		if !geometryFinite(alpha) {
+		if !finite1(alpha) {
 			return fmt.Errorf("%w: JPEG XR non-finite alpha", ErrUnsupported)
 		}
-		if !geometryFinite(r, g, b) {
+		if !finite3(r, g, b) {
 			return fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
 		}
 		buf.rgba[at+3] = colorClamp(alpha)
@@ -698,7 +698,7 @@ func (source *jxrImage) sample(x, y int, components []float64) (float64, error) 
 		if err != nil {
 			return 0, err
 		}
-		if !geometryFinite(value) {
+		if !finite1(value) {
 			return 0, fmt.Errorf("%w: JPEG XR non-finite alpha", ErrUnsupported)
 		}
 		alpha = colorClamp(value)
@@ -710,7 +710,7 @@ func (source *jxrImage) sample(x, y int, components []float64) (float64, error) 
 			if err != nil {
 				return 0, jxrImageError(err)
 			}
-			if !geometryFinite(value) {
+			if !finite1(value) {
 				return 0, fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
 			}
 			components[channel] = value
@@ -738,7 +738,7 @@ func (source *jxrImage) sample(x, y int, components []float64) (float64, error) 
 			if err != nil {
 				return 0, err
 			}
-		} else if !geometryFinite(value) {
+		} else if !finite1(value) {
 			return 0, fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
 		}
 		if !preserveExtended {
@@ -838,13 +838,13 @@ func (source *jxrImage) readRow(y int, buf *jxrRowBuffer) error {
 			}
 		} else if preserveExtended {
 			for _, value := range row {
-				if !geometryFinite(value) {
+				if !finite1(value) {
 					return fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
 				}
 			}
 		} else {
 			for x, value := range row {
-				if !geometryFinite(value) {
+				if !finite1(value) {
 					return fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
 				}
 				row[x] = math.Floor(colorClamp(value)*65535+0.5) / 65535
@@ -1008,7 +1008,7 @@ func readJXRImageInfoAtWithWarning(ctx context.Context, ra io.ReaderAt, size int
 		return nil, fmt.Errorf("%w: JPEG XR document color interpretation", ErrUnsupported)
 	}
 	dpiX, dpiY := info.Resolution.X, info.Resolution.Y
-	if !geometryFinite(dpiX, dpiY) || dpiX <= 0 || dpiY <= 0 {
+	if !finite2(dpiX, dpiY) || dpiX <= 0 || dpiY <= 0 {
 		dpiX, dpiY = 96, 96
 	}
 	bitDepth := 0
@@ -1111,7 +1111,7 @@ func (source *jxrImage) readAlphaRow(y int, dst []float64) error {
 		return jxrImageError(err)
 	}
 	for x := range width {
-		if !geometryFinite(dst[x]) {
+		if !finite1(dst[x]) {
 			return fmt.Errorf("%w: JPEG XR non-finite alpha", ErrUnsupported)
 		}
 		dst[x] = colorClamp(dst[x])
@@ -1119,7 +1119,129 @@ func (source *jxrImage) readAlphaRow(y int, dst []float64) error {
 	return nil
 }
 
-// decodeJXRImageRowsWithWarning 按警告回调逐条带流式导出JPEG XR八位NRGBA行
+// jxrIntLCM 计算两个正整数的最小公倍数，用于对齐跨带分量采样边界
+// 入参: a, b 正整数
+// 返回: int 最小公倍数
+func jxrIntLCM(a, b int) int {
+	if a <= 1 {
+		return max(1, b)
+	}
+	if b <= 1 {
+		return a
+	}
+	x, y := a, b
+	for y != 0 {
+		x, y = y, x%y
+	}
+	return a / x * b
+}
+
+// jxrStripAxisBorder 根据各分量在拼接轴上的采样步长与相位偏移计算跨带双线性所需最小边界行数或列数
+// 入参: info 图像元数据, horizontal 是否沿水平轴拼接（竖直列带）
+// 返回: int 起点侧跨带行/列数, int 终点侧跨带行/列数, int 采样步长最小公倍数（0表示无需跨带）, bool 是否含RGBE格式
+func jxrStripAxisBorder(info jxrgo.Info, horizontal bool) (int, int, int, bool) {
+	needStart, needEnd, stepLCM := 0, 0, 0
+	hasRGBE := false
+	for _, comp := range info.Components {
+		if comp.Format == jxrgo.SampleRGBE {
+			hasRGBE = true
+		}
+		step := int(comp.YStep)
+		offset, known := comp.YOffset, comp.YPositionKnown
+		if horizontal {
+			step = int(comp.XStep)
+			offset, known = comp.XOffset, comp.XPositionKnown
+		}
+		if step <= 1 {
+			continue
+		}
+		if stepLCM == 0 {
+			stepLCM = step
+		} else {
+			stepLCM = jxrIntLCM(stepLCM, step)
+		}
+		eff := offset
+		if !known {
+			eff = float64(step-1) * 0.5
+		}
+		if ns := int(math.Ceil(eff)); ns > needStart {
+			needStart = ns
+		}
+		if ne := int(math.Ceil(float64(step)-eff)) - 1; ne > needEnd {
+			needEnd = ne
+		}
+	}
+	return needStart, needEnd, stepLCM, hasRGBE
+}
+
+// jxrCopyStripSubRaster 将源条带内的局部子矩形样本复制到可复用的精简边界Raster，消除整带深拷贝与元数据重复分配
+// 入参: ctx 取消Context, src 源条带, dst 可复用目标Raster指针, sub 源条带内局部子矩形, rowBits 可复用行位缓冲, limits JXR资源限制
+// 返回: error 分配、读取、写入或取消错误
+func jxrCopyStripSubRaster(ctx context.Context, src *jxrgo.Raster, dst **jxrgo.Raster, sub image.Rectangle, rowBits *[]uint32, limits jxrgo.Limits) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	w, h := sub.Dx(), sub.Dy()
+	srcInfo := src.Info()
+	if *dst == nil || (*dst).Bounds().Dx() != w || (*dst).Bounds().Dy() != h {
+		subInfo := jxrgo.Info{
+			ColorSpace:    srcInfo.ColorSpace,
+			Channels:      srcInfo.Channels,
+			Alpha:         srcInfo.Alpha,
+			Premultiplied: srcInfo.Premultiplied,
+			Linear:        srcInfo.Linear,
+			PixelFormat:   srcInfo.PixelFormat,
+			Bounds:        image.Rect(0, 0, w, h),
+			Components:    make([]jxrgo.ComponentInfo, len(srcInfo.Components)),
+		}
+		for i, c := range srcInfo.Components {
+			c.Bounds = image.Rect(0, 0, w/int(c.XStep), h/int(c.YStep))
+			subInfo.Components[i] = c
+		}
+		created, err := jxrgo.NewRaster(subInfo, limits)
+		if err != nil {
+			return jxrImageError(err)
+		}
+		*dst = created
+	}
+	target := *dst
+	for i := range srcInfo.Components {
+		sc, err := src.Component(i)
+		if err != nil {
+			return jxrImageError(err)
+		}
+		dc, err := target.Component(i)
+		if err != nil {
+			return jxrImageError(err)
+		}
+		cInfo := sc.Info()
+		sx, sy := int(cInfo.XStep), int(cInfo.YStep)
+		srcB := sc.Bounds()
+		dstB := dc.Bounds()
+		fullCompW := srcB.Dx()
+		if cap(*rowBits) < fullCompW {
+			*rowBits = make([]uint32, fullCompW)
+		}
+		buf := (*rowBits)[:fullCompW]
+		xOff := sub.Min.X / sx
+		yOff := sub.Min.Y / sy
+		cw, ch := w/sx, h/sy
+		for y := range ch {
+			if err := sc.ReadRowBits(srcB.Min.Y+yOff+y, buf); err != nil {
+				return jxrImageError(err)
+			}
+			slice := buf[xOff : xOff+cw]
+			for x, v := range slice {
+				if err := dc.SetSampleBits(dstB.Min.X+x, dstB.Min.Y+y, v); err != nil {
+					return jxrImageError(err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// decodeJXRImageRowsWithWarning 按警告回调逐条带流式导出JPEG XR八位NRGBA行，仅保留跨带双线性所需的最小边界行切片
 // 入参: ctx 已规范化取消Context, data JPEG XR字节数据, maxPixels 像素容量上限, maxBytes 字节上限, cfg 色彩转换选项, part 所属图像部件URI, warning 非标准恢复警告回调, fn 逐行回调
 // 返回: bool 是否已由流式条带管线处理完成, error 解码、色彩、预算、回调或取消错误
 func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, maxBytes uint64, cfg ImageConvertOptions, part string, warning func(Diagnostic), fn func(y int, nrgba []byte) error) (bool, error) {
@@ -1180,13 +1302,9 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 		bgLinear, bgAlpha, _ = imageConvertBackground(cfg.Background)
 	}
 	directStream := info.Orientation == jxrgo.OrientationNone || info.Orientation == jxrgo.OrientationFlipX
-	needNeighbors := false
-	for _, comp := range info.Components {
-		if comp.XStep > 1 || comp.YStep > 1 {
-			needNeighbors = true
-			break
-		}
-	}
+	verticalStrips := info.Orientation >= jxrgo.OrientationRotate90
+	needStart, needEnd, stepLCM, hasRGBE := jxrStripAxisBorder(info, verticalStrips)
+	needNeighbors := stepLCM > 1
 	var frameBuf []byte
 	if !directStream {
 		need := uint64(fullW) * uint64(fullH) * 4
@@ -1197,9 +1315,10 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 	}
 	var rowBytes []byte
 	var rowLinear []float64
+	var copyBits []uint32
 	emitted := false
-	processStrip := func(prev, curr, next jxrgo.StripRegion) error {
-		sw, sh := curr.Region.Dx(), curr.Region.Dy()
+	processStripRows := func(prev, curr, next jxrgo.StripRegion, startY, endY int) error {
+		sw := curr.Region.Dx()
 		if emitted && (curr.Region.Min.X != 0 || sw != fullW) {
 			return fmt.Errorf("%w: non-full-width JPEG XR strip after streaming output", ErrUnsupported)
 		}
@@ -1215,7 +1334,7 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 				rowLinear = rowLinear[:sw*4]
 			}
 		}
-		for ly := range sh {
+		for ly := startY; ly < endY; ly++ {
 			if err := checkContext(ctx); err != nil {
 				return err
 			}
@@ -1255,22 +1374,154 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 		}
 		return nil
 	}
-	var prev, curr jxrgo.StripRegion
+	keepSpan := 0
+	if needNeighbors {
+		keepSpan = max(stepLCM, ((needStart+needEnd+stepLCM-1)/stepLCM)*stepLCM)
+	}
+	var tail, tailPrev, vPrev, vCurr jxrgo.StripRegion
+	var tailBuf, tailPrevBuf, vPrevBuf, vCurrBuf *jxrgo.Raster
+	tailStart, tailEnd := 0, 0
+	descending := info.Orientation == jxrgo.OrientationFlipY || info.Orientation == jxrgo.OrientationFlipXY
 	stripErr := imgDec.DecodeStrips(ctx, func(cbCtx context.Context, region image.Rectangle, source *jxrgo.Raster) error {
+		incoming := jxrgo.StripRegion{Region: region, Raster: source}
 		if !needNeighbors {
-			return processStrip(jxrgo.StripRegion{}, jxrgo.StripRegion{Region: region, Raster: source}, jxrgo.StripRegion{})
+			return processStripRows(jxrgo.StripRegion{}, incoming, jxrgo.StripRegion{}, 0, region.Dy())
+		}
+		if !verticalStrips && !hasRGBE && region.Min.X == 0 && region.Dx() == fullW {
+			sh := region.Dy()
+			if !descending {
+				if tail.Raster != nil {
+					if tailStart < tailEnd {
+						if err := processStripRows(tailPrev, tail, incoming, tailStart, tailEnd); err != nil {
+							return err
+						}
+					}
+				}
+				if region.Max.Y == fullH {
+					if err := processStripRows(tail, incoming, jxrgo.StripRegion{}, 0, sh); err != nil {
+						return err
+					}
+					tail, tailPrev, tailStart, tailEnd = jxrgo.StripRegion{}, jxrgo.StripRegion{}, 0, 0
+					return nil
+				}
+				safeEnd := max(0, sh-needEnd)
+				if safeEnd > 0 {
+					if err := processStripRows(tail, incoming, jxrgo.StripRegion{}, 0, safeEnd); err != nil {
+						return err
+					}
+				}
+				if sh >= keepSpan {
+					sub := image.Rect(0, sh-keepSpan, fullW, sh)
+					if err := jxrCopyStripSubRaster(cbCtx, source, &tailBuf, sub, &copyBits, limits); err != nil {
+						return err
+					}
+					tail = jxrgo.StripRegion{Region: image.Rect(0, region.Max.Y-keepSpan, fullW, region.Max.Y), Raster: tailBuf}
+					tailPrev = jxrgo.StripRegion{}
+					tailStart, tailEnd = keepSpan-needEnd, keepSpan
+					return nil
+				}
+				if tail.Raster != nil {
+					prevSub := image.Rect(0, tail.Region.Dy()-stepLCM, fullW, tail.Region.Dy())
+					if err := jxrCopyStripSubRaster(cbCtx, tail.Raster, &tailPrevBuf, prevSub, &copyBits, limits); err != nil {
+						return err
+					}
+					tailPrev = jxrgo.StripRegion{Region: image.Rect(0, tail.Region.Max.Y-stepLCM, fullW, tail.Region.Max.Y), Raster: tailPrevBuf}
+				} else {
+					tailPrev = jxrgo.StripRegion{}
+				}
+				if err := jxrCopyStripSubRaster(cbCtx, source, &tailBuf, image.Rect(0, 0, fullW, sh), &copyBits, limits); err != nil {
+					return err
+				}
+				tail = jxrgo.StripRegion{Region: region, Raster: tailBuf}
+				tailStart, tailEnd = safeEnd, sh
+				return nil
+			}
+			if tail.Raster != nil {
+				if tailStart < tailEnd {
+					if err := processStripRows(incoming, tail, tailPrev, tailStart, tailEnd); err != nil {
+						return err
+					}
+				}
+			}
+			if region.Min.Y == 0 {
+				if err := processStripRows(jxrgo.StripRegion{}, incoming, tail, 0, sh); err != nil {
+					return err
+				}
+				tail, tailPrev, tailStart, tailEnd = jxrgo.StripRegion{}, jxrgo.StripRegion{}, 0, 0
+				return nil
+			}
+			safeStart := min(sh, needStart)
+			if safeStart < sh {
+				if err := processStripRows(jxrgo.StripRegion{}, incoming, tail, safeStart, sh); err != nil {
+					return err
+				}
+			}
+			if sh >= keepSpan {
+				sub := image.Rect(0, 0, fullW, keepSpan)
+				if err := jxrCopyStripSubRaster(cbCtx, source, &tailBuf, sub, &copyBits, limits); err != nil {
+					return err
+				}
+				tail = jxrgo.StripRegion{Region: image.Rect(0, region.Min.Y, fullW, region.Min.Y+keepSpan), Raster: tailBuf}
+				tailPrev = jxrgo.StripRegion{}
+				tailStart, tailEnd = 0, needStart
+				return nil
+			}
+			if tail.Raster != nil {
+				prevSub := image.Rect(0, 0, fullW, stepLCM)
+				if err := jxrCopyStripSubRaster(cbCtx, tail.Raster, &tailPrevBuf, prevSub, &copyBits, limits); err != nil {
+					return err
+				}
+				tailPrev = jxrgo.StripRegion{Region: image.Rect(0, tail.Region.Min.Y, fullW, tail.Region.Min.Y+stepLCM), Raster: tailPrevBuf}
+			} else {
+				tailPrev = jxrgo.StripRegion{}
+			}
+			if err := jxrCopyStripSubRaster(cbCtx, source, &tailBuf, image.Rect(0, 0, fullW, sh), &copyBits, limits); err != nil {
+				return err
+			}
+			tail = jxrgo.StripRegion{Region: region, Raster: tailBuf}
+			tailStart, tailEnd = 0, safeStart
+			return nil
+		}
+		if vCurr.Raster != nil {
+			if err := processStripRows(vPrev, vCurr, incoming, 0, vCurr.Region.Dy()); err != nil {
+				return err
+			}
+			if !hasRGBE && verticalStrips && vCurr.Region.Dy() == fullH && vCurr.Region.Dx() >= stepLCM {
+				if region.Min.X == vCurr.Region.Max.X {
+					sub := image.Rect(vCurr.Region.Dx()-stepLCM, 0, vCurr.Region.Dx(), fullH)
+					if err := jxrCopyStripSubRaster(cbCtx, vCurr.Raster, &vPrevBuf, sub, &copyBits, limits); err != nil {
+						return err
+					}
+					vPrev = jxrgo.StripRegion{Region: image.Rect(vCurr.Region.Max.X-stepLCM, 0, vCurr.Region.Max.X, fullH), Raster: vPrevBuf}
+				} else if region.Max.X == vCurr.Region.Min.X {
+					sub := image.Rect(0, 0, stepLCM, fullH)
+					if err := jxrCopyStripSubRaster(cbCtx, vCurr.Raster, &vPrevBuf, sub, &copyBits, limits); err != nil {
+						return err
+					}
+					vPrev = jxrgo.StripRegion{Region: image.Rect(vCurr.Region.Min.X, 0, vCurr.Region.Min.X+stepLCM, fullH), Raster: vPrevBuf}
+				} else {
+					clonedPrev, cloneErr := vCurr.Raster.Clone(cbCtx, limits)
+					if cloneErr != nil {
+						return jxrImageError(cloneErr)
+					}
+					vPrev = jxrgo.StripRegion{Region: vCurr.Region, Raster: clonedPrev}
+				}
+			} else {
+				vPrev = vCurr
+			}
+		}
+		if !hasRGBE {
+			if err := jxrCopyStripSubRaster(cbCtx, source, &vCurrBuf, image.Rect(0, 0, region.Dx(), region.Dy()), &copyBits, limits); err != nil {
+				return err
+			}
+			vCurr = jxrgo.StripRegion{Region: region, Raster: vCurrBuf}
+			return nil
 		}
 		cloned, cloneErr := source.Clone(cbCtx, limits)
 		if cloneErr != nil {
 			return jxrImageError(cloneErr)
 		}
-		incoming := jxrgo.StripRegion{Region: region, Raster: cloned}
-		if curr.Raster != nil {
-			if err := processStrip(prev, curr, incoming); err != nil {
-				return err
-			}
-		}
-		prev, curr = curr, incoming
+		vCurr = jxrgo.StripRegion{Region: region, Raster: cloned}
 		return nil
 	})
 	if stripErr != nil {
@@ -1279,8 +1530,19 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 		}
 		return emitted, jxrImageError(stripErr)
 	}
-	if curr.Raster != nil {
-		if err := processStrip(prev, curr, jxrgo.StripRegion{}); err != nil {
+	if tail.Raster != nil && tailStart < tailEnd {
+		if descending {
+			if err := processStripRows(jxrgo.StripRegion{}, tail, tailPrev, tailStart, tailEnd); err != nil {
+				return emitted, err
+			}
+		} else {
+			if err := processStripRows(tailPrev, tail, jxrgo.StripRegion{}, tailStart, tailEnd); err != nil {
+				return emitted, err
+			}
+		}
+	}
+	if vCurr.Raster != nil {
+		if err := processStripRows(vPrev, vCurr, jxrgo.StripRegion{}, 0, vCurr.Region.Dy()); err != nil {
 			return emitted, err
 		}
 	}

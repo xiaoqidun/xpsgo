@@ -1541,7 +1541,7 @@ func prepareICCTargetDirection(t *iccTargetTransform, ctx context.Context) (*icc
 // 入参: xyz D50连接空间值，绝对意图时为绝对色度
 // 返回: [iccMaxChannels]float64 前profile.channels项有效, error 非有限输入或转换错误
 func (t *iccTargetTransform) fromXYZ(xyz [3]float64) ([iccMaxChannels]float64, error) {
-	if !geometryFinite(xyz[0], xyz[1], xyz[2]) {
+	if !finite3(xyz[0], xyz[1], xyz[2]) {
 		return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC target PCS value", ErrInvalid)
 	}
 	if t.intent == 3 && !t.absolutePCS && t.white != iccPCSWhite {
@@ -1549,7 +1549,7 @@ func (t *iccTargetTransform) fromXYZ(xyz [3]float64) ([iccMaxChannels]float64, e
 			xyz[axis] *= iccPCSWhite[axis] / t.white[axis]
 		}
 	}
-	if !geometryFinite(xyz[0], xyz[1], xyz[2]) {
+	if !finite3(xyz[0], xyz[1], xyz[2]) {
 		return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC target white adaptation", ErrLimit)
 	}
 	if t.pipeline != nil {
@@ -1569,7 +1569,7 @@ func (t *iccTargetTransform) fromXYZ(xyz [3]float64) ([iccMaxChannels]float64, e
 				input = [3]float64{lab[0] * 65280 / (100 * 65535), (lab[1] + 128) * 256 / 65535, (lab[2] + 128) * 256 / 65535}
 			}
 		}
-		if !geometryFinite(input[0], input[1], input[2]) {
+		if !finite3(input[0], input[1], input[2]) {
 			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC target PCS encoding range", ErrLimit)
 		}
 		return t.pipeline.evaluate(input[:])
@@ -1583,7 +1583,7 @@ func (t *iccTargetTransform) fromXYZ(xyz [3]float64) ([iccMaxChannels]float64, e
 		result[0] = inverseICCCurve(t.inverse[0], value)
 	} else {
 		linear := iccMatrixColor(t.matrix, xyz)
-		if !geometryFinite(linear[0], linear[1], linear[2]) {
+		if !finite3(linear[0], linear[1], linear[2]) {
 			return result, fmt.Errorf("%w: ICC inverse matrix range", ErrLimit)
 		}
 		for axis := range 3 {
@@ -1620,7 +1620,7 @@ func iccInverseMatrix(m [9]float64) ([9]float64, error) {
 	}
 	for i := range r {
 		r[i] /= d
-		if !geometryFinite(r[i]) {
+		if !finite1(r[i]) {
 			return [9]float64{}, fmt.Errorf("%w: ICC inverse matrix range", ErrLimit)
 		}
 	}
@@ -1732,7 +1732,7 @@ func (t *iccTransform) toXYZ(input []float64, extended bool) ([3]float64, error)
 		return [3]float64{}, fmt.Errorf("%w: ICC source color channels", ErrInvalid)
 	}
 	for _, value := range input {
-		if !geometryFinite(value) {
+		if !finite1(value) {
 			return [3]float64{}, fmt.Errorf("%w: ICC source color value", ErrInvalid)
 		}
 	}
@@ -1801,7 +1801,7 @@ func (t *iccTransform) toXYZ(input []float64, extended bool) ([3]float64, error)
 			xyz[i] *= t.white[i] / iccPCSWhite[i]
 		}
 	}
-	if !geometryFinite(xyz[0], xyz[1], xyz[2]) {
+	if !finite3(xyz[0], xyz[1], xyz[2]) {
 		return [3]float64{}, fmt.Errorf("%w: ICC connection color range", ErrLimit)
 	}
 	return xyz, nil

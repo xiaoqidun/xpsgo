@@ -1,2 +1,4 @@
-github.com/xiaoqidun/jxrgo v1.0.2 h1:A4z9d6qmT9zTm0LFJcpO8pdh4vaFqKtDMQmzp9zhMVo=
-github.com/xiaoqidun/jxrgo v1.0.2/go.mod h1:yL8gVFMBwkwTuLV0rh6oUcoqM1gMMWJlsNwkTwAN7Q0=
+github.com/xiaoqidun/gfxgo v1.0.5 h1:H6BCxAt8M7NNM96QZnY6L3BQ/vhyWxKMjkO/yE5M6Fc=
+github.com/xiaoqidun/gfxgo v1.0.5/go.mod h1:oj7vMyKQHCbqarq5jhrcGTTvv5UW33aAl14i+r3lfuw=
+github.com/xiaoqidun/jxrgo v1.0.3 h1:3f76PqxoOYTdcbKzpC62mU7ieaSCVMSWKuR//ytWBAE=
+github.com/xiaoqidun/jxrgo v1.0.3/go.mod h1:yL8gVFMBwkwTuLV0rh6oUcoqM1gMMWJlsNwkTwAN7Q0=

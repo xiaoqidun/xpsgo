@@ -17,6 +17,7 @@ package xpsgo
 import (
 	"archive/zip"
 	"bytes"
+	"compress/flate"
 	"context"
 	"encoding/binary"
 	"encoding/xml"
@@ -28,6 +29,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -57,6 +59,18 @@ const (
 	packageZIP64LocatorSignature  = 0x07064b50
 	packageZIPDigitalSignature    = 0x05054b50
 )
+
+// xpsgoFlateReaderPool 池化ZIP与流式解压缩复用的flate.Reader，消除逐部件分配解压字典开销
+var xpsgoFlateReaderPool sync.Pool
+
+// emptyFlateSource 提供只读空输入源，在flate.Reader归还对象池前解除对底层大缓冲区的引用
+var emptyFlateSource = bytes.NewReader(nil)
+
+// pooledFlateReadCloser 封装从对象池借用的flate解压流，防止重复Close引发并发池污染
+type pooledFlateReadCloser struct {
+	rc     io.ReadCloser
+	closed bool
+}
 
 // TargetMode 表示OPC关系的目标模式，合法取值为TargetModeInternal或TargetModeExternal
 type TargetMode string
@@ -155,6 +169,89 @@ type packageZIPCentralReader struct {
 	valid int
 }
 
+// Read 从底层池化flate解压流读取解压后的字节
+// 入参: dst 目标字节切片
+// 返回: int 实际读取字节数, error 读取或EOF错误
+func (p *pooledFlateReadCloser) Read(dst []byte) (int, error) {
+	if p.closed || p.rc == nil {
+		return 0, io.EOF
+	}
+	return p.rc.Read(dst)
+}
+
+// Close 关闭底层flate解压流、清空源引用并安全归还对象池
+// 返回: error 关闭错误
+func (p *pooledFlateReadCloser) Close() error {
+	if p.closed || p.rc == nil {
+		return nil
+	}
+	p.closed = true
+	rc := p.rc
+	p.rc = nil
+	err := rc.Close()
+	if resetter, ok := rc.(flate.Resetter); ok {
+		_ = resetter.Reset(emptyFlateSource, nil)
+		xpsgoFlateReaderPool.Put(rc)
+	}
+	return err
+}
+
+// Error 返回原读取错误的说明
+// 返回: string 错误说明
+func (e *packageReadError) Error() string { return e.err.Error() }
+
+// Unwrap 保留底层错误及已有错误分类
+// 返回: error 原读取错误
+func (e *packageReadError) Unwrap() error { return e.err }
+
+// Parts 返回按部件URI排列的独立索引，包含关系及未知部件，不包含目录、物理分片或内容类型流
+// 大小写按包中首次出现的部件名称保留，百分号编码统一为大写
+// 返回: []PartInfo 部件索引, error 阅读器关闭或索引错误
+func (r *Reader) Parts() ([]PartInfo, error) {
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	keys := make([]string, 0, len(r.pkg.parts))
+	for key := range r.pkg.parts {
+		if key != strings.ToLower(opcTypesName) {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	result := make([]PartInfo, 0, len(keys))
+	for _, key := range keys {
+		name := r.pkg.names[key]
+		if r.pkg.isSkippedUntypedPart(name, r.pkg.warning != nil) {
+			continue
+		}
+		media, err := r.pkg.contentType(name)
+		if err != nil {
+			return nil, err
+		}
+		size, err := r.pkg.partSize(key)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, PartInfo{Name: name, ContentType: media, Size: int64(size)})
+	}
+	return result, nil
+}
+
+// openPooledFlateReader 从对象池借用并重置flate.Reader供ZIP与顺序流解压复用
+// 入参: r 底层压缩输入流
+// 返回: io.ReadCloser 池化解压流
+func openPooledFlateReader(r io.Reader) io.ReadCloser {
+	if cached := xpsgoFlateReaderPool.Get(); cached != nil {
+		if rc, ok := cached.(io.ReadCloser); ok {
+			if resetter, ok := rc.(flate.Resetter); ok && resetter.Reset(r, nil) == nil {
+				return &pooledFlateReadCloser{rc: rc}
+			}
+		}
+	}
+	return &pooledFlateReadCloser{rc: flate.NewReader(r)}
+}
+
 // newPackageReaderWithWarning 建立ZIP部件索引并解析内容类型，按警告回调控制孤立未声明类型条目处理
 // 入参: ctx 取消Context, r 随机读取器, size ZIP数据长度, limits 包、部件及XML资源上限, warning 非标准恢复警告回调
 // 返回: *packageReader 包读取器, error 错误信息
@@ -184,6 +281,7 @@ func newPackageReaderWithWarning(ctx context.Context, r io.ReaderAt, size int64,
 	if err != nil {
 		return nil, fmt.Errorf("%w: ZIP: %w", ErrInvalid, err)
 	}
+	z.RegisterDecompressor(zip.Deflate, openPooledFlateReader)
 	if len(z.File) > limits.MaxPartCount {
 		return nil, fmt.Errorf("%w: ZIP has more than %d entries", ErrLimit, limits.MaxPartCount)
 	}
@@ -1052,48 +1150,6 @@ func opcAttributes(attrs map[string]string, allowed ...string) error {
 	return nil
 }
 
-// Error 返回原读取错误的说明
-// 返回: string 错误说明
-func (e *packageReadError) Error() string { return e.err.Error() }
-
-// Unwrap 保留底层错误及已有错误分类
-// 返回: error 原读取错误
-func (e *packageReadError) Unwrap() error { return e.err }
-
-// Parts 返回按部件URI排列的独立索引，包含关系及未知部件，不包含目录、物理分片或内容类型流
-// 大小写按包中首次出现的部件名称保留，百分号编码统一为大写
-// 返回: []PartInfo 部件索引, error 阅读器关闭或索引错误
-func (r *Reader) Parts() ([]PartInfo, error) {
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	keys := make([]string, 0, len(r.pkg.parts))
-	for key := range r.pkg.parts {
-		if key != strings.ToLower(opcTypesName) {
-			keys = append(keys, key)
-		}
-	}
-	slices.Sort(keys)
-	result := make([]PartInfo, 0, len(keys))
-	for _, key := range keys {
-		name := r.pkg.names[key]
-		if r.pkg.isSkippedUntypedPart(name, r.pkg.warning != nil) {
-			continue
-		}
-		media, err := r.pkg.contentType(name)
-		if err != nil {
-			return nil, err
-		}
-		size, err := r.pkg.partSize(key)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, PartInfo{Name: name, ContentType: media, Size: int64(size)})
-	}
-	return result, nil
-}
-
 // readXMLPart 从逻辑部件流解析XML树，远程字典复用有界缓存，调用方须保证包索引稳定
 // 入参: name 部件URI, ctx 取消Context
 // 返回: *xmlElement 完整根元素，失败为nil, error 部件、XML、CRC、预算或取消错误
@@ -1113,7 +1169,7 @@ func (p *packageReader) readXMLPart(name string, ctx context.Context) (*xmlEleme
 			if err != nil {
 				return nil, err
 			}
-			return decodeXMLReader(bytes.NewReader(data), p.limits, ctx, nil)
+			return decodeXMLContext(data, p.limits, ctx)
 		}
 	}
 	root, err := p.readXMLPartLimits(canonical, ctx, p.limits, nil)
@@ -1131,7 +1187,39 @@ func (p *packageReader) readXMLPartLimits(name string, ctx context.Context, limi
 	if err != nil {
 		return nil, err
 	}
-	input, err := p.openPartStream(ctx, strings.ToLower(canonical), PartReadOptions{MaxBytes: limits.MaxPartBytes})
+	key := strings.ToLower(canonical)
+	if visit == nil && p.beforeRead == nil && limits.MaxPartBytes > 0 && limits.MaxPackageBytes > 0 && limits.MaxXMLDepth > 0 && limits.MaxXMLNodes > 0 {
+		limit := min(limits.MaxPartBytes, p.limits.MaxPartBytes, limits.MaxPackageBytes, p.limits.MaxPackageBytes)
+		if opcRelationshipName(p.names[key]) || key == strings.ToLower(opcTypesName) {
+			limit = min(limit, p.limits.MaxMetadataBytes)
+		}
+		if data, present := p.data[key]; present {
+			if int64(len(data)) > limit {
+				return nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
+			}
+			return decodeXMLContext(data, limits, ctx)
+		}
+		if p.cache != nil {
+			if data, present := p.cache.get(key); present {
+				if int64(len(data)) > limit {
+					return nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
+				}
+				return decodeXMLContext(data, limits, ctx)
+			}
+		} else if p.open == nil {
+			if size, sizeErr := p.partSize(key); sizeErr == nil && size <= 8<<20 && size <= uint64(limit) {
+				items := p.parts[key]
+				if len(items) == 1 && items[0] != nil {
+					data, readErr := readPackageZIPFileBounded(ctx, key, items[0], limit)
+					if readErr != nil {
+						return nil, readErr
+					}
+					return decodeXMLContext(data, limits, ctx)
+				}
+			}
+		}
+	}
+	input, err := p.openPartStream(ctx, key, PartReadOptions{MaxBytes: limits.MaxPartBytes})
 	if err != nil {
 		return nil, err
 	}

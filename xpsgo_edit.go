@@ -1523,7 +1523,7 @@ func (p *Package) protectImported(r *Reader, ctx context.Context) error {
 				if err != nil {
 					return err
 				}
-				part, err := resolvePart(page.resources.Parts[node], uri)
+				part, err := resolvePart(page.resources.partOf(node), uri)
 				if err != nil {
 					return err
 				}

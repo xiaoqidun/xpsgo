@@ -25,9 +25,11 @@ import (
 	"maps"
 	"math"
 	"math/bits"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -80,20 +82,66 @@ type cffCompactPlan struct {
 	pruneEmptySubrs bool
 }
 
-// cffType2Tracer 复用共享Type2执行内核追踪字形与子程序的实际调用集合并记录静态字面量调用点
-type cffType2Tracer struct {
-	globalSubr   [][]byte
-	localSubr    [][]byte
-	privKey      [2]uint32
-	randomState  uint32
-	ctx          context.Context
-	work         *int
-	usedGlobal   map[int]bool
-	usedLocal    map[[2]uint32]map[int]bool
-	globalPinned *bool
+// cffSubrTraceState 保存Type2子程序可达性、固定标记与静态调用点收集状态，供单遍子集化与紧凑规划共用
+type cffSubrTraceState struct {
+	usedGlobal   []bool
+	usedLocal    map[[2]uint32][]bool
+	globalPinned bool
 	localPinned  map[[2]uint32]bool
-	randomUsed   *bool
-	sites        map[cffProgRef]map[int][]cffType2CallSite
+	randomUsed   bool
+	sites        map[cffProgRef][]cffType2CallSite
+	refs         []cffProgRef
+	progs        [][]byte
+	refToTag     map[cffProgRef]uint64
+}
+
+// cffBoundsAcc 在无几何树分配的前提下流式累计二维包围盒，包含三次贝塞尔精确极值计算
+type cffBoundsAcc struct {
+	minX float64
+	minY float64
+	maxX float64
+	maxY float64
+	have bool
+}
+
+// cffSubsetGlyphInfo 保存单遍轻量Type2解释器产出的精确包围盒与可选seac组合信息，不构造任何Geometry节点
+type cffSubsetGlyphInfo struct {
+	hasOutline   bool
+	rawBox       cffBoundsAcc
+	fdBox        cffBoundsAcc
+	hasFDBox     bool
+	designBox    cffBoundsAcc
+	hasDesignBox bool
+	designMatrix Matrix
+	fdMatrix     Matrix
+	hasFDMatrix  bool
+	seac         *type2Seac
+}
+
+// cffSubsetInterpreter 在单遍Type2执行中同步完成语法校验、精确包围盒累计与可选子程序调用点追踪
+type cffSubsetInterpreter struct {
+	ctx          context.Context
+	remaining    int
+	work         *int
+	defaultWidth float64
+	nominalWidth float64
+	point        Point
+	figStart     Point
+	hasFigure    bool
+	figHasSeg    bool
+	hasOutline   bool
+	rawBox       cffBoundsAcc
+	trackFD      bool
+	fdMatrix     Matrix
+	fdBox        cffBoundsAcc
+	trackDesign  bool
+	designMatrix Matrix
+	designBox    cffBoundsAcc
+	seac         *type2Seac
+	trace        *cffSubrTraceState
+	privKey      [2]uint32
+	localSubr    [][]byte
+	engine       cffType2Engine
 }
 
 // fontSubsetFaceKey 区分原始字体目录、保留编号与必需隐式码点映射，重复字体面复用已重定位的候选目录
@@ -164,6 +212,188 @@ func SubsetFontMapped(ctx context.Context, data []byte, collectionIndex int, gly
 	}
 	options.CollectionIndex = uint32(collectionIndex)
 	return subsetFontMapped(normalizeContext(ctx), data, glyphIDs, &options, nil)
+}
+
+// SubsetFonts 汇总包内字体使用并裁剪资源，默认保持GID不变；启用CompactGIDs时按升序紧凑重编号并同步重写所有引用页面与资源字典的Glyphs.Indices
+// 不绕过字体许可且不自动重签，失败不修改包；不支持或X3D关联字体原样保留并以ErrUnsupported记入结果
+// 入参: ctx 取消Context，nil采用Background, options 字节、累计工作及CompactGIDs参数，nil采用默认值
+// 返回: []ResourceOptimization 按部件名排列的资源结果，失败为nil, error 使用汇总、字体、预算或取消错误
+func (p *Package) SubsetFonts(ctx context.Context, options *OptimizationOptions) ([]ResourceOptimization, error) {
+	ctx = normalizeContext(ctx)
+	if err := p.lock(); err != nil {
+		return nil, err
+	}
+	defer p.mu.Unlock()
+	configuration := OptimizationOptions{MaxBytes: p.limits.MaxPartBytes, MaxWork: 1 << 20}
+	if options != nil {
+		if options.MaxBytes != 0 {
+			configuration.MaxBytes = options.MaxBytes
+		}
+		if options.MaxWork != 0 {
+			configuration.MaxWork = options.MaxWork
+		}
+		configuration.CompactGIDs = options.CompactGIDs
+	}
+	return p.subsetFontsLocked(ctx, FontSubsetOptions{MaxBytes: configuration.MaxBytes, MaxWork: configuration.MaxWork, CompactGIDs: configuration.CompactGIDs})
+}
+
+// SubsetFontsWithOptions 按FontSubsetOptions裁剪包内字体资源，支持CompactGIDs紧凑重编号并同步重写引用页面与字典中的Glyphs.Indices
+// 入参: ctx 取消Context，nil采用Background, options 字体子集化选项，nil采用默认值
+// 返回: []ResourceOptimization 按部件名排列的资源结果，失败为nil, error 使用汇总、字体、预算或取消错误
+func (p *Package) SubsetFontsWithOptions(ctx context.Context, options *FontSubsetOptions) ([]ResourceOptimization, error) {
+	ctx = normalizeContext(ctx)
+	if err := p.lock(); err != nil {
+		return nil, err
+	}
+	defer p.mu.Unlock()
+	cfg := FontSubsetOptions{MaxBytes: p.limits.MaxPartBytes, MaxWork: 1 << 20}
+	if options != nil {
+		cfg = *options
+		if cfg.MaxBytes == 0 {
+			cfg.MaxBytes = p.limits.MaxPartBytes
+		}
+		if cfg.MaxWork == 0 {
+			cfg.MaxWork = 1 << 20
+		}
+	}
+	return p.subsetFontsLocked(ctx, cfg)
+}
+
+// newCFFSubrTraceState 初始化面向单字体紧凑规划的轻量化子程序追踪状态
+// 入参: globalCount 全局子程序数量
+// 返回: *cffSubrTraceState 追踪状态实例
+func newCFFSubrTraceState(globalCount int) *cffSubrTraceState {
+	var usedGlobal []bool
+	if globalCount > 0 {
+		usedGlobal = make([]bool, globalCount)
+	}
+	return &cffSubrTraceState{
+		usedGlobal:  usedGlobal,
+		usedLocal:   make(map[[2]uint32][]bool, 2),
+		localPinned: make(map[[2]uint32]bool, 2),
+		sites:       make(map[cffProgRef][]cffType2CallSite, 16),
+		refs:        make([]cffProgRef, 0, 16),
+		progs:       make([][]byte, 0, 16),
+		refToTag:    make(map[cffProgRef]uint64, 16),
+	}
+}
+
+// addPoint 将单个有限二维点并入包围盒
+// 入参: p 二维点坐标
+// 返回: error 非有限坐标错误
+func (b *cffBoundsAcc) addPoint(p Point) error {
+	if !finite2(p.X, p.Y) {
+		return fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrLimit)
+	}
+	if !b.have {
+		b.minX, b.minY, b.maxX, b.maxY, b.have = p.X, p.Y, p.X, p.Y, true
+		return nil
+	}
+	if p.X < b.minX {
+		b.minX = p.X
+	} else if p.X > b.maxX {
+		b.maxX = p.X
+	}
+	if p.Y < b.minY {
+		b.minY = p.Y
+	} else if p.Y > b.maxY {
+		b.maxY = p.Y
+	}
+	return nil
+}
+
+// addCubic 将三次贝塞尔曲线的精确轴向边界并入包围盒，控制点均在当前盒内时跳过求根
+// 入参: p0 起点, c1 第一控制点, c2 第二控制点, p1 终点
+// 返回: error 非有限坐标错误
+func (b *cffBoundsAcc) addCubic(p0, c1, c2, p1 Point) error {
+	if !finite4(c1.X, c1.Y, c2.X, c2.Y) {
+		return fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrLimit)
+	}
+	if err := b.addPoint(p0); err != nil {
+		return err
+	}
+	if err := b.addPoint(p1); err != nil {
+		return err
+	}
+	needX := c1.X < b.minX || c1.X > b.maxX || c2.X < b.minX || c2.X > b.maxX
+	needY := c1.Y < b.minY || c1.Y > b.maxY || c2.Y < b.minY || c2.Y > b.maxY
+	if !needX && !needY {
+		return nil
+	}
+	ctrl := [4]Point{p0, c1, c2, p1}
+	controls := ctrl[:]
+	if needX {
+		roots, count := geometryExtremaArray(controls, false)
+		for i := range count {
+			t := roots[i]
+			if t > 0 && t < 1 {
+				if err := b.addPoint(geometryBezier(controls, t)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if needY {
+		roots, count := geometryExtremaArray(controls, true)
+		for i := range count {
+			t := roots[i]
+			if t > 0 && t < 1 {
+				if err := b.addPoint(geometryBezier(controls, t)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// mergeTranslated 将另一包围盒平移指定偏移后并入当前包围盒
+// 入参: other 源包围盒, dx 横向偏移, dy 纵向偏移
+// 返回: error 非有限坐标错误
+func (b *cffBoundsAcc) mergeTranslated(other cffBoundsAcc, dx, dy float64) error {
+	if !other.have {
+		return nil
+	}
+	if err := b.addPoint(Point{other.minX + dx, other.minY + dy}); err != nil {
+		return err
+	}
+	return b.addPoint(Point{other.maxX + dx, other.maxY + dy})
+}
+
+// transformAxisAligned 在无旋转斜切的轴对齐仿射矩阵下直接映射包围盒
+// 入参: m 轴对齐仿射矩阵（B与C为零）
+// 返回: cffBoundsAcc 变换后包围盒, error 非有限坐标错误
+func (b cffBoundsAcc) transformAxisAligned(m Matrix) (cffBoundsAcc, error) {
+	if !b.have {
+		return cffBoundsAcc{}, nil
+	}
+	var out cffBoundsAcc
+	if err := out.addPoint(Point{m.A*b.minX + m.E, m.D*b.minY + m.F}); err != nil {
+		return cffBoundsAcc{}, err
+	}
+	if err := out.addPoint(Point{m.A*b.maxX + m.E, m.D*b.maxY + m.F}); err != nil {
+		return cffBoundsAcc{}, err
+	}
+	return out, nil
+}
+
+// rect 将累计包围盒转为与Geometry.Bounds逐位一致的标准矩形
+// 返回: Rect 精确包围矩形, error 尺寸溢出错误
+func (b cffBoundsAcc) rect() (Rect, error) {
+	if !b.have {
+		return Rect{}, nil
+	}
+	r := Rect{X: b.minX, Y: b.minY, Width: b.maxX - b.minX, Height: b.maxY - b.minY}
+	if r.X+r.Width < b.maxX {
+		r.Width = math.Nextafter(r.Width, math.Inf(1))
+	}
+	if r.Y+r.Height < b.maxY {
+		r.Height = math.Nextafter(r.Height, math.Inf(1))
+	}
+	if !finite2(r.Width, r.Height) {
+		return Rect{}, fmt.Errorf("%w: bounds exceed finite float64 range", ErrLimit)
+	}
+	return r, nil
 }
 
 // subsetFontConfig 规范化字体裁剪预算参数并结合累计剩余工作上限约束单次上限
@@ -296,14 +526,31 @@ func subsetFontFace(ctx context.Context, face *fontFace, glyphs []uint16, requir
 			return nil, nil, err
 		}
 		gid := queue[index]
+		start, end := font.locations[gid], font.locations[int(gid)+1]
+		if start == end {
+			if err := budget.charge(1); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
+		raw := font.glyf[start:end]
+		if len(raw) >= 10 && int16(binary.BigEndian.Uint16(raw)) >= 0 {
+			box, points, contours, instrLen, err := inspectTrueTypeSimpleGlyphHeader(raw, gid, budget)
+			if err != nil {
+				return nil, nil, err
+			}
+			budget.points, budget.contours, budget.components = 0, 0, 0
+			if err := profile.addSimple(gid, box, points, contours, instrLen, fontMetrics); err != nil {
+				return nil, nil, err
+			}
+			continue
+		}
 		glyph, err := font.load(gid, budget)
 		if err != nil {
 			return nil, nil, err
 		}
 		budget.points, budget.contours, budget.components = 0, 0, 0
-		start, end := font.locations[gid], font.locations[int(gid)+1]
-		composite := start != end && int16(binary.BigEndian.Uint16(font.glyf[start:])) < 0
-		if err := profile.add(gid, glyph, fontMetrics, composite); err != nil {
+		if err := profile.add(gid, glyph, fontMetrics, true); err != nil {
 			return nil, nil, err
 		}
 		for _, component := range glyph.components {
@@ -501,19 +748,23 @@ func subsetCFFFont(ctx context.Context, face *fontFace, metrics *fontMetrics, gl
 	if work != nil {
 		defer func() { *work -= options.MaxWork - remaining }()
 	}
-	selected := make(map[uint16]*type2Glyph)
+	var traceState *cffSubrTraceState
+	if options.CompactGIDs {
+		traceState = newCFFSubrTraceState(len(font.set.globalSubr))
+	}
+	selected := make(map[uint16]cffSubsetGlyphInfo, len(queue))
 	for index := 0; index < len(queue); index++ {
 		gid := queue[index]
-		glyph, err := subsetCFFGlyph(ctx, font, gid, &remaining)
+		info, err := analyzeSubsetCFFGlyph(ctx, font, gid, metrics.unitsPerEm, &remaining, traceState)
 		if err != nil {
 			return nil, nil, err
 		}
-		selected[gid] = glyph
-		if glyph.seac != nil {
+		selected[gid] = info
+		if info.seac != nil {
 			if font.cid {
 				return nil, nil, fmt.Errorf("%w: CID subset CFF seac", ErrInvalid)
 			}
-			for _, code := range []byte{glyph.seac.base, glyph.seac.accent} {
+			for _, code := range []byte{info.seac.base, info.seac.accent} {
 				sid := cffStandardSID(code)
 				component, present := font.charset.glyph(sid)
 				if sid == 0 || !present {
@@ -577,48 +828,58 @@ func subsetCFFFont(ctx context.Context, face *fontFace, metrics *fontMetrics, gl
 	var cffBounds [4]float64
 	hasCFFBounds := false
 	for _, gid := range queue {
-		geometry := subsetCFFCloneGeometry(selected[gid].geometry)
-		if seac := selected[gid].seac; seac != nil {
-			for index, code := range []byte{seac.base, seac.accent} {
+		info := selected[gid]
+		rawBox := info.rawBox
+		fdBox := info.fdBox
+		designBox := info.designBox
+		hasOutline := info.hasOutline
+		if seac := info.seac; seac != nil {
+			for idx, code := range []byte{seac.base, seac.accent} {
 				component, _ := font.charset.glyph(cffStandardSID(code))
 				child := selected[component]
 				if child.seac != nil {
 					return nil, nil, fmt.Errorf("%w: nested subset CFF seac", ErrInvalid)
 				}
-				part := subsetCFFCloneGeometry(child.geometry)
-				if index == 1 {
-					if err := cffTranslateGlyph(&part, seac.offset); err != nil {
+				if !child.hasOutline {
+					continue
+				}
+				hasOutline = true
+				dx, dy := 0.0, 0.0
+				if idx == 1 {
+					dx, dy = seac.offset.X, seac.offset.Y
+				}
+				if err := rawBox.mergeTranslated(child.rawBox, dx, dy); err != nil {
+					return nil, nil, err
+				}
+				if info.hasDesignBox {
+					m := info.designMatrix
+					if err := designBox.mergeTranslated(child.designBox, m.A*dx+m.C*dy, m.B*dx+m.D*dy); err != nil {
 						return nil, nil, err
 					}
 				}
-				geometry.Figures = append(geometry.Figures, part.Figures...)
 			}
 		}
-		geometry.Figures = slices.DeleteFunc(geometry.Figures, func(figure GeometryFigure) bool { return len(figure.Segments) == 0 })
-		hasOutline := len(geometry.Figures) != 0
 		if hasOutline {
-			bboxGeometry := geometry
-			if font.cid {
-				if fdMatrix := font.fontDict[font.fdSelect[gid]].matrix; fdMatrix != nil {
-					bboxMatrix := *fdMatrix
-					if font.top.matrix == nil {
-						bboxMatrix = (Matrix{A: 1000, D: 1000}).Mul(bboxMatrix)
-					}
-					if !geometryFinite(bboxMatrix.A, bboxMatrix.B, bboxMatrix.C, bboxMatrix.D, bboxMatrix.E, bboxMatrix.F) {
-						return nil, nil, fmt.Errorf("%w: subset CFF FontBBox matrix", ErrLimit)
-					}
-					bboxGeometry = subsetCFFCloneGeometry(geometry)
-					if err := fontTransformOutline(&bboxGeometry, bboxMatrix); err != nil {
+			var fb cffBoundsAcc
+			if info.hasFDMatrix {
+				if info.hasFDBox {
+					fb = fdBox
+				} else {
+					var err error
+					fb, err = rawBox.transformAxisAligned(info.fdMatrix)
+					if err != nil {
 						return nil, nil, err
 					}
 				}
+			} else {
+				fb = rawBox
 			}
-			cb, err := bboxGeometry.Bounds()
+			cb, err := fb.rect()
 			if err != nil {
 				return nil, nil, err
 			}
 			box := [4]float64{cb.X, cb.Y, cb.X + cb.Width, cb.Y + cb.Height}
-			if !geometryFinite(box[0], box[1], box[2], box[3]) {
+			if !finite4(box[0], box[1], box[2], box[3]) {
 				return nil, nil, fmt.Errorf("%w: subset CFF FontBBox range", ErrLimit)
 			}
 			if !hasCFFBounds {
@@ -628,14 +889,19 @@ func subsetCFFFont(ctx context.Context, face *fontFace, metrics *fontMetrics, gl
 				cffBounds[2], cffBounds[3] = max(cffBounds[2], box[2]), max(cffBounds[3], box[3])
 			}
 		}
-		matrix, err := font.designMatrix(gid, metrics.unitsPerEm)
-		if err != nil {
-			return nil, nil, err
+		var db cffBoundsAcc
+		if hasOutline {
+			if info.hasDesignBox {
+				db = designBox
+			} else {
+				var err error
+				db, err = rawBox.transformAxisAligned(info.designMatrix)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
 		}
-		if err := fontTransformOutline(&geometry, matrix); err != nil {
-			return nil, nil, err
-		}
-		bounds, err := geometry.Bounds()
+		bounds, err := db.rect()
 		if err != nil {
 			return nil, nil, err
 		}
@@ -651,7 +917,7 @@ func subsetCFFFont(ctx context.Context, face *fontFace, metrics *fontMetrics, gl
 	}
 	var encoded []byte
 	if options.CompactGIDs {
-		plan, err := buildSubsetCFFCompactPlan(ctx, font, programs, charsetValues, fdSelect, &remaining)
+		plan, err := assembleSubsetCFFCompactPlan(font, programs, charsetValues, fdSelect, newToOld, traceState)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -684,12 +950,529 @@ func subsetCFFFont(ctx context.Context, face *fontFace, metrics *fontMetrics, gl
 	return out, oldToNew, nil
 }
 
-// subsetCFFGlyph 按原字体字典执行单个字形，共用累计操作预算和取消Context
-// 入参: ctx 取消Context, font 原CFF字体, gid 原GID, remaining 剩余工作预算
-// 返回: *type2Glyph 原始字形及宽度, error 程序、预算或取消错误
-func subsetCFFGlyph(ctx context.Context, font *cffFont, gid uint16, remaining *int) (*type2Glyph, error) {
-	private := subsetCFFGlyphPrivate(font, gid)
-	return parseType2(font.charstrings[gid], type2Context{globalSubr: font.set.globalSubr, localSubr: private.localSubr, defaultWidth: private.defaultWidth, nominalWidth: private.nominalWidth, randomSeed: private.randomSeed, context: ctx, work: remaining})
+// inspectTrueTypeSimpleGlyphHeader 直接解析TrueType简单字形10字节包围盒头、轮廓端点表、指令长度并单遍校验flags与X/Y坐标完整性，免解全部轮廓点坐标
+// 入参: raw 单个简单字形glyf切片, gid 字形编号, budget 预算控制器
+// 返回: Rect 字形设计单位包围盒, int 总点数, int 轮廓数, int 指令字节数, error 结构或预算错误
+func inspectTrueTypeSimpleGlyphHeader(raw []byte, gid uint16, budget *trueTypeBudget) (Rect, int, int, int, error) {
+	if err := budget.charge(1); err != nil {
+		return Rect{}, 0, 0, 0, err
+	}
+	if len(raw) < 10 {
+		return Rect{}, 0, 0, 0, fmt.Errorf("TrueType glyph %d: %w: truncated TrueType glyph", gid, ErrInvalid)
+	}
+	contours := int(int16(binary.BigEndian.Uint16(raw[0:2])))
+	xMin := int16(binary.BigEndian.Uint16(raw[2:4]))
+	yMin := int16(binary.BigEndian.Uint16(raw[4:6]))
+	xMax := int16(binary.BigEndian.Uint16(raw[6:8]))
+	yMax := int16(binary.BigEndian.Uint16(raw[8:10]))
+	if xMin > xMax || yMin > yMax {
+		return Rect{}, 0, 0, 0, fmt.Errorf("%w: inverted glyf bounds for glyph %d", ErrInvalid, gid)
+	}
+	box := Rect{X: float64(xMin), Y: float64(yMin), Width: float64(int32(xMax) - int32(xMin)), Height: float64(int32(yMax) - int32(yMin))}
+	if contours == 0 && len(raw) == 10 {
+		return box, 0, 0, 0, nil
+	}
+	endPos := 10 + 2*contours
+	if endPos+2 > len(raw) {
+		return Rect{}, 0, 0, 0, fmt.Errorf("TrueType glyph %d: %w: truncated TrueType glyph", gid, ErrInvalid)
+	}
+	points := 0
+	for i := range contours {
+		endPt := int(binary.BigEndian.Uint16(raw[10+2*i:]))
+		if endPt < points {
+			return Rect{}, 0, 0, 0, fmt.Errorf("TrueType glyph %d: %w: non-increasing contour endpoints", gid, ErrInvalid)
+		}
+		points = endPt + 1
+	}
+	instrLen := int(binary.BigEndian.Uint16(raw[endPos : endPos+2]))
+	pos := endPos + 2 + instrLen
+	if pos > len(raw) {
+		return Rect{}, 0, 0, 0, fmt.Errorf("TrueType glyph %d: %w: truncated TrueType glyph", gid, ErrInvalid)
+	}
+	if err := budget.reserve(points, contours); err != nil {
+		return Rect{}, 0, 0, 0, fmt.Errorf("TrueType glyph %d: %w", gid, err)
+	}
+	var xBytes, yBytes int64
+	for i := 0; i < points; {
+		if pos >= len(raw) {
+			return Rect{}, 0, 0, 0, fmt.Errorf("TrueType glyph %d: %w: truncated TrueType glyph", gid, ErrInvalid)
+		}
+		flag := raw[pos]
+		pos++
+		repeat := 1
+		if flag&8 != 0 {
+			if pos >= len(raw) {
+				return Rect{}, 0, 0, 0, fmt.Errorf("TrueType glyph %d: %w: truncated TrueType glyph", gid, ErrInvalid)
+			}
+			repeat += int(raw[pos])
+			pos++
+		}
+		if repeat > points-i {
+			return Rect{}, 0, 0, 0, fmt.Errorf("TrueType glyph %d: %w: repeated flags exceed point count", gid, ErrInvalid)
+		}
+		if flag&2 != 0 {
+			xBytes += int64(repeat)
+		} else if flag&16 == 0 {
+			xBytes += int64(repeat) * 2
+		}
+		if flag&4 != 0 {
+			yBytes += int64(repeat)
+		} else if flag&32 == 0 {
+			yBytes += int64(repeat) * 2
+		}
+		i += repeat
+	}
+	if xBytes+yBytes > int64(len(raw)-pos) {
+		return Rect{}, 0, 0, 0, fmt.Errorf("TrueType glyph %d: %w: truncated TrueType glyph", gid, ErrInvalid)
+	}
+	return box, points, contours, instrLen, nil
+}
+
+// analyzeSubsetCFFGlyph 在单遍轻量Type2解释器中同步完成字形校验、精确包围盒累计与可选子程序调用点追踪
+// 入参: ctx 取消Context, font 原CFF字体, gid 原GID, unitsPerEm 每em设计单位数, remaining 共享操作预算, trace 可选子程序追踪状态
+// 返回: cffSubsetGlyphInfo 精确包围盒与seac结果, error 程序、矩阵、预算或取消错误
+func analyzeSubsetCFFGlyph(ctx context.Context, font *cffFont, gid uint16, unitsPerEm uint16, remaining *int, trace *cffSubrTraceState) (cffSubsetGlyphInfo, error) {
+	fd := font.top
+	if font.cid {
+		fd = font.fontDict[font.fdSelect[gid]]
+	}
+	private := fd.private
+	if !finite2(private.defaultWidth, private.nominalWidth) {
+		return cffSubsetGlyphInfo{}, fmt.Errorf("%w: invalid Type2 context", ErrInvalid)
+	}
+	if len(font.set.globalSubr) > 65536 || len(private.localSubr) > 65536 {
+		return cffSubsetGlyphInfo{}, fmt.Errorf("%w: Type2 subroutine count", ErrLimit)
+	}
+	designMatrix, err := font.designMatrix(gid, unitsPerEm)
+	if err != nil {
+		return cffSubsetGlyphInfo{}, err
+	}
+	var fdMatrix Matrix
+	hasFDMatrix := false
+	if font.cid && fd.matrix != nil {
+		fdMatrix = *fd.matrix
+		if font.top.matrix == nil {
+			fdMatrix = (Matrix{A: 1000, D: 1000}).Mul(fdMatrix)
+		}
+		if !finite6(fdMatrix.A, fdMatrix.B, fdMatrix.C, fdMatrix.D, fdMatrix.E, fdMatrix.F) {
+			return cffSubsetGlyphInfo{}, fmt.Errorf("%w: subset CFF FontBBox matrix", ErrLimit)
+		}
+		hasFDMatrix = true
+	}
+	var privKey [2]uint32
+	if trace != nil {
+		privKey, err = cffPrivateKey(fd)
+		if err != nil {
+			return cffSubsetGlyphInfo{}, err
+		}
+		trace.refs = trace.refs[:0]
+		trace.progs = trace.progs[:0]
+		clear(trace.refToTag)
+		rootRef := cffProgRef{kind: 0, index: int(gid)}
+		trace.refs = append(trace.refs, rootRef)
+		trace.progs = append(trace.progs, font.charstrings[gid])
+		trace.refToTag[rootRef] = 0
+	}
+	seed := uint32(0x6d2b79f5)
+	if private.randomSeed != 0 {
+		seed = uint32(private.randomSeed)
+	}
+	interp := cffSubsetInterpreter{
+		ctx:          ctx,
+		remaining:    1 << 20,
+		work:         remaining,
+		defaultWidth: private.defaultWidth,
+		nominalWidth: private.nominalWidth,
+		trackFD:      hasFDMatrix && (fdMatrix.B != 0 || fdMatrix.C != 0),
+		fdMatrix:     fdMatrix,
+		trackDesign:  designMatrix.B != 0 || designMatrix.C != 0,
+		designMatrix: designMatrix,
+		trace:        trace,
+		privKey:      privKey,
+		localSubr:    private.localSubr,
+	}
+	cb := cffType2Callbacks{
+		spend:     interp.spend,
+		onWidth:   interp.setWidth,
+		onPath:    interp.path,
+		onFlex:    interp.flex,
+		onEndChar: interp.endChar,
+	}
+	if trace != nil {
+		cb.onCallSubr = interp.onCallSubr
+	}
+	interp.engine = cffType2Engine{
+		globalSubr:  font.set.globalSubr,
+		localSubr:   private.localSubr,
+		randomState: seed,
+		strictHints: true,
+		callbacks:   cb,
+	}
+	ended, err := interp.engine.execute(font.charstrings[gid], 0, 0)
+	if err != nil {
+		return cffSubsetGlyphInfo{}, err
+	}
+	if !ended {
+		return cffSubsetGlyphInfo{}, fmt.Errorf("%w: Type2 missing endchar", ErrInvalid)
+	}
+	if trace != nil && interp.engine.randomUsed {
+		trace.randomUsed = true
+	}
+	return cffSubsetGlyphInfo{
+		hasOutline:   interp.hasOutline,
+		rawBox:       interp.rawBox,
+		fdBox:        interp.fdBox,
+		hasFDBox:     interp.trackFD,
+		designBox:    interp.designBox,
+		hasDesignBox: interp.trackDesign,
+		designMatrix: designMatrix,
+		fdMatrix:     fdMatrix,
+		hasFDMatrix:  hasFDMatrix,
+		seac:         interp.seac,
+	}, nil
+}
+
+// spend 扣减单字形与跨字形共享操作预算并检查Context取消信号
+// 入参: count 操作数
+// 返回: error 取消或预算错误
+func (p *cffSubsetInterpreter) spend(count int) error {
+	if err := checkContext(p.ctx); err != nil {
+		return err
+	}
+	if count > p.remaining {
+		return fmt.Errorf("%w: Type2 operation budget", ErrLimit)
+	}
+	if p.work != nil {
+		if count > *p.work {
+			return fmt.Errorf("%w: Type2 cumulative operation budget", ErrLimit)
+		}
+		*p.work -= count
+	}
+	p.remaining -= count
+	return nil
+}
+
+// setWidth 校验Type2宽度有限性
+// 入参: delta 相对nominalWidthX的增量
+// 返回: error 非有限宽度错误
+func (p *cffSubsetInterpreter) setWidth(delta float64) error {
+	if !finite1(p.nominalWidth + delta) {
+		return fmt.Errorf("%w: non-finite Type2 width", ErrInvalid)
+	}
+	return nil
+}
+
+// onCallSubr 在单遍执行期间同步记录可达子程序索引与静态调用字面量区间
+// 入参: isGlobal 是否全局子程序, idx 子程序索引, meta 操作数字面量元数据
+// 返回: uint64 被调子程序追踪标签, error 固定返回nil
+func (p *cffSubsetInterpreter) onCallSubr(isGlobal bool, idx int, meta cffType2OperandMeta) (uint64, error) {
+	t := p.trace
+	callOp := byte(10)
+	childRef := cffProgRef{kind: 2, privKey: p.privKey, index: idx}
+	var childCode []byte
+	if isGlobal {
+		callOp = 29
+		childRef = cffProgRef{kind: 1, index: idx}
+		childCode = p.engine.globalSubr[idx]
+		t.usedGlobal[idx] = true
+	} else {
+		childCode = p.localSubr[idx]
+		flags := t.usedLocal[p.privKey]
+		if flags == nil {
+			flags = make([]bool, len(p.localSubr))
+			t.usedLocal[p.privKey] = flags
+		}
+		flags[idx] = true
+	}
+	static := false
+	if meta.literal {
+		raw := t.progs[meta.tag]
+		if meta.end < len(raw) && raw[meta.start] != 255 && raw[meta.end] == callOp {
+			static = true
+		}
+	}
+	if static {
+		ref := t.refs[meta.tag]
+		t.sites[ref] = append(t.sites[ref], cffType2CallSite{
+			start:    meta.start,
+			end:      meta.end,
+			isGlobal: isGlobal,
+			privKey:  p.privKey,
+			target:   idx,
+		})
+	} else if isGlobal {
+		t.globalPinned = true
+	} else {
+		t.localPinned[p.privKey] = true
+	}
+	if tag, exists := t.refToTag[childRef]; exists {
+		return tag, nil
+	}
+	tag := uint64(len(t.refs))
+	t.refs = append(t.refs, childRef)
+	t.progs = append(t.progs, childCode)
+	t.refToTag[childRef] = tag
+	return tag, nil
+}
+
+// endChar 校验endchar参数并记录可选seac组合字形引用
+// 入参: a 清栈后操作数
+// 返回: error 参数数量或seac码点错误
+func (p *cffSubsetInterpreter) endChar(a []float64) error {
+	if len(a) != 0 && len(a) != 4 {
+		return type2Arguments(14)
+	}
+	if len(a) == 4 {
+		if !type2Integer(a[2], 0, 255) || !type2Integer(a[3], 0, 255) {
+			return fmt.Errorf("%w: Type2 seac character code", ErrInvalid)
+		}
+		p.seac = &type2Seac{offset: Point{a[0], a[1]}, base: uint8(a[2]), accent: uint8(a[3])}
+	}
+	return nil
+}
+
+// move 推进子路径起点，空子路径在真正发射线段或曲线前不计入轮廓包围盒
+// 入参: dx 横向增量, dy 纵向增量
+// 返回: error 非有限坐标错误
+func (p *cffSubsetInterpreter) move(dx, dy float64) error {
+	p.point.X += dx
+	p.point.Y += dy
+	if !finite2(p.point.X, p.point.Y) {
+		return fmt.Errorf("%w: non-finite Type2 point", ErrInvalid)
+	}
+	p.figStart = p.point
+	p.hasFigure = true
+	p.figHasSeg = false
+	return nil
+}
+
+// line 按相对增量推进直线并流式更新全部所需包围盒
+// 入参: dx 横向增量, dy 纵向增量
+// 返回: error 路径或坐标错误
+func (p *cffSubsetInterpreter) line(dx, dy float64) error {
+	if !p.hasFigure {
+		return fmt.Errorf("%w: Type2 line before moveto", ErrInvalid)
+	}
+	p.point.X += dx
+	p.point.Y += dy
+	if !finite2(p.point.X, p.point.Y) {
+		return fmt.Errorf("%w: non-finite Type2 line", ErrInvalid)
+	}
+	p.hasOutline = true
+	if !p.figHasSeg {
+		p.figHasSeg = true
+		if err := p.rawBox.addPoint(p.figStart); err != nil {
+			return err
+		}
+		if p.trackFD {
+			if err := p.fdBox.addPoint(p.fdMatrix.Transform(p.figStart)); err != nil {
+				return err
+			}
+		}
+		if p.trackDesign {
+			if err := p.designBox.addPoint(p.designMatrix.Transform(p.figStart)); err != nil {
+				return err
+			}
+		}
+	}
+	if err := p.rawBox.addPoint(p.point); err != nil {
+		return err
+	}
+	if p.trackFD {
+		if err := p.fdBox.addPoint(p.fdMatrix.Transform(p.point)); err != nil {
+			return err
+		}
+	}
+	if p.trackDesign {
+		if err := p.designBox.addPoint(p.designMatrix.Transform(p.point)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// curve 按相对增量推进三次贝塞尔曲线并流式更新精确极值包围盒
+// 入参: dx1,dy1,dx2,dy2,dx3,dy3 连续相对增量
+// 返回: error 路径或坐标错误
+func (p *cffSubsetInterpreter) curve(dx1, dy1, dx2, dy2, dx3, dy3 float64) error {
+	if !p.hasFigure {
+		return fmt.Errorf("%w: Type2 curve before moveto", ErrInvalid)
+	}
+	p0 := p.point
+	c1 := Point{p0.X + dx1, p0.Y + dy1}
+	c2 := Point{c1.X + dx2, c1.Y + dy2}
+	p1 := Point{c2.X + dx3, c2.Y + dy3}
+	p.point = p1
+	if !finite6(c1.X, c1.Y, c2.X, c2.Y, p1.X, p1.Y) {
+		return fmt.Errorf("%w: non-finite Type2 curve", ErrInvalid)
+	}
+	p.hasOutline = true
+	p.figHasSeg = true
+	if err := p.rawBox.addCubic(p0, c1, c2, p1); err != nil {
+		return err
+	}
+	if p.trackFD {
+		m := p.fdMatrix
+		if err := p.fdBox.addCubic(m.Transform(p0), m.Transform(c1), m.Transform(c2), m.Transform(p1)); err != nil {
+			return err
+		}
+	}
+	if p.trackDesign {
+		m := p.designMatrix
+		if err := p.designBox.addCubic(m.Transform(p0), m.Transform(c1), m.Transform(c2), m.Transform(p1)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// path 执行全部单字节Type2路径命令
+// 入参: op 路径操作符, a 操作数列表
+// 返回: error 参数或坐标错误
+func (p *cffSubsetInterpreter) path(op byte, a []float64) error {
+	if op != 4 && op != 21 && op != 22 && !p.hasFigure {
+		return type2Arguments(op)
+	}
+	n := len(a)
+	switch op {
+	case 4, 22:
+		if n != 1 {
+			return type2Arguments(op)
+		}
+		if op == 4 {
+			return p.move(0, a[0])
+		}
+		return p.move(a[0], 0)
+	case 21:
+		if n != 2 {
+			return type2Arguments(op)
+		}
+		return p.move(a[0], a[1])
+	case 5:
+		if n < 2 || n%2 != 0 {
+			return type2Arguments(op)
+		}
+		for i := 0; i < n; i += 2 {
+			if err := p.line(a[i], a[i+1]); err != nil {
+				return err
+			}
+		}
+	case 6, 7:
+		if n == 0 {
+			return type2Arguments(op)
+		}
+		for i, value := range a {
+			dx, dy := value, 0.0
+			if (i%2 == 0) == (op == 7) {
+				dx, dy = 0, value
+			}
+			if err := p.line(dx, dy); err != nil {
+				return err
+			}
+		}
+	case 8, 24:
+		curves := n
+		if op == 24 {
+			curves -= 2
+		}
+		if curves < 6 || curves%6 != 0 {
+			return type2Arguments(op)
+		}
+		for i := 0; i < curves; i += 6 {
+			if err := p.curve(a[i], a[i+1], a[i+2], a[i+3], a[i+4], a[i+5]); err != nil {
+				return err
+			}
+		}
+		if op == 24 {
+			return p.line(a[n-2], a[n-1])
+		}
+	case 25:
+		if n < 8 || (n-6)%2 != 0 {
+			return type2Arguments(op)
+		}
+		for i := 0; i < n-6; i += 2 {
+			if err := p.line(a[i], a[i+1]); err != nil {
+				return err
+			}
+		}
+		return p.curve(a[n-6], a[n-5], a[n-4], a[n-3], a[n-2], a[n-1])
+	case 26, 27, 30, 31:
+		if n < 4 || n%4 > 1 {
+			return type2Arguments(op)
+		}
+		odd := 0.0
+		if (op == 26 || op == 27) && n%4 == 1 {
+			odd, a = a[0], a[1:]
+		}
+		horizontal := op == 27 || op == 31
+		for len(a) >= 4 {
+			var dx1, dy1, dx3, dy3 float64
+			if op == 26 || op == 27 {
+				dx1, dy1, dx3, dy3 = odd, a[0], 0, a[3]
+				if horizontal {
+					dx1, dy1, dx3, dy3 = a[0], odd, a[3], 0
+				}
+				odd = 0
+			} else {
+				if horizontal {
+					dx1, dy3 = a[0], a[3]
+					if len(a) == 5 {
+						dx3 = a[4]
+					}
+				} else {
+					dy1, dx3 = a[0], a[3]
+					if len(a) == 5 {
+						dy3 = a[4]
+					}
+				}
+				horizontal = !horizontal
+			}
+			if err := p.curve(dx1, dy1, a[1], a[2], dx3, dy3); err != nil {
+				return err
+			}
+			a = a[4:]
+		}
+	}
+	return nil
+}
+
+// flex 将四种Type2 flex命令展开为两条三次贝塞尔曲线直接累计包围盒
+// 入参: op 转义操作符, a flex操作数列表
+// 返回: error 参数或坐标错误
+func (p *cffSubsetInterpreter) flex(op byte, a []float64) error {
+	var d [12]float64
+	switch op {
+	case 34:
+		if len(a) != 7 {
+			return type2Arguments(op)
+		}
+		d = [12]float64{a[0], 0, a[1], a[2], a[3], 0, a[4], 0, a[5], -a[2], a[6], 0}
+	case 35:
+		if len(a) != 13 {
+			return type2Arguments(op)
+		}
+		copy(d[:], a[:12])
+	case 36:
+		if len(a) != 9 {
+			return type2Arguments(op)
+		}
+		d = [12]float64{a[0], a[1], a[2], a[3], a[4], 0, a[5], 0, a[6], a[7], a[8], -(a[1] + a[3] + a[7])}
+	case 37:
+		if len(a) != 11 {
+			return type2Arguments(op)
+		}
+		copy(d[:10], a[:10])
+		dx, dy := a[0]+a[2]+a[4]+a[6]+a[8], a[1]+a[3]+a[5]+a[7]+a[9]
+		if math.Abs(dx) > math.Abs(dy) {
+			d[10], d[11] = a[10], -dy
+		} else {
+			d[10], d[11] = -dx, a[10]
+		}
+	}
+	if err := p.curve(d[0], d[1], d[2], d[3], d[4], d[5]); err != nil {
+		return err
+	}
+	return p.curve(d[6], d[7], d[8], d[9], d[10], d[11])
 }
 
 // subsetCFFGlyphPrivate 按原FDSelect选择宽度及局部子程序，不把FD索引改写为字体集合索引
@@ -702,18 +1485,6 @@ func subsetCFFGlyphPrivate(font *cffFont, gid uint16) cffPrivate {
 	return font.top.private
 }
 
-// subsetCFFCloneGeometry 复制字形曲线，矩阵和组合平移不会修改其他字形共享的轮廓
-// 入参: source 字形几何
-// 返回: Geometry 独立曲线数据
-func subsetCFFCloneGeometry(source Geometry) Geometry {
-	result := source
-	result.Figures = slices.Clone(source.Figures)
-	for index := range result.Figures {
-		result.Figures[index].Segments = slices.Clone(result.Figures[index].Segments)
-	}
-	return result
-}
-
 // subsetCFFEmptyWidth 按字体矩阵将hmtx水平步进宽换算为CFF字形空间宽度
 // 入参: font 原CFF字体, gid 字形编号, advance hmtx水平步进宽, unitsPerEm SFNT每em设计单位数
 // 返回: float64 字形空间宽度, bool 是否可逆换算
@@ -723,14 +1494,14 @@ func subsetCFFEmptyWidth(font *cffFont, gid, advance, unitsPerEm uint16) (float6
 			return float64(advance), true
 		}
 		width := float64(advance) * 1000 / float64(unitsPerEm)
-		return width, geometryFinite(width)
+		return width, finite1(width)
 	}
 	matrix, err := font.designMatrix(gid, unitsPerEm)
 	if err != nil || matrix.A == 0 || matrix.B != 0 {
 		return 0, false
 	}
 	width := float64(advance) / matrix.A
-	return width, geometryFinite(width)
+	return width, finite1(width)
 }
 
 // subsetCFFEmptyGlyph 生成无轮廓Type2程序，无法简洁表达宽度时省略宽度以依赖hmtx
@@ -741,7 +1512,7 @@ func subsetCFFEmptyGlyph(width float64, hasWidth bool, private cffPrivate) []byt
 		return []byte{14}
 	}
 	delta := width - private.nominalWidth
-	if !geometryFinite(delta) || delta+private.nominalWidth != width {
+	if !finite1(delta) || delta+private.nominalWidth != width {
 		return []byte{14}
 	}
 	if delta == math.Trunc(delta) && delta >= -32768 && delta <= 32767 {
@@ -940,7 +1711,7 @@ func subsetCFFFloatEntry(operator uint16, values []float64) ([]byte, error) {
 // 入参: value 有限浮点数值
 // 返回: []byte 操作数字节, error 非有限值或长度超限错误
 func subsetCFFNumberOperand(value float64) ([]byte, error) {
-	if !geometryFinite(value) {
+	if !finite1(value) {
 		return nil, fmt.Errorf("%w: subset CFF DICT non-finite number", ErrInvalid)
 	}
 	if value == 0 {
@@ -1253,13 +2024,85 @@ func encodeSubsetCFFTableWithPlan(ctx context.Context, font *cffFont, plan cffCo
 // 入参: ctx 取消Context, font 原CFF字体, programs 保留字形程序列表, charsetValues 保留字形字符集映射, fdSelect 保留字形原FDSelect索引, remaining 可选工作预算参考
 // 返回: cffCompactPlan 紧凑裁剪规划, error 解析、范围、预算或取消错误
 func buildSubsetCFFCompactPlan(ctx context.Context, font *cffFont, programs [][]byte, charsetValues []uint16, fdSelect []uint8, remaining *int) (cffCompactPlan, error) {
+	traceBudget := 1 << 20
+	if remaining != nil {
+		if *remaining <= 0 {
+			return cffCompactPlan{}, fmt.Errorf("%w: Type2 trace operation budget", ErrLimit)
+		}
+		traceBudget = min(traceBudget, *remaining)
+	}
+	initialBudget := traceBudget
+	defer func() {
+		if remaining != nil {
+			spent := initialBudget - traceBudget
+			if spent > 0 {
+				*remaining = max(0, *remaining-spent)
+			}
+		}
+	}()
+	trace := newCFFSubrTraceState(len(font.set.globalSubr))
+	for gid, prog := range programs {
+		if err := checkContext(ctx); err != nil {
+			return cffCompactPlan{}, err
+		}
+		fd := font.top
+		if font.cid {
+			fd = font.fontDict[fdSelect[gid]]
+		}
+		key, err := cffPrivateKey(fd)
+		if err != nil {
+			return cffCompactPlan{}, err
+		}
+		trace.refs = trace.refs[:0]
+		trace.progs = trace.progs[:0]
+		clear(trace.refToTag)
+		rootRef := cffProgRef{kind: 0, index: gid}
+		trace.refs = append(trace.refs, rootRef)
+		trace.progs = append(trace.progs, prog)
+		trace.refToTag[rootRef] = 0
+		seed := uint32(0x6d2b79f5)
+		if fd.private.randomSeed != 0 {
+			seed = uint32(fd.private.randomSeed)
+		}
+		interp := cffSubsetInterpreter{
+			ctx:       ctx,
+			remaining: 1 << 20,
+			work:      &traceBudget,
+			trace:     trace,
+			privKey:   key,
+			localSubr: fd.private.localSubr,
+		}
+		interp.engine = cffType2Engine{
+			globalSubr:  font.set.globalSubr,
+			localSubr:   fd.private.localSubr,
+			randomState: seed,
+			strictHints: true,
+			callbacks: cffType2Callbacks{
+				spend:      interp.spend,
+				onCallSubr: interp.onCallSubr,
+			},
+		}
+		if _, err := interp.engine.execute(prog, 0, 0); err != nil {
+			return cffCompactPlan{}, err
+		}
+		if interp.engine.randomUsed {
+			trace.randomUsed = true
+		}
+	}
+	return assembleSubsetCFFCompactPlan(font, programs, charsetValues, fdSelect, nil, trace)
+}
+
+// assembleSubsetCFFCompactPlan 基于单遍收集完成的子程序追踪状态构建紧凑重编号规划、重写静态调用点并裁剪自定义Strings
+// 入参: font 原CFF字体, programs 保留字形程序列表, charsetValues 保留字符集映射, fdSelect 保留FDSelect数组, rootOldGIDs 可选新到旧GID映射（nil表示按programs下标索引）, trace 已收集子程序追踪状态
+// 返回: cffCompactPlan 紧凑裁剪规划, error 私有字典或重编号错误
+func assembleSubsetCFFCompactPlan(font *cffFont, programs [][]byte, charsetValues []uint16, fdSelect []uint8, rootOldGIDs []uint16, trace *cffSubrTraceState) (cffCompactPlan, error) {
 	plan := cffCompactPlan{
 		programs:        slices.Clone(programs),
 		charsetValues:   slices.Clone(charsetValues),
 		fdSelect:        slices.Clone(fdSelect),
 		pruneEmptySubrs: true,
 	}
-	activePrivates := make(map[[2]uint32]cffPrivate)
+	activePrivates := make(map[[2]uint32]cffPrivate, 2)
 	if font.cid {
 		usedFDSet := make(map[int]bool, len(fdSelect))
 		for _, fd := range fdSelect {
@@ -1285,62 +2128,7 @@ func buildSubsetCFFCompactPlan(ctx context.Context, font *cffFont, programs [][]
 		}
 		activePrivates[key] = font.top.private
 	}
-	usedGlobal := make(map[int]bool)
-	usedLocal := make(map[[2]uint32]map[int]bool)
-	globalPinned := false
-	localPinned := make(map[[2]uint32]bool)
-	sites := make(map[cffProgRef]map[int][]cffType2CallSite)
-	traceBudget := 1 << 20
-	if remaining != nil {
-		if *remaining <= 0 {
-			return plan, fmt.Errorf("%w: Type2 trace operation budget", ErrLimit)
-		}
-		traceBudget = min(traceBudget, *remaining)
-	}
-	initialBudget := traceBudget
-	defer func() {
-		if remaining != nil {
-			spent := initialBudget - traceBudget
-			if spent > 0 {
-				*remaining = max(0, *remaining-spent)
-			}
-		}
-	}()
-	randomUsed := false
-	for gid, prog := range programs {
-		if err := checkContext(ctx); err != nil {
-			return plan, err
-		}
-		fd := font.top
-		if font.cid {
-			fd = font.fontDict[fdSelect[gid]]
-		}
-		key, err := cffPrivateKey(fd)
-		if err != nil {
-			return plan, err
-		}
-		tracer := cffType2Tracer{
-			globalSubr:   font.set.globalSubr,
-			localSubr:    fd.private.localSubr,
-			privKey:      key,
-			randomState:  0x6d2b79f5,
-			ctx:          ctx,
-			work:         &traceBudget,
-			usedGlobal:   usedGlobal,
-			usedLocal:    usedLocal,
-			globalPinned: &globalPinned,
-			localPinned:  localPinned,
-			randomUsed:   &randomUsed,
-			sites:        sites,
-		}
-		if fd.private.randomSeed != 0 {
-			tracer.randomState = uint32(fd.private.randomSeed)
-		}
-		if err := tracer.trace(prog, cffProgRef{kind: 0, index: gid}); err != nil {
-			return plan, err
-		}
-	}
-	if randomUsed {
+	if trace.randomUsed {
 		plan.globalSubr = font.set.globalSubr
 		plan.localSubrs = make(map[[2]uint32][][]byte, len(activePrivates))
 		for key, priv := range activePrivates {
@@ -1349,13 +2137,22 @@ func buildSubsetCFFCompactPlan(ctx context.Context, font *cffFont, programs [][]
 		pruneSubsetCFFStrings(font, &plan)
 		return plan, nil
 	}
-	for _, posMap := range sites {
-		for _, list := range posMap {
-			if len(list) <= 1 {
-				continue
-			}
-			first := list[0]
-			for _, other := range list[1:] {
+	globalPinned := trace.globalPinned
+	localPinned := trace.localPinned
+	dedupSites := make(map[cffProgRef][]cffType2CallSite, len(trace.sites))
+	for ref, list := range trace.sites {
+		if len(list) == 0 {
+			continue
+		}
+		slices.SortFunc(list, func(a, b cffType2CallSite) int {
+			return a.start - b.start
+		})
+		unique := list[:0]
+		for i := 0; i < len(list); {
+			first := list[i]
+			j := i + 1
+			for j < len(list) && list[j].start == first.start {
+				other := list[j]
 				if first.isGlobal != other.isGlobal || first.target != other.target {
 					if first.isGlobal || other.isGlobal {
 						globalPinned = true
@@ -1370,15 +2167,22 @@ func buildSubsetCFFCompactPlan(ctx context.Context, font *cffFont, programs [][]
 					localPinned[first.privKey] = true
 					localPinned[other.privKey] = true
 				}
+				j++
 			}
+			unique = append(unique, first)
+			i = j
 		}
+		dedupSites[ref] = unique
 	}
-	buildSubrMap := func(orig [][]byte, used map[int]bool, pinned bool) (map[int]int, []int, int) {
+	buildSubrMap := func(orig [][]byte, used []bool, pinned bool) ([]int, []int, int) {
 		if len(orig) == 0 {
 			return nil, nil, 107
 		}
+		mapping := make([]int, len(orig))
+		for i := range mapping {
+			mapping[i] = -1
+		}
 		if pinned {
-			mapping := make(map[int]int, len(orig))
 			order := make([]int, len(orig))
 			for i := range orig {
 				mapping[i] = i
@@ -1386,32 +2190,32 @@ func buildSubsetCFFCompactPlan(ctx context.Context, font *cffFont, programs [][]
 			}
 			return mapping, order, cffType2SubrBias(len(orig))
 		}
-		order := slices.Sorted(maps.Keys(used))
-		mapping := make(map[int]int, len(order))
-		for newIdx, oldIdx := range order {
-			mapping[oldIdx] = newIdx
+		order := make([]int, 0, len(orig))
+		for i := range orig {
+			if i < len(used) && used[i] {
+				mapping[i] = len(order)
+				order = append(order, i)
+			}
 		}
 		return mapping, order, cffType2SubrBias(len(order))
 	}
-	globalMap, globalOrder, newGlobalBias := buildSubrMap(font.set.globalSubr, usedGlobal, globalPinned)
-	localMaps := make(map[[2]uint32]map[int]int, len(activePrivates))
+	globalMap, globalOrder, newGlobalBias := buildSubrMap(font.set.globalSubr, trace.usedGlobal, globalPinned)
+	localMaps := make(map[[2]uint32][]int, len(activePrivates))
 	localOrders := make(map[[2]uint32][]int, len(activePrivates))
 	localBiases := make(map[[2]uint32]int, len(activePrivates))
 	for key, priv := range activePrivates {
-		lm, lo, lb := buildSubrMap(priv.localSubr, usedLocal[key], localPinned[key])
+		lm, lo, lb := buildSubrMap(priv.localSubr, trace.usedLocal[key], localPinned[key])
 		localMaps[key], localOrders[key], localBiases[key] = lm, lo, lb
 	}
 	rewriteProg := func(raw []byte, ref cffProgRef) ([]byte, bool) {
-		posMap := sites[ref]
-		if len(posMap) == 0 {
+		list := dedupSites[ref]
+		if len(list) == 0 {
 			return raw, true
 		}
-		starts := slices.Sorted(maps.Keys(posMap))
 		var out []byte
 		cursor := 0
 		changed := false
-		for _, start := range starts {
-			site := posMap[start][0]
+		for _, site := range list {
 			if site.start < cursor || site.end > len(raw) {
 				return raw, false
 			}
@@ -1420,20 +2224,19 @@ func buildSubsetCFFCompactPlan(ctx context.Context, font *cffFont, programs [][]
 				if globalPinned {
 					continue
 				}
-				newIdx, ok := globalMap[site.target]
-				if !ok {
+				if site.target < 0 || site.target >= len(globalMap) || globalMap[site.target] < 0 {
 					return raw, false
 				}
-				encoded = subsetType2Integer(newIdx - newGlobalBias)
+				encoded = subsetType2Integer(globalMap[site.target] - newGlobalBias)
 			} else {
 				if localPinned[site.privKey] {
 					continue
 				}
-				newIdx, ok := localMaps[site.privKey][site.target]
-				if !ok {
+				lm := localMaps[site.privKey]
+				if site.target < 0 || site.target >= len(lm) || lm[site.target] < 0 {
 					return raw, false
 				}
-				encoded = subsetType2Integer(newIdx - localBiases[site.privKey])
+				encoded = subsetType2Integer(lm[site.target] - localBiases[site.privKey])
 			}
 			out = append(out, raw[cursor:site.start]...)
 			out = append(out, encoded...)
@@ -1452,7 +2255,11 @@ func buildSubsetCFFCompactPlan(ctx context.Context, font *cffFont, programs [][]
 	assembleSubrs := func() bool {
 		rewrittenProgs := make([][]byte, len(programs))
 		for gid, prog := range programs {
-			rewritten, ok := rewriteProg(prog, cffProgRef{kind: 0, index: gid})
+			refIdx := gid
+			if rootOldGIDs != nil {
+				refIdx = int(rootOldGIDs[gid])
+			}
+			rewritten, ok := rewriteProg(prog, cffProgRef{kind: 0, index: refIdx})
 			if !ok {
 				return false
 			}
@@ -1462,7 +2269,7 @@ func buildSubsetCFFCompactPlan(ctx context.Context, font *cffFont, programs [][]
 		if len(globalOrder) > 0 {
 			newGlobals = make([][]byte, len(globalOrder))
 			for newIdx, oldIdx := range globalOrder {
-				if globalPinned && !usedGlobal[oldIdx] {
+				if globalPinned && (oldIdx >= len(trace.usedGlobal) || !trace.usedGlobal[oldIdx]) {
 					newGlobals[newIdx] = []byte{11}
 					continue
 				}
@@ -1480,9 +2287,10 @@ func buildSubsetCFFCompactPlan(ctx context.Context, font *cffFont, programs [][]
 				newLocals[key] = nil
 				continue
 			}
+			usedFlags := trace.usedLocal[key]
 			subrs := make([][]byte, len(order))
 			for newIdx, oldIdx := range order {
-				if localPinned[key] && !usedLocal[key][oldIdx] {
+				if localPinned[key] && (oldIdx >= len(usedFlags) || !usedFlags[oldIdx]) {
 					subrs[newIdx] = []byte{11}
 					continue
 				}
@@ -1504,9 +2312,9 @@ func buildSubsetCFFCompactPlan(ctx context.Context, font *cffFont, programs [][]
 		for key := range activePrivates {
 			localPinned[key] = true
 		}
-		globalMap, globalOrder, newGlobalBias = buildSubrMap(font.set.globalSubr, usedGlobal, true)
+		globalMap, globalOrder, newGlobalBias = buildSubrMap(font.set.globalSubr, trace.usedGlobal, true)
 		for key, priv := range activePrivates {
-			lm, lo, lb := buildSubrMap(priv.localSubr, usedLocal[key], true)
+			lm, lo, lb := buildSubrMap(priv.localSubr, trace.usedLocal[key], true)
 			localMaps[key], localOrders[key], localBiases[key] = lm, lo, lb
 		}
 		assembleSubrs()
@@ -1568,7 +2376,7 @@ func pruneSubsetCFFStrings(font *cffFont, plan *cffCompactPlan) {
 // 入参: dict 已解析CFF字典, used 收集结果集合, maxSID 允许的最大合法SID
 func cffCollectDictSIDs(dict cffDict, used map[uint16]bool, maxSID uint16) {
 	record := func(op cffOperand) {
-		if op.real || !geometryFinite(op.value) || math.Trunc(op.value) != op.value || op.value < 391 || op.value > float64(maxSID) {
+		if op.real || !finite1(op.value) || math.Trunc(op.value) != op.value || op.value < 391 || op.value > float64(maxSID) {
 			return
 		}
 		used[uint16(op.value)] = true
@@ -1594,7 +2402,7 @@ func cffCollectDictSIDs(dict cffDict, used map[uint16]bool, maxSID uint16) {
 func cffBuildDictSIDPatches(dict cffDict, sidMap map[uint16]uint16) map[uint16][]int64 {
 	var patches map[uint16][]int64
 	remap := func(op cffOperand) (int64, bool) {
-		if op.real || !geometryFinite(op.value) || math.Trunc(op.value) != op.value || op.value < 0 || op.value > 65535 {
+		if op.real || !finite1(op.value) || math.Trunc(op.value) != op.value || op.value < 0 || op.value > 65535 {
 			return 0, false
 		}
 		v := uint16(op.value)
@@ -1650,89 +2458,6 @@ func cffPrivateKey(fd cffFontDict) ([2]uint32, error) {
 		key[field] = uint32(value)
 	}
 	return key, nil
-}
-
-// trace 通过共享Type2执行内核追踪字形程序与全部被调子程序，收集可达子程序与静态调用字面量区间
-// 入参: data 根Type2字形字节流, rootRef 根程序标识
-// 返回: error 程序语法、预算或取消错误
-func (t *cffType2Tracer) trace(data []byte, rootRef cffProgRef) error {
-	refs := []cffProgRef{rootRef}
-	progs := [][]byte{data}
-	refToTag := map[cffProgRef]uint64{rootRef: 0}
-	register := func(ref cffProgRef, code []byte) uint64 {
-		if tag, exists := refToTag[ref]; exists {
-			return tag
-		}
-		tag := uint64(len(refs))
-		refs = append(refs, ref)
-		progs = append(progs, code)
-		refToTag[ref] = tag
-		return tag
-	}
-	engine := cffType2Engine{
-		globalSubr:  t.globalSubr,
-		localSubr:   t.localSubr,
-		randomState: t.randomState,
-		strictHints: true,
-		callbacks: cffType2Callbacks{
-			spend: func(count int) error {
-				if err := checkContext(t.ctx); err != nil {
-					return err
-				}
-				if *t.work < count {
-					return fmt.Errorf("%w: Type2 trace operation budget", ErrLimit)
-				}
-				*t.work -= count
-				return nil
-			},
-			onCallSubr: func(isGlobal bool, idx int, meta cffType2OperandMeta) (uint64, error) {
-				callOp := byte(10)
-				childRef := cffProgRef{kind: 2, privKey: t.privKey, index: idx}
-				childCode := t.localSubr[idx]
-				if isGlobal {
-					callOp = 29
-					childRef = cffProgRef{kind: 1, index: idx}
-					childCode = t.globalSubr[idx]
-					t.usedGlobal[idx] = true
-				} else {
-					if t.usedLocal[t.privKey] == nil {
-						t.usedLocal[t.privKey] = make(map[int]bool)
-					}
-					t.usedLocal[t.privKey][idx] = true
-				}
-				static := false
-				if meta.literal {
-					raw := progs[meta.tag]
-					if meta.end < len(raw) && raw[meta.start] != 255 && raw[meta.end] == callOp {
-						static = true
-					}
-				}
-				if static {
-					ref := refs[meta.tag]
-					if t.sites[ref] == nil {
-						t.sites[ref] = make(map[int][]cffType2CallSite)
-					}
-					t.sites[ref][meta.start] = append(t.sites[ref][meta.start], cffType2CallSite{
-						start:    meta.start,
-						end:      meta.end,
-						isGlobal: isGlobal,
-						privKey:  t.privKey,
-						target:   idx,
-					})
-				} else if isGlobal {
-					*t.globalPinned = true
-				} else {
-					t.localPinned[t.privKey] = true
-				}
-				return register(childRef, childCode), nil
-			},
-		},
-	}
-	_, err := engine.execute(data, 0, 0)
-	if engine.randomUsed {
-		*t.randomUsed = true
-	}
-	return err
 }
 
 // encodeSubsetCFFCharsetFormat2 按连续区间编码紧凑的CFF Format 2字符集表
@@ -2088,6 +2813,15 @@ func (b *fontCollectionBuilder) face(index uint32, font []byte) ([]byte, error) 
 	return bytes.Clone(b.data[int(position) : int(position)+headerLength]), nil
 }
 
+// addSimple 直接根据TrueType简单字形头部与轮廓统计更新全局字形信息，无需展开轮廓点
+// 入参: gid 原字形编号, box 字形设计单位包围盒, points 轮廓点数, contours 轮廓数, instrLen 指令长度, metrics 原度量
+// 返回: error 度量读取错误
+func (p *subsetFontProfile) addSimple(gid uint16, box Rect, points, contours, instrLen int, metrics *fontMetrics) error {
+	p.simple[0], p.simple[1] = max(p.simple[0], points), max(p.simple[1], contours)
+	p.instructions = max(p.instructions, instrLen)
+	return p.addBounds(gid, box, contours != 0, metrics)
+}
+
 // add 按保留轮廓及原度量更新全局字形信息，不用未保留字形扩大边界
 // 入参: gid 原字形编号, glyph 已验证的展开字形, metrics 原度量, composite 是否为复合记录
 // 返回: error 度量读取错误
@@ -2239,51 +2973,6 @@ func (a *subsetFontAxis) apply(table []byte) error {
 	return nil
 }
 
-// SubsetFonts 汇总包内字体使用并裁剪资源，默认保持GID不变；启用CompactGIDs时按升序紧凑重编号并同步重写所有引用页面与资源字典的Glyphs.Indices
-// 不绕过字体许可且不自动重签，失败不修改包；不支持或X3D关联字体原样保留并以ErrUnsupported记入结果
-// 入参: ctx 取消Context，nil采用Background, options 字节、累计工作及CompactGIDs参数，nil采用默认值
-// 返回: []ResourceOptimization 按部件名排列的资源结果，失败为nil, error 使用汇总、字体、预算或取消错误
-func (p *Package) SubsetFonts(ctx context.Context, options *OptimizationOptions) ([]ResourceOptimization, error) {
-	ctx = normalizeContext(ctx)
-	if err := p.lock(); err != nil {
-		return nil, err
-	}
-	defer p.mu.Unlock()
-	configuration := OptimizationOptions{MaxBytes: p.limits.MaxPartBytes, MaxWork: 1 << 20}
-	if options != nil {
-		if options.MaxBytes != 0 {
-			configuration.MaxBytes = options.MaxBytes
-		}
-		if options.MaxWork != 0 {
-			configuration.MaxWork = options.MaxWork
-		}
-		configuration.CompactGIDs = options.CompactGIDs
-	}
-	return p.subsetFontsLocked(ctx, FontSubsetOptions{MaxBytes: configuration.MaxBytes, MaxWork: configuration.MaxWork, CompactGIDs: configuration.CompactGIDs})
-}
-
-// SubsetFontsWithOptions 按FontSubsetOptions裁剪包内字体资源，支持CompactGIDs紧凑重编号并同步重写引用页面与字典中的Glyphs.Indices
-// 入参: ctx 取消Context，nil采用Background, options 字体子集化选项，nil采用默认值
-// 返回: []ResourceOptimization 按部件名排列的资源结果，失败为nil, error 使用汇总、字体、预算或取消错误
-func (p *Package) SubsetFontsWithOptions(ctx context.Context, options *FontSubsetOptions) ([]ResourceOptimization, error) {
-	ctx = normalizeContext(ctx)
-	if err := p.lock(); err != nil {
-		return nil, err
-	}
-	defer p.mu.Unlock()
-	cfg := FontSubsetOptions{MaxBytes: p.limits.MaxPartBytes, MaxWork: 1 << 20}
-	if options != nil {
-		cfg = *options
-		if cfg.MaxBytes == 0 {
-			cfg.MaxBytes = p.limits.MaxPartBytes
-		}
-		if cfg.MaxWork == 0 {
-			cfg.MaxWork = 1 << 20
-		}
-	}
-	return p.subsetFontsLocked(ctx, cfg)
-}
-
 // subsetFontsLocked 在持有包写锁时执行包级字体裁剪，并在启用CompactGIDs时同步重映射所有引用页面的Glyphs.Indices
 // 入参: ctx 已规范化取消Context, options 字体裁剪配置
 // 返回: []ResourceOptimization 优化结果列表, error 裁剪、重写或校验错误
@@ -2389,18 +3078,33 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 	}
 	pending := make(map[string]packagePart)
 	remaps := make(map[string]map[uint32]map[uint16]uint16)
-	var result []ResourceOptimization
-	remaining := options.MaxWork
-	for _, key := range slices.Sorted(maps.Keys(groups)) {
+	sortedKeys := slices.Sorted(maps.Keys(groups))
+	result := make([]ResourceOptimization, len(sortedKeys))
+	type fontSubsetJob struct {
+		idx   int
+		key   string
+		part  packagePart
+		face  *fontFace
+		usage map[uint32][]uint16
+		runes map[uint32]map[rune]uint16
+	}
+	type fontSubsetOut struct {
+		encoded []byte
+		gidMaps map[uint32]map[uint16]uint16
+		spent   int
+		flush   func()
+		err     error
+	}
+	jobs := make([]fontSubsetJob, 0, len(sortedKeys))
+	for i, key := range sortedKeys {
 		if err := checkContext(ctx); err != nil {
 			closeOwned()
 			return nil, nil, err
 		}
 		part := p.parts[key]
-		entry := ResourceOptimization{Part: part.name, OriginalBytes: int64(len(part.data)), Bytes: int64(len(part.data))}
+		result[i] = ResourceOptimization{Part: part.name, OriginalBytes: int64(len(part.data)), Bytes: int64(len(part.data))}
 		if err := p.editable(part.name); err != nil {
-			entry.Err = err
-			result = append(result, entry)
+			result[i].Err = err
 			continue
 		}
 		face, err := reader.pkg.readFontFaceLimitContext(ctx, part.name, 0, options.MaxBytes)
@@ -2408,34 +3112,115 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 			closeOwned()
 			return nil, nil, err
 		}
-		partCollect, partFlush := newWarningBuffer(collect)
-		faceOpts := FontSubsetOptions{MaxBytes: options.MaxBytes, MaxWork: options.MaxWork, AllowMissingCmap: options.AllowMissingCmap, CompactGIDs: options.CompactGIDs, warning: partCollect, part: part.name}
-		encoded, gidMaps, err := subsetFontResourceFaceWithRunes(ctx, face, groups[key], implicitRunes[key], faceOpts, &remaining)
-		if err != nil {
-			if !errors.Is(err, ErrUnsupported) && !errors.Is(err, ErrRestricted) {
-				closeOwned()
-				return nil, nil, &PartError{Part: part.name, Err: err}
+		jobs = append(jobs, fontSubsetJob{idx: i, key: key, part: part, face: face, usage: groups[key], runes: implicitRunes[key]})
+	}
+	outs := make([]fontSubsetOut, len(jobs))
+	workers := min(len(jobs), runtime.GOMAXPROCS(0))
+	if len(jobs) > 1 && workers > 1 && options.MaxWork >= DefaultFontSubsetOptions().MaxWork {
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		jobCh := make(chan int, len(jobs))
+		for i := range jobs {
+			jobCh <- i
+		}
+		close(jobCh)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				for ji := range jobCh {
+					job := jobs[ji]
+					partCollect, partFlush := newWarningBuffer(collect)
+					localRem := options.MaxWork
+					faceOpts := FontSubsetOptions{MaxBytes: options.MaxBytes, MaxWork: options.MaxWork, AllowMissingCmap: options.AllowMissingCmap, CompactGIDs: options.CompactGIDs, warning: partCollect, part: job.part.name}
+					encoded, gidMaps, err := subsetFontResourceFaceWithRunes(runCtx, job.face, job.usage, job.runes, faceOpts, &localRem)
+					outs[ji] = fontSubsetOut{encoded: encoded, gidMaps: gidMaps, spent: options.MaxWork - localRem, flush: partFlush, err: err}
+					if err != nil && !errors.Is(err, ErrUnsupported) && !errors.Is(err, ErrRestricted) {
+						cancel()
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		var firstFatal error
+		var firstRoot error
+		for ji, job := range jobs {
+			err := outs[ji].err
+			if err == nil || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrRestricted) {
+				continue
 			}
-			entry.Err = err
-			result = append(result, entry)
+			partErr := &PartError{Part: job.part.name, Err: err}
+			if firstFatal == nil {
+				firstFatal = partErr
+			}
+			if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
+				firstRoot = partErr
+				break
+			}
+		}
+		if firstRoot != nil {
+			closeOwned()
+			return nil, nil, firstRoot
+		}
+		if firstFatal != nil {
+			closeOwned()
+			return nil, nil, firstFatal
+		}
+	} else {
+		remaining := options.MaxWork
+		for ji, job := range jobs {
+			if err := checkContext(ctx); err != nil {
+				closeOwned()
+				return nil, nil, err
+			}
+			partCollect, partFlush := newWarningBuffer(collect)
+			before := remaining
+			faceOpts := FontSubsetOptions{MaxBytes: options.MaxBytes, MaxWork: options.MaxWork, AllowMissingCmap: options.AllowMissingCmap, CompactGIDs: options.CompactGIDs, warning: partCollect, part: job.part.name}
+			encoded, gidMaps, err := subsetFontResourceFaceWithRunes(ctx, job.face, job.usage, job.runes, faceOpts, &remaining)
+			outs[ji] = fontSubsetOut{encoded: encoded, gidMaps: gidMaps, spent: before - remaining, flush: partFlush, err: err}
+			if err != nil && !errors.Is(err, ErrUnsupported) && !errors.Is(err, ErrRestricted) {
+				closeOwned()
+				return nil, nil, &PartError{Part: job.part.name, Err: err}
+			}
+		}
+	}
+	totalRemaining := options.MaxWork
+	for ji, job := range jobs {
+		out := outs[ji]
+		entry := &result[job.idx]
+		if out.err != nil {
+			if !errors.Is(out.err, ErrUnsupported) && !errors.Is(out.err, ErrRestricted) {
+				closeOwned()
+				return nil, nil, &PartError{Part: job.part.name, Err: out.err}
+			}
+			entry.Err = out.err
 			continue
 		}
+		totalRemaining -= out.spent
+		if totalRemaining < 0 {
+			closeOwned()
+			return nil, nil, &PartError{Part: job.part.name, Err: fmt.Errorf("%w: cumulative font subsetting work", ErrLimit)}
+		}
+		encoded := out.encoded
 		if int64(len(encoded)) < entry.OriginalBytes {
-			if matchStandardContentType(p.format, part.media, "application/vnd.ms-package.obfuscated-opentype") {
-				encoded, err = ObfuscateFont(part.name, encoded)
-				if err != nil {
+			if matchStandardContentType(p.format, job.part.media, "application/vnd.ms-package.obfuscated-opentype") {
+				var obfErr error
+				encoded, obfErr = ObfuscateFont(job.part.name, encoded)
+				if obfErr != nil {
 					closeOwned()
-					return nil, nil, err
+					return nil, nil, obfErr
 				}
 			}
-			partFlush()
+			if out.flush != nil {
+				out.flush()
+			}
 			entry.Bytes, entry.Changed = int64(len(encoded)), true
-			pending[key] = packagePart{name: part.name, media: part.media, data: encoded}
-			if options.CompactGIDs && fontSubsetHasNonIdentityRemap(gidMaps) {
-				remaps[key] = gidMaps
+			pending[job.key] = packagePart{name: job.part.name, media: job.part.media, data: encoded}
+			if options.CompactGIDs && fontSubsetHasNonIdentityRemap(out.gidMaps) {
+				remaps[job.key] = out.gidMaps
 			}
 		}
-		result = append(result, entry)
 	}
 	if err := checkContext(ctx); err != nil {
 		closeOwned()

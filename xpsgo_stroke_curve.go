@@ -67,7 +67,7 @@ func strokeFlattenSegmentSolid(start Point, segment GeometrySegment, geometryTra
 // 入参: start 原始起点, segment 原始段, geometryTransform 几何变换, deviceTransform 设备变换, tolerance 设备位置容差, lengthTolerance 长度容差, angularTolerance 弧度角容差, maxPoints 点数及细分预算, skipLength 是否跳过弧长误差约束
 // 返回: strokeCurve 中心线及原始端点切线, error 非法输入或无法证明误差界的资源及精度错误
 func strokeFlattenSegmentMode(start Point, segment GeometrySegment, geometryTransform, deviceTransform Matrix, tolerance, lengthTolerance, angularTolerance float64, maxPoints int, skipLength bool) (strokeCurve, error) {
-	if !geometryFinite(start.X, start.Y, tolerance, lengthTolerance, angularTolerance) || tolerance <= 0 || !skipLength && lengthTolerance <= 0 || angularTolerance <= 0 || angularTolerance > math.Pi || maxPoints < 0 || !geometryFillMatrixFinite(geometryTransform) || !geometryFillMatrixFinite(deviceTransform) {
+	if !(finite4(start.X, start.Y, tolerance, lengthTolerance) && finite1(angularTolerance)) || tolerance <= 0 || !skipLength && lengthTolerance <= 0 || angularTolerance <= 0 || angularTolerance > math.Pi || maxPoints < 0 || !geometryFillMatrixFinite(geometryTransform) || !geometryFillMatrixFinite(deviceTransform) {
 		return strokeCurve{}, fmt.Errorf("%w: invalid stroke flattening parameters", ErrInvalid)
 	}
 	if err := geometryFillValidateSegment(segment); err != nil {
@@ -142,7 +142,7 @@ func strokeFlattenSegmentMode(start Point, segment GeometrySegment, geometryTran
 			if norm == 0 || bound+firstError == 0 {
 				margin = 0
 			}
-			if e != nil || !geometryFinite(math.Hypot(p[1].X, p[1].Y), bound, margin) || !skipLength && bound > lengthTolerance || margin > tolerance {
+			if e != nil || !finite3(math.Hypot(p[1].X, p[1].Y), bound, margin) || !skipLength && bound > lengthTolerance || margin > tolerance {
 				return strokeCurve{}, fmt.Errorf("%w: stroke line precision or length range exhausted", ErrLimit)
 			}
 			if !b.bezierAngle(p, radius, n, first, last, 0, 1) {
@@ -156,7 +156,7 @@ func strokeFlattenSegmentMode(start Point, segment GeometrySegment, geometryTran
 	if err != nil {
 		return strokeCurve{}, err
 	}
-	if !skipLength && (!geometryFinite(b.result.lengthError) || b.result.lengthError > lengthTolerance) {
+	if !skipLength && (!finite1(b.result.lengthError) || b.result.lengthError > lengthTolerance) {
 		return strokeCurve{}, fmt.Errorf("%w: stroke length precision exhausted", ErrLimit)
 	}
 	return b.result, nil
@@ -171,9 +171,9 @@ func strokeCurveAffine(m Matrix, p, base Point, vector bool) (Point, float64, er
 			return p, 0, nil
 		}
 		q := Point{p.X - base.X, p.Y - base.Y}
-		if geometryFinite(q.X, q.Y) {
+		if finite2(q.X, q.Y) {
 			e := math.Hypot(strokeCurveSumError(p.X, -base.X, q.X), strokeCurveSumError(p.Y, -base.Y, q.Y))
-			if geometryFinite(e) {
+			if finite1(e) {
 				return q, strokeCurveUp(e), nil
 			}
 		}
@@ -220,7 +220,7 @@ func strokeCurveAffineExact(m Matrix, p, base Point, vector bool) (Point, float6
 		y.Mul(y, new(big.Rat).SetFloat64(c))
 		x.Add(x, y).Add(x, new(big.Rat).SetFloat64(e))
 		v, exact := x.Float64()
-		if !geometryFinite(v) {
+		if !finite1(v) {
 			return Point{}, 0, fmt.Errorf("%w: stroke coordinate overflow", ErrLimit)
 		}
 		if !exact {
@@ -308,7 +308,7 @@ func strokeCurveSumError(a, b, sum float64) float64 {
 // 返回: Point 输出点, float64 位置误差半径, error 坐标溢出错误
 func (b *strokeCurveBuilder) output(p Point, final bool) (Point, float64, error) {
 	q := Point{b.origin.X + p.X, b.origin.Y + p.Y}
-	if !geometryFinite(q.X, q.Y) {
+	if !finite2(q.X, q.Y) {
 		return Point{}, 0, fmt.Errorf("%w: stroke output coordinate overflow", ErrLimit)
 	}
 	e := math.Hypot(strokeCurveSumError(b.origin.X, p.X, q.X), strokeCurveSumError(b.origin.Y, p.Y, q.Y))
@@ -373,7 +373,7 @@ func (b *strokeCurveBuilder) bezier(p [4]Point, radius [4]float64, n, depth int,
 		t := float64(i) / float64(n-1)
 		line := Point{geometryLinearCombination(0, 1-t, p[0].X, t, p[n-1].X), geometryLinearCombination(0, 1-t, p[0].Y, t, p[n-1].Y)}
 		delta := Point{p[i].X - line.X, p[i].Y - line.Y}
-		if !geometryFinite(delta.X, delta.Y) {
+		if !finite2(delta.X, delta.Y) {
 			flat = false
 			continue
 		}
@@ -391,7 +391,7 @@ func (b *strokeCurveBuilder) bezier(p [4]Point, radius [4]float64, n, depth int,
 			flat = false
 		}
 	}
-	if flat && (b.skipLength || geometryFinite(bound) && bound <= budget/2) && b.bezierAngle(p, radius, n, previous, end, lo, hi) {
+	if flat && (b.skipLength || finite1(bound) && bound <= budget/2) && b.bezierAngle(p, radius, n, previous, end, lo, hi) {
 		return b.appendPoint(end, bound)
 	}
 	if err := b.split(depth); err != nil {
@@ -475,7 +475,7 @@ func strokeCurveExactFloat(value strokeCurveExact) (Point, float64, error) {
 	var p, e [2]float64
 	for axis := range p {
 		v, exact := value[axis].Float64()
-		if !geometryFinite(v) {
+		if !finite1(v) {
 			return Point{}, 0, fmt.Errorf("%w: stroke angular control overflow", ErrLimit)
 		}
 		p[axis] = v
@@ -516,7 +516,7 @@ func strokeCurveCone(vector Point, radius float64, start, end Point, slope float
 	}
 	x, y := end.X-start.X, end.Y-start.Y
 	scale, vscale := max(math.Abs(x), math.Abs(y)), max(math.Abs(vector.X), math.Abs(vector.Y))
-	if !geometryFinite(scale, vscale, radius) || scale == 0 || vscale == 0 {
+	if !finite3(scale, vscale, radius) || scale == 0 || vscale == 0 {
 		return 0
 	}
 	e := (strokeCurveSumError(end.X, -start.X, x) + strokeCurveSumError(end.Y, -start.Y, y)) / scale
@@ -683,7 +683,7 @@ func strokeCurveRegularBezier(p [4]Point, radius [4]float64, n int) bool {
 				a, c = p[i].Y, p[i+1].Y
 			}
 			d := c - a
-			if !geometryFinite(d) {
+			if !finite1(d) {
 				positive, negative = false, false
 				break
 			}
@@ -803,7 +803,7 @@ func (b *strokeCurveBuilder) collinearBezier(n, axis int) error {
 		if errorRadius+b.originError == 0 || b.deviceNorm == 0 {
 			position = 0
 		}
-		if !geometryFinite(position, errorRadius) || position > b.tolerance || !strokeCurveExactCone(direction, b.result.points[len(b.result.points)-1], end, b.slope) {
+		if !finite2(position, errorRadius) || position > b.tolerance || !strokeCurveExactCone(direction, b.result.points[len(b.result.points)-1], end, b.slope) {
 			return fmt.Errorf("%w: stroke collinear angular or output precision exhausted", ErrLimit)
 		}
 		if err := b.appendPoint(end, strokeCurveUp(previousError+errorRadius)); err != nil {
@@ -842,11 +842,11 @@ func (b *strokeCurveBuilder) arc(start Point, s GeometrySegment, m Matrix) error
 		chordExponent = -512
 	}
 	x, y := geometryLinearCombination(0, cos, dx, sin, dy), geometryLinearCombination(0, -sin, dx, cos, dy)
-	if !geometryFinite(x, y) {
+	if !finite2(x, y) {
 		return fmt.Errorf("%w: stroke arc chord overflow", ErrLimit)
 	}
 	u, v, norm, exponent := geometryArcRatios(x, rx, y, ry)
-	if !geometryFinite(u, v, norm) || norm <= 0 {
+	if !finite3(u, v, norm) || norm <= 0 {
 		return fmt.Errorf("%w: stroke arc normalization precision exhausted", ErrLimit)
 	}
 	exponent += chordExponent
@@ -870,7 +870,7 @@ func (b *strokeCurveBuilder) arc(start Point, s GeometrySegment, m Matrix) error
 		rx, ry = math.Ldexp(mx*norm, ex+exponent), math.Ldexp(my*norm, ey+exponent)
 		h = 1
 	}
-	if !geometryFinite(rx, ry) || h == 0 {
+	if !finite2(rx, ry) || h == 0 {
 		return fmt.Errorf("%w: stroke arc radius or angle range exhausted", ErrLimit)
 	}
 	k := math.Sqrt((1 - h) * (1 + h))
@@ -969,7 +969,7 @@ func (b *strokeCurveBuilder) collinearArc(p, q Point, span float64, m Matrix) er
 	}
 	amplitude := math.Hypot(a, c)
 	uncertainty := strokeCurveUp(4*b.arcVectorError + 8*strokeCurveRound(max(math.Abs(a), math.Abs(c))))
-	if !geometryFinite(amplitude, uncertainty) || amplitude <= uncertainty {
+	if !finite2(amplitude, uncertainty) || amplitude <= uncertainty {
 		return fmt.Errorf("%w: stroke projected arc amplitude precision exhausted", ErrLimit)
 	}
 	phase := math.Atan2(c, a)
@@ -1014,7 +1014,7 @@ func (b *strokeCurveBuilder) collinearArc(p, q Point, span float64, m Matrix) er
 		if final {
 			s := math.Sin(angle / 2)
 			value := geometryLinearCombination(0, -2*s*s, a, math.Sin(angle), c)
-			if !geometryFinite(value) {
+			if !finite1(value) {
 				return fmt.Errorf("%w: stroke projected arc endpoint overflow", ErrLimit)
 			}
 			scalar = new(big.Rat).SetFloat64(value)
@@ -1039,7 +1039,7 @@ func (b *strokeCurveBuilder) collinearArc(p, q Point, span float64, m Matrix) er
 		if b.deviceNorm == 0 {
 			position = 0
 		}
-		if !geometryFinite(position, errorRadius) || position > b.tolerance || !strokeCurveExactCone(v, b.result.points[len(b.result.points)-1], end, b.slope) {
+		if !finite2(position, errorRadius) || position > b.tolerance || !strokeCurveExactCone(v, b.result.points[len(b.result.points)-1], end, b.slope) {
 			return fmt.Errorf("%w: stroke projected arc angular or output precision exhausted", ErrLimit)
 		}
 		if err := b.appendPoint(end, strokeCurveUp(previousError+errorRadius)); err != nil {
@@ -1160,7 +1160,7 @@ func strokeCurveArcTangent(p, q Point, angle, span float64, end bool) Point {
 		}
 		v = Point{geometryLinearCombination(0, -c, p.X, -s, q.X), geometryLinearCombination(0, -c, p.Y, -s, q.Y)}
 	}
-	if v == (Point{}) || !geometryFinite(v.X, v.Y) {
+	if v == (Point{}) || !finite2(v.X, v.Y) {
 		return Point{}
 	}
 	v = strokeOutlineDirection(Point{}, v)
@@ -1233,7 +1233,7 @@ func (b *strokeCurveBuilder) arcInterval(p, q Point, lo, hi float64, depth int, 
 			if b.deviceNorm == 0 {
 				margin = 0
 			}
-			if (b.skipLength || geometryFinite(bound) && bound <= budget/2) && geometryFinite(position, margin) && position+margin <= b.tolerance && b.arcAngle(v0, v1, scale, lo, hi, previous, end, final) {
+			if (b.skipLength || finite1(bound) && bound <= budget/2) && finite2(position, margin) && position+margin <= b.tolerance && b.arcAngle(v0, v1, scale, lo, hi, previous, end, final) {
 				return b.appendPoint(end, bound)
 			}
 		}

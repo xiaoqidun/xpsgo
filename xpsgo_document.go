@@ -318,7 +318,67 @@ func (r *Reader) readSequenceContext(ctx context.Context) error {
 		}
 		r.documents = append(r.documents, doc)
 	}
+	r.buildLinkIndexes()
 	return checkContext(ctx)
+}
+
+// buildLinkIndexes 按声明顺序建立文档级命名链接倒排索引与部件页号映射，支撑O(1)链接与位置查询
+func (r *Reader) buildLinkIndexes() {
+	pageCount := len(r.pages)
+	if pageCount > 0 {
+		r.pageIndexByPart = make(map[string]int, pageCount)
+		for index, page := range r.pages {
+			r.pageIndexByPart[strings.ToLower(page.Part)] = index
+		}
+	}
+	docCount := len(r.documents)
+	if docCount > 0 {
+		r.docRangeByPart = make(map[string][2]int, docCount)
+		first := 0
+		for docIndex, doc := range r.documents {
+			r.docRangeByPart[strings.ToLower(doc.Part)] = [2]int{docIndex, first}
+			first += len(doc.Pages)
+		}
+	}
+	totalTargets := 0
+	for i := range r.pages {
+		totalTargets += len(r.pages[i].LinkTargets)
+	}
+	if totalTargets == 0 {
+		return
+	}
+	r.namedLinkPage = make(map[string]int, totalTargets)
+	if docCount > 1 {
+		r.docNamedLinkPage = make([]map[string]int, docCount)
+	}
+	offset := 0
+	for docIndex, doc := range r.documents {
+		var docMap map[string]int
+		if docCount > 1 {
+			docTargets := 0
+			for local := range doc.Pages {
+				docTargets += len(doc.Pages[local].LinkTargets)
+			}
+			if docTargets > 0 {
+				docMap = make(map[string]int, docTargets)
+				r.docNamedLinkPage[docIndex] = docMap
+			}
+		}
+		for local := range doc.Pages {
+			globalIndex := offset + local
+			for _, name := range r.pages[globalIndex].LinkTargets {
+				if _, exists := r.namedLinkPage[name]; !exists {
+					r.namedLinkPage[name] = globalIndex
+				}
+				if docMap != nil {
+					if _, exists := docMap[name]; !exists {
+						docMap[name] = globalIndex
+					}
+				}
+			}
+		}
+		offset += len(doc.Pages)
+	}
 }
 
 // readDocumentPartsContext 在取消检查下校验固定表示关联及文档序列，按声明顺序返回唯一文档URI
@@ -1542,71 +1602,80 @@ func (r *Reader) ResolveLink(ctx context.Context, source, target string) (LinkTa
 		return LinkTarget{}, err
 	}
 	defer r.mu.RUnlock()
+	result, _, _, err := r.resolveLinkLocked(ctx, source, target)
+	return result, err
+}
+
+// resolveLinkLocked 在调用方已持阅读器读锁时解析链接，并在命中主索引命名锚点或页首时附带缓存项
+// 入参: ctx 已规范化取消Context, source 源部件URI, target 链接声明
+// 返回: LinkTarget 目标及页面定位, *namedLinkPageEntry 命中页缓存，未命中为nil, *namedLinkAnchor 命中锚点，未命中为nil, error 错误信息
+func (r *Reader) resolveLinkLocked(ctx context.Context, source, target string) (LinkTarget, *namedLinkPageEntry, *namedLinkAnchor, error) {
 	if err := checkContext(ctx); err != nil {
-		return LinkTarget{}, err
+		return LinkTarget{}, nil, nil, err
 	}
 	source, err := opcPartName(source)
 	if err != nil {
-		return LinkTarget{}, err
+		return LinkTarget{}, nil, nil, err
 	}
 	sourceKey := strings.ToLower(source)
 	if _, exists := r.pkg.parts[sourceKey]; !exists {
-		return LinkTarget{}, fmt.Errorf("%w: link source part %s is absent", ErrInvalid, source)
+		return LinkTarget{}, nil, nil, fmt.Errorf("%w: link source part %s is absent", ErrInvalid, source)
 	}
 	if r.pkg.warning != nil && r.pkg.declaredContentType(r.pkg.names[sourceKey]) == "" {
-		return LinkTarget{}, &PartError{Part: r.pkg.names[sourceKey], Err: fmt.Errorf("%w: no content type", ErrInvalid)}
+		return LinkTarget{}, nil, nil, &PartError{Part: r.pkg.names[sourceKey], Err: fmt.Errorf("%w: no content type", ErrInvalid)}
 	}
 	target = structureURI(target)
 	result := LinkTarget{URI: target, Page: -1, Transform: IdentityMatrix()}
 	if linkExternal(target) {
 		result.External = true
-		return result, nil
+		return result, nil, nil, nil
 	}
 	uri, err := url.Parse(target)
 	if err != nil {
-		return LinkTarget{}, fmt.Errorf("%w: link URI: %w", ErrInvalid, err)
+		return LinkTarget{}, nil, nil, fmt.Errorf("%w: link URI: %w", ErrInvalid, err)
 	}
 	if uri.RawQuery != "" || uri.ForceQuery {
-		return LinkTarget{}, fmt.Errorf("%w: query in package link", ErrUnsupported)
+		return LinkTarget{}, nil, nil, fmt.Errorf("%w: query in package link", ErrUnsupported)
 	}
 	part := source
 	if uri.Path != "" {
 		part, err = resolvePart(source, uri.EscapedPath())
 		if err != nil {
-			return LinkTarget{}, err
+			return LinkTarget{}, nil, nil, err
 		}
 	}
 	if _, exists := r.pkg.parts[strings.ToLower(part)]; !exists {
-		return LinkTarget{}, fmt.Errorf("%w: link target part %s is absent", ErrInvalid, part)
+		return LinkTarget{}, nil, nil, fmt.Errorf("%w: link target part %s is absent", ErrInvalid, part)
 	}
 	result.Part = part
 	document, first, count := r.linkScope(part)
 	if count == 0 {
-		return r.resolveAuxiliaryLink(ctx, source, result, uri.Fragment)
+		aux, auxErr := r.resolveAuxiliaryLink(ctx, source, result, uri.Fragment)
+		return aux, nil, nil, auxErr
 	}
 	result.Page, result.Part = first, r.pages[first].Part
 	fragment := uri.Fragment
 	if fragment == "" {
-		return result, nil
+		return result, nil, nil, nil
 	}
 	if linkPageNumber(fragment) {
 		if !strings.EqualFold(part, r.sequence) {
-			return LinkTarget{}, fmt.Errorf("%w: internal page address must target the fixed document sequence", ErrInvalid)
+			return LinkTarget{}, nil, nil, fmt.Errorf("%w: internal page address must target the fixed document sequence", ErrInvalid)
 		}
 		number, err := strconv.ParseUint(fragment, 10, 64)
 		if err == nil && number > 0 && number <= uint64(len(r.pages)) {
 			result.Page = int(number) - 1
 			result.Part = r.pages[result.Page].Part
 		}
-		return result, nil
+		return result, nil, nil, nil
 	}
 	if document < 0 {
 		if !strings.EqualFold(part, r.sequence) {
-			return LinkTarget{}, fmt.Errorf("%w: internal named address must target a fixed document", ErrInvalid)
+			return LinkTarget{}, nil, nil, fmt.Errorf("%w: internal named address must target a fixed document", ErrInvalid)
 		}
-		return r.resolveNamedLink(ctx, result, fragment, 0, len(r.pages))
+		return r.resolveNamedLinkCached(ctx, result, fragment, -1, 0, len(r.pages))
 	}
-	return r.resolveNamedLink(ctx, result, fragment, first, count)
+	return r.resolveNamedLinkCached(ctx, result, fragment, document, first, count)
 }
 
 // validateLinkFragment 按实际布局类型检查片段，不把未索引的辅助布局当作普通资源
@@ -1646,12 +1715,25 @@ func (r *Reader) linkScope(part string) (int, int, int) {
 	if strings.EqualFold(part, r.sequence) {
 		return -1, 0, len(r.pages)
 	}
-	first := 0
-	for index, document := range r.documents {
-		if strings.EqualFold(part, document.Part) {
-			return index, first, len(document.Pages)
+	key := strings.ToLower(part)
+	if r.docRangeByPart != nil {
+		if loc, ok := r.docRangeByPart[key]; ok {
+			return loc[0], loc[1], len(r.documents[loc[0]].Pages)
 		}
-		first += len(document.Pages)
+	} else {
+		first := 0
+		for index, document := range r.documents {
+			if strings.EqualFold(part, document.Part) {
+				return index, first, len(document.Pages)
+			}
+			first += len(document.Pages)
+		}
+	}
+	if r.pageIndexByPart != nil {
+		if index, ok := r.pageIndexByPart[key]; ok {
+			return -1, index, 1
+		}
+		return -1, 0, 0
 	}
 	for index, page := range r.pages {
 		if strings.EqualFold(part, page.Part) {
@@ -1676,37 +1758,261 @@ func linkPageNumber(value string) bool {
 	return true
 }
 
+// lookupNamedLinkPage 按倒排索引在指定文档或全序列范围内以O(1)定位首次声明该命名地址的全局页号
+// 入参: name 命名地址, docIndex 文档序号，全序列查询为-1, first 范围首张页面, count 页面数量
+// 返回: int 命中页号，未声明返回-1
+func (r *Reader) lookupNamedLinkPage(name string, docIndex, first, count int) int {
+	if docIndex >= 0 && len(r.docNamedLinkPage) > docIndex {
+		if docMap := r.docNamedLinkPage[docIndex]; docMap != nil {
+			if idx, ok := docMap[name]; ok {
+				return idx
+			}
+		}
+		return -1
+	}
+	if first == 0 && count == len(r.pages) && r.namedLinkPage != nil {
+		if idx, ok := r.namedLinkPage[name]; ok {
+			return idx
+		}
+		return -1
+	}
+	for index := first; index < first+count; index++ {
+		for _, declared := range r.pages[index].LinkTargets {
+			if declared == name {
+				return index
+			}
+		}
+	}
+	return -1
+}
+
 // resolveNamedLink 只检索已声明的地址，重复地址取首次声明，声明后缺少元素时返回对应页首
 // 入参: ctx 取消Context, result 默认目标, name 命名地址, first 范围首张页面, count 页面数量
 // 返回: LinkTarget 页面定位, error 页面、取消或变换错误
 func (r *Reader) resolveNamedLink(ctx context.Context, result LinkTarget, name string, first, count int) (LinkTarget, error) {
-	for index := first; index < first+count; index++ {
-		if err := checkContext(ctx); err != nil {
-			return LinkTarget{}, err
+	resolved, _, _, err := r.resolveNamedLinkCached(ctx, result, name, -1, first, count)
+	return resolved, err
+}
+
+// resolveNamedLinkCached 基于文档倒排索引与并发安全按页锚点缓存执行O(1)命名链接解析
+// 入参: ctx 取消Context, result 默认目标, name 命名地址, docIndex 文档序号，全序列为-1, first 范围首页号, count 页数
+// 返回: LinkTarget 页面定位, *namedLinkPageEntry 命中页缓存项, *namedLinkAnchor 命中锚点, error 页面、取消或变换错误
+func (r *Reader) resolveNamedLinkCached(ctx context.Context, result LinkTarget, name string, docIndex, first, count int) (LinkTarget, *namedLinkPageEntry, *namedLinkAnchor, error) {
+	if err := checkContext(ctx); err != nil {
+		return LinkTarget{}, nil, nil, err
+	}
+	index := r.lookupNamedLinkPage(name, docIndex, first, count)
+	if index < 0 {
+		return result, nil, nil, nil
+	}
+	if r.fixedXML != nil || r.linkCache == nil {
+		page, err := r.readPageSceneLoaders(index, false, nil, nil, ctx)
+		if err != nil {
+			return LinkTarget{}, nil, nil, err
 		}
-		for _, declared := range r.pages[index].LinkTargets {
-			if declared != name {
-				continue
-			}
-			page, err := r.readPageSceneLoaders(index, false, nil, nil, ctx)
-			if err != nil {
-				return LinkTarget{}, err
-			}
-			result.Page, result.Part, result.Name = index, page.Part, name
-			if page.Name == name {
-				return result, nil
-			}
-			element, transform, err := linkElement(page.Elements, name, IdentityMatrix(), 0, r.limits.MaxXMLDepth)
-			if err != nil {
-				return LinkTarget{}, err
-			}
-			if element != nil {
-				result.Element, result.Transform = element, transform
-			}
-			return result, nil
+		result.Page, result.Part, result.Name = index, page.Part, name
+		if page.Name == name {
+			return result, nil, nil, nil
+		}
+		element, transform, err := linkElement(page.Elements, name, IdentityMatrix(), 0, r.limits.MaxXMLDepth)
+		if err != nil {
+			return LinkTarget{}, nil, nil, err
+		}
+		if element != nil {
+			result.Element, result.Transform = element, transform
+		}
+		return result, nil, nil, nil
+	}
+	entry, err := r.loadNamedLinkPage(ctx, index)
+	if err != nil {
+		return LinkTarget{}, nil, nil, err
+	}
+	result.Page, result.Part, result.Name = index, entry.part, name
+	if entry.pageName == name {
+		return result, entry, nil, nil
+	}
+	if anchor := entry.anchors[name]; anchor != nil {
+		result.Element, result.Transform = cloneLinkElement(anchor.element), anchor.transform
+		return result, entry, anchor, nil
+	}
+	if entry.walkErr != nil {
+		page, err := r.readPageSceneLoaders(index, false, nil, nil, ctx)
+		if err != nil {
+			return LinkTarget{}, nil, nil, err
+		}
+		element, transform, err := linkElement(page.Elements, name, IdentityMatrix(), 0, r.limits.MaxXMLDepth)
+		if err != nil {
+			return LinkTarget{}, nil, nil, err
+		}
+		if element != nil {
+			result.Element, result.Transform = element, transform
 		}
 	}
-	return result, nil
+	return result, entry, nil, nil
+}
+
+// loadNamedLinkPage 通过RWMutex与singleflight按需加载并索引单页全部已声明命名锚点，单页最多解析一次
+// 入参: ctx 取消Context, pageIndex 全局零基页号
+// 返回: *namedLinkPageEntry 只读页锚点缓存项, error 页面读取、关闭或取消错误
+func (r *Reader) loadNamedLinkPage(ctx context.Context, pageIndex int) (*namedLinkPageEntry, error) {
+	cache := r.linkCache
+	for {
+		cache.mu.RLock()
+		closed := cache.closed
+		entry := cache.pages[pageIndex]
+		cache.mu.RUnlock()
+		if closed {
+			return nil, ErrClosed
+		}
+		if entry != nil {
+			return entry, nil
+		}
+		cache.mu.Lock()
+		if cache.closed {
+			cache.mu.Unlock()
+			return nil, ErrClosed
+		}
+		if entry = cache.pages[pageIndex]; entry != nil {
+			cache.mu.Unlock()
+			return entry, nil
+		}
+		if existing := cache.inflight[pageIndex]; existing != nil {
+			cache.mu.Unlock()
+			select {
+			case <-existing.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if existing.err == nil && existing.entry != nil {
+				return existing.entry, nil
+			}
+			if errors.Is(existing.err, context.Canceled) || errors.Is(existing.err, context.DeadlineExceeded) {
+				if err := checkContext(ctx); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			return nil, existing.err
+		}
+		call := &namedLinkPageCall{done: make(chan struct{})}
+		if cache.inflight == nil {
+			cache.inflight = make(map[int]*namedLinkPageCall)
+		}
+		cache.inflight[pageIndex] = call
+		cache.mu.Unlock()
+		var loaded *namedLinkPageEntry
+		var loadErr error
+		func() {
+			defer func() {
+				cache.mu.Lock()
+				delete(cache.inflight, pageIndex)
+				if loadErr == nil && loaded != nil && !cache.closed {
+					if cache.pages == nil {
+						cache.pages = make(map[int]*namedLinkPageEntry)
+					}
+					cache.pages[pageIndex] = loaded
+				}
+				call.entry, call.err = loaded, loadErr
+				close(call.done)
+				cache.mu.Unlock()
+			}()
+			page, err := r.readPageSceneLoaders(pageIndex, false, nil, nil, ctx)
+			if err != nil {
+				loadErr = err
+				return
+			}
+			targets := r.pages[pageIndex].LinkTargets
+			wanted := make(map[string]struct{}, len(targets))
+			for _, targetName := range targets {
+				if targetName != page.Name {
+					wanted[targetName] = struct{}{}
+				}
+			}
+			anchors := make(map[string]*namedLinkAnchor, len(wanted))
+			var walkErr error
+			if len(wanted) > 0 {
+				walkErr = indexNamedLinkAnchors(page.Elements, IdentityMatrix(), 0, r.limits.MaxXMLDepth, wanted, anchors)
+			}
+			loaded = &namedLinkPageEntry{
+				part:       page.Part,
+				pageName:   page.Name,
+				pageWidth:  page.Width,
+				pageHeight: page.Height,
+				anchors:    anchors,
+				walkErr:    walkErr,
+			}
+		}()
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		return loaded, nil
+	}
+}
+
+// cloneLinkElement 为缓存命中的命名链接锚点返回独立元素副本，避免调用方修改字段污染Reader内部缓存
+// 入参: elem 缓存的只读元素
+// 返回: Element 独立结构体副本
+func cloneLinkElement(elem Element) Element {
+	switch typed := elem.(type) {
+	case *Path:
+		copied := *typed
+		return &copied
+	case *Glyphs:
+		copied := *typed
+		return &copied
+	case *Canvas:
+		copied := *typed
+		if len(typed.Elements) > 0 {
+			copied.Elements = make([]Element, len(typed.Elements))
+			for i, child := range typed.Elements {
+				copied.Elements[i] = cloneLinkElement(child)
+			}
+		}
+		return &copied
+	default:
+		return elem
+	}
+}
+
+// indexNamedLinkAnchors 按标记顺序单遍收集页面中已声明的命名元素及其累计页面变换矩阵，集齐即早停
+// 入参: elements 绘制元素列表, parent 祖先变换矩阵, depth 当前深度, maxDepth 深度上限, wanted 待匹配名称集合, anchors 输出锚点映射
+// 返回: error 深度、元素类型或变换范围错误
+func indexNamedLinkAnchors(elements []Element, parent Matrix, depth, maxDepth int, wanted map[string]struct{}, anchors map[string]*namedLinkAnchor) error {
+	if depth >= maxDepth {
+		return fmt.Errorf("%w: link target depth", ErrLimit)
+	}
+	for _, element := range elements {
+		properties := contentProperties(element)
+		if properties == nil {
+			return fmt.Errorf("%w: link target element", ErrInvalid)
+		}
+		transform := parent
+		if properties.RenderTransform != nil {
+			transform = strokePathCompose(parent, *properties.RenderTransform)
+			if !geometryFillMatrixFinite(transform) {
+				return fmt.Errorf("%w: link target transform range", ErrLimit)
+			}
+		}
+		if properties.Name != "" {
+			if _, want := wanted[properties.Name]; want {
+				if _, exists := anchors[properties.Name]; !exists {
+					anchors[properties.Name] = &namedLinkAnchor{element: element, transform: transform}
+					if len(anchors) == len(wanted) {
+						return nil
+					}
+				}
+			}
+		}
+		if canvas, ok := element.(*Canvas); ok && len(canvas.Elements) != 0 {
+			if err := indexNamedLinkAnchors(canvas.Elements, transform, depth+1, maxDepth, wanted, anchors); err != nil {
+				return err
+			}
+			if len(anchors) == len(wanted) {
+				return nil
+			}
+		}
+	}
+	return nil
 }
 
 // linkElement 按标记顺序查找直接页面元素，不进入视觉画刷或资源定义
@@ -1760,7 +2066,7 @@ func (r *Reader) resolveAuxiliaryLink(ctx context.Context, source string, result
 	if !document && !sequence {
 		return result, nil
 	}
-	view := &Reader{pkg: r.pkg, format: r.format, limits: r.limits, warning: r.warning, fixedXML: r.fixedXML}
+	view := &Reader{pkg: r.pkg, format: r.format, limits: r.limits, warning: r.warning, fixedXML: r.fixedXML, fontCache: r.fontCache, linkCache: &readerLinkCache{}}
 	parts := []string{result.Part}
 	if sequence {
 		view.sequence = result.Part
@@ -1780,6 +2086,7 @@ func (r *Reader) resolveAuxiliaryLink(ctx context.Context, source string, result
 		}
 		view.documents = append(view.documents, doc)
 	}
+	view.buildLinkIndexes()
 	resolved, err := view.ResolveLink(ctx, source, result.URI)
 	if err != nil {
 		return LinkTarget{}, err
@@ -1792,10 +2099,16 @@ func (r *Reader) resolveAuxiliaryLink(ctx context.Context, source string, result
 		return LinkTarget{}, fmt.Errorf("%w: auxiliary link target is not a fixed page", ErrInvalid)
 	}
 	resolved.Page = -1
-	for index, page := range r.pages {
-		if strings.EqualFold(page.Part, resolved.Part) {
-			resolved.Page = index
-			break
+	if r.pageIndexByPart != nil {
+		if idx, ok := r.pageIndexByPart[strings.ToLower(resolved.Part)]; ok {
+			resolved.Page = idx
+		}
+	} else {
+		for index, page := range r.pages {
+			if strings.EqualFold(page.Part, resolved.Part) {
+				resolved.Page = index
+				break
+			}
 		}
 	}
 	return resolved, nil
@@ -2069,7 +2382,11 @@ func (r *Reader) ElementBounds(ctx context.Context, pageIndex int, elem Element,
 // 返回: *LinkTarget 已解析链接目标, Rect 目标页面空间包围盒, bool 是否具备有效包围盒, error 解析、字体或取消错误
 func (r *Reader) ResolveLinkBounds(ctx context.Context, sourcePart, uri string) (*LinkTarget, Rect, bool, error) {
 	ctx = normalizeContext(ctx)
-	target, err := r.ResolveLink(ctx, sourcePart, uri)
+	if err := r.readLock(); err != nil {
+		return nil, Rect{}, false, err
+	}
+	defer r.mu.RUnlock()
+	target, entry, anchor, err := r.resolveLinkLocked(ctx, sourcePart, uri)
 	if err != nil {
 		return nil, Rect{}, false, err
 	}
@@ -2077,41 +2394,48 @@ func (r *Reader) ResolveLinkBounds(ctx context.Context, sourcePart, uri string) 
 		return &target, Rect{}, false, nil
 	}
 	if target.Element != nil {
-		if err := r.readLock(); err != nil {
-			return nil, Rect{}, false, err
+		if anchor != nil {
+			anchor.boundsMu.Lock()
+			if anchor.boundsReady {
+				box, ok := anchor.bounds, anchor.hasBounds
+				anchor.boundsMu.Unlock()
+				return &target, box, ok, nil
+			}
+			anchor.boundsMu.Unlock()
 		}
 		box, ok, boundsErr := r.elementBoundsInPart(ctx, target.Part, target.Element, target.Transform, false)
-		r.mu.RUnlock()
 		if boundsErr != nil {
 			return nil, Rect{}, false, boundsErr
+		}
+		if anchor != nil && r.warning == nil {
+			anchor.boundsMu.Lock()
+			anchor.bounds, anchor.hasBounds, anchor.boundsReady = box, ok, true
+			anchor.boundsMu.Unlock()
 		}
 		return &target, box, ok, nil
 	}
 	if target.Page >= 0 {
-		hdr, hdrErr := r.PageHeader(ctx, target.Page)
+		if entry != nil && entry.pageWidth > 0 && entry.pageHeight > 0 {
+			return &target, Rect{Width: entry.pageWidth, Height: entry.pageHeight}, true, nil
+		}
+		hdr, hdrErr := r.readPageHeaderStream(ctx, target.Part)
 		if hdrErr != nil {
 			return nil, Rect{}, false, hdrErr
 		}
 		return &target, Rect{Width: hdr.Width, Height: hdr.Height}, true, nil
 	}
 	if target.Part != "" {
-		if err := r.readLock(); err != nil {
-			return nil, Rect{}, false, err
-		}
 		media, mediaErr := r.pkg.contentType(target.Part)
 		if mediaErr != nil {
-			r.mu.RUnlock()
 			return nil, Rect{}, false, &PartError{Part: target.Part, Err: mediaErr}
 		}
 		if matchStandardContentType(r.format, media, fixedContentType("fixedpage")) {
 			hdr, hdrErr := r.readPageHeaderStream(ctx, target.Part)
-			r.mu.RUnlock()
 			if hdrErr != nil {
 				return nil, Rect{}, false, hdrErr
 			}
 			return &target, Rect{Width: hdr.Width, Height: hdr.Height}, true, nil
 		}
-		r.mu.RUnlock()
 	}
 	return &target, Rect{}, false, nil
 }
@@ -2121,14 +2445,17 @@ func (r *Reader) ResolveLinkBounds(ctx context.Context, sourcePart, uri string) 
 // 返回: Rect 页面空间包围盒, bool 是否非空, error 计算或取消错误
 func (r *Reader) elementBoundsInPart(ctx context.Context, pagePart string, elem Element, transform Matrix, applySelfTransform bool) (Rect, bool, error) {
 	collect, flush := newWarningBuffer(r.warning)
-	pkg := *r.pkg
-	pkg.warning = collect
-	fonts := &fontCache{
-		pkg:       &pkg,
-		data:      make(map[string][]byte),
-		faces:     make(map[fontCacheKey]*fontSource),
-		remaining: r.limits.MaxPackageBytes,
-		maxFaces:  r.limits.MaxPartCount,
+	var fonts *fontCache
+	if r.fontCache == nil || r.warning != nil {
+		pkg := *r.pkg
+		pkg.warning = collect
+		fonts = &fontCache{
+			pkg:       &pkg,
+			data:      make(map[string][]byte),
+			faces:     make(map[fontCacheKey]*fontSource),
+			remaining: r.limits.MaxPackageBytes,
+			maxFaces:  r.limits.MaxPartCount,
+		}
 	}
 	box, ok, err := r.elementBoundsRecursive(ctx, pagePart, elem, transform, applySelfTransform, 0, fonts)
 	if err != nil {
@@ -2237,7 +2564,15 @@ func (r *Reader) glyphsElementBounds(ctx context.Context, pagePart string, glyph
 			resolved.CollectionIndex, resolved.HasCollectionIndex = face, true
 		}
 	}
-	source, err := fonts.load(&resolved)
+	var source *fontSource
+	var err error
+	if fonts != nil {
+		source, err = fonts.load(&resolved)
+	} else if resolved.FontPart != "" {
+		source, _, err = r.loadCachedFontSourceMode(ctx, resolved.FontPart, resolved.CollectionIndex, -1, true)
+	} else {
+		err = fmt.Errorf("%w: missing glyph font part", ErrInvalid)
+	}
 	if err != nil {
 		return Rect{}, false, err
 	}
@@ -2268,7 +2603,7 @@ func (r *Reader) glyphsElementBounds(ctx context.Context, pagePart string, glyph
 	have := false
 	var minX, minY, maxX, maxY float64
 	includePoint := func(pt Point) {
-		if !geometryFinite(pt.X, pt.Y) {
+		if !finite2(pt.X, pt.Y) {
 			return
 		}
 		if !have {
@@ -2353,7 +2688,7 @@ func transformedGeometryBounds(g *Geometry, m Matrix) (Rect, bool, error) {
 	var minX, minY, maxX, maxY float64
 	have := false
 	addPoint := func(p Point) error {
-		if !geometryFinite(p.X, p.Y) {
+		if !finite2(p.X, p.Y) {
 			return fmt.Errorf("%w: transformed geometry bounds overflow", ErrLimit)
 		}
 		if !have {
@@ -2366,7 +2701,7 @@ func transformedGeometryBounds(g *Geometry, m Matrix) (Rect, bool, error) {
 	}
 	for _, fig := range g.Figures {
 		current := fig.StartPoint
-		if !geometryFinite(current.X, current.Y) {
+		if !finite2(current.X, current.Y) {
 			return Rect{}, false, fmt.Errorf("%w: non-finite figure coordinate", ErrInvalid)
 		}
 		tCurrent := m.Transform(current)
@@ -2374,7 +2709,7 @@ func transformedGeometryBounds(g *Geometry, m Matrix) (Rect, bool, error) {
 			return Rect{}, false, err
 		}
 		for _, seg := range fig.Segments {
-			if !geometryFinite(seg.Point.X, seg.Point.Y) {
+			if !finite2(seg.Point.X, seg.Point.Y) {
 				return Rect{}, false, fmt.Errorf("%w: non-finite segment coordinate", ErrInvalid)
 			}
 			tEnd := m.Transform(seg.Point)
@@ -2384,7 +2719,7 @@ func transformedGeometryBounds(g *Geometry, m Matrix) (Rect, bool, error) {
 			switch seg.Kind {
 			case GeometryLine:
 			case GeometryQuadratic, GeometryCubic:
-				if !geometryFinite(seg.Control1.X, seg.Control1.Y) || (seg.Kind == GeometryCubic && !geometryFinite(seg.Control2.X, seg.Control2.Y)) {
+				if !finite2(seg.Control1.X, seg.Control1.Y) || (seg.Kind == GeometryCubic && !finite2(seg.Control2.X, seg.Control2.Y)) {
 					return Rect{}, false, fmt.Errorf("%w: non-finite curve coordinate", ErrInvalid)
 				}
 				var controls []Point
@@ -2394,7 +2729,7 @@ func transformedGeometryBounds(g *Geometry, m Matrix) (Rect, bool, error) {
 					controls = []Point{tCurrent, m.Transform(seg.Control1), m.Transform(seg.Control2), tEnd}
 				}
 				for _, pt := range controls {
-					if !geometryFinite(pt.X, pt.Y) {
+					if !finite2(pt.X, pt.Y) {
 						return Rect{}, false, fmt.Errorf("%w: transformed geometry bounds overflow", ErrLimit)
 					}
 				}
@@ -2434,7 +2769,7 @@ func transformedGeometryBounds(g *Geometry, m Matrix) (Rect, bool, error) {
 	if r.Y+r.Height < maxY {
 		r.Height = math.Nextafter(r.Height, math.Inf(1))
 	}
-	if !geometryFinite(r.Width, r.Height) {
+	if !finite2(r.Width, r.Height) {
 		return Rect{}, false, fmt.Errorf("%w: transformed geometry bounds overflow", ErrLimit)
 	}
 	return r, true, nil
@@ -2445,7 +2780,7 @@ func transformedGeometryBounds(g *Geometry, m Matrix) (Rect, bool, error) {
 // 返回: geometryArcParam 椭圆弧主轴基向量与角度参数, bool 是否为非退化圆弧, error 参数或数值溢出错误
 func geometryArcCenter(start Point, seg GeometrySegment) (geometryArcParam, bool, error) {
 	rx, ry := seg.RadiusX, seg.RadiusY
-	if !geometryFinite(rx, ry, seg.RotationAngle) || rx < 0 || ry < 0 {
+	if !finite3(rx, ry, seg.RotationAngle) || rx < 0 || ry < 0 {
 		return geometryArcParam{}, false, fmt.Errorf("%w: invalid arc radii or rotation", ErrInvalid)
 	}
 	if start == seg.Point || rx == 0 || ry == 0 {
@@ -2456,12 +2791,12 @@ func geometryArcCenter(start Point, seg GeometrySegment) (geometryArcParam, bool
 	mx, my := geometryHalfDifference(start.X, -seg.Point.X), geometryHalfDifference(start.Y, -seg.Point.Y)
 	x1p := cosPhi*dx + sinPhi*dy
 	y1p := -sinPhi*dx + cosPhi*dy
-	if !geometryFinite(x1p, y1p, mx, my) {
+	if !finite4(x1p, y1p, mx, my) {
 		return geometryArcParam{}, false, fmt.Errorf("%w: rotated arc chord exceeds finite float64 range", ErrLimit)
 	}
 	ux, uy := x1p/rx, y1p/ry
 	r := math.Hypot(ux, uy)
-	if !geometryFinite(r) {
+	if !finite1(r) {
 		return geometryArcParam{}, false, fmt.Errorf("%w: arc normalization exceeds float64 range", ErrLimit)
 	}
 	if r == 0 {
@@ -2470,7 +2805,7 @@ func geometryArcCenter(start Point, seg GeometrySegment) (geometryArcParam, bool
 	if r > 1 {
 		rx *= r
 		ry *= r
-		if !geometryFinite(rx, ry) || rx == 0 || ry == 0 {
+		if !finite2(rx, ry) || rx == 0 || ry == 0 {
 			return geometryArcParam{}, false, fmt.Errorf("%w: arc normalization exceeds float64 range", ErrLimit)
 		}
 		ux, uy = x1p/rx, y1p/ry
@@ -2504,7 +2839,7 @@ func geometryArcCenter(start Point, seg GeometrySegment) (geometryArcParam, bool
 	if !seg.SweepClockwise {
 		dtheta = -dtheta
 	}
-	if !geometryFinite(center.X, center.Y, u.X, u.Y, v.X, v.Y, theta1, theta2, dtheta) {
+	if !(finite6(center.X, center.Y, u.X, u.Y, v.X, v.Y) && finite3(theta1, theta2, dtheta)) {
 		return geometryArcParam{}, false, fmt.Errorf("%w: arc center parameterization overflow", ErrLimit)
 	}
 	return geometryArcParam{
@@ -2532,7 +2867,7 @@ func transformedArcExtrema(start Point, s GeometrySegment, m Matrix) ([]Point, e
 	tEnd := m.Transform(s.Point)
 	tu := Point{X: m.A*arc.u.X + m.C*arc.u.Y, Y: m.B*arc.u.X + m.D*arc.u.Y}
 	tv := Point{X: m.A*arc.v.X + m.C*arc.v.Y, Y: m.B*arc.v.X + m.D*arc.v.Y}
-	if !geometryFinite(tStart.X, tStart.Y, tEnd.X, tEnd.Y, tu.X, tu.Y, tv.X, tv.Y) {
+	if !(finite6(tStart.X, tStart.Y, tEnd.X, tEnd.Y, tu.X, tu.Y) && finite2(tv.X, tv.Y)) {
 		return nil, fmt.Errorf("%w: transformed arc bounds overflow", ErrLimit)
 	}
 	var candidates [4]float64
@@ -2582,7 +2917,7 @@ func transformedArcExtrema(start Point, s GeometrySegment, m Matrix) ([]Point, e
 			dCos := -k * sinM
 			dSin := k * cosM
 			pt := Point{X: base.X + tu.X*dCos + tv.X*dSin, Y: base.Y + tu.Y*dCos + tv.Y*dSin}
-			if !geometryFinite(pt.X, pt.Y) {
+			if !finite2(pt.X, pt.Y) {
 				return nil, fmt.Errorf("%w: transformed arc bounds overflow", ErrLimit)
 			}
 			out = append(out, pt)
@@ -2647,7 +2982,7 @@ func pathElementBounds(path *Path, local Matrix) (Rect, bool, error) {
 			return Rect{}, false, fmt.Errorf("%w: path data transform overflow", ErrLimit)
 		}
 	}
-	if path.Stroke != nil && (!geometryFinite(path.StrokeThickness) || path.StrokeThickness < 0) {
+	if path.Stroke != nil && (!finite1(path.StrokeThickness) || path.StrokeThickness < 0) {
 		return Rect{}, false, fmt.Errorf("%w: path stroke thickness", ErrInvalid)
 	}
 	if path.Stroke == nil || path.StrokeThickness <= 0 {
@@ -2656,7 +2991,7 @@ func pathElementBounds(path *Path, local Matrix) (Rect, bool, error) {
 		}
 		return transformedGeometryBounds(data, geomMatrix)
 	}
-	if !geometryFinite(path.StrokeMiterLimit) {
+	if !finite1(path.StrokeMiterLimit) {
 		return Rect{}, false, fmt.Errorf("%w: path stroke miter limit", ErrInvalid)
 	}
 	var fillBox Rect
@@ -2682,14 +3017,14 @@ func pathElementBounds(path *Path, local Matrix) (Rect, bool, error) {
 	}
 	padX := baseScale * half * math.Hypot(local.A, local.C)
 	padY := baseScale * half * math.Hypot(local.B, local.D)
-	if !geometryFinite(padX, padY) {
+	if !finite2(padX, padY) {
 		return Rect{}, false, fmt.Errorf("%w: path stroke padding overflow", ErrLimit)
 	}
 	minX, minY := box.X-padX, box.Y-padY
 	maxX, maxY := box.X+box.Width+padX, box.Y+box.Height+padY
 	includeLocal := func(pt Point) error {
 		t := local.Transform(pt)
-		if !geometryFinite(t.X, t.Y) {
+		if !finite2(t.X, t.Y) {
 			return fmt.Errorf("%w: path stroke bounds overflow", ErrLimit)
 		}
 		minX, minY = math.Min(minX, t.X), math.Min(minY, t.Y)
@@ -2833,7 +3168,7 @@ func pathElementBounds(path *Path, local Matrix) (Rect, bool, error) {
 	if hasFill {
 		out = rectUnion(fillBox, out)
 	}
-	if !geometryFinite(out.X, out.Y, out.Width, out.Height, out.X+out.Width, out.Y+out.Height) {
+	if !finite6(out.X, out.Y, out.Width, out.Height, out.X+out.Width, out.Y+out.Height) {
 		return Rect{}, false, fmt.Errorf("%w: path stroke bounds overflow", ErrLimit)
 	}
 	return out, true, nil
@@ -2844,7 +3179,7 @@ func pathElementBounds(path *Path, local Matrix) (Rect, bool, error) {
 // 返回: Point 单位向量, bool 是否有效归一化
 func strokeUnitVector(dx, dy float64) (Point, bool) {
 	length := math.Hypot(dx, dy)
-	if !geometryFinite(length) || length <= 1e-12 {
+	if !finite1(length) || length <= 1e-12 {
 		return Point{}, false
 	}
 	return Point{X: dx / length, Y: dy / length}, true

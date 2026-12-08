@@ -24,6 +24,8 @@ import (
 	"image/color"
 	"image/jpeg"
 	"io"
+	"math/bits"
+	"sync"
 )
 
 const (
@@ -73,15 +75,63 @@ var tiffFaxBlack = newTIFFFaxTree([]string{
 	"000000010100", "000000010101", "000000010110", "000000010111", "000000011100", "000000011101", "000000011110", "000000011111",
 })
 
+// tiffFaxWhiteLUT 保存白色游程十位首级直查表
+var tiffFaxWhiteLUT = buildTIFFFaxLUT(tiffFaxWhite)
+
+// tiffFaxBlackLUT 保存黑色游程十位首级直查表
+var tiffFaxBlackLUT = buildTIFFFaxLUT(tiffFaxBlack)
+
+// tiffFaxModeLUT 保存二维模式七位首级直查表
+var tiffFaxModeLUT = func() [128]tiffFaxModeEntry {
+	var table [128]tiffFaxModeEntry
+	fill := func(prefix, bitsLen uint, mode, delta int8) {
+		shift := 7 - bitsLen
+		start := prefix << shift
+		end := (prefix + 1) << shift
+		for i := start; i < end; i++ {
+			table[i] = tiffFaxModeEntry{mode: mode, delta: delta, length: uint8(bitsLen)}
+		}
+	}
+	fill(1, 1, tiffFaxVertical, 0)
+	fill(3, 3, tiffFaxVertical, 1)
+	fill(2, 3, tiffFaxVertical, -1)
+	fill(1, 3, tiffFaxHorizontal, 0)
+	fill(1, 4, tiffFaxPass, 0)
+	fill(3, 6, tiffFaxVertical, 2)
+	fill(2, 6, tiffFaxVertical, -2)
+	fill(3, 7, tiffFaxVertical, 3)
+	fill(2, 7, tiffFaxVertical, -3)
+	return table
+}()
+
+// tiffZlibReaderPool 复用TIFF Deflate与PNG配置解压用的zlib读取器
+var tiffZlibReaderPool sync.Pool
+
+// tiffFaxLUTEntry 保存十位首级直查表的命中游程、码长或前缀树续查节点
+type tiffFaxLUTEntry struct {
+	value  uint16
+	length uint8
+}
+
+// tiffFaxModeEntry 保存七位二维模式首级直查表的模式、偏移及码长
+type tiffFaxModeEntry struct {
+	mode   int8
+	delta  int8
+	length uint8
+}
+
 // tiffFaxNode 保存T.4终止码和补充码的只读前缀树节点，value为游程加一
 type tiffFaxNode struct {
 	next  [2]uint16
 	value uint16
 }
 
-// tiffFaxReader 保存单个条带的位位置、位顺序和工作预算，不跨条带保留参考行
+// tiffFaxReader 保存单个条带的六十四位缓冲、位位置、位顺序和工作预算，不跨条带保留参考行
 type tiffFaxReader struct {
 	data         []byte
+	bytePos      int
+	bitBuf       uint64
+	bitCount     uint
 	position     uint64
 	fillOrder    uint32
 	work         uint64
@@ -120,6 +170,12 @@ type tiffJPEGTable struct {
 	identities [5]byte
 }
 
+// tiffPooledZlibReader 封装可复用zlib解码器及绑定输入视图，归还时清空底层字节切片引用避免驻留内存
+type tiffPooledZlibReader struct {
+	src bytes.Reader
+	zr  io.ReadCloser
+}
+
 // newTIFFFaxTree 将标准表按终止码0至63及补充码64至2560建立不可变前缀树
 // 入参: codes 标准表中的二进制码字
 // 返回: []tiffFaxNode 前缀树
@@ -146,6 +202,68 @@ func newTIFFFaxTree(codes []string) []tiffFaxNode {
 	return tree
 }
 
+// buildTIFFFaxLUT 由游程前缀树生成十位首级直查表，超过十位的合法码字记录续查节点索引
+// 入参: tree 游程霍夫曼前缀树
+// 返回: [1024]tiffFaxLUTEntry 十位首级直查表
+func buildTIFFFaxLUT(tree []tiffFaxNode) [1024]tiffFaxLUTEntry {
+	var table [1024]tiffFaxLUTEntry
+	for pattern := range 1024 {
+		node := uint16(0)
+		for bit := 9; bit >= 0; bit-- {
+			node = tree[node].next[(pattern>>uint(bit))&1]
+			if node == 0 {
+				break
+			}
+			if tree[node].value != 0 {
+				table[pattern] = tiffFaxLUTEntry{value: tree[node].value, length: uint8(10 - bit)}
+				break
+			}
+		}
+		if table[pattern].length == 0 && node != 0 {
+			table[pattern] = tiffFaxLUTEntry{value: node}
+		}
+	}
+	return table
+}
+
+// refill 将后续字节按条带位序补充至六十四位高位优先缓冲
+func (f *tiffFaxReader) refill() {
+	if f.fillOrder == 1 && f.bitCount == 0 && f.bytePos+8 <= len(f.data) {
+		f.bitBuf = binary.BigEndian.Uint64(f.data[f.bytePos:])
+		f.bytePos += 8
+		f.bitCount = 64
+		return
+	}
+	for f.bitCount <= 56 && f.bytePos < len(f.data) {
+		b := f.data[f.bytePos]
+		f.bytePos++
+		if f.fillOrder == 2 {
+			b = bits.Reverse8(b)
+		}
+		f.bitBuf |= uint64(b) << (56 - f.bitCount)
+		f.bitCount += 8
+	}
+}
+
+// alignByte 将传真位流推进到下一字节边界以匹配MH行对齐规则
+func (f *tiffFaxReader) alignByte() {
+	rem := uint(f.position & 7)
+	if rem == 0 {
+		return
+	}
+	skip := 8 - rem
+	if f.bitCount >= skip {
+		f.bitBuf <<= skip
+		f.bitCount -= skip
+		f.position += uint64(skip)
+		return
+	}
+	f.bitBuf = 0
+	f.bitCount = 0
+	f.position = (f.position + 7) &^ 7
+	f.bytePos = int(f.position >> 3)
+}
+
 // bits 读取高位或低位优先的位流，在输入不足或工作预算耗尽时停止
 // 入参: count 位数量
 // 返回: uint32 位值, error 输入或资源错误
@@ -153,19 +271,20 @@ func (f *tiffFaxReader) bits(count uint) (uint32, error) {
 	if count > 32 || uint64(count) > f.work {
 		return 0, fmt.Errorf("%w: TIFF fax bit budget", ErrLimit)
 	}
-	if f.position > uint64(len(f.data))*8 || uint64(count) > uint64(len(f.data))*8-f.position {
-		return 0, fmt.Errorf("%w: truncated TIFF fax bits", ErrInvalid)
+	if count == 0 {
+		return 0, nil
+	}
+	if f.bitCount < count {
+		f.refill()
+		if f.bitCount < count {
+			return 0, fmt.Errorf("%w: truncated TIFF fax bits", ErrInvalid)
+		}
 	}
 	f.work -= uint64(count)
-	var value uint32
-	for range count {
-		shift := uint(f.position & 7)
-		if f.fillOrder == 1 {
-			shift = 7 - shift
-		}
-		value = value<<1 | uint32(f.data[f.position>>3]>>shift&1)
-		f.position++
-	}
+	value := uint32(f.bitBuf >> (64 - count))
+	f.bitBuf <<= count
+	f.bitCount -= count
+	f.position += uint64(count)
 	return value, nil
 }
 
@@ -173,9 +292,16 @@ func (f *tiffFaxReader) bits(count uint) (uint32, error) {
 // 入参: count 前视位数, value 待匹配位值
 // 返回: bool 是否匹配
 func (f *tiffFaxReader) peek(count uint, value uint32) bool {
-	copy := *f
-	got, err := copy.bits(count)
-	return err == nil && got == value
+	if count == 0 || count > 32 || uint64(count) > f.work {
+		return false
+	}
+	if f.bitCount < count {
+		f.refill()
+		if f.bitCount < count {
+			return false
+		}
+	}
+	return uint32(f.bitBuf>>(64-count)) == value
 }
 
 // literalWord 解码一个未压缩模式码字，跨行保留待输出像素而不丢失填充或退出状态
@@ -260,30 +386,72 @@ func (f *tiffFaxReader) literalLine(row []byte, width, position int, black bool,
 // 入参: black 是否读取黑色表, limit 剩余行宽
 // 返回: int 游程长度, error 码字、长度或资源错误
 func (f *tiffFaxReader) run(black bool, limit int) (int, error) {
-	tree := tiffFaxWhite
+	tree, lut := tiffFaxWhite, &tiffFaxWhiteLUT
 	if black {
-		tree = tiffFaxBlack
+		tree, lut = tiffFaxBlack, &tiffFaxBlackLUT
 	}
 	total := 0
 	for {
-		node := uint16(0)
-		for depth := 0; depth < 13; depth++ {
-			bit, err := f.bits(1)
-			if err != nil {
-				return 0, err
-			}
-			node = tree[node].next[bit]
-			if node == 0 {
-				return 0, fmt.Errorf("%w: TIFF fax run code", ErrInvalid)
-			}
-			if tree[node].value != 0 {
-				break
-			}
+		if f.bitCount < 13 {
+			f.refill()
 		}
-		if tree[node].value == 0 {
-			return 0, fmt.Errorf("%w: TIFF fax code length", ErrInvalid)
+		var value int
+		e := lut[f.bitBuf>>54]
+		if e.length != 0 && uint(e.length) <= f.bitCount {
+			if uint64(e.length) > f.work {
+				return 0, fmt.Errorf("%w: TIFF fax bit budget", ErrLimit)
+			}
+			f.work -= uint64(e.length)
+			f.bitBuf <<= e.length
+			f.bitCount -= uint(e.length)
+			f.position += uint64(e.length)
+			value = int(e.value) - 1
+		} else if e.length == 0 && e.value != 0 && f.bitCount >= 10 {
+			if f.work < 10 {
+				return 0, fmt.Errorf("%w: TIFF fax bit budget", ErrLimit)
+			}
+			f.work -= 10
+			f.bitBuf <<= 10
+			f.bitCount -= 10
+			f.position += 10
+			node := e.value
+			for depth := 10; depth < 13; depth++ {
+				bit, err := f.bits(1)
+				if err != nil {
+					return 0, err
+				}
+				node = tree[node].next[bit]
+				if node == 0 {
+					return 0, fmt.Errorf("%w: TIFF fax run code", ErrInvalid)
+				}
+				if tree[node].value != 0 {
+					break
+				}
+			}
+			if tree[node].value == 0 {
+				return 0, fmt.Errorf("%w: TIFF fax code length", ErrInvalid)
+			}
+			value = int(tree[node].value) - 1
+		} else {
+			node := uint16(0)
+			for depth := 0; depth < 13; depth++ {
+				bit, err := f.bits(1)
+				if err != nil {
+					return 0, err
+				}
+				node = tree[node].next[bit]
+				if node == 0 {
+					return 0, fmt.Errorf("%w: TIFF fax run code", ErrInvalid)
+				}
+				if tree[node].value != 0 {
+					break
+				}
+			}
+			if tree[node].value == 0 {
+				return 0, fmt.Errorf("%w: TIFF fax code length", ErrInvalid)
+			}
+			value = int(tree[node].value) - 1
 		}
-		value := int(tree[node].value) - 1
 		if value > limit-total {
 			return 0, fmt.Errorf("%w: TIFF fax run width", ErrInvalid)
 		}
@@ -297,23 +465,60 @@ func (f *tiffFaxReader) run(black bool, limit int) (int, error) {
 // eol 读取T.4行首标记及可变填充位，扫描受条带工作预算限制
 // 返回: error 行首标记或输入错误
 func (f *tiffFaxReader) eol() error {
-	for zeros := 0; ; zeros++ {
-		bit, err := f.bits(1)
-		if err != nil {
-			return err
+	zeros := 0
+	for {
+		if f.bitCount == 0 {
+			f.refill()
+			if f.bitCount == 0 {
+				if f.work == 0 {
+					return fmt.Errorf("%w: TIFF fax bit budget", ErrLimit)
+				}
+				return fmt.Errorf("%w: truncated TIFF fax bits", ErrInvalid)
+			}
 		}
-		if bit == 1 {
-			if zeros < 11 {
+		lz := uint(bits.LeadingZeros64(f.bitBuf))
+		if lz < f.bitCount {
+			consume := lz + 1
+			if uint64(consume) > f.work {
+				return fmt.Errorf("%w: TIFF fax bit budget", ErrLimit)
+			}
+			f.work -= uint64(consume)
+			f.bitBuf <<= consume
+			f.bitCount -= consume
+			f.position += uint64(consume)
+			if zeros+int(lz) < 11 {
 				return fmt.Errorf("%w: TIFF fax EOL", ErrInvalid)
 			}
 			return nil
 		}
+		if uint64(f.bitCount) > f.work {
+			return fmt.Errorf("%w: TIFF fax bit budget", ErrLimit)
+		}
+		zeros += int(f.bitCount)
+		f.work -= uint64(f.bitCount)
+		f.position += uint64(f.bitCount)
+		f.bitBuf = 0
+		f.bitCount = 0
 	}
 }
 
 // mode 读取T.4或T.6二维模式，保留垂直偏移和未压缩扩展的区别
 // 返回: int 模式, int 垂直偏移, error 模式或输入错误
 func (f *tiffFaxReader) mode() (int, int, error) {
+	if f.bitCount < 7 {
+		f.refill()
+	}
+	e := tiffFaxModeLUT[f.bitBuf>>57]
+	if e.length != 0 && uint(e.length) <= f.bitCount {
+		if uint64(e.length) > f.work {
+			return 0, 0, fmt.Errorf("%w: TIFF fax bit budget", ErrLimit)
+		}
+		f.work -= uint64(e.length)
+		f.bitBuf <<= e.length
+		f.bitCount -= uint(e.length)
+		f.position += uint64(e.length)
+		return int(e.mode), int(e.delta), nil
+	}
 	code := uint32(0)
 	for length := uint(1); length <= 7; length++ {
 		bit, err := f.bits(1)
@@ -583,35 +788,75 @@ func faxStrip(dst, src []byte, width int, compression, fillOrder, options uint32
 		changes = append(changes, width, width, width)
 		reference, changes = changes, reference[:0]
 		if compression == 2 {
-			f.position = (f.position + 7) &^ 7
+			f.alignByte()
 		}
 	}
 	return nil
+}
+
+// acquireTIFFZlibBytesReader 从复用池获取或新建绑定字节切片的zlib解码器
+// 入参: data 压缩输入字节切片
+// 返回: *tiffPooledZlibReader 池化解码包装, error 头部或初始化错误
+func acquireTIFFZlibBytesReader(data []byte) (*tiffPooledZlibReader, error) {
+	if cached := tiffZlibReaderPool.Get(); cached != nil {
+		p := cached.(*tiffPooledZlibReader)
+		p.src.Reset(data)
+		if resetter, ok := p.zr.(zlib.Resetter); ok {
+			if err := resetter.Reset(&p.src, nil); err != nil {
+				p.src.Reset(nil)
+				tiffZlibReaderPool.Put(p)
+				return nil, err
+			}
+			return p, nil
+		}
+	}
+	p := &tiffPooledZlibReader{}
+	p.src.Reset(data)
+	zr, err := zlib.NewReader(&p.src)
+	if err != nil {
+		p.src.Reset(nil)
+		return nil, err
+	}
+	p.zr = zr
+	return p, nil
+}
+
+// releaseTIFFZlibBytesReader 清空字节切片引用并将已关闭的zlib解码器归还复用池
+// 入参: p 池化解码包装
+func releaseTIFFZlibBytesReader(p *tiffPooledZlibReader) {
+	if p != nil {
+		p.src.Reset(nil)
+		tiffZlibReaderPool.Put(p)
+	}
 }
 
 // decodeTIFFDeflate 按TIFF补充规范解压zlib流，拒绝截断、超长或尾部冗余字节
 // 入参: dst 目标字节, src 压缩条带或图块字节
 // 返回: error zlib解压、校验或长度错误
 func decodeTIFFDeflate(dst, src []byte) error {
-	input := bytes.NewReader(src)
-	reader, err := zlib.NewReader(input)
+	p, err := acquireTIFFZlibBytesReader(src)
 	if err != nil {
 		return fmt.Errorf("%w: TIFF deflate stream: %w", ErrInvalid, err)
 	}
-	if _, err := io.ReadFull(reader, dst); err != nil {
-		_ = reader.Close()
+	if _, err := io.ReadFull(p.zr, dst); err != nil {
+		_ = p.zr.Close()
+		releaseTIFFZlibBytesReader(p)
 		return fmt.Errorf("%w: TIFF deflate data: %w", ErrInvalid, err)
 	}
 	var extra [1]byte
-	n, err := reader.Read(extra[:])
+	n, err := p.zr.Read(extra[:])
 	if n != 0 || err != io.EOF {
-		_ = reader.Close()
+		_ = p.zr.Close()
+		releaseTIFFZlibBytesReader(p)
 		return fmt.Errorf("%w: excessive TIFF deflate output", ErrInvalid)
 	}
-	if err := reader.Close(); err != nil {
+	if err := p.zr.Close(); err != nil {
+		releaseTIFFZlibBytesReader(p)
 		return fmt.Errorf("%w: TIFF deflate checksum: %w", ErrInvalid, err)
 	}
-	if input.Len() != 0 {
+	trailing := p.src.Len()
+	releaseTIFFZlibBytesReader(p)
+	if trailing != 0 {
 		return fmt.Errorf("%w: trailing TIFF deflate data", ErrInvalid)
 	}
 	return nil
@@ -757,35 +1002,110 @@ func (d *tiffDirectory) jpegBlock(out *rasterImage, data []byte, tables tiffJPEG
 		if err != nil {
 			return err
 		}
-		if stripRows < uint32(out.bounds().Dy()) && stripRows%(8*vertical) != 0 {
+		if outHeight := out.bounds().Dy(); outHeight > 0 && stripRows < uint32(outHeight) && stripRows%(8*vertical) != 0 {
 			return fmt.Errorf("%w: TIFF JPEG strip MCU alignment", ErrInvalid)
 		}
 	}
+	if out.pixels == nil && out.native == nil && photo == 6 && ycbcrImage {
+		if region == ycbcr.Bounds() {
+			out.pixels = ycbcr
+			return nil
+		}
+		out.pixels = image.NewNRGBA64(region)
+	}
 	visible := region.Intersect(out.bounds())
-	for y := range visible.Dy() {
-		for x := range visible.Dx() {
-			if cmykImage {
-				value := cmyk.CMYKAt(x, y)
-				at := ((region.Min.Y+y)*out.bounds().Dx() + region.Min.X + x) * 4
-				for channel, sample := range [4]uint8{value.C, value.M, value.Y, value.K} {
-					out.native.values[at+channel] = 65535 - uint16(sample)*257
-				}
-				continue
+	visW, visH := visible.Dx(), visible.Dy()
+	if cmykImage {
+		outW := out.bounds().Dx()
+		for y := range visH {
+			srcOff := cmyk.PixOffset(0, y)
+			srcRow := cmyk.Pix[srcOff : srcOff+visW*4]
+			dstBase := ((region.Min.Y+y)*outW + region.Min.X) * 4
+			for x := range visW {
+				si, di := x*4, dstBase+x*4
+				out.native.values[di] = 65535 - uint16(srcRow[si])*257
+				out.native.values[di+1] = 65535 - uint16(srcRow[si+1])*257
+				out.native.values[di+2] = 65535 - uint16(srcRow[si+2])*257
+				out.native.values[di+3] = 65535 - uint16(srcRow[si+3])*257
 			}
-			var pixel color.NRGBA64
-			if grayImage {
-				value := uint16(gray.GrayAt(x, y).Y) * 257
-				if photo == 0 {
-					value = 65535 - value
+		}
+		return nil
+	}
+	switch dst := out.pixels.(type) {
+	case *image.Gray:
+		for y := range visH {
+			srcOff := gray.PixOffset(0, y)
+			srcRow := gray.Pix[srcOff : srcOff+visW]
+			dstOff := dst.PixOffset(region.Min.X, region.Min.Y+y)
+			dstRow := dst.Pix[dstOff : dstOff+visW]
+			if photo == 0 {
+				for x := range visW {
+					dstRow[x] = 255 - srcRow[x]
 				}
-				pixel = color.NRGBA64{value, value, value, 65535}
-			} else if ycbcrImage && photo == 2 {
-				value := ycbcr.YCbCrAt(x, y)
-				pixel = color.NRGBA64{uint16(value.Y) * 257, uint16(value.Cb) * 257, uint16(value.Cr) * 257, 65535}
 			} else {
-				pixel = imagePixel(decoded, x, y)
+				copy(dstRow, srcRow)
 			}
-			out.pixels.(*image.NRGBA64).SetNRGBA64(region.Min.X+x, region.Min.Y+y, pixel)
+		}
+	case *image.NRGBA:
+		for y := range visH {
+			dstOff := dst.PixOffset(region.Min.X, region.Min.Y+y)
+			dstRow := dst.Pix[dstOff : dstOff+visW*4]
+			if grayImage {
+				srcOff := gray.PixOffset(0, y)
+				srcRow := gray.Pix[srcOff : srcOff+visW]
+				for x := range visW {
+					v := srcRow[x]
+					if photo == 0 {
+						v = 255 - v
+					}
+					di := x * 4
+					dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = v, v, v, 255
+				}
+			} else if ycbcrImage && photo == 2 {
+				yOff := ycbcr.YOffset(0, y)
+				cOff := ycbcr.COffset(0, y)
+				yRow, cbRow, crRow := ycbcr.Y[yOff:yOff+visW], ycbcr.Cb[cOff:cOff+visW], ycbcr.Cr[cOff:cOff+visW]
+				for x := range visW {
+					di := x * 4
+					dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = yRow[x], cbRow[x], crRow[x], 255
+				}
+			} else if ycbcrImage {
+				for x := range visW {
+					yi := ycbcr.YOffset(x, y)
+					ci := ycbcr.COffset(x, y)
+					r, g, b := color.YCbCrToRGB(ycbcr.Y[yi], ycbcr.Cb[ci], ycbcr.Cr[ci])
+					di := x * 4
+					dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = r, g, b, 255
+				}
+			} else {
+				for x := range visW {
+					px := imagePixel(decoded, x, y)
+					di := x * 4
+					dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = byte(px.R>>8), byte(px.G>>8), byte(px.B>>8), byte(px.A>>8)
+				}
+			}
+		}
+	case *image.NRGBA64:
+		for y := range visH {
+			dstOff := dst.PixOffset(region.Min.X, region.Min.Y+y)
+			dstRow := dst.Pix[dstOff : dstOff+visW*8]
+			for x := range visW {
+				var pixel color.NRGBA64
+				if grayImage {
+					value := uint16(gray.GrayAt(x, y).Y) * 257
+					if photo == 0 {
+						value = 65535 - value
+					}
+					pixel = color.NRGBA64{value, value, value, 65535}
+				} else if ycbcrImage && photo == 2 {
+					value := ycbcr.YCbCrAt(x, y)
+					pixel = color.NRGBA64{uint16(value.Y) * 257, uint16(value.Cb) * 257, uint16(value.Cr) * 257, 65535}
+				} else {
+					pixel = imagePixel(decoded, x, y)
+				}
+				di := x * 8
+				dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3], dstRow[di+4], dstRow[di+5], dstRow[di+6], dstRow[di+7] = byte(pixel.R>>8), byte(pixel.R), byte(pixel.G>>8), byte(pixel.G), byte(pixel.B>>8), byte(pixel.B), byte(pixel.A>>8), byte(pixel.A)
+			}
 		}
 	}
 	return nil
@@ -901,18 +1221,85 @@ func (d *tiffDirectory) jpegExtraBlock(out *rasterImage, stream tiffJPEGTable, r
 // 入参: out 目标图像, raw 块内分量, region 块在目标图像中的位置
 func (f *tiffPixelFormat) writeJPEGSamples(out *rasterImage, raw *imageComponents, region image.Rectangle) {
 	visible := region.Intersect(out.bounds())
-	row := make([]byte, visible.Dx()*raw.channels*2)
-	format := *f
-	format.order, format.bits = binary.BigEndian, 16
-	for y := range visible.Dy() {
-		start := y * raw.bounds.Dx() * raw.channels
-		for i := range len(row) / 2 {
-			binary.BigEndian.PutUint16(row[i*2:], raw.values[start+i])
+	visW, visH := visible.Dx(), visible.Dy()
+	ch := raw.channels
+	if out.native != nil {
+		stride := out.native.channels
+		if out.native.alpha {
+			stride++
 		}
-		if out.native != nil {
-			format.writeComponentRange(out.native, visible.Min.X, visible.Min.Y+y, visible.Dx(), row)
-		} else {
-			format.writeRowRange(out.pixels.(*image.NRGBA64), visible.Min.X, visible.Min.Y+y, visible.Dx(), row)
+		outW := out.native.bounds.Dx()
+		for y := range visH {
+			srcBase := y * raw.bounds.Dx() * ch
+			dstBase := ((visible.Min.Y+y)*outW + visible.Min.X) * stride
+			for x := range visW {
+				si, di := srcBase+x*ch, dstBase+x*stride
+				alpha := raw.values[si+ch-1]
+				for c := range out.native.channels {
+					v := raw.values[si+c]
+					if f.alpha == 1 {
+						v = imageUnassociateSample(v, alpha)
+					}
+					out.native.values[di+c] = v
+				}
+				if out.native.alpha {
+					out.native.values[di+out.native.channels] = alpha
+				}
+			}
+		}
+		return
+	}
+	switch dst := out.pixels.(type) {
+	case *image.NRGBA:
+		for y := range visH {
+			srcBase := y * raw.bounds.Dx() * ch
+			dstOff := dst.PixOffset(visible.Min.X, visible.Min.Y+y)
+			dstRow := dst.Pix[dstOff : dstOff+visW*4]
+			for x := range visW {
+				si, di := srcBase+x*ch, x*4
+				r := uint8(raw.values[si] >> 8)
+				if f.photo == 0 {
+					r = 255 - r
+				}
+				g, b, a := r, r, uint8(255)
+				if f.photo == 2 {
+					g, b = uint8(raw.values[si+1]>>8), uint8(raw.values[si+2]>>8)
+				}
+				if f.alpha != 0 {
+					a = uint8(raw.values[si+ch-1] >> 8)
+				}
+				dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = r, g, b, a
+			}
+		}
+	case *image.NRGBA64:
+		for y := range visH {
+			srcBase := y * raw.bounds.Dx() * ch
+			dstOff := dst.PixOffset(visible.Min.X, visible.Min.Y+y)
+			dstRow := dst.Pix[dstOff : dstOff+visW*8]
+			for x := range visW {
+				si, di := srcBase+x*ch, x*8
+				var sample [4]uint16
+				copy(sample[:ch], raw.values[si:si+ch])
+				if f.alpha == 1 {
+					for c := range ch - 1 {
+						sample[c] = imageUnassociateSample(sample[c], sample[ch-1])
+					}
+				}
+				if f.photo == 0 {
+					sample[0] = 65535 - sample[0]
+				}
+				r, g, b, a := sample[0], sample[0], sample[0], uint16(65535)
+				if f.photo == 2 {
+					g, b = sample[1], sample[2]
+				}
+				if f.alpha != 0 {
+					a = sample[ch-1]
+					if f.alpha == 1 && a == 0 {
+						r, g, b = 0, 0, 0
+					}
+				}
+				dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3], dstRow[di+4], dstRow[di+5], dstRow[di+6], dstRow[di+7] = byte(r>>8), byte(r), byte(g>>8), byte(g), byte(b>>8), byte(b), byte(a>>8), byte(a)
+			}
 		}
 	}
 }
@@ -1841,21 +2228,51 @@ func (l *tiffLegacyJPEG) losslessBlockDecode(out *rasterImage, data []byte, regi
 					}
 					continue
 				}
-				pixels := out.pixels.(*image.NRGBA64)
-				at := pixels.PixOffset(targetX, targetY)
-				if out.channels == 1 {
+				switch pixels := out.pixels.(type) {
+				case *image.Gray:
+					v := sample[0]
 					if photo == 0 {
-						sample[0] = 65535 - sample[0]
+						v = 65535 - v
 					}
-					for c := range 3 {
-						binary.BigEndian.PutUint16(pixels.Pix[at+c*2:], sample[0])
+					pixels.Pix[pixels.PixOffset(targetX, targetY)] = byte(v >> 8)
+				case *image.Gray16:
+					v := sample[0]
+					if photo == 0 {
+						v = 65535 - v
 					}
-				} else {
-					for c, component := range components {
-						binary.BigEndian.PutUint16(pixels.Pix[at+component*2:], sample[c])
+					at := pixels.PixOffset(targetX, targetY)
+					pixels.Pix[at], pixels.Pix[at+1] = byte(v>>8), byte(v)
+				case *image.NRGBA:
+					at := pixels.PixOffset(targetX, targetY)
+					if out.channels == 1 {
+						v := sample[0]
+						if photo == 0 {
+							v = 65535 - v
+						}
+						b := byte(v >> 8)
+						pixels.Pix[at], pixels.Pix[at+1], pixels.Pix[at+2] = b, b, b
+					} else {
+						for c, component := range components {
+							pixels.Pix[at+component] = byte(sample[c] >> 8)
+						}
 					}
+					pixels.Pix[at+3] = 255
+				case *image.NRGBA64:
+					at := pixels.PixOffset(targetX, targetY)
+					if out.channels == 1 {
+						if photo == 0 {
+							sample[0] = 65535 - sample[0]
+						}
+						for c := range 3 {
+							binary.BigEndian.PutUint16(pixels.Pix[at+c*2:], sample[0])
+						}
+					} else {
+						for c, component := range components {
+							binary.BigEndian.PutUint16(pixels.Pix[at+component*2:], sample[c])
+						}
+					}
+					pixels.Pix[at+6], pixels.Pix[at+7] = 255, 255
 				}
-				pixels.Pix[at+6], pixels.Pix[at+7] = 255, 255
 			} else if out.native != nil {
 				at := (targetY*out.bounds().Dx() + targetX) * l.channels
 				copy(out.native.values[at:at+l.channels], sample[:l.channels])
@@ -1866,7 +2283,19 @@ func (l *tiffLegacyJPEG) losslessBlockDecode(out *rasterImage, data []byte, regi
 				if photo <= 1 {
 					sample[1], sample[2] = sample[0], sample[0]
 				}
-				out.pixels.(*image.NRGBA64).SetNRGBA64(targetX, targetY, color.NRGBA64{sample[0], sample[1], sample[2], 65535})
+				switch pixels := out.pixels.(type) {
+				case *image.Gray:
+					pixels.Pix[pixels.PixOffset(targetX, targetY)] = byte(sample[0] >> 8)
+				case *image.Gray16:
+					at := pixels.PixOffset(targetX, targetY)
+					pixels.Pix[at], pixels.Pix[at+1] = byte(sample[0]>>8), byte(sample[0])
+				case *image.NRGBA:
+					at := pixels.PixOffset(targetX, targetY)
+					pixels.Pix[at], pixels.Pix[at+1], pixels.Pix[at+2], pixels.Pix[at+3] = byte(sample[0]>>8), byte(sample[1]>>8), byte(sample[2]>>8), 255
+				case *image.NRGBA64:
+					at := pixels.PixOffset(targetX, targetY)
+					pixels.Pix[at], pixels.Pix[at+1], pixels.Pix[at+2], pixels.Pix[at+3], pixels.Pix[at+4], pixels.Pix[at+5], pixels.Pix[at+6], pixels.Pix[at+7] = byte(sample[0]>>8), byte(sample[0]), byte(sample[1]>>8), byte(sample[1]), byte(sample[2]>>8), byte(sample[2]), 255, 255
+				}
 			}
 		}
 		previous, current = current, previous

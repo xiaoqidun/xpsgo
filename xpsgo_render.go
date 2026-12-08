@@ -286,7 +286,7 @@ func (o RenderOptions) settings(ctx context.Context) (sceneRenderOptions, Matrix
 	if dpi == 0 {
 		dpi = 96
 	}
-	if !geometryFinite(dpi, o.Tolerance, o.HDRPeakNits) || dpi < 0 || o.Tolerance < 0 || o.HDRPeakNits < 0 || o.Workers < 0 || o.Samples != 0 && o.Samples != 1 && o.Samples != 2 && o.Samples != 4 && o.Samples != 8 {
+	if !finite3(dpi, o.Tolerance, o.HDRPeakNits) || dpi < 0 || o.Tolerance < 0 || o.HDRPeakNits < 0 || o.Workers < 0 || o.Samples != 0 && o.Samples != 1 && o.Samples != 2 && o.Samples != 4 && o.Samples != 8 {
 		return settings, Matrix{}, fmt.Errorf("%w: render resolution or sampling", ErrInvalid)
 	}
 	settings.workers = o.Workers
@@ -378,7 +378,7 @@ func renderPageBounds(page *Page, transform Matrix, samples int) (image.Rectangl
 	minimum, maximum := Point{math.Inf(1), math.Inf(1)}, Point{math.Inf(-1), math.Inf(-1)}
 	for _, corner := range []Point{{}, {page.Width, 0}, {page.Width, page.Height}, {0, page.Height}} {
 		point := transform.Transform(corner)
-		if !geometryFinite(point.X, point.Y) {
+		if !finite2(point.X, point.Y) {
 			return image.Rectangle{}, fmt.Errorf("%w: render page bounds", ErrLimit)
 		}
 		minimum.X, minimum.Y = min(minimum.X, point.X), min(minimum.Y, point.Y)
@@ -639,7 +639,7 @@ func (s *deviceRenderState) pixel(x, y int, c renderColor, space renderColorSpac
 		return err
 	}
 	for channel, sample := range value[:s.result.Channels] {
-		if !geometryFinite(sample) {
+		if !finite1(sample) {
 			return fmt.Errorf("%w: device output sample", ErrLimit)
 		}
 		s.result.Pix[offset+channel] = uint16(math.Floor(colorClamp(sample)*65535 + 0.5))
@@ -813,7 +813,7 @@ func (s *renderSurface) paintBinarySolid(mask *image.Alpha, fg renderColor) erro
 			g := fg.g + d.g*rem
 			b := fg.b + d.b*rem
 			a := fg.a + d.a*rem
-			if !geometryFinite(r, g, b, a) {
+			if !finite4(r, g, b, a) {
 				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
 			}
 			dstRow[col] = renderColor{r, g, b, a}
@@ -859,7 +859,7 @@ func (s *renderSurface) paintBinaryGradient(mask *image.Alpha, scale float64, sa
 			g := fg.g + d.g*rem
 			b := fg.b + d.b*rem
 			a := fg.a + d.a*rem
-			if !isSRGB && !geometryFinite(r, g, b, a) {
+			if !isSRGB && !finite4(r, g, b, a) {
 				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
 			}
 			dstRow[col] = renderColor{r, g, b, a}
@@ -907,7 +907,7 @@ func (s *renderSurface) paintBinaryImage(mask *image.Alpha, scale float64, sampl
 			g := fg.g + d.g*rem
 			b := fg.b + d.b*rem
 			a := fg.a + d.a*rem
-			if !isSRGB && !geometryFinite(r, g, b, a) {
+			if !isSRGB && !finite4(r, g, b, a) {
 				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
 			}
 			dstRow[col] = renderColor{r, g, b, a}
@@ -1213,7 +1213,7 @@ func (c *sceneColorCache) vector(part string, value Color) (Color, error) {
 	if value.Space != ColorContext {
 		return value, nil
 	}
-	if !geometryFinite(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
+	if !finite1(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
 		return Color{}, fmt.Errorf("%w: context color alpha", ErrInvalid)
 	}
 	transform, err := c.transform(part, value.ProfileURI, 1)
@@ -1231,7 +1231,7 @@ func (c *sceneColorCache) vector(part string, value Color) (Color, error) {
 			scale = 65535
 		}
 		for i, component := range input {
-			if !geometryFinite(component) {
+			if !finite1(component) {
 				return Color{}, fmt.Errorf("%w: context color value", ErrInvalid)
 			}
 			scaled[i] = math.Floor(colorClamp(component)*scale+0.5) / scale

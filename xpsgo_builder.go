@@ -24,16 +24,16 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
-	"image/jpeg"
-	"image/png"
 	"io"
 	"math"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/jxrgo"
 )
 
@@ -105,6 +105,16 @@ var tiffFaxBlackEncode = buildTIFFFaxEncodeTable([]string{
 	"0000001011011", "0000001100100", "0000001100101", "00000001000", "00000001100", "00000001101", "000000010010", "000000010011",
 	"000000010100", "000000010101", "000000010110", "000000010111", "000000011100", "000000011101", "000000011110", "000000011111",
 })
+
+// xpsgoPNGEncoder 并发安全共享gfxgo无损PNG编码器池，彻底消除反复分配DEFLATE压缩器
+var xpsgoPNGEncoder = gfxgo.NewPNGEncoder()
+
+// xpsgoZlibWriterPool 池化复用默认级别zlib.Writer，服务iCCP压缩、逐行PNG与TIFF Deflate
+var xpsgoZlibWriterPool = sync.Pool{
+	New: func() any {
+		return zlib.NewWriter(io.Discard)
+	},
+}
 
 // ImageEncodeFormat 表示写侧嵌入Go图像时使用的编码格式
 type ImageEncodeFormat uint8
@@ -280,6 +290,7 @@ type pngRowEncoder struct {
 	w        io.Writer
 	idat     pngIDATWriter
 	zw       *zlib.Writer
+	pooled   bool
 	height   int
 	rowBytes int
 	rows     int
@@ -291,6 +302,11 @@ type StoryFragmentsBuilder struct {
 	part      string
 	fragments []StoryFragment
 	err       error
+}
+
+// jpegForceRGBImage 薄包装任意彩色图像以阻止JPEG编码器在携带RGB ICC配置时将其自动降格为单通道灰度
+type jpegForceRGBImage struct {
+	image.Image
 }
 
 // String 返回图像编码格式的可读名称
@@ -339,29 +355,6 @@ func (c ColorCMYK16) RGBA() (uint32, uint32, uint32, uint32) {
 	g := uint32(65535-c.M) * w / 65535
 	b := uint32(65535-c.Y) * w / 65535
 	return r, g, b, 0xffff
-}
-
-// cmyk16Model 将任意Go颜色转换为16位CMYK颜色
-// 入参: c 源Go颜色
-// 返回: color.Color 转换后的ColorCMYK16颜色
-func cmyk16Model(c color.Color) color.Color {
-	if value, ok := c.(ColorCMYK16); ok {
-		return value
-	}
-	if value, ok := c.(color.CMYK); ok {
-		return ColorCMYK16{C: uint16(value.C) * 257, M: uint16(value.M) * 257, Y: uint16(value.Y) * 257, K: uint16(value.K) * 257}
-	}
-	r, g, b, _ := c.RGBA()
-	w := max(r, g, b)
-	if w == 0 {
-		return ColorCMYK16{K: 0xffff}
-	}
-	return ColorCMYK16{
-		C: uint16((w - r) * 65535 / w),
-		M: uint16((w - g) * 65535 / w),
-		Y: uint16((w - b) * 65535 / w),
-		K: uint16(65535 - w),
-	}
 }
 
 // NewImageCMYK16 创建指定矩形范围的16位CMYK内存图像
@@ -504,25 +497,6 @@ func NewOutlineBuilder(language string, options *OutlineBuilderOptions) *Outline
 		b.structurePart = b.documentPart[:strings.LastIndexByte(b.documentPart, '/')+1] + "Structure1.struct"
 	}
 	return b
-}
-
-// ensureDefaults 为零值OutlineBuilder补齐默认语言、目标路径与锚点映射表
-func (b *OutlineBuilder) ensureDefaults() {
-	if b.language == "" {
-		b.language = "und"
-	}
-	if b.documentPart == "" {
-		b.documentPart = "/Documents/1/FixedDoc.fdoc"
-	}
-	if b.sequencePart == "" {
-		b.sequencePart = "/FixedDocSeq.fdseq"
-	}
-	if b.structurePart == "" {
-		b.structurePart = b.documentPart[:strings.LastIndexByte(b.documentPart, '/')+1] + "Structure1.struct"
-	}
-	if b.usedAnchors == nil {
-		b.usedAnchors = make(map[string]*Page)
-	}
 }
 
 // AddPage 添加指向目标Page及可选锚点的目录书签节点，自动为Page补齐页级锚点名与去重后的LinkTargets
@@ -698,47 +672,6 @@ func (b *OutlineBuilder) Build() (*DocumentStructure, error) {
 	return out, nil
 }
 
-// validateEntryArgs 校验目录书签条目的描述文本、层级及可选语言标签
-// 入参: description 书签标题, level 目录层级, options 可选语言覆盖选项
-// 返回: *string 可选语言指针，继承默认语言时为nil, error 参数或语言标签错误
-func (b *OutlineBuilder) validateEntryArgs(description string, level int32, options *OutlineEntryOptions) (*string, error) {
-	if description == "" || !xmlTextValid(description) {
-		return nil, fmt.Errorf("%w: invalid outline description", ErrInvalid)
-	}
-	if level < 0 {
-		return nil, fmt.Errorf("%w: invalid outline level %d", ErrInvalid, level)
-	}
-	if options == nil || options.Language == "" {
-		return nil, nil
-	}
-	if !fixedLanguageTag(options.Language) {
-		return nil, fmt.Errorf("%w: invalid outline entry language %q", ErrInvalid, options.Language)
-	}
-	lang := options.Language
-	return &lang, nil
-}
-
-// pageHasNamedElement 递归检查页面直接视觉元素树中是否存在指定Name，不进入VisualBrush与资源字典
-// 入参: elements 待检索绘制元素列表, target 目标Name, depth 当前嵌套深度
-// 返回: bool 是否存在同名元素
-func pageHasNamedElement(elements []Element, target string, depth int) bool {
-	if depth >= 256 {
-		return false
-	}
-	for _, elem := range elements {
-		props := contentProperties(elem)
-		if props != nil && props.Name == target {
-			return true
-		}
-		if canvas, ok := elem.(*Canvas); ok && len(canvas.Elements) != 0 {
-			if pageHasNamedElement(canvas.Elements, target, depth+1) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // EncodeCaretStops 将逻辑光标停靠标志切片编码为符合ECMA-388规范的十六进制CaretStops属性字符串
 // 每四位大端打包为一个大写十六进制字符，不足四位时末位低比特补零，与ParseCaretStops严格互逆
 // 入参: stops 逻辑光标停靠标志切片，长度须为对应UTF-16码元数加一且至少为1
@@ -854,7 +787,7 @@ func (b *GlyphsBuilder) BuildText(ctx context.Context, text string, origin Point
 			return nil, err
 		}
 		adv100 := advanceEm*100 + boldExtra + opts.Tracking
-		if !geometryFinite(adv100) || adv100 < 0 {
+		if !finite1(adv100) || adv100 < 0 {
 			return nil, fmt.Errorf("%w: invalid computed glyph advance", ErrInvalid)
 		}
 		entry := GlyphIndex{Index: gid, HasIndex: true}
@@ -975,7 +908,7 @@ func (b *GlyphsBuilder) BuildClusters(ctx context.Context, clusters []GlyphBuild
 			}
 			hasAdv := item.HasAdvanceWidth || item.AdvanceWidth != 0
 			advVal := item.AdvanceWidth
-			if hasAdv && (!geometryFinite(advVal) || advVal < 0) {
+			if hasAdv && (!finite1(advVal) || advVal < 0) {
 				return nil, fmt.Errorf("%w: invalid cluster glyph advance", ErrInvalid)
 			}
 			if hasAdv && omitDefaultAdv && hasResolvedGID {
@@ -991,11 +924,11 @@ func (b *GlyphsBuilder) BuildClusters(ctx context.Context, clusters []GlyphBuild
 				}
 			}
 			hasU := item.HasUOffset || item.UOffset != 0
-			if hasU && !geometryFinite(item.UOffset) {
+			if hasU && !finite1(item.UOffset) {
 				return nil, fmt.Errorf("%w: invalid cluster glyph UOffset", ErrInvalid)
 			}
 			hasV := item.HasVOffset || item.VOffset != 0
-			if hasV && !geometryFinite(item.VOffset) {
+			if hasV && !finite1(item.VOffset) {
 				return nil, fmt.Errorf("%w: invalid cluster glyph VOffset", ErrInvalid)
 			}
 			flat = append(flat, GlyphIndex{
@@ -1029,73 +962,6 @@ func (b *GlyphsBuilder) BuildClusters(ctx context.Context, clusters []GlyphBuild
 	return glyphs, nil
 }
 
-// initGlyphs 校验构建器与通用字形选项并初始化目标Glyphs结构体
-// 入参: origin 基线起点坐标, options 可选构建选项
-// 返回: *Glyphs 已初始化的字形元素, GlyphsBuildOptions 规范化后的选项, error 校验错误
-func (b *GlyphsBuilder) initGlyphs(origin Point, options *GlyphsBuildOptions) (*Glyphs, GlyphsBuildOptions, error) {
-	if b.fontURI == "" || !geometryFinite(b.emSize, origin.X, origin.Y) || b.emSize < 0 {
-		return nil, GlyphsBuildOptions{}, fmt.Errorf("%w: invalid glyphs builder parameters", ErrInvalid)
-	}
-	if _, _, _, err := ParseFontURI(b.fontURI); err != nil {
-		return nil, GlyphsBuildOptions{}, err
-	}
-	opts := GlyphsBuildOptions{StyleSimulations: StyleSimulationNone}
-	if options != nil {
-		opts = *options
-		if opts.StyleSimulations == "" {
-			opts.StyleSimulations = StyleSimulationNone
-		}
-	}
-	if opts.BidiLevel < 0 || opts.BidiLevel > 61 || opts.IsSideways && opts.BidiLevel&1 != 0 || !geometryFinite(opts.Tracking) {
-		return nil, GlyphsBuildOptions{}, fmt.Errorf("%w: invalid glyphs bidi, sideways or tracking option", ErrInvalid)
-	}
-	switch opts.StyleSimulations {
-	case StyleSimulationNone, StyleSimulationBold, StyleSimulationItalic, StyleSimulationBoldItalic:
-	default:
-		return nil, GlyphsBuildOptions{}, fmt.Errorf("%w: invalid glyphs style simulation", ErrInvalid)
-	}
-	opacity := 1.0
-	if opts.Opacity != nil {
-		opacity = *opts.Opacity
-		if !geometryFinite(opacity) || opacity < 0 || opacity > 1 {
-			return nil, GlyphsBuildOptions{}, fmt.Errorf("%w: invalid glyphs opacity", ErrInvalid)
-		}
-	}
-	if opts.CaretStops != "" {
-		for i := 0; i < len(opts.CaretStops); i++ {
-			if opcHex(opts.CaretStops[i]) < 0 {
-				return nil, GlyphsBuildOptions{}, fmt.Errorf("%w: invalid glyphs CaretStops hex", ErrInvalid)
-			}
-		}
-	}
-	glyphs := NewGlyphs(b.fontURI, b.emSize, "")
-	glyphs.Origin = origin
-	glyphs.BidiLevel = opts.BidiLevel
-	glyphs.IsSideways = opts.IsSideways
-	glyphs.StyleSimulations = opts.StyleSimulations
-	glyphs.Fill = opts.Fill
-	glyphs.CaretStops = opts.CaretStops
-	glyphs.DeviceFontName = opts.DeviceFontName
-	glyphs.Name = opts.Name
-	if opts.Language != nil {
-		v := *opts.Language
-		glyphs.Language = &v
-	}
-	if opts.NavigateURI != nil {
-		v := *opts.NavigateURI
-		glyphs.NavigateURI = &v
-	}
-	glyphs.Opacity = opacity
-	if opts.RenderTransform != nil {
-		v := *opts.RenderTransform
-		glyphs.RenderTransform = &v
-	}
-	glyphs.RenderTransformResource = opts.RenderTransformResource
-	glyphs.Clip = opts.Clip
-	glyphs.OpacityMask = opts.OpacityMask
-	return glyphs, opts, nil
-}
-
 // SRGBColor8 构造精确8位非预乘sRGB颜色模型
 // 入参: r 红色分量, g 绿色分量, b 蓝色分量, a 不透明度分量
 // 返回: Color sRGB颜色模型
@@ -1108,19 +974,6 @@ func SRGBColor8(r, g, b, a uint8) Color {
 // 返回: Color 量化后的sRGB颜色模型
 func SRGBColorFloat(r, g, b, a float64) Color {
 	return Color{Space: ColorSRGB, Alpha: quantizeUnitSRGB8(a), Components: []float64{quantizeUnitSRGB8(r), quantizeUnitSRGB8(g), quantizeUnitSRGB8(b)}}
-}
-
-// quantizeUnitSRGB8 将浮点分量限制在零至一区间并量化为8位精确表示值
-// 入参: value 原始浮点分量
-// 返回: float64 精确8位分量值
-func quantizeUnitSRGB8(value float64) float64 {
-	if math.IsNaN(value) || value <= 0 {
-		return 0
-	}
-	if value >= 1 {
-		return 1
-	}
-	return quantizeSRGB8(value)
 }
 
 // ScRGBColor 构造线性宽色域scRGB颜色模型
@@ -1203,7 +1056,7 @@ func (b *GeometryBuilder) MoveTo(p Point) *GeometryBuilder {
 	if b == nil || b.err != nil {
 		return b
 	}
-	if !geometryFinite(p.X, p.Y) {
+	if !finite2(p.X, p.Y) {
 		b.err = fmt.Errorf("%w: non-finite geometry MoveTo point", ErrInvalid)
 		return b
 	}
@@ -1220,7 +1073,7 @@ func (b *GeometryBuilder) LineTo(p Point) *GeometryBuilder {
 	if b == nil || b.err != nil {
 		return b
 	}
-	if !b.hasCurrent || !geometryFinite(p.X, p.Y) {
+	if !b.hasCurrent || !finite2(p.X, p.Y) {
 		b.err = fmt.Errorf("%w: invalid geometry LineTo state or point", ErrInvalid)
 		return b
 	}
@@ -1235,7 +1088,7 @@ func (b *GeometryBuilder) CubicTo(c1, c2, p Point) *GeometryBuilder {
 	if b == nil || b.err != nil {
 		return b
 	}
-	if !b.hasCurrent || !geometryFinite(c1.X, c1.Y, c2.X, c2.Y, p.X, p.Y) {
+	if !b.hasCurrent || !finite6(c1.X, c1.Y, c2.X, c2.Y, p.X, p.Y) {
 		b.err = fmt.Errorf("%w: invalid geometry CubicTo state or points", ErrInvalid)
 		return b
 	}
@@ -1250,7 +1103,7 @@ func (b *GeometryBuilder) QuadTo(c1, p Point) *GeometryBuilder {
 	if b == nil || b.err != nil {
 		return b
 	}
-	if !b.hasCurrent || !geometryFinite(c1.X, c1.Y, p.X, p.Y) {
+	if !b.hasCurrent || !finite4(c1.X, c1.Y, p.X, p.Y) {
 		b.err = fmt.Errorf("%w: invalid geometry QuadTo state or points", ErrInvalid)
 		return b
 	}
@@ -1265,7 +1118,7 @@ func (b *GeometryBuilder) ArcTo(rx, ry, rotation float64, largeArc, sweepClockwi
 	if b == nil || b.err != nil {
 		return b
 	}
-	if !b.hasCurrent || !geometryFinite(rx, ry, rotation, p.X, p.Y) || rx < 0 || ry < 0 {
+	if !b.hasCurrent || !(finite4(rx, ry, rotation, p.X) && finite1(p.Y)) || rx < 0 || ry < 0 {
 		b.err = fmt.Errorf("%w: invalid geometry ArcTo parameters", ErrInvalid)
 		return b
 	}
@@ -1353,7 +1206,7 @@ func (b *GeometryBuilder) Rect(r Rect) *GeometryBuilder {
 	if b == nil || b.err != nil {
 		return b
 	}
-	if !geometryFinite(r.X, r.Y, r.Width, r.Height) {
+	if !finite4(r.X, r.Y, r.Width, r.Height) {
 		b.err = fmt.Errorf("%w: non-finite geometry Rect", ErrInvalid)
 		return b
 	}
@@ -1439,6 +1292,440 @@ func InternalNavigateURI(sourcePart, targetPart, targetName string) (string, err
 	}
 	u := url.URL{Fragment: targetName}
 	return rel + u.String(), nil
+}
+
+// NewStoryFragmentsBuilder 创建页面故事片段链式构建器，part为空表示由宿主按默认规则分配部件路径
+// 入参: part 可选部件URI，非空时校验为合规OPC部件路径
+// 返回: *StoryFragmentsBuilder 故事片段构建器
+func NewStoryFragmentsBuilder(part string) *StoryFragmentsBuilder {
+	b := &StoryFragmentsBuilder{}
+	if part != "" {
+		normalized, err := opcPartName(part)
+		if err != nil {
+			b.err = err
+			return b
+		}
+		b.part = normalized
+	}
+	return b
+}
+
+// AddFragment 新建故事片段并将其设为当前活动片段，后续内容追加操作将作用于该片段
+// 入参: fragmentType 片段类型（如FragmentContent）, storyName 可选所属故事名称，空串省略, fragmentName 可选片段名称，空串省略且非空时要求storyName非空
+// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
+func (b *StoryFragmentsBuilder) AddFragment(fragmentType FragmentType, storyName, fragmentName string) *StoryFragmentsBuilder {
+	if b == nil || b.err != nil {
+		return b
+	}
+	switch fragmentType {
+	case FragmentContent, FragmentHeader, FragmentFooter:
+	default:
+		b.err = fmt.Errorf("%w: unsupported StoryFragment type %q", ErrInvalid, fragmentType)
+		return b
+	}
+	if fragmentName != "" && storyName == "" {
+		b.err = fmt.Errorf("%w: StoryFragment FragmentName requires StoryName", ErrInvalid)
+		return b
+	}
+	frag := StoryFragment{Type: fragmentType}
+	if storyName != "" {
+		s := storyName
+		frag.StoryName = &s
+	}
+	if fragmentName != "" {
+		f := fragmentName
+		frag.FragmentName = &f
+	}
+	b.fragments = append(b.fragments, frag)
+	return b
+}
+
+// SetBreaks 设置当前活动故事片段的前后分页断行标志
+// 入参: before 是否在片段前断页, after 是否在片段后断页
+// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
+func (b *StoryFragmentsBuilder) SetBreaks(before, after bool) *StoryFragmentsBuilder {
+	if b == nil || b.err != nil {
+		return b
+	}
+	if len(b.fragments) == 0 {
+		b.err = fmt.Errorf("%w: no active StoryFragment for SetBreaks", ErrInvalid)
+		return b
+	}
+	b.fragments[len(b.fragments)-1].BreakBefore = before
+	b.fragments[len(b.fragments)-1].BreakAfter = after
+	return b
+}
+
+// AddContent 向当前活动故事片段追加一个或多个语义结构节点，自动深拷贝防止调用方后续修改影响构建器状态
+// 入参: nodes 待追加的语义结构节点列表
+// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
+func (b *StoryFragmentsBuilder) AddContent(nodes ...ContentStructure) *StoryFragmentsBuilder {
+	if b == nil || b.err != nil {
+		return b
+	}
+	if len(b.fragments) == 0 {
+		b.err = fmt.Errorf("%w: no active StoryFragment for AddContent", ErrInvalid)
+		return b
+	}
+	for _, node := range nodes {
+		cloned, err := cloneStoryContentStructure(node, 0)
+		if err != nil {
+			b.err = err
+			return b
+		}
+		b.fragments[len(b.fragments)-1].Content = append(b.fragments[len(b.fragments)-1].Content, cloned)
+	}
+	return b
+}
+
+// AddNamedElement 向当前活动故事片段追加一个仅含指定命名元素引用的段落块
+// 入参: nameRef 页面中对应元素的Name标识
+// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
+func (b *StoryFragmentsBuilder) AddNamedElement(nameRef string) *StoryFragmentsBuilder {
+	return b.AddParagraph(nameRef)
+}
+
+// AddParagraph 向当前活动故事片段追加一个包含若干命名元素引用的段落结构节点
+// 入参: nameRefs 段落内按阅读顺序排列的页面元素Name标识列表
+// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
+func (b *StoryFragmentsBuilder) AddParagraph(nameRefs ...string) *StoryFragmentsBuilder {
+	return b.AddContent(NewStoryParagraph(nameRefs...))
+}
+
+// AddFigure 向当前活动故事片段追加一个包含若干命名元素引用的插图结构节点
+// 入参: nameRefs 插图内按阅读顺序排列的页面元素Name标识列表
+// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
+func (b *StoryFragmentsBuilder) AddFigure(nameRefs ...string) *StoryFragmentsBuilder {
+	children := make([]ContentStructure, 0, len(nameRefs))
+	for _, ref := range nameRefs {
+		children = append(children, NewStoryNamedElement(ref))
+	}
+	return b.AddContent(ContentStructure{Kind: StructureFigure, Children: children})
+}
+
+// AddSection 向当前活动故事片段追加一个章节容器节点
+// 入参: children 章节内部语义子节点列表
+// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
+func (b *StoryFragmentsBuilder) AddSection(children ...ContentStructure) *StoryFragmentsBuilder {
+	return b.AddContent(ContentStructure{Kind: StructureSection, Children: children})
+}
+
+// AddList 向当前活动故事片段追加一个列表容器节点
+// 入参: items 列表项子节点列表
+// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
+func (b *StoryFragmentsBuilder) AddList(items ...ContentStructure) *StoryFragmentsBuilder {
+	return b.AddContent(ContentStructure{Kind: StructureList, Children: items})
+}
+
+// AddTable 向当前活动故事片段追加一个表格容器节点，传入直接行节点时自动归入表格行组以满足规范层级要求
+// 入参: rows 表格行或行组子节点列表
+// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
+func (b *StoryFragmentsBuilder) AddTable(rows ...ContentStructure) *StoryFragmentsBuilder {
+	groups := make([]ContentStructure, 0, len(rows))
+	var pending []ContentStructure
+	flushRows := func() {
+		if len(pending) != 0 {
+			groups = append(groups, ContentStructure{Kind: StructureRowGroup, Children: pending})
+			pending = nil
+		}
+	}
+	for _, item := range rows {
+		if item.Kind == StructureRow {
+			pending = append(pending, item)
+			continue
+		}
+		flushRows()
+		groups = append(groups, item)
+	}
+	flushRows()
+	return b.AddContent(ContentStructure{Kind: StructureTable, Children: groups})
+}
+
+// Err 返回故事片段构建器链式操作期间记录的首个错误
+// 返回: error 首个错误，无错为nil
+func (b *StoryFragmentsBuilder) Err() error {
+	if b == nil {
+		return fmt.Errorf("%w: nil StoryFragmentsBuilder", ErrInvalid)
+	}
+	return b.err
+}
+
+// Build 校验已添加片段并生成独立的StoryFragments模型，构建成功后可继续复用或安全传入SetStoryFragments
+// 返回: *StoryFragments 独立的页面故事片段模型, error 参数或结构校验错误
+func (b *StoryFragmentsBuilder) Build() (*StoryFragments, error) {
+	if b == nil {
+		return nil, fmt.Errorf("%w: nil StoryFragmentsBuilder", ErrInvalid)
+	}
+	if b.err != nil {
+		return nil, b.err
+	}
+	if len(b.fragments) == 0 {
+		return nil, fmt.Errorf("%w: StoryFragmentsBuilder requires at least one StoryFragment", ErrInvalid)
+	}
+	out := &StoryFragments{Part: b.part, Fragments: make([]StoryFragment, len(b.fragments))}
+	for i, frag := range b.fragments {
+		copied := StoryFragment{Type: frag.Type, BreakBefore: frag.BreakBefore, BreakAfter: frag.BreakAfter}
+		if frag.StoryName != nil {
+			s := *frag.StoryName
+			copied.StoryName = &s
+		}
+		if frag.FragmentName != nil {
+			f := *frag.FragmentName
+			copied.FragmentName = &f
+		}
+		if len(frag.Content) != 0 {
+			copied.Content = make([]ContentStructure, len(frag.Content))
+			for j, node := range frag.Content {
+				cloned, err := cloneStoryContentStructure(node, 0)
+				if err != nil {
+					return nil, err
+				}
+				copied.Content[j] = cloned
+			}
+		}
+		out.Fragments[i] = copied
+	}
+	if _, err := createdStoryFragments(out, FormatOpenXPS, DefaultLimits(), nil); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// NewStoryNamedElement 构造引用单个页面命名元素的StoryFragments语义叶节点
+// 入参: nameRef 页面元素Name标识
+// 返回: ContentStructure NamedElement节点
+func NewStoryNamedElement(nameRef string) ContentStructure {
+	return ContentStructure{Kind: StructureNamedElement, NameReference: nameRef}
+}
+
+// NewStoryParagraph 构造包含若干命名元素引用的段落语义节点
+// 入参: nameRefs 段落内的页面元素Name标识列表
+// 返回: ContentStructure 段落结构节点
+func NewStoryParagraph(nameRefs ...string) ContentStructure {
+	children := make([]ContentStructure, 0, len(nameRefs))
+	for _, ref := range nameRefs {
+		children = append(children, NewStoryNamedElement(ref))
+	}
+	return ContentStructure{Kind: StructureParagraph, Children: children}
+}
+
+// NewStoryListItem 构造可选项目符号引用的列表项语义节点
+// 入参: marker 可选项目符号页面元素Name标识，空串省略, children 列表项内部子节点列表
+// 返回: ContentStructure 列表项结构节点
+func NewStoryListItem(marker string, children ...ContentStructure) ContentStructure {
+	var ptr *string
+	if marker != "" {
+		m := marker
+		ptr = &m
+	}
+	return ContentStructure{Kind: StructureListItem, Marker: ptr, Children: slices.Clone(children)}
+}
+
+// NewStoryTableRow 构造表格行语义节点
+// 入参: cells 单元格子节点列表
+// 返回: ContentStructure 表格行结构节点
+func NewStoryTableRow(cells ...ContentStructure) ContentStructure {
+	return ContentStructure{Kind: StructureRow, Children: slices.Clone(cells)}
+}
+
+// NewStoryTableCell 构造带跨行跨列属性的表格单元格语义节点
+// 入参: rowSpan 跨行数，非正数按1处理, colSpan 跨列数，非正数按1处理, children 单元格内部子节点列表
+// 返回: ContentStructure 表格单元格结构节点
+func NewStoryTableCell(rowSpan, colSpan int, children ...ContentStructure) ContentStructure {
+	if rowSpan <= 0 {
+		rowSpan = 1
+	} else if rowSpan > math.MaxInt32 {
+		rowSpan = math.MaxInt32
+	}
+	if colSpan <= 0 {
+		colSpan = 1
+	} else if colSpan > math.MaxInt32 {
+		colSpan = math.MaxInt32
+	}
+	return ContentStructure{Kind: StructureCell, RowSpan: int32(rowSpan), ColumnSpan: int32(colSpan), Children: slices.Clone(children)}
+}
+
+// Write 接收zlib压缩数据并在缓冲达到块上限时封装为标准IDAT块写出
+// 入参: p 压缩数据切片
+// 返回: int 已接收字节数, error 写出错误
+func (w *pngIDATWriter) Write(p []byte) (int, error) {
+	total := len(p)
+	for len(p) > 0 {
+		space := cap(w.buf) - len(w.buf)
+		if space == 0 {
+			if err := w.flush(); err != nil {
+				return total - len(p), err
+			}
+			space = cap(w.buf)
+		}
+		take := min(len(p), space)
+		w.buf = append(w.buf, p[:take]...)
+		p = p[take:]
+	}
+	return total, nil
+}
+
+// cmyk16Model 将任意Go颜色转换为16位CMYK颜色
+// 入参: c 源Go颜色
+// 返回: color.Color 转换后的ColorCMYK16颜色
+func cmyk16Model(c color.Color) color.Color {
+	if value, ok := c.(ColorCMYK16); ok {
+		return value
+	}
+	if value, ok := c.(color.CMYK); ok {
+		return ColorCMYK16{C: uint16(value.C) * 257, M: uint16(value.M) * 257, Y: uint16(value.Y) * 257, K: uint16(value.K) * 257}
+	}
+	r, g, b, _ := c.RGBA()
+	w := max(r, g, b)
+	if w == 0 {
+		return ColorCMYK16{K: 0xffff}
+	}
+	return ColorCMYK16{
+		C: uint16((w - r) * 65535 / w),
+		M: uint16((w - g) * 65535 / w),
+		Y: uint16((w - b) * 65535 / w),
+		K: uint16(65535 - w),
+	}
+}
+
+// ensureDefaults 为零值OutlineBuilder补齐默认语言、目标路径与锚点映射表
+func (b *OutlineBuilder) ensureDefaults() {
+	if b.language == "" {
+		b.language = "und"
+	}
+	if b.documentPart == "" {
+		b.documentPart = "/Documents/1/FixedDoc.fdoc"
+	}
+	if b.sequencePart == "" {
+		b.sequencePart = "/FixedDocSeq.fdseq"
+	}
+	if b.structurePart == "" {
+		b.structurePart = b.documentPart[:strings.LastIndexByte(b.documentPart, '/')+1] + "Structure1.struct"
+	}
+	if b.usedAnchors == nil {
+		b.usedAnchors = make(map[string]*Page)
+	}
+}
+
+// validateEntryArgs 校验目录书签条目的描述文本、层级及可选语言标签
+// 入参: description 书签标题, level 目录层级, options 可选语言覆盖选项
+// 返回: *string 可选语言指针，继承默认语言时为nil, error 参数或语言标签错误
+func (b *OutlineBuilder) validateEntryArgs(description string, level int32, options *OutlineEntryOptions) (*string, error) {
+	if description == "" || !xmlTextValid(description) {
+		return nil, fmt.Errorf("%w: invalid outline description", ErrInvalid)
+	}
+	if level < 0 {
+		return nil, fmt.Errorf("%w: invalid outline level %d", ErrInvalid, level)
+	}
+	if options == nil || options.Language == "" {
+		return nil, nil
+	}
+	if !fixedLanguageTag(options.Language) {
+		return nil, fmt.Errorf("%w: invalid outline entry language %q", ErrInvalid, options.Language)
+	}
+	lang := options.Language
+	return &lang, nil
+}
+
+// pageHasNamedElement 递归检查页面直接视觉元素树中是否存在指定Name，不进入VisualBrush与资源字典
+// 入参: elements 待检索绘制元素列表, target 目标Name, depth 当前嵌套深度
+// 返回: bool 是否存在同名元素
+func pageHasNamedElement(elements []Element, target string, depth int) bool {
+	if depth >= 256 {
+		return false
+	}
+	for _, elem := range elements {
+		props := contentProperties(elem)
+		if props != nil && props.Name == target {
+			return true
+		}
+		if canvas, ok := elem.(*Canvas); ok && len(canvas.Elements) != 0 {
+			if pageHasNamedElement(canvas.Elements, target, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// initGlyphs 校验构建器与通用字形选项并初始化目标Glyphs结构体
+// 入参: origin 基线起点坐标, options 可选构建选项
+// 返回: *Glyphs 已初始化的字形元素, GlyphsBuildOptions 规范化后的选项, error 校验错误
+func (b *GlyphsBuilder) initGlyphs(origin Point, options *GlyphsBuildOptions) (*Glyphs, GlyphsBuildOptions, error) {
+	if b.fontURI == "" || !finite3(b.emSize, origin.X, origin.Y) || b.emSize < 0 {
+		return nil, GlyphsBuildOptions{}, fmt.Errorf("%w: invalid glyphs builder parameters", ErrInvalid)
+	}
+	if _, _, _, err := ParseFontURI(b.fontURI); err != nil {
+		return nil, GlyphsBuildOptions{}, err
+	}
+	opts := GlyphsBuildOptions{StyleSimulations: StyleSimulationNone}
+	if options != nil {
+		opts = *options
+		if opts.StyleSimulations == "" {
+			opts.StyleSimulations = StyleSimulationNone
+		}
+	}
+	if opts.BidiLevel < 0 || opts.BidiLevel > 61 || opts.IsSideways && opts.BidiLevel&1 != 0 || !finite1(opts.Tracking) {
+		return nil, GlyphsBuildOptions{}, fmt.Errorf("%w: invalid glyphs bidi, sideways or tracking option", ErrInvalid)
+	}
+	switch opts.StyleSimulations {
+	case StyleSimulationNone, StyleSimulationBold, StyleSimulationItalic, StyleSimulationBoldItalic:
+	default:
+		return nil, GlyphsBuildOptions{}, fmt.Errorf("%w: invalid glyphs style simulation", ErrInvalid)
+	}
+	opacity := 1.0
+	if opts.Opacity != nil {
+		opacity = *opts.Opacity
+		if !finite1(opacity) || opacity < 0 || opacity > 1 {
+			return nil, GlyphsBuildOptions{}, fmt.Errorf("%w: invalid glyphs opacity", ErrInvalid)
+		}
+	}
+	if opts.CaretStops != "" {
+		for i := 0; i < len(opts.CaretStops); i++ {
+			if opcHex(opts.CaretStops[i]) < 0 {
+				return nil, GlyphsBuildOptions{}, fmt.Errorf("%w: invalid glyphs CaretStops hex", ErrInvalid)
+			}
+		}
+	}
+	glyphs := NewGlyphs(b.fontURI, b.emSize, "")
+	glyphs.Origin = origin
+	glyphs.BidiLevel = opts.BidiLevel
+	glyphs.IsSideways = opts.IsSideways
+	glyphs.StyleSimulations = opts.StyleSimulations
+	glyphs.Fill = opts.Fill
+	glyphs.CaretStops = opts.CaretStops
+	glyphs.DeviceFontName = opts.DeviceFontName
+	glyphs.Name = opts.Name
+	if opts.Language != nil {
+		v := *opts.Language
+		glyphs.Language = &v
+	}
+	if opts.NavigateURI != nil {
+		v := *opts.NavigateURI
+		glyphs.NavigateURI = &v
+	}
+	glyphs.Opacity = opacity
+	if opts.RenderTransform != nil {
+		v := *opts.RenderTransform
+		glyphs.RenderTransform = &v
+	}
+	glyphs.RenderTransformResource = opts.RenderTransformResource
+	glyphs.Clip = opts.Clip
+	glyphs.OpacityMask = opts.OpacityMask
+	return glyphs, opts, nil
+}
+
+// quantizeUnitSRGB8 将浮点分量限制在零至一区间并量化为8位精确表示值
+// 入参: value 原始浮点分量
+// 返回: float64 精确8位分量值
+func quantizeUnitSRGB8(value float64) float64 {
+	if math.IsNaN(value) || value <= 0 {
+		return 0
+	}
+	if value >= 1 {
+		return 1
+	}
+	return quantizeSRGB8(value)
 }
 
 // encodeGoImageWithLimits 将标准Go图像按指定格式、压缩方式、质量、分辨率、ICC配置与像素上限编码为XPS支持的图像字节
@@ -1607,19 +1894,52 @@ func goImageIsOpaque(img image.Image) bool {
 	return true
 }
 
+// acquireZlibWriter 从池中获取并重置默认压缩级别zlib.Writer
+// 入参: w 目标输出流
+// 返回: *zlib.Writer 已重置的压缩写入器
+func acquireZlibWriter(w io.Writer) *zlib.Writer {
+	zw := xpsgoZlibWriterPool.Get().(*zlib.Writer)
+	zw.Reset(w)
+	return zw
+}
+
+// releaseZlibWriter 将zlib.Writer重置为空输出并归还对象池
+// 入参: zw 待归还压缩写入器
+func releaseZlibWriter(zw *zlib.Writer) {
+	if zw == nil {
+		return
+	}
+	zw.Reset(io.Discard)
+	xpsgoZlibWriterPool.Put(zw)
+}
+
 // encodeGoImagePNG 编码标准PNG并在需要时注入pHYs分辨率块与iCCP色彩配置块
 // 入参: ctx 取消Context, img 源Go图像, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节, maxBytes 字节上限
 // 返回: []byte PNG字节, error 编码、预算或取消错误
 func encodeGoImagePNG(ctx context.Context, img image.Image, dpix, dpiy float64, icc []byte, maxBytes int64) ([]byte, error) {
+	return encodeGoImagePNGLevel(ctx, img, 0, dpix, dpiy, icc, maxBytes)
+}
+
+// encodeGoImagePNGLevel 按指定压缩级别通过gfxgo池化编码器输出标准PNG并注入pHYs与iCCP块
+// 入参: ctx 取消Context, img 源Go图像, level 压缩级别，0使用gfxgo默认级别5, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节, maxBytes 字节上限
+// 返回: []byte PNG字节, error 编码、预算或取消错误
+func encodeGoImagePNGLevel(ctx context.Context, img image.Image, level int, dpix, dpiy float64, icc []byte, maxBytes int64) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
 	if _, _, err := encodePNGPhysPixels(dpix, dpiy); err != nil {
 		return nil, err
 	}
+	if len(icc) != 0 && !goImageIsGray(img) {
+		return encodeGoImagePNGForceColor(ctx, img, level, dpix, dpiy, icc, maxBytes)
+	}
 	var raw bytes.Buffer
 	counted := packageOutput{writer: &raw, context: ctx, limit: maxBytes}
-	if err := png.Encode(&counted, img); err != nil {
+	if err := gfxgo.EncodePNGContext(ctx, &counted, img, gfxgo.PNGEncodeOptions{
+		CompressionLevel: level,
+		Workers:          1,
+		Encoder:          xpsgoPNGEncoder,
+	}); err != nil {
 		return nil, err
 	}
 	data := raw.Bytes()
@@ -1635,6 +1955,7 @@ func encodeGoImagePNG(ctx context.Context, img image.Image, dpix, dpiy float64, 
 		return nil, fmt.Errorf("%w: malformed encoded PNG IHDR", ErrInvalid)
 	}
 	var out bytes.Buffer
+	out.Grow(len(data) + len(icc) + 64)
 	outCounted := packageOutput{writer: &out, context: ctx, limit: maxBytes}
 	if _, err := outCounted.Write(data[:insertPos]); err != nil {
 		return nil, err
@@ -1643,6 +1964,79 @@ func encodeGoImagePNG(ctx context.Context, img image.Image, dpix, dpiy float64, 
 		return nil, err
 	}
 	if _, err := outCounted.Write(data[insertPos:]); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// goImageIsGray 判断源Go图像是否为原生单通道灰度图像类型
+// 入参: img 源Go图像
+// 返回: bool 是否为灰度图像
+func goImageIsGray(img image.Image) bool {
+	switch img.(type) {
+	case *image.Gray, *image.Gray16:
+		return true
+	default:
+		return false
+	}
+}
+
+// encodeGoImagePNGForceColor 在携带彩色ICC配置时以RGB或RGBA色彩类型编码PNG，防止全灰像素触发灰度降格导致ICC通道不匹配
+// 入参: ctx 取消Context, img 源Go图像, level 压缩级别，0采用默认压缩级别, dpix 水平DPI, dpiy 垂直DPI, icc ICC配置字节, maxBytes 字节上限
+// 返回: []byte PNG字节, error 编码、预算或取消错误
+func encodeGoImagePNGForceColor(ctx context.Context, img image.Image, level int, dpix, dpiy float64, icc []byte, maxBytes int64) ([]byte, error) {
+	bounds := img.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	opaque := goImageIsOpaque(img)
+	bitDepth := uint8(8)
+	switch img.(type) {
+	case *image.NRGBA64, *image.RGBA64:
+		bitDepth = 16
+	}
+	colorType := uint8(6)
+	channels := 4
+	if opaque {
+		colorType = 2
+		channels = 3
+	}
+	var out bytes.Buffer
+	counted := packageOutput{writer: &out, context: ctx, limit: maxBytes}
+	enc, err := newPNGRowEncoderLevel(ctx, &counted, w, h, bitDepth, colorType, level, dpix, dpiy, icc)
+	if err != nil {
+		return nil, err
+	}
+	row := make([]byte, w*channels*int(bitDepth/8))
+	for y := range h {
+		sy := bounds.Min.Y + y
+		if bitDepth == 16 {
+			for x := range w {
+				c := imagePixel(img, bounds.Min.X+x, sy)
+				off := x * channels * 2
+				binary.BigEndian.PutUint16(row[off:], c.R)
+				binary.BigEndian.PutUint16(row[off+2:], c.G)
+				binary.BigEndian.PutUint16(row[off+4:], c.B)
+				if channels == 4 {
+					binary.BigEndian.PutUint16(row[off+6:], c.A)
+				}
+			}
+		} else {
+			for x := range w {
+				c := imagePixel(img, bounds.Min.X+x, sy)
+				off := x * channels
+				row[off] = uint8(c.R >> 8)
+				row[off+1] = uint8(c.G >> 8)
+				row[off+2] = uint8(c.B >> 8)
+				if channels == 4 {
+					row[off+3] = uint8(c.A >> 8)
+				}
+			}
+		}
+		if err := enc.writeRow(ctx, row); err != nil {
+			_ = enc.close(ctx)
+			return nil, err
+		}
+	}
+	if err := enc.close(ctx); err != nil {
 		return nil, err
 	}
 	return out.Bytes(), nil
@@ -1676,14 +2070,17 @@ func encodePNGPhysPixels(dpix, dpiy float64) (uint32, uint32, error) {
 func encodePNGMetaChunks(w io.Writer, dpix, dpiy float64, icc []byte) error {
 	if len(icc) != 0 {
 		var compressed bytes.Buffer
-		zw := zlib.NewWriter(&compressed)
+		zw := acquireZlibWriter(&compressed)
 		if _, err := zw.Write(icc); err != nil {
 			_ = zw.Close()
+			releaseZlibWriter(zw)
 			return err
 		}
 		if err := zw.Close(); err != nil {
+			releaseZlibWriter(zw)
 			return err
 		}
+		releaseZlibWriter(zw)
 		payload := make([]byte, 0, 13+compressed.Len())
 		payload = append(payload, []byte("ICC Profile")...)
 		payload = append(payload, 0, 0)
@@ -1708,10 +2105,17 @@ func encodePNGMetaChunks(w io.Writer, dpix, dpiy float64, icc []byte) error {
 	return nil
 }
 
-// newPNGRowEncoder 初始化逐行流式PNG编码器并写出PNG文件签名、IHDR及可选iCCP和pHYs块
+// newPNGRowEncoder 初始化默认压缩级别的逐行流式PNG编码器并写出PNG文件签名、IHDR及可选iCCP和pHYs块
 // 入参: ctx 取消Context, w 目标输出流, width 图像宽度, height 图像高度, bitDepth 采样位深，支持8或16, colorType PNG色彩类型，支持0、2、4或6, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节
 // 返回: *pngRowEncoder 逐行PNG编码器, error 参数、预算、取消或写出错误
 func newPNGRowEncoder(ctx context.Context, w io.Writer, width, height int, bitDepth, colorType uint8, dpix, dpiy float64, icc []byte) (*pngRowEncoder, error) {
+	return newPNGRowEncoderLevel(ctx, w, width, height, bitDepth, colorType, 0, dpix, dpiy, icc)
+}
+
+// newPNGRowEncoderLevel 按指定压缩级别初始化逐行流式PNG编码器并写出PNG文件签名、IHDR及可选iCCP和pHYs块
+// 入参: ctx 取消Context, w 目标输出流, width 图像宽度, height 图像高度, bitDepth 采样位深，支持8或16, colorType PNG色彩类型，支持0、2、4或6, level 压缩级别，非正数复用默认池化级别, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节
+// 返回: *pngRowEncoder 逐行PNG编码器, error 参数、预算、取消或写出错误
+func newPNGRowEncoderLevel(ctx context.Context, w io.Writer, width, height int, bitDepth, colorType uint8, level int, dpix, dpiy float64, icc []byte) (*pngRowEncoder, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -1761,28 +2165,17 @@ func newPNGRowEncoder(ctx context.Context, w io.Writer, width, height int, bitDe
 		height:   height,
 		rowBytes: int(rowBytes64),
 	}
-	enc.zw = zlib.NewWriter(&enc.idat)
-	return enc, nil
-}
-
-// Write 接收zlib压缩数据并在缓冲达到块上限时封装为标准IDAT块写出
-// 入参: p 压缩数据切片
-// 返回: int 已接收字节数, error 写出错误
-func (w *pngIDATWriter) Write(p []byte) (int, error) {
-	total := len(p)
-	for len(p) > 0 {
-		space := cap(w.buf) - len(w.buf)
-		if space == 0 {
-			if err := w.flush(); err != nil {
-				return total - len(p), err
-			}
-			space = cap(w.buf)
+	if level <= 0 {
+		enc.zw = acquireZlibWriter(&enc.idat)
+		enc.pooled = true
+	} else {
+		zw, err := zlib.NewWriterLevel(&enc.idat, min(level, zlib.BestCompression))
+		if err != nil {
+			return nil, err
 		}
-		take := min(len(p), space)
-		w.buf = append(w.buf, p[:take]...)
-		p = p[take:]
+		enc.zw = zw
 	}
-	return total, nil
+	return enc, nil
 }
 
 // flush 将缓冲区中尚未落盘的压缩字节写出为单个IDAT块
@@ -1831,16 +2224,35 @@ func (e *pngRowEncoder) close(ctx context.Context) error {
 		return nil
 	}
 	e.closed = true
+	zw := e.zw
+	pooled := e.pooled
+	e.zw = nil
+	e.pooled = false
+	release := func() {
+		if pooled {
+			releaseZlibWriter(zw)
+		}
+	}
 	if err := checkContext(ctx); err != nil {
-		_ = e.zw.Close()
+		if zw != nil {
+			_ = zw.Close()
+			release()
+		}
 		return err
 	}
 	if e.rows != e.height {
-		_ = e.zw.Close()
+		if zw != nil {
+			_ = zw.Close()
+			release()
+		}
 		return fmt.Errorf("%w: streaming PNG wrote %d of %d rows", ErrInvalid, e.rows, e.height)
 	}
-	if err := e.zw.Close(); err != nil {
-		return err
+	if zw != nil {
+		err := zw.Close()
+		release()
+		if err != nil {
+			return err
+		}
 	}
 	if err := e.idat.flush(); err != nil {
 		return err
@@ -1877,64 +2289,17 @@ func encodeGoImageJPEG(ctx context.Context, img image.Image, quality int, dpix, 
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	var dx, dy uint16
+	var extraSegments [][]byte
 	if dpix > 0 && dpiy > 0 {
-		var err error
-		dx, err = encodeJPEGDPI(dpix)
+		dx, err := encodeJPEGDPI(dpix)
 		if err != nil {
 			return nil, err
 		}
-		dy, err = encodeJPEGDPI(dpiy)
+		dy, err := encodeJPEGDPI(dpiy)
 		if err != nil {
 			return nil, err
 		}
-	}
-	if quality == 0 {
-		quality = 90
-	}
-	src := img
-	if _, isCMYK := img.(*image.CMYK); isCMYK {
-		bounds := img.Bounds()
-		rgba := image.NewRGBA(bounds)
-		draw.Draw(rgba, bounds, img, bounds.Min, draw.Src)
-		src = rgba
-	}
-	var raw bytes.Buffer
-	counted := packageOutput{writer: &raw, context: ctx, limit: maxBytes}
-	if err := jpeg.Encode(&counted, src, &jpeg.Options{Quality: quality}); err != nil {
-		return nil, err
-	}
-	data := raw.Bytes()
-	if dpix == 0 && dpiy == 0 && len(icc) == 0 {
-		return data, nil
-	}
-	if len(data) < 2 || data[0] != 0xff || data[1] != 0xd8 {
-		return nil, fmt.Errorf("%w: malformed encoded JPEG", ErrInvalid)
-	}
-	var out bytes.Buffer
-	outCounted := packageOutput{writer: &out, context: ctx, limit: maxBytes}
-	if _, err := outCounted.Write(data[:2]); err != nil {
-		return nil, err
-	}
-	rest := data[2:]
-	if len(rest) >= 4 && rest[0] == 0xff && rest[1] == 0xe0 {
-		segLen := int(binary.BigEndian.Uint16(rest[2:4]))
-		if 2+segLen <= len(rest) && segLen >= 16 && bytes.Equal(rest[4:9], []byte{'J', 'F', 'I', 'F', 0}) {
-			if dpix > 0 && dpiy > 0 {
-				rest = rest[2+segLen:]
-			} else {
-				if _, err := outCounted.Write(rest[:2+segLen]); err != nil {
-					return nil, err
-				}
-				rest = rest[2+segLen:]
-			}
-		}
-	}
-	if dpix > 0 && dpiy > 0 {
-		jfif := []byte{0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x01, byte(dx >> 8), byte(dx), byte(dy >> 8), byte(dy), 0x00, 0x00}
-		if _, err := outCounted.Write(jfif); err != nil {
-			return nil, err
-		}
+		extraSegments = append(extraSegments, []byte{0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x01, byte(dx >> 8), byte(dx), byte(dy >> 8), byte(dy), 0x00, 0x00})
 	}
 	if len(icc) != 0 {
 		const maxChunk = 65519
@@ -1947,21 +2312,36 @@ func encodeGoImageJPEG(ctx context.Context, img image.Image, quality int, dpix, 
 			end := min(start+maxChunk, len(icc))
 			chunk := icc[start:end]
 			segLen := uint16(2 + 14 + len(chunk))
-			header := make([]byte, 18)
-			header[0], header[1] = 0xff, 0xe2
-			binary.BigEndian.PutUint16(header[2:4], segLen)
-			copy(header[4:16], []byte("ICC_PROFILE\x00"))
-			header[16] = byte(idx + 1)
-			header[17] = byte(count)
-			if _, err := outCounted.Write(header); err != nil {
-				return nil, err
-			}
-			if _, err := outCounted.Write(chunk); err != nil {
-				return nil, err
-			}
+			seg := make([]byte, 18+len(chunk))
+			seg[0], seg[1] = 0xff, 0xe2
+			binary.BigEndian.PutUint16(seg[2:4], segLen)
+			copy(seg[4:16], []byte("ICC_PROFILE\x00"))
+			seg[16] = byte(idx + 1)
+			seg[17] = byte(count)
+			copy(seg[18:], chunk)
+			extraSegments = append(extraSegments, seg)
 		}
 	}
-	if _, err := outCounted.Write(rest); err != nil {
+	if quality == 0 {
+		quality = 90
+	}
+	src := img
+	if _, isCMYK := img.(*image.CMYK); isCMYK {
+		bounds := img.Bounds()
+		rgba := image.NewRGBA(bounds)
+		draw.Draw(rgba, bounds, img, bounds.Min, draw.Src)
+		src = rgba
+	}
+	if len(icc) != 0 && !goImageIsGray(src) {
+		src = jpegForceRGBImage{src}
+	}
+	var out bytes.Buffer
+	counted := packageOutput{writer: &out, context: ctx, limit: maxBytes}
+	if err := gfxgo.EncodeJPEGContext(ctx, &counted, src, gfxgo.JPEGEncodeOptions{
+		Quality:       quality,
+		Workers:       1,
+		ExtraSegments: extraSegments,
+	}); err != nil {
 		return nil, err
 	}
 	return out.Bytes(), nil
@@ -2747,7 +3127,8 @@ func encodeTIFFDeflate(ctx context.Context, pixels []byte, maxBytes int64) ([]by
 	limit := min(maxBytes, int64(math.MaxUint32))
 	var buf bytes.Buffer
 	counted := packageOutput{writer: &buf, context: ctx, limit: limit}
-	zw := zlib.NewWriter(&counted)
+	zw := acquireZlibWriter(&counted)
+	defer releaseZlibWriter(zw)
 	const chunkSize = 32 << 10
 	for start := 0; start < len(pixels); start += chunkSize {
 		if err := checkContext(ctx); err != nil {
@@ -2993,257 +3374,6 @@ func encodeTIFFFromValidatedRowsTo(ctx context.Context, w io.Writer, spec tiffSt
 	}
 	_, err = w.Write(ifdBytes)
 	return err
-}
-
-// NewStoryFragmentsBuilder 创建页面故事片段链式构建器，part为空表示由宿主按默认规则分配部件路径
-// 入参: part 可选部件URI，非空时校验为合规OPC部件路径
-// 返回: *StoryFragmentsBuilder 故事片段构建器
-func NewStoryFragmentsBuilder(part string) *StoryFragmentsBuilder {
-	b := &StoryFragmentsBuilder{}
-	if part != "" {
-		normalized, err := opcPartName(part)
-		if err != nil {
-			b.err = err
-			return b
-		}
-		b.part = normalized
-	}
-	return b
-}
-
-// AddFragment 新建故事片段并将其设为当前活动片段，后续内容追加操作将作用于该片段
-// 入参: fragmentType 片段类型（如FragmentContent）, storyName 可选所属故事名称，空串省略, fragmentName 可选片段名称，空串省略且非空时要求storyName非空
-// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
-func (b *StoryFragmentsBuilder) AddFragment(fragmentType FragmentType, storyName, fragmentName string) *StoryFragmentsBuilder {
-	if b == nil || b.err != nil {
-		return b
-	}
-	switch fragmentType {
-	case FragmentContent, FragmentHeader, FragmentFooter:
-	default:
-		b.err = fmt.Errorf("%w: unsupported StoryFragment type %q", ErrInvalid, fragmentType)
-		return b
-	}
-	if fragmentName != "" && storyName == "" {
-		b.err = fmt.Errorf("%w: StoryFragment FragmentName requires StoryName", ErrInvalid)
-		return b
-	}
-	frag := StoryFragment{Type: fragmentType}
-	if storyName != "" {
-		s := storyName
-		frag.StoryName = &s
-	}
-	if fragmentName != "" {
-		f := fragmentName
-		frag.FragmentName = &f
-	}
-	b.fragments = append(b.fragments, frag)
-	return b
-}
-
-// SetBreaks 设置当前活动故事片段的前后分页断行标志
-// 入参: before 是否在片段前断页, after 是否在片段后断页
-// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
-func (b *StoryFragmentsBuilder) SetBreaks(before, after bool) *StoryFragmentsBuilder {
-	if b == nil || b.err != nil {
-		return b
-	}
-	if len(b.fragments) == 0 {
-		b.err = fmt.Errorf("%w: no active StoryFragment for SetBreaks", ErrInvalid)
-		return b
-	}
-	b.fragments[len(b.fragments)-1].BreakBefore = before
-	b.fragments[len(b.fragments)-1].BreakAfter = after
-	return b
-}
-
-// AddContent 向当前活动故事片段追加一个或多个语义结构节点，自动深拷贝防止调用方后续修改影响构建器状态
-// 入参: nodes 待追加的语义结构节点列表
-// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
-func (b *StoryFragmentsBuilder) AddContent(nodes ...ContentStructure) *StoryFragmentsBuilder {
-	if b == nil || b.err != nil {
-		return b
-	}
-	if len(b.fragments) == 0 {
-		b.err = fmt.Errorf("%w: no active StoryFragment for AddContent", ErrInvalid)
-		return b
-	}
-	for _, node := range nodes {
-		cloned, err := cloneStoryContentStructure(node, 0)
-		if err != nil {
-			b.err = err
-			return b
-		}
-		b.fragments[len(b.fragments)-1].Content = append(b.fragments[len(b.fragments)-1].Content, cloned)
-	}
-	return b
-}
-
-// AddNamedElement 向当前活动故事片段追加一个仅含指定命名元素引用的段落块
-// 入参: nameRef 页面中对应元素的Name标识
-// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
-func (b *StoryFragmentsBuilder) AddNamedElement(nameRef string) *StoryFragmentsBuilder {
-	return b.AddParagraph(nameRef)
-}
-
-// AddParagraph 向当前活动故事片段追加一个包含若干命名元素引用的段落结构节点
-// 入参: nameRefs 段落内按阅读顺序排列的页面元素Name标识列表
-// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
-func (b *StoryFragmentsBuilder) AddParagraph(nameRefs ...string) *StoryFragmentsBuilder {
-	return b.AddContent(NewStoryParagraph(nameRefs...))
-}
-
-// AddFigure 向当前活动故事片段追加一个包含若干命名元素引用的插图结构节点
-// 入参: nameRefs 插图内按阅读顺序排列的页面元素Name标识列表
-// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
-func (b *StoryFragmentsBuilder) AddFigure(nameRefs ...string) *StoryFragmentsBuilder {
-	children := make([]ContentStructure, 0, len(nameRefs))
-	for _, ref := range nameRefs {
-		children = append(children, NewStoryNamedElement(ref))
-	}
-	return b.AddContent(ContentStructure{Kind: StructureFigure, Children: children})
-}
-
-// AddSection 向当前活动故事片段追加一个章节容器节点
-// 入参: children 章节内部语义子节点列表
-// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
-func (b *StoryFragmentsBuilder) AddSection(children ...ContentStructure) *StoryFragmentsBuilder {
-	return b.AddContent(ContentStructure{Kind: StructureSection, Children: children})
-}
-
-// AddList 向当前活动故事片段追加一个列表容器节点
-// 入参: items 列表项子节点列表
-// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
-func (b *StoryFragmentsBuilder) AddList(items ...ContentStructure) *StoryFragmentsBuilder {
-	return b.AddContent(ContentStructure{Kind: StructureList, Children: items})
-}
-
-// AddTable 向当前活动故事片段追加一个表格容器节点，传入直接行节点时自动归入表格行组以满足规范层级要求
-// 入参: rows 表格行或行组子节点列表
-// 返回: *StoryFragmentsBuilder 构建器本身以支持链式调用
-func (b *StoryFragmentsBuilder) AddTable(rows ...ContentStructure) *StoryFragmentsBuilder {
-	groups := make([]ContentStructure, 0, len(rows))
-	var pending []ContentStructure
-	flushRows := func() {
-		if len(pending) != 0 {
-			groups = append(groups, ContentStructure{Kind: StructureRowGroup, Children: pending})
-			pending = nil
-		}
-	}
-	for _, item := range rows {
-		if item.Kind == StructureRow {
-			pending = append(pending, item)
-			continue
-		}
-		flushRows()
-		groups = append(groups, item)
-	}
-	flushRows()
-	return b.AddContent(ContentStructure{Kind: StructureTable, Children: groups})
-}
-
-// Err 返回故事片段构建器链式操作期间记录的首个错误
-// 返回: error 首个错误，无错为nil
-func (b *StoryFragmentsBuilder) Err() error {
-	if b == nil {
-		return fmt.Errorf("%w: nil StoryFragmentsBuilder", ErrInvalid)
-	}
-	return b.err
-}
-
-// Build 校验已添加片段并生成独立的StoryFragments模型，构建成功后可继续复用或安全传入SetStoryFragments
-// 返回: *StoryFragments 独立的页面故事片段模型, error 参数或结构校验错误
-func (b *StoryFragmentsBuilder) Build() (*StoryFragments, error) {
-	if b == nil {
-		return nil, fmt.Errorf("%w: nil StoryFragmentsBuilder", ErrInvalid)
-	}
-	if b.err != nil {
-		return nil, b.err
-	}
-	if len(b.fragments) == 0 {
-		return nil, fmt.Errorf("%w: StoryFragmentsBuilder requires at least one StoryFragment", ErrInvalid)
-	}
-	out := &StoryFragments{Part: b.part, Fragments: make([]StoryFragment, len(b.fragments))}
-	for i, frag := range b.fragments {
-		copied := StoryFragment{Type: frag.Type, BreakBefore: frag.BreakBefore, BreakAfter: frag.BreakAfter}
-		if frag.StoryName != nil {
-			s := *frag.StoryName
-			copied.StoryName = &s
-		}
-		if frag.FragmentName != nil {
-			f := *frag.FragmentName
-			copied.FragmentName = &f
-		}
-		if len(frag.Content) != 0 {
-			copied.Content = make([]ContentStructure, len(frag.Content))
-			for j, node := range frag.Content {
-				cloned, err := cloneStoryContentStructure(node, 0)
-				if err != nil {
-					return nil, err
-				}
-				copied.Content[j] = cloned
-			}
-		}
-		out.Fragments[i] = copied
-	}
-	if _, err := createdStoryFragments(out, FormatOpenXPS, DefaultLimits(), nil); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// NewStoryNamedElement 构造引用单个页面命名元素的StoryFragments语义叶节点
-// 入参: nameRef 页面元素Name标识
-// 返回: ContentStructure NamedElement节点
-func NewStoryNamedElement(nameRef string) ContentStructure {
-	return ContentStructure{Kind: StructureNamedElement, NameReference: nameRef}
-}
-
-// NewStoryParagraph 构造包含若干命名元素引用的段落语义节点
-// 入参: nameRefs 段落内的页面元素Name标识列表
-// 返回: ContentStructure 段落结构节点
-func NewStoryParagraph(nameRefs ...string) ContentStructure {
-	children := make([]ContentStructure, 0, len(nameRefs))
-	for _, ref := range nameRefs {
-		children = append(children, NewStoryNamedElement(ref))
-	}
-	return ContentStructure{Kind: StructureParagraph, Children: children}
-}
-
-// NewStoryListItem 构造可选项目符号引用的列表项语义节点
-// 入参: marker 可选项目符号页面元素Name标识，空串省略, children 列表项内部子节点列表
-// 返回: ContentStructure 列表项结构节点
-func NewStoryListItem(marker string, children ...ContentStructure) ContentStructure {
-	var ptr *string
-	if marker != "" {
-		m := marker
-		ptr = &m
-	}
-	return ContentStructure{Kind: StructureListItem, Marker: ptr, Children: slices.Clone(children)}
-}
-
-// NewStoryTableRow 构造表格行语义节点
-// 入参: cells 单元格子节点列表
-// 返回: ContentStructure 表格行结构节点
-func NewStoryTableRow(cells ...ContentStructure) ContentStructure {
-	return ContentStructure{Kind: StructureRow, Children: slices.Clone(cells)}
-}
-
-// NewStoryTableCell 构造带跨行跨列属性的表格单元格语义节点
-// 入参: rowSpan 跨行数，非正数按1处理, colSpan 跨列数，非正数按1处理, children 单元格内部子节点列表
-// 返回: ContentStructure 表格单元格结构节点
-func NewStoryTableCell(rowSpan, colSpan int, children ...ContentStructure) ContentStructure {
-	if rowSpan <= 0 {
-		rowSpan = 1
-	} else if rowSpan > math.MaxInt32 {
-		rowSpan = math.MaxInt32
-	}
-	if colSpan <= 0 {
-		colSpan = 1
-	} else if colSpan > math.MaxInt32 {
-		colSpan = math.MaxInt32
-	}
-	return ContentStructure{Kind: StructureCell, RowSpan: int32(rowSpan), ColumnSpan: int32(colSpan), Children: slices.Clone(children)}
 }
 
 // cloneStoryContentStructure 递归校验并深拷贝故事内容语义节点，防止调用方修改共享切片

@@ -1003,7 +1003,7 @@ func (f *FontResource) GlyphBoldOutline(gid uint16, radius float64) (*Geometry, 
 	if f == nil || f.source == nil || f.source.metrics == nil || f.UnitsPerEm == 0 {
 		return nil, fmt.Errorf("%w: empty font resource", ErrInvalid)
 	}
-	if !geometryFinite(radius) {
+	if !finite1(radius) {
 		return nil, fmt.Errorf("%w: invalid bold radius", ErrInvalid)
 	}
 	if radius <= 0 {
@@ -1959,10 +1959,22 @@ func resolveGlyphRunWithStep(glyphs *Glyphs, metrics *fontMetrics, lookup func(r
 	if err != nil {
 		return nil, err
 	}
-	if metrics == nil || metrics.unitsPerEm < 16 || metrics.unitsPerEm > 16384 || metrics.numGlyphs == 0 {
-		return nil, fmt.Errorf("%w: invalid glyph run font metrics", ErrInvalid)
+	run := &glyphRun{}
+	if err := resolveGlyphRunInto(run, glyphs, metrics, lookup, yMax, count, step); err != nil {
+		return nil, err
 	}
-	run := &glyphRun{rtl: glyphs.BidiLevel&1 != 0, sideways: glyphs.IsSideways}
+	return run, nil
+}
+
+// resolveGlyphRunInto 复用调用方提供的glyphRun及其切片缓冲执行字形定位，count须已通过glyphRunCount校验
+// 入参: run 复用目标结果, glyphs 已校验字形元素, metrics 字体度量, lookup Unicode查询, yMax 字形顶部查询, count 已确认字形数, step 单步检查，nil不附加检查
+// 返回: error 结构、回调、资源或取消错误
+func resolveGlyphRunInto(run *glyphRun, glyphs *Glyphs, metrics *fontMetrics, lookup func(rune) (uint16, error), yMax func(uint16) (float64, error), count int, step func() error) error {
+	if metrics == nil || metrics.unitsPerEm < 16 || metrics.unitsPerEm > 16384 || metrics.numGlyphs == 0 {
+		return fmt.Errorf("%w: invalid glyph run font metrics", ErrInvalid)
+	}
+	buf := run.glyphs[:0]
+	*run = glyphRun{rtl: glyphs.BidiLevel&1 != 0, sideways: glyphs.IsSideways}
 	switch glyphs.StyleSimulations {
 	case "", "None":
 	case "BoldSimulation":
@@ -1972,12 +1984,15 @@ func resolveGlyphRunWithStep(glyphs *Glyphs, metrics *fontMetrics, lookup func(r
 	case "BoldItalicSimulation":
 		run.bold, run.italic = true, true
 	default:
-		return nil, fmt.Errorf("%w: unknown glyph style simulation", ErrInvalid)
+		return fmt.Errorf("%w: unknown glyph style simulation", ErrInvalid)
 	}
 	if run.bold {
 		run.boldRadius = float64(metrics.unitsPerEm) / 100
 	}
-	run.glyphs = make([]positionedGlyph, 0, count)
+	if cap(buf) < count {
+		buf = make([]positionedGlyph, 0, count)
+	}
+	run.glyphs = buf
 	scale, metricScale := glyphs.FontRenderingEmSize/float64(metrics.unitsPerEm), glyphs.FontRenderingEmSize/100
 	direction := 1.0
 	if run.rtl {
@@ -2011,16 +2026,13 @@ func resolveGlyphRunWithStep(glyphs *Glyphs, metrics *fontMetrics, lookup func(r
 		compensation = (next - total) - adjusted
 		total = next
 		endX := glyphs.Origin.X + direction*total
-		if !geometryFinite(total, compensation, endX, position.nominal.X, position.origin.X, position.origin.Y) {
+		if !finite6(total, compensation, endX, position.nominal.X, position.origin.X, position.origin.Y) {
 			return fmt.Errorf("%w: glyph run position overflow", ErrInvalid)
 		}
 		run.glyphs = append(run.glyphs, position)
 		return nil
 	}
-	if err := walkGlyphRun(glyphs, appendGlyph); err != nil {
-		return nil, err
-	}
-	return run, nil
+	return walkGlyphRun(glyphs, appendGlyph)
 }
 
 // walkGlyphRun 遍历已校验的字形簇和剩余文本，统一渲染与字体使用汇总的UTF-16范围
@@ -2092,7 +2104,7 @@ func glyphRunCount(glyphs *Glyphs, limit int) (int, error) {
 	if limit <= 0 {
 		return 0, fmt.Errorf("%w: glyph run limit must be positive", ErrLimit)
 	}
-	if glyphs == nil || !geometryFinite(glyphs.FontRenderingEmSize, glyphs.Origin.X, glyphs.Origin.Y) || glyphs.FontRenderingEmSize < 0 || glyphs.BidiLevel < 0 || glyphs.BidiLevel > 61 || glyphs.IsSideways && glyphs.BidiLevel&1 != 0 {
+	if glyphs == nil || !finite3(glyphs.FontRenderingEmSize, glyphs.Origin.X, glyphs.Origin.Y) || glyphs.FontRenderingEmSize < 0 || glyphs.BidiLevel < 0 || glyphs.BidiLevel > 61 || glyphs.IsSideways && glyphs.BidiLevel&1 != 0 {
 		return 0, fmt.Errorf("%w: invalid glyph run parameters", ErrInvalid)
 	}
 	if !utf8.ValidString(glyphs.Text) {
@@ -2108,7 +2120,7 @@ func glyphRunCount(glyphs *Glyphs, limit int) (int, error) {
 		}
 		count += len(cluster.Glyphs)
 		for _, entry := range cluster.Glyphs {
-			if !entry.HasIndex && (glyphs.Text == "" || len(cluster.Glyphs) != 1) || entry.HasAdvanceWidth && (!geometryFinite(entry.AdvanceWidth) || entry.AdvanceWidth < 0) || entry.HasUOffset && !geometryFinite(entry.UOffset) || entry.HasVOffset && !geometryFinite(entry.VOffset) {
+			if !entry.HasIndex && (glyphs.Text == "" || len(cluster.Glyphs) != 1) || entry.HasAdvanceWidth && (!finite1(entry.AdvanceWidth) || entry.AdvanceWidth < 0) || entry.HasUOffset && !finite1(entry.UOffset) || entry.HasVOffset && !finite1(entry.VOffset) {
 				return 0, fmt.Errorf("%w: invalid glyph entry", ErrInvalid)
 			}
 		}
@@ -2209,7 +2221,7 @@ func (run *glyphRun) placeGlyph(p *positionedGlyph, entry GlyphIndex, metrics *f
 	}
 	m.E = p.origin.X - (m.A*anchor.X + m.C*anchor.Y)
 	m.F = p.origin.Y - (m.B*anchor.X + m.D*anchor.Y)
-	if !geometryFinite(p.advance, p.verticalOrigin.X, p.verticalOrigin.Y, m.A, m.B, m.C, m.D, m.E, m.F) {
+	if !(finite6(p.advance, p.verticalOrigin.X, p.verticalOrigin.Y, m.A, m.B, m.C) && finite3(m.D, m.E, m.F)) {
 		return fmt.Errorf("%w: glyph transform or advance overflow", ErrInvalid)
 	}
 	p.matrix = m

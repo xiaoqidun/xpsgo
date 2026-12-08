@@ -330,7 +330,7 @@ func parseBrushElement(node *xmlElement, resolveMatrix func(string) (Matrix, err
 	}
 	if text, ok := a["Opacity"]; ok {
 		b.Opacity, err = xmlNumber(text)
-		if err != nil || !geometryFinite(b.Opacity) || b.Opacity < 0 || b.Opacity > 1 {
+		if err != nil || !finite1(b.Opacity) || b.Opacity < 0 || b.Opacity > 1 {
 			return nil, fmt.Errorf("%w: invalid brush Opacity %q", ErrInvalid, text)
 		}
 	}
@@ -495,7 +495,7 @@ func brushGradientStops(node *xmlElement, ns string) ([]GradientStop, error) {
 			return nil, err
 		}
 		offset, err := xmlNumber(text)
-		if err != nil || !geometryFinite(offset) {
+		if err != nil || !finite1(offset) {
 			return nil, fmt.Errorf("%w: invalid gradient Offset %q", ErrInvalid, text)
 		}
 		stops = append(stops, GradientStop{Offset: offset, Color: color})
@@ -542,7 +542,7 @@ func brushGradientAttributes(b *Brush, a map[string]string) error {
 				return err
 			}
 			*radius.out, err = xmlNumber(text)
-			if err != nil || !geometryFinite(*radius.out) || *radius.out < 0 {
+			if err != nil || !finite1(*radius.out) || *radius.out < 0 {
 				return fmt.Errorf("%w: invalid %s %q", ErrInvalid, radius.name, text)
 			}
 		}
@@ -663,7 +663,7 @@ func parseBrushImageSource(text string) (string, string, error) {
 func brushTileFilter(viewport Rect, transform Matrix) (bool, bool, error) {
 	x := math.Hypot(transform.A, transform.B) * viewport.Width
 	y := math.Hypot(transform.C, transform.D) * viewport.Height
-	if !geometryFinite(x, y) || x < 0 || y < 0 {
+	if !finite2(x, y) || x < 0 || y < 0 {
 		return false, false, fmt.Errorf("%w: brush tile device extent", ErrLimit)
 	}
 	return x < 1, y < 1, nil
@@ -676,7 +676,7 @@ func newGradientSampler(brush *Brush, transform Matrix) (*gradientSampler, error
 	if brush == nil || brush.Kind != BrushLinearGradient && brush.Kind != BrushRadialGradient {
 		return nil, fmt.Errorf("%w: expected gradient brush", ErrInvalid)
 	}
-	if brush.ColorInterpolationMode > ColorInterpolationScRGB || brush.SpreadMethod > SpreadRepeat || !geometryFinite(brush.Opacity) || brush.Opacity < 0 || brush.Opacity > 1 || len(brush.Stops) < 2 {
+	if brush.ColorInterpolationMode > ColorInterpolationScRGB || brush.SpreadMethod > SpreadRepeat || !finite1(brush.Opacity) || brush.Opacity < 0 || brush.Opacity > 1 || len(brush.Stops) < 2 {
 		return nil, fmt.Errorf("%w: invalid gradient attributes or stops", ErrInvalid)
 	}
 	if !geometryFillMatrixFinite(transform) {
@@ -697,14 +697,14 @@ func newGradientSampler(brush *Brush, transform Matrix) (*gradientSampler, error
 		s.space = ColorScRGB
 	}
 	if s.kind == BrushLinearGradient {
-		if !geometryFinite(s.start.X, s.start.Y, s.end.X, s.end.Y) {
+		if !finite4(s.start.X, s.start.Y, s.end.X, s.end.Y) {
 			return nil, fmt.Errorf("%w: non-finite linear gradient", ErrInvalid)
 		}
 		inverse, err := transform.Inverse()
 		if err != nil {
 			s.singular = true
 			s.start, s.end = transform.Transform(s.start), transform.Transform(s.end)
-			if !geometryFinite(s.start.X, s.start.Y, s.end.X, s.end.Y) {
+			if !finite4(s.start.X, s.start.Y, s.end.X, s.end.Y) {
 				return nil, fmt.Errorf("%w: transformed gradient endpoint overflow", ErrLimit)
 			}
 		} else {
@@ -715,15 +715,15 @@ func newGradientSampler(brush *Brush, transform Matrix) (*gradientSampler, error
 		} else {
 			dx, dy := s.end.X-s.start.X, s.end.Y-s.start.Y
 			scale := max(math.Abs(dx), math.Abs(dy))
-			if scale > 0 && geometryFinite(dx, dy, scale) {
+			if scale > 0 && finite3(dx, dy, scale) {
 				x, y := dx/scale, dy/scale
 				denom := x*x + y*y
-				if denom > 0 && geometryFinite(x, y, denom) {
+				if denom > 0 && finite3(x, y, denom) {
 					s.linFast, s.linScale, s.linX, s.linY, s.linDenom = true, scale, x, y, denom
 				}
 			}
 		}
-	} else if !geometryFinite(s.origin.X, s.origin.Y, s.center.X, s.center.Y, s.radius.X, s.radius.Y) || s.radius.X < 0 || s.radius.Y < 0 {
+	} else if !finite6(s.origin.X, s.origin.Y, s.center.X, s.center.Y, s.radius.X, s.radius.Y) || s.radius.X < 0 || s.radius.Y < 0 {
 		return nil, fmt.Errorf("%w: invalid radial gradient", ErrInvalid)
 	}
 	if s.kind == BrushRadialGradient {
@@ -738,14 +738,14 @@ func newGradientSampler(brush *Brush, transform Matrix) (*gradientSampler, error
 		if !s.singular && s.radius.X != 0 && s.radius.Y != 0 {
 			dx, dy := (s.center.X-s.origin.X)/s.radius.X, (s.center.Y-s.origin.Y)/s.radius.Y
 			a := dx*dx + dy*dy - 1
-			if geometryFinite(dx, dy, a) && math.Abs(a) >= 1e-12 {
+			if finite3(dx, dy, a) && math.Abs(a) >= 1e-12 {
 				s.radFast, s.radDX, s.radDY, s.radA = true, dx, dy, a
 			}
 		}
 	}
 	s.stops = make([]gradientSampleStop, len(brush.Stops))
 	for i, stop := range brush.Stops {
-		if !geometryFinite(stop.Offset) {
+		if !finite1(stop.Offset) {
 			return nil, fmt.Errorf("%w: non-finite gradient stop", ErrInvalid)
 		}
 		values, err := gradientColorValues(stop.Color, s.space)
@@ -845,7 +845,7 @@ func gradientAverage(stops []gradientSampleStop) [4]float64 {
 // 入参: color 源颜色, space 插值空间
 // 返回: [4]float64 RGB及alpha, error 颜色数据或未实现ICC转换错误
 func gradientColorValues(color Color, space ColorSpace) ([4]float64, error) {
-	if !geometryFinite(color.Alpha) || color.Alpha < 0 || color.Alpha > 1 {
+	if !finite1(color.Alpha) || color.Alpha < 0 || color.Alpha > 1 {
 		return [4]float64{}, fmt.Errorf("%w: invalid gradient alpha", ErrInvalid)
 	}
 	alpha := color.Alpha
@@ -965,7 +965,7 @@ func gradientBlend(lo, hi [4]float64, t float64) [4]float64 {
 // 入参: point 与构造时有效设备变换对应的设备采样点
 // 返回: [4]float64 非预乘RGB及停靠点alpha, error 非有限输入或计算范围错误
 func (s *gradientSampler) sampleValues(point Point) ([4]float64, error) {
-	if s == nil || !geometryFinite(point.X, point.Y) {
+	if s == nil || !finite2(point.X, point.Y) {
 		return [4]float64{}, fmt.Errorf("%w: invalid gradient sample", ErrInvalid)
 	}
 	if s.constant {
@@ -977,15 +977,15 @@ func (s *gradientSampler) sampleValues(point Point) ([4]float64, error) {
 		samplePoint := point
 		if !s.singular {
 			samplePoint = s.inverse.Transform(point)
-			if !geometryFinite(samplePoint.X, samplePoint.Y) {
+			if !finite2(samplePoint.X, samplePoint.Y) {
 				return [4]float64{}, fmt.Errorf("%w: gradient inverse coordinate overflow", ErrLimit)
 			}
 		}
 		resolved := false
 		if s.linFast {
 			qx, qy := samplePoint.X-s.start.X, samplePoint.Y-s.start.Y
-			if geometryFinite(qx, qy) {
-				if cand := (qx/s.linScale*s.linX + qy/s.linScale*s.linY) / s.linDenom; geometryFinite(cand) {
+			if finite2(qx, qy) {
+				if cand := (qx/s.linScale*s.linX + qy/s.linScale*s.linY) / s.linDenom; finite1(cand) {
 					t, resolved = cand, true
 				}
 			}
@@ -999,7 +999,7 @@ func (s *gradientSampler) sampleValues(point Point) ([4]float64, error) {
 			t, inside, err = s.radialSingularParameter(point)
 		} else {
 			p := s.inverse.Transform(point)
-			if !geometryFinite(p.X, p.Y) {
+			if !finite2(p.X, p.Y) {
 				return [4]float64{}, fmt.Errorf("%w: gradient inverse coordinate overflow", ErrLimit)
 			}
 			t, inside, err = s.radialParameter(p)
@@ -1117,10 +1117,10 @@ func (s *gradientSampler) color(values [4]float64) Color {
 func gradientLinearParameter(p, start, end Point) (float64, error) {
 	dx, dy, qx, qy := end.X-start.X, end.Y-start.Y, p.X-start.X, p.Y-start.Y
 	scale := max(math.Abs(dx), math.Abs(dy))
-	if scale > 0 && geometryFinite(dx, dy, qx, qy, scale) {
+	if scale > 0 && finite4(dx, dy, qx, qy) && finite1(scale) {
 		x, y := dx/scale, dy/scale
 		t := (qx/scale*x + qy/scale*y) / (x*x + y*y)
-		if geometryFinite(t) {
+		if finite1(t) {
 			return t, nil
 		}
 	}
@@ -1129,7 +1129,7 @@ func gradientLinearParameter(p, start, end Point) (float64, error) {
 	n := new(big.Rat).Add(new(big.Rat).Mul(qxExact, x), new(big.Rat).Mul(qyExact, y))
 	d := new(big.Rat).Add(new(big.Rat).Mul(x, x), new(big.Rat).Mul(y, y))
 	t, _ := new(big.Rat).Quo(n, d).Float64()
-	if !geometryFinite(t) {
+	if !finite1(t) {
 		return 0, fmt.Errorf("%w: linear gradient parameter overflow", ErrLimit)
 	}
 	return t, nil
@@ -1149,7 +1149,7 @@ func (s *gradientSampler) radialParameter(p Point) (float64, bool, error) {
 	qx, qy := (p.X-s.origin.X)/s.radius.X, (p.Y-s.origin.Y)/s.radius.Y
 	b, c := qx*dx+qy*dy, qx*qx+qy*qy
 	disc := b*b - a*c
-	if !geometryFinite(b, c, disc) || c < 1e-200 || math.Abs(disc) <= 1e-12*(b*b+math.Abs(a*c)) {
+	if !finite3(b, c, disc) || c < 1e-200 || math.Abs(disc) <= 1e-12*(b*b+math.Abs(a*c)) {
 		return s.radialExact(p)
 	}
 	if disc < 0 || a > 0 && b <= 0 {
@@ -1160,7 +1160,7 @@ func (s *gradientSampler) radialParameter(p Point) (float64, bool, error) {
 	if b < 0 {
 		t = (root - b) / -a
 	}
-	if !geometryFinite(t) {
+	if !finite1(t) {
 		return s.radialExact(p)
 	}
 	return t, true, nil
@@ -1296,7 +1296,7 @@ func gradientRadialRoot(a, b, c *big.Rat) (float64, bool, error) {
 // 入参: t 待检查参数
 // 返回: float64 参数, bool 是否有效, error 数值范围错误
 func gradientRadialResult(t float64) (float64, bool, error) {
-	if !geometryFinite(t) || t < 0 {
+	if !finite1(t) || t < 0 {
 		return 0, false, fmt.Errorf("%w: radial gradient parameter overflow", ErrLimit)
 	}
 	return t, true, nil
@@ -1315,7 +1315,7 @@ func ResolveBrushTilePattern(brush *Brush, stateMatrix Matrix) (*BrushTilePatter
 	if !geometryFillMatrixFinite(stateMatrix) {
 		return nil, fmt.Errorf("%w: non-finite tile pattern state matrix", ErrInvalid)
 	}
-	if !geometryFinite(brush.Viewbox.X, brush.Viewbox.Y, brush.Viewbox.Width, brush.Viewbox.Height, brush.Viewbox.X+brush.Viewbox.Width, brush.Viewbox.Y+brush.Viewbox.Height, brush.Viewport.X, brush.Viewport.Y, brush.Viewport.Width, brush.Viewport.Height, brush.Viewport.X+brush.Viewport.Width, brush.Viewport.Y+brush.Viewport.Height) || brush.Viewbox.Width <= 0 || brush.Viewbox.Height <= 0 || brush.Viewport.Width <= 0 || brush.Viewport.Height <= 0 {
+	if !(finite6(brush.Viewbox.X, brush.Viewbox.Y, brush.Viewbox.Width, brush.Viewbox.Height, brush.Viewbox.X+brush.Viewbox.Width, brush.Viewbox.Y+brush.Viewbox.Height) && finite6(brush.Viewport.X, brush.Viewport.Y, brush.Viewport.Width, brush.Viewport.Height, brush.Viewport.X+brush.Viewport.Width, brush.Viewport.Y+brush.Viewport.Height)) || brush.Viewbox.Width <= 0 || brush.Viewbox.Height <= 0 || brush.Viewport.Width <= 0 || brush.Viewport.Height <= 0 {
 		return nil, fmt.Errorf("%w: invalid brush viewbox or viewport", ErrInvalid)
 	}
 	brushMatrix := stateMatrix
@@ -1369,7 +1369,7 @@ func ResolveBrushTilePattern(brush *Brush, stateMatrix Matrix) (*BrushTilePatter
 			{A: -1, D: -1, E: 2 * w, F: 2 * h},
 		}
 	}
-	if !geometryFinite(stepX, stepY) {
+	if !finite2(stepX, stepY) {
 		return nil, fmt.Errorf("%w: brush super tile period overflow", ErrLimit)
 	}
 	for _, corner := range [6]Point{{X: w, Y: 0}, {X: 0, Y: h}, {X: w, Y: h}, {X: stepX, Y: 0}, {X: 0, Y: stepY}, {X: stepX, Y: stepY}} {
@@ -1401,7 +1401,7 @@ func ResolveGradientStops(ctx context.Context, r *Reader, brush *Brush, basePart
 	if brush == nil || brush.Kind != BrushLinearGradient && brush.Kind != BrushRadialGradient {
 		return nil, fmt.Errorf("%w: expected gradient brush", ErrInvalid)
 	}
-	if brush.ColorInterpolationMode > ColorInterpolationScRGB || brush.SpreadMethod > SpreadRepeat || !geometryFinite(brush.Opacity) || brush.Opacity < 0 || brush.Opacity > 1 || len(brush.Stops) < 2 {
+	if brush.ColorInterpolationMode > ColorInterpolationScRGB || brush.SpreadMethod > SpreadRepeat || !finite1(brush.Opacity) || brush.Opacity < 0 || brush.Opacity > 1 || len(brush.Stops) < 2 {
 		return nil, fmt.Errorf("%w: invalid gradient attributes or stops", ErrInvalid)
 	}
 	if err := validatePrintColor(state.PrintColor); err != nil {
@@ -1411,7 +1411,7 @@ func ResolveGradientStops(ctx context.Context, r *Reader, brush *Brush, basePart
 	if options != nil {
 		cfg = *options
 	}
-	if cfg.Intent > IntentAbsoluteColorimetric || !geometryFinite(cfg.MaxColorError) || cfg.MaxColorError < 0 || cfg.MaxStops < 0 {
+	if cfg.Intent > IntentAbsoluteColorimetric || !finite1(cfg.MaxColorError) || cfg.MaxColorError < 0 || cfg.MaxStops < 0 {
 		return nil, fmt.Errorf("%w: invalid gradient resolve options", ErrInvalid)
 	}
 	stateMatrix := state.Matrix
@@ -1454,7 +1454,7 @@ func ResolveGradientStops(ctx context.Context, r *Reader, brush *Brush, basePart
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		if !geometryFinite(stop.Offset) {
+		if !finite1(stop.Offset) {
 			return nil, fmt.Errorf("%w: non-finite gradient stop offset", ErrInvalid)
 		}
 		resolved, err := resolveGradientStopColor(ctx, r, cfg.ColorResolver, effectivePart, stop.Color, colorOpts)
@@ -1512,7 +1512,7 @@ func ResolveGradientStops(ctx context.Context, r *Reader, brush *Brush, basePart
 		PostProcessColor:       postProcess,
 	}
 	if brush.Kind == BrushLinearGradient {
-		if !geometryFinite(brush.StartPoint.X, brush.StartPoint.Y, brush.EndPoint.X, brush.EndPoint.Y) {
+		if !finite4(brush.StartPoint.X, brush.StartPoint.Y, brush.EndPoint.X, brush.EndPoint.Y) {
 			return nil, fmt.Errorf("%w: non-finite linear gradient points", ErrInvalid)
 		}
 		start, err := geometryFillPoint(totalMatrix, brush.StartPoint)
@@ -1535,13 +1535,13 @@ func ResolveGradientStops(ctx context.Context, r *Reader, brush *Brush, basePart
 		}
 		return result, nil
 	}
-	if !geometryFinite(brush.Center.X, brush.Center.Y, brush.GradientOrigin.X, brush.GradientOrigin.Y, brush.RadiusX, brush.RadiusY) || brush.RadiusX < 0 || brush.RadiusY < 0 {
+	if !finite6(brush.Center.X, brush.Center.Y, brush.GradientOrigin.X, brush.GradientOrigin.Y, brush.RadiusX, brush.RadiusY) || brush.RadiusX < 0 || brush.RadiusY < 0 {
 		return nil, fmt.Errorf("%w: invalid radial gradient geometry", ErrInvalid)
 	}
 	if brush.RadiusX > 0 && brush.RadiusY > 0 {
 		fx := (brush.GradientOrigin.X - brush.Center.X) / brush.RadiusX
 		fy := (brush.GradientOrigin.Y - brush.Center.Y) / brush.RadiusY
-		if !geometryFinite(fx, fy) {
+		if !finite2(fx, fy) {
 			return nil, fmt.Errorf("%w: radial gradient focus overflow", ErrLimit)
 		}
 		ellipseToBrush := Matrix{A: brush.RadiusX, D: brush.RadiusY, E: brush.Center.X, F: brush.Center.Y}
@@ -1578,7 +1578,7 @@ func ResolveGradientStops(ctx context.Context, r *Reader, brush *Brush, basePart
 // 入参: offset 渐变轴或椭圆参数偏移
 // 返回: ResolvedColor 插值并完成可选后置色彩处理的颜色, error 参数或算术范围错误
 func (g *ResolvedGradient) SampleOffset(offset float64) (ResolvedColor, error) {
-	if g == nil || len(g.Stops) == 0 || !geometryFinite(offset) {
+	if g == nil || len(g.Stops) == 0 || !finite1(offset) {
 		return ResolvedColor{}, fmt.Errorf("%w: invalid resolved gradient sample", ErrInvalid)
 	}
 	var col ResolvedColor

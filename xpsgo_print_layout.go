@@ -673,12 +673,12 @@ func (s *PrintSettings) layoutWithRotation(ctx context.Context, page *Page, medi
 // 入参: configuration 已校验设置参数, page 页面头, media 物理介质
 // 返回: error 参数、页面或介质非法错误
 func validatePrintLayoutPageMedia(configuration printSettingsConfig, page *Page, media PrintMedia) error {
-	if configuration.Scope != PrintScopeUnknown || page == nil || !geometryFinite(page.Width, page.Height, media.Width, media.Height) || page.Width < 1 || page.Height < 1 || media.Width < 0 || media.Height < 0 || (media.Width == 0) != (media.Height == 0) {
+	if configuration.Scope != PrintScopeUnknown || page == nil || !finite4(page.Width, page.Height, media.Width, media.Height) || page.Width < 1 || page.Height < 1 || media.Width < 0 || media.Height < 0 || (media.Width == 0) != (media.Height == 0) {
 		return fmt.Errorf("%w: print layout page or media", ErrInvalid)
 	}
 	if media.ImageableArea != nil {
 		area := *media.ImageableArea
-		if !geometryFinite(area.X, area.Y, area.Width, area.Height, area.X+area.Width, area.Y+area.Height) || area.Width <= 0 || area.Height <= 0 {
+		if !finite6(area.X, area.Y, area.Width, area.Height, area.X+area.Width, area.Y+area.Height) || area.Width <= 0 || area.Height <= 0 {
 			return fmt.Errorf("%w: print imageable area", ErrInvalid)
 		}
 	}
@@ -771,7 +771,7 @@ func (s *printLayoutSettings) numberExact(option *PrintSetting, name string) (fl
 			return 0, 0, true, err
 		}
 		result, _ := decimal.Float64()
-		if !geometryFinite(result) {
+		if !finite1(result) {
 			return 0, 0, true, fmt.Errorf("%w: print layout numeric range", ErrLimit)
 		}
 		var exact int64
@@ -902,12 +902,12 @@ func (s *printLayoutSettings) layoutWithRotation(page *Page, media PrintMedia) (
 	var mappedBleed *Rect
 	if page.HasBleedBox {
 		box := printTransformBox(page.BleedBox, transform)
-		if !geometryFinite(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) {
+		if !finite6(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) {
 			return nil, Matrix{}, fmt.Errorf("%w: print layout bleed box range", ErrLimit)
 		}
 		mappedBleed = &box
 	}
-	if media.Width <= 0 || media.Height <= 0 || !geometryFillMatrixFinite(transform) || !geometryFinite(media.Width, media.Height, area.X+area.Width, area.Y+area.Height, outputBox.X, outputBox.Y, outputBox.Width, outputBox.Height, outputBox.X+outputBox.Width, outputBox.Y+outputBox.Height, mappedContent.X, mappedContent.Y, mappedContent.Width, mappedContent.Height, mappedContent.X+mappedContent.Width, mappedContent.Y+mappedContent.Height) {
+	if media.Width <= 0 || media.Height <= 0 || !geometryFillMatrixFinite(transform) || !(finite6(media.Width, media.Height, area.X+area.Width, area.Y+area.Height, outputBox.X, outputBox.Y) && finite6(outputBox.Width, outputBox.Height, outputBox.X+outputBox.Width, outputBox.Y+outputBox.Height, mappedContent.X, mappedContent.Y) && finite4(mappedContent.Width, mappedContent.Height, mappedContent.X+mappedContent.Width, mappedContent.Y+mappedContent.Height)) {
 		return nil, Matrix{}, fmt.Errorf("%w: print layout transform range", ErrLimit)
 	}
 	widthMicrons, heightMicrons := placement.widthMicrons, placement.heightMicrons
@@ -944,7 +944,7 @@ func (s *printLayoutSettings) layoutWithRotation(page *Page, media PrintMedia) (
 // 返回: int64 微米整数，溢出时截断至int64边界
 func printUnitsToMicrons(units float64) int64 {
 	raw := math.Round(units / printMicronUnit)
-	if !geometryFinite(raw) || raw <= 0 {
+	if !finite1(raw) || raw <= 0 {
 		return 0
 	}
 	if raw >= float64(math.MaxInt64) {
@@ -1006,12 +1006,12 @@ func printTransformBox(box Rect, transform Matrix) Rect {
 // 入参: media 待校验物理介质配置
 // 返回: error 介质或可打印区域非法错误
 func validatePrintMedia(media PrintMedia) error {
-	if !geometryFinite(media.Width, media.Height) || media.Width < 0 || media.Height < 0 || (media.Width == 0) != (media.Height == 0) {
+	if !finite2(media.Width, media.Height) || media.Width < 0 || media.Height < 0 || (media.Width == 0) != (media.Height == 0) {
 		return fmt.Errorf("%w: print media", ErrInvalid)
 	}
 	if media.ImageableArea != nil {
 		area := *media.ImageableArea
-		if !geometryFinite(area.X, area.Y, area.Width, area.Height, area.X+area.Width, area.Y+area.Height) || area.Width <= 0 || area.Height <= 0 || media.Width > 0 && !printBoxWithin(area, Rect{Width: media.Width, Height: media.Height}) {
+		if !finite6(area.X, area.Y, area.Width, area.Height, area.X+area.Width, area.Y+area.Height) || area.Width <= 0 || area.Height <= 0 || media.Width > 0 && !printBoxWithin(area, Rect{Width: media.Width, Height: media.Height}) {
 			return fmt.Errorf("%w: print imageable area", ErrInvalid)
 		}
 	}
@@ -1022,14 +1022,14 @@ func validatePrintMedia(media PrintMedia) error {
 // 入参: inner 内部区域, outer 外部区域
 // 返回: bool 是否包含
 func printBoxWithin(inner, outer Rect) bool {
-	return geometryFinite(inner.X, inner.Y, inner.Width, inner.Height, outer.X, outer.Y, outer.Width, outer.Height, inner.X+inner.Width, inner.Y+inner.Height, outer.X+outer.Width, outer.Y+outer.Height) && inner.Width >= 0 && inner.Height >= 0 && outer.Width >= 0 && outer.Height >= 0 && inner.X >= outer.X && inner.Y >= outer.Y && inner.Width <= outer.X+outer.Width-inner.X && inner.Height <= outer.Y+outer.Height-inner.Y
+	return finite6(inner.X, inner.Y, inner.Width, inner.Height, outer.X, outer.Y) && finite6(outer.Width, outer.Height, inner.X+inner.Width, inner.Y+inner.Height, outer.X+outer.Width, outer.Y+outer.Height) && inner.Width >= 0 && inner.Height >= 0 && outer.Width >= 0 && outer.Height >= 0 && inner.X >= outer.X && inner.Y >= outer.Y && inner.Width <= outer.X+outer.Width-inner.X && inner.Height <= outer.Y+outer.Height-inner.Y
 }
 
 // printCoordinateEqual 在有限坐标范围内允许单位换算的浮点舍入，不忽略实际介质尺寸差异
 // 入参: a, b 待比较尺寸
 // 返回: bool 是否在八倍浮点相对精度内相等
 func printCoordinateEqual(a, b float64) bool {
-	return geometryFinite(a, b) && math.Abs(a-b) <= max(math.Abs(a), math.Abs(b))*8*2.220446049250313e-16
+	return finite2(a, b) && math.Abs(a-b) <= max(math.Abs(a), math.Abs(b))*8*2.220446049250313e-16
 }
 
 // newPrintLayoutSettings 为已校验设置建立参数索引，布局与作业编排共用显式初始化规则
@@ -1563,7 +1563,7 @@ func (p *printSheetPacker) poster(page printPlanPage, document printPlanDocument
 			}
 			placement := PrintPlacement{Page: page.index, DocumentIndex: page.document, Transform: mapping.Mul(page.layout.Transform), PageClip: page.layout.PageClip, MediaClip: area, Watermark: page.watermark, Negative: page.negative, Color: clonePrintColorPlan(page.colorPlan), Resolution: clonePrintResolution(page.resolution)}
 			box := printTransformBox(page.layout.PageClip, placement.Transform)
-			if !geometryFillMatrixFinite(placement.Transform) || !geometryFinite(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) {
+			if !geometryFillMatrixFinite(placement.Transform) || !finite6(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) {
 				return fmt.Errorf("%w: print poster mapping", ErrLimit)
 			}
 			sheet := PrintSheet{Front: PrintSide{Width: page.layout.Width, Height: page.layout.Height, MediaClip: area, Pages: []PrintPlacement{placement}, Color: page.color, Resolution: clonePrintResolution(page.resolution)}}

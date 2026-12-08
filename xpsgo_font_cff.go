@@ -449,7 +449,7 @@ func (d cffDict) value(operator uint16) ([]cffOperand, bool) {
 // 入参: operands 操作数列表, minimum 最小值, maximum 最大值
 // 返回: int64 整数, error 数量、类型或范围错误
 func cffInteger(operands []cffOperand, minimum, maximum int64) (int64, error) {
-	if len(operands) != 1 || operands[0].real || !geometryFinite(operands[0].value) || operands[0].value < float64(minimum) || operands[0].value > float64(maximum) || math.Trunc(operands[0].value) != operands[0].value {
+	if len(operands) != 1 || operands[0].real || !finite1(operands[0].value) || operands[0].value < float64(minimum) || operands[0].value > float64(maximum) || math.Trunc(operands[0].value) != operands[0].value {
 		return 0, fmt.Errorf("%w: invalid CFF integer operand", ErrInvalid)
 	}
 	return int64(operands[0].value), nil
@@ -766,7 +766,7 @@ func (e *cffType2Engine) spend(count int) error {
 // 入参: value 数值, meta 操作数字面来源元数据
 // 返回: error 栈上限或非有限数值错误
 func (e *cffType2Engine) push(value float64, meta cffType2OperandMeta) error {
-	if !geometryFinite(value) {
+	if !finite1(value) {
 		return fmt.Errorf("%w: non-finite Type2 arithmetic", ErrInvalid)
 	}
 	if e.n == len(e.stack) {
@@ -922,7 +922,7 @@ func (e *cffType2Engine) escape(op byte) error {
 	case 29:
 		index := a[0]
 		e.n--
-		if !geometryFinite(index) || math.Trunc(index) != index {
+		if !finite1(index) || math.Trunc(index) != index {
 			return type2Arguments(op)
 		}
 		index = max(index, 0)
@@ -1130,7 +1130,7 @@ func (e *cffType2Engine) execute(data []byte, progTag uint64, depth int) (bool, 
 // 入参: data 字形charstring, context 当前字体字典Type2执行Context
 // 返回: *type2Glyph 完整轮廓及待外部解析的seac, error 数据、能力或执行限制错误
 func parseType2(data []byte, context type2Context) (*type2Glyph, error) {
-	if context.maxOperations < 0 || !geometryFinite(context.defaultWidth, context.nominalWidth) {
+	if context.maxOperations < 0 || !finite2(context.defaultWidth, context.nominalWidth) {
 		return nil, fmt.Errorf("%w: invalid Type2 context", ErrInvalid)
 	}
 	if len(context.globalSubr) > 65536 || len(context.localSubr) > 65536 {
@@ -1195,7 +1195,7 @@ func (p *type2Interpreter) spend(count int) error {
 // 返回: error 非有限宽度错误
 func (p *type2Interpreter) setWidth(delta float64) error {
 	p.glyph.width = p.context.nominalWidth + delta
-	if !geometryFinite(p.glyph.width) {
+	if !finite1(p.glyph.width) {
 		return fmt.Errorf("%w: non-finite Type2 width", ErrInvalid)
 	}
 	return nil
@@ -1251,7 +1251,7 @@ func type2Number(first byte, data []byte) (float64, int, error) {
 // 入参: value 数值, minimum 下界, maximum 上界
 // 返回: bool 是否为范围内的有限整数
 func type2Integer(value float64, minimum, maximum int) bool {
-	return geometryFinite(value) && value >= float64(minimum) && value <= float64(maximum) && math.Trunc(value) == value
+	return finite1(value) && value >= float64(minimum) && value <= float64(maximum) && math.Trunc(value) == value
 }
 
 // type2Arguments 生成操作数数量或位置错误
@@ -1267,7 +1267,7 @@ func type2Arguments(op byte) error {
 func (p *type2Interpreter) move(dx, dy float64) error {
 	p.point.X += dx
 	p.point.Y += dy
-	if !geometryFinite(p.point.X, p.point.Y) {
+	if !finite2(p.point.X, p.point.Y) {
 		return fmt.Errorf("%w: non-finite Type2 point", ErrInvalid)
 	}
 	if p.context.geometryStep != nil {
@@ -1288,7 +1288,7 @@ func (p *type2Interpreter) line(dx, dy float64) error {
 	}
 	p.point.X += dx
 	p.point.Y += dy
-	if !geometryFinite(p.point.X, p.point.Y) {
+	if !finite2(p.point.X, p.point.Y) {
 		return fmt.Errorf("%w: non-finite Type2 line", ErrInvalid)
 	}
 	if p.context.geometryStep != nil {
@@ -1311,7 +1311,7 @@ func (p *type2Interpreter) curve(dx1, dy1, dx2, dy2, dx3, dy3 float64) error {
 	a := Point{p.point.X + dx1, p.point.Y + dy1}
 	b := Point{a.X + dx2, a.Y + dy2}
 	p.point = Point{b.X + dx3, b.Y + dy3}
-	if !geometryFinite(a.X, a.Y, b.X, b.Y, p.point.X, p.point.Y) {
+	if !finite6(a.X, a.Y, b.X, b.Y, p.point.X, p.point.Y) {
 		return fmt.Errorf("%w: non-finite Type2 curve", ErrInvalid)
 	}
 	if p.context.geometryStep != nil {

@@ -3264,7 +3264,7 @@ func rewriteCompositionMarkupWithStrip(original []byte, maximum int64, budget *c
 // 入参: origW 原页面宽度, origH 原页面高度, transform 已校验单页几何配置
 // 返回: compositionPageGeometry 完整几何变换方案, error 尺寸非正或数值溢出错误
 func computeCompositionPageGeometry(origW, origH float64, transform compositionPageTransform) (compositionPageGeometry, error) {
-	if !geometryFinite(origW) || !geometryFinite(origH) || origW < 1 || origH < 1 {
+	if !finite1(origW) || !finite1(origH) || origW < 1 || origH < 1 {
 		return compositionPageGeometry{}, fmt.Errorf("%w: composition page dimensions", ErrInvalid)
 	}
 	crop := Rect{X: 0, Y: 0, Width: origW, Height: origH}
@@ -3301,7 +3301,7 @@ func computeCompositionPageGeometry(origW, origH float64, transform compositionP
 	}
 	mScale := Matrix{A: scale, D: scale, E: tx, F: ty}
 	total := mScale.Mul(mRot.Mul(mCrop))
-	if !geometryFinite(newW) || !geometryFinite(newH) || newW < 1 || newH < 1 || !geometryFinite(scale) || scale <= 0 || !geometryFillMatrixFinite(total) {
+	if !finite1(newW) || !finite1(newH) || newW < 1 || newH < 1 || !finite1(scale) || scale <= 0 || !geometryFillMatrixFinite(total) {
 		return compositionPageGeometry{}, fmt.Errorf("%w: composition page transform range", ErrInvalid)
 	}
 	return compositionPageGeometry{newWidth: newW, newHeight: newH, crop: crop, matrix: total}, nil

@@ -129,18 +129,19 @@ type sceneBrushMeta struct {
 
 // scenePaint 保存设备空间绘制区域及包含画刷透明度的颜色采样器
 type scenePaint struct {
-	regions      []rasterRegion
-	regionBounds []image.Rectangle
-	bounds       image.Rectangle
-	sample       sceneSample
-	sampleCached sceneSampleCached
-	aliased      bool
-	native       printNativeSample
-	solid        bool
-	solidColor   renderColor
-	gradient     *gradientSampler
-	image        *imageSampler
-	visual       bool
+	regions       []rasterRegion
+	regionIndices []*rasterRegionYIndex
+	regionBounds  []image.Rectangle
+	bounds        image.Rectangle
+	sample        sceneSample
+	sampleCached  sceneSampleCached
+	aliased       bool
+	native        printNativeSample
+	solid         bool
+	solidColor    renderColor
+	gradient      *gradientSampler
+	image         *imageSampler
+	visual        bool
 }
 
 // sceneNode 保存已解析局部绘制状态的隔离合成节点，不引用可变的源几何
@@ -156,6 +157,7 @@ type sceneNode struct {
 	maskGradient *gradientSampler
 	maskImage    *imageSampler
 	clip         *rasterRegion
+	clipIndex    *rasterRegionYIndex
 	paints       []scenePaint
 	children     []*sceneNode
 	negative     bool
@@ -192,6 +194,8 @@ type sceneRenderer struct {
 	live             int
 	glyphs           int
 	exact            int
+	exactAtomic      atomic.Int64
+	exactAtomicMode  bool
 	printRuntime     *printColorRuntime
 	nativeSample     printNativeSample
 	printContext     map[*Canvas]*printColorRuntime
@@ -353,7 +357,7 @@ func (p *sceneParser) parseDictionary(ctx context.Context, container *xmlElement
 	}
 	dictNode := container.Children[0]
 	if source, ok := dictNode.attribute("Source"); ok {
-		basePart := p.resources.Parts[dictNode]
+		basePart := p.resources.partOf(dictNode)
 		if basePart == "" {
 			basePart = p.resources.PagePart
 		}
@@ -468,7 +472,7 @@ func (p *sceneParser) parseCanvasElement(node *xmlElement) (*Canvas, error) {
 	ns := formatNamespace(p.format)
 	keySpace := ns + "/resourcedictionary-key"
 	value := NewCanvas()
-	value.ElementProperties = ElementProperties{Part: p.resources.Parts[node], Opacity: 1, source: node}
+	value.ElementProperties = ElementProperties{Part: p.resources.partOf(node), Opacity: 1, source: node}
 	var renderTransformText, clipText, opacityMaskText string
 	var hasRenderTransform, hasClip, hasOpacityMask bool
 	for _, attr := range node.Attr {
@@ -608,7 +612,7 @@ func (p *sceneParser) parsePathElement(node *xmlElement) (*Path, error) {
 	ns := formatNamespace(p.format)
 	keySpace := ns + "/resourcedictionary-key"
 	value := NewPath(nil)
-	value.ElementProperties = ElementProperties{Part: p.resources.Parts[node], Opacity: 1, source: node}
+	value.ElementProperties = ElementProperties{Part: p.resources.partOf(node), Opacity: 1, source: node}
 	var renderTransformText, clipText, opacityMaskText, fillText, strokeText, dataText string
 	var hasRenderTransform, hasClip, hasOpacityMask, hasFill, hasStroke, hasData bool
 	for _, attr := range node.Attr {
@@ -809,7 +813,7 @@ func (p *sceneParser) parseGlyphElement(node *xmlElement) (*Glyphs, error) {
 	ns := formatNamespace(p.format)
 	keySpace := ns + "/resourcedictionary-key"
 	value := NewGlyphs("", 0, "")
-	value.ElementProperties = ElementProperties{Part: p.resources.Parts[node], Opacity: 1, source: node}
+	value.ElementProperties = ElementProperties{Part: p.resources.partOf(node), Opacity: 1, source: node}
 	var renderTransformText, clipText, opacityMaskText, fillText string
 	var rawUnicode, rawIndices, rawCaretStops string
 	var hasRenderTransform, hasClip, hasOpacityMask, hasFill bool
@@ -1149,7 +1153,7 @@ func (p *sceneParser) brushPropertyValue(node, child *xmlElement, name, text str
 	if err != nil {
 		return nil, p.elementError(node, err)
 	}
-	return &Brush{Kind: BrushSolidColor, Part: p.resources.Parts[node], Opacity: 1, Color: color}, nil
+	return &Brush{Kind: BrushSolidColor, Part: p.resources.partOf(node), Opacity: 1, Color: color}, nil
 }
 
 // geometryPropertyValue 按已定位的属性元素或属性值解析几何，避免重复扫描属性与子元素列表
@@ -1259,7 +1263,7 @@ func (p *sceneParser) brush(node *xmlElement, resource bool) (*Brush, error) {
 	if err != nil {
 		return nil, p.elementError(node, err)
 	}
-	value.Part = p.resources.Parts[node]
+	value.Part = p.resources.partOf(node)
 	value.TransformResource = transformResource
 	if value.VisualReference != "" {
 		definition := p.resources.Bindings[node]["Visual"]
@@ -1432,7 +1436,7 @@ func (p *sceneParser) elementError(node *xmlElement, err error) error {
 	if node == nil {
 		return err
 	}
-	return wrapPartError(p.resources.Parts[node], node.Name.Local, err)
+	return wrapPartError(p.resources.partOf(node), node.Name.Local, err)
 }
 
 // visualAttributes 校验绘制元素的属性集合和属性元素顺序
@@ -1760,7 +1764,7 @@ func renderPageCoversBounds(width, height float64, transform Matrix, bounds imag
 	if bounds.Empty() {
 		return true
 	}
-	if !geometryFinite(width, height) || width <= 0 || height <= 0 || !geometryFillMatrixFinite(transform) || geometryMatrixSingular(transform) {
+	if !finite2(width, height) || width <= 0 || height <= 0 || !geometryFillMatrixFinite(transform) || geometryMatrixSingular(transform) {
 		return false
 	}
 	if !(transform.B == 0 && transform.C == 0 || transform.A == 0 && transform.D == 0) {
@@ -1815,7 +1819,7 @@ func renderSubClipInterval(lo, hi float64, minBound, maxBound int) (int, int) {
 // 入参: width 页面宽度, height 页面高度, transform 页面到设备的变换, bounds 输出像素范围, samples 线性采样倍率
 // 返回: image.Rectangle 子像素半开裁剪范围, bool 变换是否为纯轴对齐且可无隔离裁剪
 func renderAxisAlignedPageClip(width, height float64, transform Matrix, bounds image.Rectangle, samples int) (image.Rectangle, bool) {
-	if !geometryFinite(width, height) || width <= 0 || height <= 0 || !geometryFillMatrixFinite(transform) || geometryMatrixSingular(transform) || samples < 1 {
+	if !finite2(width, height) || width <= 0 || height <= 0 || !geometryFillMatrixFinite(transform) || geometryMatrixSingular(transform) || samples < 1 {
 		return image.Rectangle{}, false
 	}
 	if !(transform.B == 0 && transform.C == 0 || transform.A == 0 && transform.D == 0) {
@@ -1829,7 +1833,7 @@ func renderAxisAlignedPageClip(width, height float64, transform Matrix, bounds i
 	scale := float64(samples)
 	sx0, sx1 := min(p0.X, p1.X)*scale, max(p0.X, p1.X)*scale
 	sy0, sy1 := min(p0.Y, p1.Y)*scale, max(p0.Y, p1.Y)*scale
-	if !geometryFinite(sx0, sx1, sy0, sy1) {
+	if !finite4(sx0, sx1, sy0, sy1) {
 		return image.Rectangle{}, false
 	}
 	x0, x1 := renderSubClipInterval(sx0, sx1, bounds.Min.X*samples, bounds.Max.X*samples)
@@ -1965,7 +1969,7 @@ func (r *Reader) renderElementMapped(ctx context.Context, part string, element E
 			return nil, err
 		}
 	}
-	if !geometryFinite(state.Opacity) || state.Opacity < 0 || state.Opacity > 1 || !geometryFillMatrixFinite(state.Matrix) {
+	if !finite1(state.Opacity) || state.Opacity < 0 || state.Opacity > 1 || !geometryFillMatrixFinite(state.Matrix) {
 		return nil, fmt.Errorf("%w: render element state", ErrInvalid)
 	}
 	if state.EdgeMode != "" && state.EdgeMode != EdgeModeAliased {
@@ -2282,15 +2286,20 @@ func runPreparedTiles[S any](r *sceneRenderer, nodes []*sceneNode, bounds image.
 	}
 	r.concurrent = true
 	r.workAtomic.Store(r.work)
+	r.exactAtomic.Store(int64(r.exact))
+	r.exactAtomicMode = true
 	r.workerCount = uint64(workers)
 	r.workAtomicMode = true
 	defer func() {
 		var returned uint64
 		for i := range acquired {
-			returned += states[i].workLocal
+			returned += states[i].workLocal + states[i].imageCache.workLocal
 			states[i].workLocal = 0
+			states[i].imageCache.workLocal = 0
 		}
 		r.work = r.workAtomic.Load() + returned
+		r.exact = int(max(0, r.exactAtomic.Load()))
+		r.exactAtomicMode = false
 		r.workAtomicMode = false
 		r.concurrent = false
 	}()
@@ -2537,7 +2546,7 @@ func renderBoundsToPageRect(bounds image.Rectangle, options RenderOptions, devTr
 			Width:  float64(bounds.Dx()) / scale,
 			Height: float64(bounds.Dy()) / scale,
 		}
-		if !geometryFinite(rect.X, rect.Y, rect.Width, rect.Height, rect.X+rect.Width, rect.Y+rect.Height) {
+		if !finite6(rect.X, rect.Y, rect.Width, rect.Height, rect.X+rect.Width, rect.Y+rect.Height) {
 			return Rect{}, fmt.Errorf("%w: element page bounds overflow", ErrLimit)
 		}
 		return rect, nil
@@ -2566,7 +2575,7 @@ func renderBoundsToPageRect(bounds image.Rectangle, options RenderOptions, devTr
 		maxX, maxY = max(maxX, pt.X), max(maxY, pt.Y)
 	}
 	width, height := maxX-minX, maxY-minY
-	if !geometryFinite(width, height) {
+	if !finite2(width, height) {
 		return Rect{}, fmt.Errorf("%w: element page bounds overflow", ErrLimit)
 	}
 	return Rect{X: minX, Y: minY, Width: width, Height: height}, nil
@@ -2643,7 +2652,7 @@ func validateSceneOutput(bounds image.Rectangle, transform Matrix, options scene
 	if options.outputColor > PrintColorMonochrome {
 		return 0, fmt.Errorf("%w: print output color mode", ErrInvalid)
 	}
-	if options.workers < 0 || !geometryFinite(options.hdrPeakNits) || options.hdrPeakNits < 0 || options.samples != 1 && options.samples != 2 && options.samples != 4 && options.samples != 8 || !geometryFinite(options.tolerance) || options.tolerance <= 0 || options.pixels < 0 || options.elements < 0 || options.edges < 0 || options.glyphs < 0 || options.fonts < 0 || options.fontBytes < 0 || options.images < 0 || options.imageBytes < 0 || options.profiles < 0 || options.profileBytes < 0 || !geometryFillMatrixFinite(transform) {
+	if options.workers < 0 || !finite1(options.hdrPeakNits) || options.hdrPeakNits < 0 || options.samples != 1 && options.samples != 2 && options.samples != 4 && options.samples != 8 || !finite1(options.tolerance) || options.tolerance <= 0 || options.pixels < 0 || options.elements < 0 || options.edges < 0 || options.glyphs < 0 || options.fonts < 0 || options.fontBytes < 0 || options.images < 0 || options.imageBytes < 0 || options.profiles < 0 || options.profileBytes < 0 || !geometryFillMatrixFinite(transform) {
 		return 0, fmt.Errorf("%w: scene render options", ErrInvalid)
 	}
 	if options.edges > int(^uint(0)>>1)/4 {
@@ -2839,7 +2848,7 @@ func (r *sceneRenderer) node(element Element, transform Matrix, aliased bool, de
 			err = wrapPartError(properties.Part, kind, err)
 		}
 	}()
-	if !geometryFinite(properties.Opacity) || properties.Opacity < 0 || properties.Opacity > 1 {
+	if !finite1(properties.Opacity) || properties.Opacity < 0 || properties.Opacity > 1 {
 		return nil, fmt.Errorf("%w: element opacity", ErrInvalid)
 	}
 	if properties.RenderTransform != nil {
@@ -3022,7 +3031,7 @@ func (r *sceneRenderer) region(edges []geometryEdge, rule GeometryFillRule, alia
 			edges[i].start.Y *= scale
 			edges[i].end.X *= scale
 			edges[i].end.Y *= scale
-			if !geometryFinite(edges[i].start.X, edges[i].start.Y, edges[i].end.X, edges[i].end.Y) {
+			if !finite4(edges[i].start.X, edges[i].start.Y, edges[i].end.X, edges[i].end.Y) {
 				return rasterRegion{}, fmt.Errorf("%w: scene sampling coordinates", ErrLimit)
 			}
 		}
@@ -3056,7 +3065,7 @@ func (r *sceneRenderer) brushMode(brush *Brush, transform Matrix, aliased bool, 
 		}
 		return r.printRuntime.previewSample(native), nil
 	}
-	if brush == nil || !geometryFinite(brush.Opacity) || brush.Opacity < 0 || brush.Opacity > 1 {
+	if brush == nil || !finite1(brush.Opacity) || brush.Opacity < 0 || brush.Opacity > 1 {
 		return nil, fmt.Errorf("%w: scene brush", ErrInvalid)
 	}
 	if err := r.charge(1 + uint64(len(brush.Stops))); err != nil {
@@ -3134,8 +3143,9 @@ func (r *sceneRenderer) brushMode(brush *Brush, transform Matrix, aliased bool, 
 			return nil, err
 		}
 		cached := r.brushMeta.sampleCached
+		needLock := r.brushMeta.visual
 		r.hasFiltered = true
-		r.brushMeta = sceneBrushMeta{visual: true, sampleCached: cached}
+		r.brushMeta = sceneBrushMeta{visual: needLock, sampleCached: cached}
 		return sample, nil
 	default:
 		return nil, fmt.Errorf("%w: scene brush kind %d", ErrUnsupported, brush.Kind)
@@ -3145,7 +3155,7 @@ func (r *sceneRenderer) brushMode(brush *Brush, transform Matrix, aliased bool, 
 // recordHDRPeakNits 并发安全地记录当前页面实际走HDR PQ或HLG路径的最大标称峰值亮度
 // 入参: peak 本图像源的标称峰值亮度（cd/m²）
 func (r *sceneRenderer) recordHDRPeakNits(peak float64) {
-	if !(peak > 0) || !geometryFinite(peak) {
+	if !(peak > 0) || !finite1(peak) {
 		return
 	}
 	for {
@@ -3582,7 +3592,7 @@ func renderAxisAlignedClipRect(region rasterRegion, aliased bool, samples int, s
 	var vEdges [2]geometryEdge
 	count := 0
 	for _, edge := range region.edges {
-		if !geometryFinite(edge.start.X, edge.start.Y, edge.end.X, edge.end.Y) {
+		if !finite4(edge.start.X, edge.start.Y, edge.end.X, edge.end.Y) {
 			return image.Rectangle{}, false
 		}
 		if edge.start.Y == edge.end.Y {

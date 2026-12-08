@@ -195,7 +195,7 @@ func (m Matrix) Inverse() (Matrix, error) {
 	}
 	n := Matrix{A: (d / det) / sx, B: (-b / det) / sy, C: (-c / det) / sx, D: (a / det) / sy}
 	n.E, n.F = -(n.A*m.E + n.C*m.F), -(n.B*m.E + n.D*m.F)
-	if !geometryFinite(n.A, n.B, n.C, n.D, n.E, n.F) {
+	if !finite6(n.A, n.B, n.C, n.D, n.E, n.F) {
 		return geometryExactInverse(m)
 	}
 	return n, nil
@@ -221,7 +221,7 @@ func geometryExactInverse(m Matrix) (Matrix, error) {
 	for i, numerator := range numerators {
 		v[i], _ = new(big.Rat).Quo(numerator, det).Float64()
 	}
-	if !geometryFinite(v[:]...) {
+	if !finite6(v[0], v[1], v[2], v[3], v[4], v[5]) {
 		return Matrix{}, fmt.Errorf("%w: inverse exceeds finite float64 range", ErrLimit)
 	}
 	return Matrix{v[0], v[1], v[2], v[3], v[4], v[5]}, nil
@@ -395,7 +395,7 @@ func parseGeometryLimited(s string, charge func(int, int) error) (*Geometry, err
 					IsStroked: true,
 				}
 			}
-			if !geometryFinite(segment.Point.X, segment.Point.Y, segment.Control1.X, segment.Control1.Y, segment.Control2.X, segment.Control2.Y) {
+			if !finite6(segment.Point.X, segment.Point.Y, segment.Control1.X, segment.Control1.Y, segment.Control2.X, segment.Control2.Y) {
 				p.fail("resolved coordinates exceed finite float64 range")
 			}
 			current = segment.Point
@@ -435,7 +435,7 @@ func (g *Geometry) Bounds() (Rect, error) {
 		return Rect{}, fmt.Errorf("%w: nil geometry", ErrInvalid)
 	}
 	update := func(p Point) error {
-		if !geometryFinite(p.X, p.Y) {
+		if !finite2(p.X, p.Y) {
 			return fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrLimit)
 		}
 		if !have {
@@ -450,14 +450,14 @@ func (g *Geometry) Bounds() (Rect, error) {
 	var arcBuf [8]Point
 	for _, f := range g.Figures {
 		current := f.StartPoint
-		if !geometryFinite(current.X, current.Y) {
+		if !finite2(current.X, current.Y) {
 			return Rect{}, fmt.Errorf("%w: non-finite figure coordinate", ErrInvalid)
 		}
 		if err := update(current); err != nil {
 			return Rect{}, err
 		}
 		for _, s := range f.Segments {
-			if !geometryFinite(s.Point.X, s.Point.Y) {
+			if !finite2(s.Point.X, s.Point.Y) {
 				return Rect{}, fmt.Errorf("%w: non-finite segment coordinate", ErrInvalid)
 			}
 			if err := update(s.Point); err != nil {
@@ -475,7 +475,7 @@ func (g *Geometry) Bounds() (Rect, error) {
 					controls = ctrlBuf[:3]
 				}
 				for _, p := range controls {
-					if !geometryFinite(p.X, p.Y) {
+					if !finite2(p.X, p.Y) {
 						return Rect{}, fmt.Errorf("%w: non-finite curve coordinate", ErrInvalid)
 					}
 				}
@@ -513,7 +513,7 @@ func (g *Geometry) Bounds() (Rect, error) {
 	if r.Y+r.Height < maxY {
 		r.Height = math.Nextafter(r.Height, math.Inf(1))
 	}
-	if !geometryFinite(r.Width, r.Height) {
+	if !finite2(r.Width, r.Height) {
 		return Rect{}, fmt.Errorf("%w: bounds exceed finite float64 range", ErrLimit)
 	}
 	return r, nil
@@ -524,7 +524,7 @@ func (g *Geometry) Bounds() (Rect, error) {
 // 返回: []Point 轴向边界候选点，各点仅一个分量对应弧段极值, error 错误信息
 func geometryArcExtremaInto(dst []Point, start Point, s GeometrySegment) ([]Point, error) {
 	rx, ry := s.RadiusX, s.RadiusY
-	if !geometryFinite(rx, ry, s.RotationAngle) || rx < 0 || ry < 0 {
+	if !finite3(rx, ry, s.RotationAngle) || rx < 0 || ry < 0 {
 		return nil, fmt.Errorf("%w: invalid arc radii or rotation", ErrInvalid)
 	}
 	if start == s.Point || rx == 0 || ry == 0 {
@@ -556,7 +556,7 @@ func geometryArcExtremaInto(dst []Point, start Point, s GeometrySegment) ([]Poin
 	}
 	x := geometryLinearCombination(0, cos, dx, sin, dy)
 	y := geometryLinearCombination(0, -sin, dx, cos, dy)
-	if !geometryFinite(x, y) {
+	if !finite2(x, y) {
 		return nil, fmt.Errorf("%w: rotated arc chord exceeds finite float64 range", ErrLimit)
 	}
 	u, v, norm, exponent := geometryArcRatios(x, rx, y, ry)
@@ -569,7 +569,7 @@ func geometryArcExtremaInto(dst []Point, start Point, s GeometrySegment) ([]Poin
 		h = 1
 		norm, exponent = 1, 0
 	}
-	if !geometryFinite(rx, ry) || norm == 0 {
+	if !finite2(rx, ry) || norm == 0 {
 		return nil, fmt.Errorf("%w: arc normalization exceeds float64 range", ErrLimit)
 	}
 	k := math.Sqrt((1 - h) * (1 + h))
@@ -585,7 +585,7 @@ func geometryArcExtremaInto(dst []Point, start Point, s GeometrySegment) ([]Poin
 	signs := [2]float64{1, -1}
 	for axis, coefficients := range axes {
 		support := math.Hypot(coefficients[0], coefficients[1])
-		if !geometryFinite(support) {
+		if !finite1(support) {
 			return nil, fmt.Errorf("%w: arc axis radius exceeds finite float64 range", ErrLimit)
 		}
 		if support == 0 {
@@ -619,7 +619,7 @@ func geometryArcExtremaInto(dst []Point, start Point, s GeometrySegment) ([]Poin
 			} else {
 				value = geometryLinearCombination(midpoint, support, sign, -support, centerOffset)
 			}
-			if !geometryFinite(value) {
+			if !finite1(value) {
 				return nil, fmt.Errorf("%w: arc extrema exceed finite float64 range", ErrLimit)
 			}
 			p := start
@@ -704,7 +704,7 @@ func geometryHalfDifference(a, b float64) float64 {
 // 返回: float64 舍入后的线性组合
 func geometryLinearCombination(base, a, x, b, y float64) float64 {
 	v := math.FMA(a, x, math.FMA(b, y, base))
-	if geometryFinite(v) {
+	if finite1(v) {
 		return v
 	}
 	r := new(big.Rat).SetFloat64(base)
@@ -804,12 +804,47 @@ func geometryPoint(x, y float64, base Point, relative bool) Point {
 	return Point{x, y}
 }
 
+// finite1 判断单个浮点数是否为有限实数
+// 入参: a 浮点数
+// 返回: bool 非NaN且非无穷时为真
+func finite1(a float64) bool {
+	return a-a == 0
+}
+
+// finite2 判断两个浮点数是否均为有限实数
+// 入参: a, b 浮点数
+// 返回: bool 均为有限实数时为真
+func finite2(a, b float64) bool {
+	return (a-a)+(b-b) == 0
+}
+
+// finite3 判断三个浮点数是否均为有限实数
+// 入参: a, b, c 浮点数
+// 返回: bool 均为有限实数时为真
+func finite3(a, b, c float64) bool {
+	return (a-a)+(b-b)+(c-c) == 0
+}
+
+// finite4 判断四个浮点数是否均为有限实数
+// 入参: a, b, c, d 浮点数
+// 返回: bool 均为有限实数时为真
+func finite4(a, b, c, d float64) bool {
+	return (a-a)+(b-b)+(c-c)+(d-d) == 0
+}
+
+// finite6 判断六个浮点数是否均为有限实数
+// 入参: a, b, c, d, e, f 浮点数
+// 返回: bool 均为有限实数时为真
+func finite6(a, b, c, d, e, f float64) bool {
+	return (a-a)+(b-b)+(c-c)+(d-d)+(e-e)+(f-f) == 0
+}
+
 // geometryFinite 检查有限数值
 // 入参: values 浮点数列表
 // 返回: bool 所有数值均非NaN或无穷时为真
 func geometryFinite(values ...float64) bool {
 	for _, v := range values {
-		if math.IsNaN(v) || math.IsInf(v, 0) {
+		if v-v != 0 {
 			return false
 		}
 	}
@@ -916,7 +951,7 @@ func (p *geometryScanner) number() float64 {
 		}
 	}
 	v, err := strconv.ParseFloat(p.text[start:p.pos], 64)
-	if err != nil || !geometryFinite(v) {
+	if err != nil || !finite1(v) {
 		p.fail("number exceeds finite float64 range")
 	}
 	return v
@@ -936,7 +971,7 @@ func (p *geometryScanner) digits() bool {
 // 入参: g 输入几何, transform 设备变换, tolerance 正的有限误差容限, maxEdges 非负输出边数及细分预算
 // 返回: []geometryEdge 有向填充边, error 非法输入、预算或数值范围错误
 func geometryFillEdges(g *Geometry, transform Matrix, tolerance float64, maxEdges int) ([]geometryEdge, error) {
-	if g == nil || !geometryFinite(tolerance) || tolerance <= 0 || maxEdges < 0 {
+	if g == nil || !finite1(tolerance) || tolerance <= 0 || maxEdges < 0 {
 		return nil, fmt.Errorf("%w: invalid fill geometry or flattening parameters", ErrInvalid)
 	}
 	if g.FillRule != GeometryEvenOdd && g.FillRule != GeometryNonZero {
@@ -952,7 +987,7 @@ func geometryFillEdges(g *Geometry, transform Matrix, tolerance float64, maxEdge
 		}
 	}
 	for _, figure := range g.Figures {
-		if !geometryFinite(figure.StartPoint.X, figure.StartPoint.Y) {
+		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
 			return nil, fmt.Errorf("%w: non-finite fill start point", ErrInvalid)
 		}
 		for _, segment := range figure.Segments {
@@ -1011,22 +1046,22 @@ func geometryFillEdges(g *Geometry, transform Matrix, tolerance float64, maxEdge
 // 入参: m 待检查矩阵
 // 返回: bool 系数是否均为有限值
 func geometryFillMatrixFinite(m Matrix) bool {
-	return geometryFinite(m.A, m.B, m.C, m.D, m.E, m.F)
+	return finite6(m.A, m.B, m.C, m.D, m.E, m.F)
 }
 
 // geometryFillValidateSegment 检查线段枚举及其有效参数，不解释未使用的控制点字段
 // 入参: s 待检查线段
 // 返回: error 非法线段错误
 func geometryFillValidateSegment(s GeometrySegment) error {
-	valid := geometryFinite(s.Point.X, s.Point.Y)
+	valid := finite2(s.Point.X, s.Point.Y)
 	switch s.Kind {
 	case GeometryLine:
 	case GeometryQuadratic:
-		valid = valid && geometryFinite(s.Control1.X, s.Control1.Y)
+		valid = valid && finite2(s.Control1.X, s.Control1.Y)
 	case GeometryCubic:
-		valid = valid && geometryFinite(s.Control1.X, s.Control1.Y, s.Control2.X, s.Control2.Y)
+		valid = valid && finite4(s.Control1.X, s.Control1.Y, s.Control2.X, s.Control2.Y)
 	case GeometryArc:
-		valid = valid && geometryFinite(s.RadiusX, s.RadiusY, s.RotationAngle) && s.RadiusX >= 0 && s.RadiusY >= 0
+		valid = valid && finite3(s.RadiusX, s.RadiusY, s.RotationAngle) && s.RadiusX >= 0 && s.RadiusY >= 0
 	default:
 		valid = false
 	}
@@ -1041,7 +1076,7 @@ func geometryFillValidateSegment(s GeometrySegment) error {
 // 返回: Point 设备坐标, error 超出浮点表示范围的错误
 func geometryFillPoint(m Matrix, p Point) (Point, error) {
 	q := Point{geometryLinearCombination(m.E, m.A, p.X, m.C, p.Y), geometryLinearCombination(m.F, m.B, p.X, m.D, p.Y)}
-	if !geometryFinite(q.X, q.Y) {
+	if !finite2(q.X, q.Y) {
 		return Point{}, fmt.Errorf("%w: fill coordinate overflow", ErrLimit)
 	}
 	return q, nil
@@ -1127,11 +1162,11 @@ func (b *geometryFillBuilder) arc(start Point, s GeometrySegment, m Matrix, firs
 		chordExponent = -512
 	}
 	x, y := geometryLinearCombination(0, cos, dx, sin, dy), geometryLinearCombination(0, -sin, dx, cos, dy)
-	if !geometryFinite(x, y) {
+	if !finite2(x, y) {
 		return fmt.Errorf("%w: fill arc chord overflow", ErrLimit)
 	}
 	u, v, norm, exponent := geometryArcRatios(x, rx, y, ry)
-	if !geometryFinite(u, v, norm) || norm <= 0 {
+	if !finite3(u, v, norm) || norm <= 0 {
 		return fmt.Errorf("%w: fill arc chord precision exhausted", ErrLimit)
 	}
 	exponent += chordExponent
@@ -1142,7 +1177,7 @@ func (b *geometryFillBuilder) arc(start Point, s GeometrySegment, m Matrix, firs
 		rx, ry = math.Ldexp(mx*norm, ex+exponent), math.Ldexp(my*norm, ey+exponent)
 		h = 1
 	}
-	if !geometryFinite(rx, ry) {
+	if !finite2(rx, ry) {
 		return fmt.Errorf("%w: fill arc normalization overflow", ErrLimit)
 	}
 	k := math.Sqrt((1 - h) * (1 + h))

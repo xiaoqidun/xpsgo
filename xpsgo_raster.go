@@ -22,6 +22,7 @@ import (
 	"math/big"
 	"math/bits"
 	"slices"
+	"sync/atomic"
 )
 
 const (
@@ -102,6 +103,23 @@ type rasterBandPosition struct {
 	exact *big.Rat
 }
 
+// rasterRegionYEdge 保存按纵坐标升序排列的非水平边及水平范围，供视觉画刷快速区间射线判定使用
+type rasterRegionYEdge struct {
+	a, b      Point
+	minX      float64
+	maxX      float64
+	direction int
+}
+
+// rasterRegionYIndex 保存单个填充区域的Y轴排序边表与前缀最大上界，加速VisualBrush逐点包含检测
+type rasterRegionYIndex struct {
+	minX       float64
+	minY       float64
+	maxY       float64
+	edges      []rasterRegionYEdge
+	prefixMaxY []float64
+}
+
 // makeRasterFullMaskRow 预构建全满覆盖字节块，用于快速填充整段二值掩模
 // 返回: [256]byte 全为255的常量填充块
 func makeRasterFullMaskRow() [256]byte {
@@ -167,7 +185,7 @@ func rasterRegionsCoverageBudget(regions []rasterRegion, bounds image.Rectangle,
 		before := len(prepared)
 		for _, edge := range region.edges {
 			a, b, direction := edge.start, edge.end, 1
-			if !geometryFinite(a.X, a.Y, b.X, b.Y) {
+			if !finite4(a.X, a.Y, b.X, b.Y) {
 				return nil, fmt.Errorf("%w: non-finite raster edge", ErrInvalid)
 			}
 			if a.Y == b.Y {
@@ -427,9 +445,9 @@ func rasterAliasedEdgeCol(edge rasterEdge, origin, width int, y float64, exact *
 	}
 	dx, dy := edge.end.X-edge.start.X, edge.end.Y-edge.start.Y
 	lo, hi := 0, width
-	if dy > 0 && geometryFinite(dx, dy) {
+	if dy > 0 && finite2(dx, dy) {
 		xEst := edge.start.X + (y-edge.start.Y)*(dx/dy)
-		if geometryFinite(xEst) {
+		if finite1(xEst) {
 			cand := int(math.Ceil(xEst - 0.5 - float64(origin)))
 			if cand >= 0 && cand <= width {
 				atCand := true
@@ -584,7 +602,7 @@ func rasterIntersection(a, b Point, y float64, exact *int) (float64, error) {
 	negative, positive := math.Inf(-1), math.Inf(1)
 	n, d, dx := y-a.Y, b.Y-a.Y, b.X-a.X
 	dlo, dhi := math.Nextafter(d, negative), math.Nextafter(d, positive)
-	if geometryFinite(n, d, dx, dlo, dhi) && dlo > 0 {
+	if finite4(n, d, dx, dlo) && finite1(dhi) && dlo > 0 {
 		tlo := max(0, math.Nextafter(max(0, math.Nextafter(n, negative))/dhi, negative))
 		thi := min(1, math.Nextafter(math.Nextafter(n, positive)/dlo, positive))
 		dxlo, dxhi := math.Nextafter(dx, negative), math.Nextafter(dx, positive)
@@ -592,7 +610,7 @@ func rasterIntersection(a, b Point, y float64, exact *int) (float64, error) {
 		lo := math.Nextafter(a.X+math.Nextafter(min(p0, p1, p2, p3), negative), negative)
 		hi := math.Nextafter(a.X+math.Nextafter(max(p0, p1, p2, p3), positive), positive)
 		spacing := max(math.Abs(math.Nextafter(lo, positive)-lo), math.Abs(math.Nextafter(hi, positive)-hi))
-		if geometryFinite(lo, hi, spacing) && hi-lo <= max(1e-9, 16*spacing) {
+		if finite3(lo, hi, spacing) && hi-lo <= max(1e-9, 16*spacing) {
 			return lo + (hi-lo)/2, nil
 		}
 	}
@@ -639,11 +657,96 @@ func rasterAtOrRight(a, b, p Point, exact *int) (bool, error) {
 	left, right := (b.X-a.X)*(p.Y-a.Y), (p.X-a.X)*(b.Y-a.Y)
 	errorBound := (math.Abs(left)+math.Abs(right))*rasterAtOrRightEps + 16*math.SmallestNonzeroFloat64
 	difference := left - right
-	if geometryFinite(left, right, errorBound, difference) && math.Abs(difference) > errorBound {
+	if finite4(left, right, errorBound, difference) && math.Abs(difference) > errorBound {
 		return difference < 0, nil
 	}
 	if err := rasterExactCharge(exact); err != nil {
 		return false, err
+	}
+	ax, ay := new(big.Rat).SetFloat64(a.X), new(big.Rat).SetFloat64(a.Y)
+	bx, by := new(big.Rat).SetFloat64(b.X), new(big.Rat).SetFloat64(b.Y)
+	px, py := new(big.Rat).SetFloat64(p.X), new(big.Rat).SetFloat64(p.Y)
+	l := new(big.Rat).Mul(new(big.Rat).Sub(bx, ax), new(big.Rat).Sub(py, ay))
+	r := new(big.Rat).Mul(new(big.Rat).Sub(px, ax), new(big.Rat).Sub(by, ay))
+	return l.Cmp(r) <= 0, nil
+}
+
+// buildRasterRegionYIndex 为视觉画刷内部填充区域构建按minY升序排列及前缀maxY加速索引
+// 入参: region 待索引填充区域
+// 返回: *rasterRegionYIndex 只读Y轴区间索引，无有效非水平边时返回nil
+func buildRasterRegionYIndex(region rasterRegion) *rasterRegionYIndex {
+	if len(region.edges) == 0 {
+		return nil
+	}
+	edges := make([]rasterRegionYEdge, 0, len(region.edges))
+	minX, minY, maxY := math.Inf(1), math.Inf(1), math.Inf(-1)
+	for _, edge := range region.edges {
+		a, b, dir := edge.start, edge.end, 1
+		if a.Y == b.Y {
+			continue
+		}
+		if a.Y > b.Y {
+			a, b, dir = b, a, -1
+		}
+		loX, hiX := min(a.X, b.X), max(a.X, b.X)
+		edges = append(edges, rasterRegionYEdge{a: a, b: b, minX: loX, maxX: hiX, direction: dir})
+		if loX < minX {
+			minX = loX
+		}
+		if a.Y < minY {
+			minY = a.Y
+		}
+		if b.Y > maxY {
+			maxY = b.Y
+		}
+	}
+	if len(edges) == 0 {
+		return nil
+	}
+	slices.SortFunc(edges, func(u, v rasterRegionYEdge) int {
+		return cmp.Compare(u.a.Y, v.a.Y)
+	})
+	prefixMaxY := make([]float64, len(edges))
+	curMax := edges[0].b.Y
+	for i := range edges {
+		if edges[i].b.Y > curMax {
+			curMax = edges[i].b.Y
+		}
+		prefixMaxY[i] = curMax
+	}
+	return &rasterRegionYIndex{
+		minX:       minX,
+		minY:       minY,
+		maxY:       maxY,
+		edges:      edges,
+		prefixMaxY: prefixMaxY,
+	}
+}
+
+// rasterAtOrRightAtomic 在并发射线判定中执行浮点快速滤网并在临界不确定区间以无锁原子方式扣减精确算术预算
+// 入参: a 下纵坐标端点, b 上纵坐标端点, p 待测像素位置, exact 原子共享精确计算预算
+// 返回: bool 是否位于边上或右侧, error 精确计算预算不足错误
+func rasterAtOrRightAtomic(a, b, p Point, exact *atomic.Int64) (bool, error) {
+	if p.X >= max(a.X, b.X) {
+		return true, nil
+	}
+	if p.X < min(a.X, b.X) {
+		return false, nil
+	}
+	left, right := (b.X-a.X)*(p.Y-a.Y), (p.X-a.X)*(b.Y-a.Y)
+	errorBound := (math.Abs(left)+math.Abs(right))*rasterAtOrRightEps + 16*math.SmallestNonzeroFloat64
+	difference := left - right
+	if finite4(left, right, errorBound, difference) && math.Abs(difference) > errorBound {
+		return difference < 0, nil
+	}
+	for {
+		cur := exact.Load()
+		if cur <= 0 {
+			return false, fmt.Errorf("%w: raster exact arithmetic work", ErrLimit)
+		}
+		if exact.CompareAndSwap(cur, cur-1) {
+			break
+		}
 	}
 	ax, ay := new(big.Rat).SetFloat64(a.X), new(big.Rat).SetFloat64(a.Y)
 	bx, by := new(big.Rat).SetFloat64(b.X), new(big.Rat).SetFloat64(b.Y)
@@ -674,7 +777,7 @@ func rasterAreaSpan(difference []float64, origin int, left0, left1, right0, righ
 	if err := rasterSweepCharge(work, 16, maxWork); err != nil {
 		return err
 	}
-	if len(difference) == 0 || !geometryFinite(left0, left1, right0, right1, height) || height <= 0 || height > 1 || left0 > right0 || left1 > right1 {
+	if len(difference) == 0 || !(finite4(left0, left1, right0, right1) && finite1(height)) || height <= 0 || height > 1 || left0 > right0 || left1 > right1 {
 		return fmt.Errorf("%w: raster area span parameters", ErrInvalid)
 	}
 	width := len(difference) - 1
@@ -757,7 +860,7 @@ func rasterAreaSpan(difference []float64, origin int, left0, left1, right0, righ
 				a.Mul(&a, &bandHeight)
 				area, _ = a.Float64()
 			}
-			if !geometryFinite(area) || area < 0 || area > height {
+			if !finite1(area) || area < 0 || area > height {
 				return fmt.Errorf("%w: raster area numerical range", ErrLimit)
 			}
 			if err := rasterAreaAdd(difference, i, i+1, area); err != nil {
@@ -782,7 +885,7 @@ func rasterAreaFast(leftMin, leftMax, rightMin, rightMax, x, height float64) (fl
 	left := rasterAreaFloatIntegral(leftMin, leftMax, x)
 	right := rasterAreaFloatIntegral(rightMin, rightMax, x)
 	area := right.sub(left).mul(rasterAreaInterval{height, height})
-	if !geometryFinite(area.low, area.high) || area.low <= 0 {
+	if !finite2(area.low, area.high) || area.low <= 0 {
 		return 0, false
 	}
 	area.high = min(area.high, height)
@@ -846,7 +949,7 @@ func (v rasterAreaInterval) mul(other rasterAreaInterval) rasterAreaInterval {
 // 入参: other 正除数的区间
 // 返回: rasterAreaInterval 向外舍入的结果，非法除数区间返回非有限值
 func (v rasterAreaInterval) quo(other rasterAreaInterval) rasterAreaInterval {
-	if other.low <= 0 || !geometryFinite(other.low, other.high) {
+	if other.low <= 0 || !finite2(other.low, other.high) {
 		return rasterAreaInterval{math.NaN(), math.NaN()}
 	}
 	return rasterAreaInterval{max(0, math.Nextafter(max(0, v.low)/other.high, math.Inf(-1))), math.Nextafter(v.high/other.low, math.Inf(1))}
@@ -859,11 +962,11 @@ func rasterAreaAdd(difference []float64, start, end int, area float64) error {
 	if area == 0 || start == end {
 		return nil
 	}
-	if !geometryFinite(difference[start], difference[end]) {
+	if !finite2(difference[start], difference[end]) {
 		return fmt.Errorf("%w: non-finite raster difference entry", ErrInvalid)
 	}
 	a, b := difference[start]+area, difference[end]-area
-	if !geometryFinite(a, b) {
+	if !finite2(a, b) {
 		return fmt.Errorf("%w: raster difference accumulation overflow", ErrLimit)
 	}
 	difference[start], difference[end] = a, b

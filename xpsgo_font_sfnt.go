@@ -356,7 +356,7 @@ func parseCFFFontWithOptions(set *cffSet, index int, tolerateEncoding bool) (*cf
 		target   *float64
 	}{{0x0c06, &font.charstringType}, {0x0c05, &font.paintType}, {0x0c08, nil}} {
 		if operands, present := dict.value(item.operator); present {
-			if len(operands) != 1 || !geometryFinite(operands[0].value) {
+			if len(operands) != 1 || !finite1(operands[0].value) {
 				return nil, fmt.Errorf("%w: CFF font parameter %d", ErrInvalid, item.operator)
 			}
 			if item.target != nil {
@@ -488,7 +488,7 @@ func (p *cffFontParser) fontDict(dict cffDict, private bool) (cffFontDict, error
 		for i := range v {
 			v[i] = operands[i].value
 		}
-		if !geometryFinite(v[:]...) {
+		if !finite6(v[0], v[1], v[2], v[3], v[4], v[5]) {
 			return result, fmt.Errorf("%w: non-finite CFF FontMatrix", ErrInvalid)
 		}
 		result.matrix = &Matrix{v[0], v[1], v[2], v[3], v[4], v[5]}
@@ -590,7 +590,7 @@ func cffTranslateGlyph(geometry *Geometry, offset Point) error {
 		figure := &geometry.Figures[i]
 		figure.StartPoint.X += offset.X
 		figure.StartPoint.Y += offset.Y
-		if !geometryFinite(figure.StartPoint.X, figure.StartPoint.Y) {
+		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
 			return fmt.Errorf("%w: CFF component translation overflow", ErrLimit)
 		}
 		for j := range figure.Segments {
@@ -602,7 +602,7 @@ func cffTranslateGlyph(geometry *Geometry, offset Point) error {
 			for _, point := range points {
 				point.X += offset.X
 				point.Y += offset.Y
-				if !geometryFinite(point.X, point.Y) {
+				if !finite2(point.X, point.Y) {
 					return fmt.Errorf("%w: CFF component translation overflow", ErrLimit)
 				}
 			}
@@ -1024,7 +1024,7 @@ func (f *fontSource) trueTypeOriginShift(glyph *trueTypeGlyph) (float64, error) 
 	if !glyph.metricsPositionKnown {
 		origin = glyph.metricsTransform.Transform(origin)
 	}
-	if !geometryFinite(origin.X) {
+	if !finite1(origin.X) {
 		return 0, fmt.Errorf("%w: non-finite composite metrics origin", ErrLimit)
 	}
 	return -origin.X, nil
@@ -1420,7 +1420,7 @@ func (f *fontSource) selectBitmapOutlineStrike(ppem uint16, vertical bool) (font
 // 入参: targetX 目标横轴像素字号, targetY 目标纵轴像素字号, vertical 是否竖排方向, charge 可选预算及取消回调
 // 返回: fontBitmapSelection 选中的strike与缩放信息, bool 是否找到可用strike, error 参数、目录、预算或取消错误
 func (f *fontSource) selectBitmapStrikeNearest(targetX, targetY float64, vertical bool, charge func(uint64) error) (fontBitmapSelection, bool, error) {
-	if f == nil || f.metrics == nil || !geometryFinite(targetX, targetY) || targetX < 0 || targetY < 0 || (targetX == 0) != (targetY == 0) {
+	if f == nil || f.metrics == nil || !finite2(targetX, targetY) || targetX < 0 || targetY < 0 || (targetX == 0) != (targetY == 0) {
 		return fontBitmapSelection{}, false, fmt.Errorf("%w: bitmap source or target ppem", ErrInvalid)
 	}
 	if targetX > 0 {
@@ -1536,7 +1536,7 @@ func fontBitmapMaskToGeometry(mask *image.Alpha, designX, designY func(int) floa
 	for _, rect := range rects {
 		x0, x1 := designX(rect.x0), designX(rect.x1)
 		yTop, yBot := designY(rect.y0), designY(rect.y1)
-		if !geometryFinite(x0, x1, yTop, yBot) {
+		if !finite4(x0, x1, yTop, yBot) {
 			return nil, fmt.Errorf("%w: bitmap outline coordinate overflow", ErrLimit)
 		}
 		if yBot > yTop {
@@ -1596,7 +1596,7 @@ func (f *fontSource) glyphDesignBox(gid uint16) (Rect, bool, error) {
 				return Rect{}, false, err
 			}
 			x := glyph.bounds.X + shiftX
-			if !geometryFinite(x) {
+			if !finite1(x) {
 				return Rect{}, false, fmt.Errorf("%w: non-finite composite glyph bounds", ErrLimit)
 			}
 			return Rect{X: x, Y: glyph.bounds.Y, Width: glyph.bounds.Width, Height: glyph.bounds.Height}, true, nil
@@ -1680,7 +1680,7 @@ func (f *cffFont) designMatrix(gid uint16, unitsPerEm uint16) (Matrix, error) {
 	}
 	u := float64(unitsPerEm)
 	matrix = (Matrix{A: u, D: u}).Mul(matrix)
-	if !geometryFinite(matrix.A, matrix.B, matrix.C, matrix.D, matrix.E, matrix.F) {
+	if !finite6(matrix.A, matrix.B, matrix.C, matrix.D, matrix.E, matrix.F) {
 		return Matrix{}, fmt.Errorf("%w: CFF design matrix overflow", ErrLimit)
 	}
 	return matrix, nil
@@ -1693,7 +1693,7 @@ func fontTransformOutline(geometry *Geometry, matrix Matrix) error {
 	for i := range geometry.Figures {
 		figure := &geometry.Figures[i]
 		figure.StartPoint = matrix.Transform(figure.StartPoint)
-		if !geometryFinite(figure.StartPoint.X, figure.StartPoint.Y) {
+		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
 			return fmt.Errorf("%w: transformed font contour overflow", ErrLimit)
 		}
 		for j := range figure.Segments {
@@ -1711,7 +1711,7 @@ func fontTransformOutline(geometry *Geometry, matrix Matrix) error {
 			}
 			for _, point := range points[:count] {
 				*point = matrix.Transform(*point)
-				if !geometryFinite(point.X, point.Y) {
+				if !finite2(point.X, point.Y) {
 					return fmt.Errorf("%w: transformed font curve overflow", ErrLimit)
 				}
 			}
@@ -2079,7 +2079,7 @@ func (f *trueTypeFont) readComposite(g *trueTypeGlyph, r *trueTypeCursor, budget
 		base := len(g.points)
 		for _, point := range child.points {
 			point.point = m.Transform(point.point)
-			if !geometryFinite(point.point.X, point.point.Y) {
+			if !finite2(point.point.X, point.point.Y) {
 				return fmt.Errorf("%w: non-finite composite point", ErrLimit)
 			}
 			g.points = append(g.points, point)
@@ -2091,7 +2091,7 @@ func (f *trueTypeFont) readComposite(g *trueTypeGlyph, r *trueTypeCursor, budget
 			g.metricsGlyph = child.metricsGlyph
 			g.metricsBounds = child.metricsBounds
 			g.metricsTransform = m.Mul(child.metricsTransform)
-			if !geometryFinite(g.metricsTransform.A, g.metricsTransform.B, g.metricsTransform.C, g.metricsTransform.D, g.metricsTransform.E, g.metricsTransform.F) {
+			if !finite6(g.metricsTransform.A, g.metricsTransform.B, g.metricsTransform.C, g.metricsTransform.D, g.metricsTransform.E, g.metricsTransform.F) {
 				return fmt.Errorf("%w: non-finite composite metrics transform", ErrLimit)
 			}
 			g.metricsPositionKnown = child.metricsPositionKnown && *m == IdentityMatrix()

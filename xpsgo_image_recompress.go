@@ -22,12 +22,12 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"image/png"
 	"maps"
 	"math"
 	"slices"
 	"strings"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/jxrgo"
 )
 
@@ -42,6 +42,15 @@ type imageDisplayRequirement struct {
 	uncertain       bool
 	externalProfile bool
 	directColor     bool
+}
+
+// areaDownsampleSpan 保存可分离盒滤波单个目标列在源图像上的水平覆盖区间及两端截断权重
+type areaDownsampleSpan struct {
+	ix0    int
+	ix1    int
+	wFirst float64
+	wLast  float64
+	totalW float64
 }
 
 // collectImageDisplayRequirements 扫描全包固定页面与远程资源字典计算每张图像的最大物理显示倍率
@@ -101,7 +110,7 @@ func collectImageDisplayRequirements(ctx context.Context, r *Reader, p *Package,
 			if vbW > 0 && vbH > 0 && vpW > 0 && vpH > 0 && geometryFillMatrixFinite(m) {
 				sx := (vpW / vbW) * math.Hypot(m.A, m.B)
 				sy := (vpH / vbH) * math.Hypot(m.C, m.D)
-				if geometryFinite(sx, sy) && sx > 0 && sy > 0 {
+				if finite2(sx, sy) && sx > 0 && sy > 0 {
 					req.maxScaleX = max(req.maxScaleX, sx)
 					req.maxScaleY = max(req.maxScaleY, sy)
 					req.hasBounds = true
@@ -269,7 +278,7 @@ func recompressJPEGLossless(data []byte, part string, warning func(Diagnostic), 
 	out.Grow(len(data))
 	out.Write([]byte{0xff, 0xd8})
 	hasJFIF := false
-	needSyntheticJFIF := !meta.jpegJFIF && geometryFinite(meta.dpi.X, meta.dpi.Y) && meta.dpi.X > 0 && meta.dpi.Y > 0 && (meta.dpi.X != 96 || meta.dpi.Y != 96)
+	needSyntheticJFIF := !meta.jpegJFIF && finite2(meta.dpi.X, meta.dpi.Y) && meta.dpi.X > 0 && meta.dpi.Y > 0 && (meta.dpi.X != 96 || meta.dpi.Y != 96)
 	if needSyntheticJFIF {
 		dx, errX := encodeJPEGDPI(meta.dpi.X)
 		dy, errY := encodeJPEGDPI(meta.dpi.Y)
@@ -396,20 +405,59 @@ func rasterImageToLosslessGoImage(source *rasterImage) (image.Image, bool, error
 		}
 		return dst, false, nil
 	}
-	n64 := source.pixels.(*image.NRGBA64)
-	bounds := n64.Bounds()
-	w, h := bounds.Dx(), bounds.Dy()
 	if source.colorSpace == ImageColorGray && source.hasAlpha {
 		return nil, false, fmt.Errorf("%w: grayscale alpha TIFF lossless recompression", ErrUnsupported)
 	}
-	if source.colorSpace == ImageColorGray {
-		if source.bitDepth <= 8 {
+	switch src := source.pixels.(type) {
+	case *image.Gray:
+		b := src.Bounds()
+		w, h := b.Dx(), b.Dy()
+		bilevel := true
+		for y := range h {
+			row := src.Pix[y*src.Stride : y*src.Stride+w]
+			for _, v := range row {
+				if v != 0 && v != 255 {
+					bilevel = false
+					break
+				}
+			}
+			if !bilevel {
+				break
+			}
+		}
+		return src, bilevel, nil
+	case *image.Gray16:
+		if source.bitDepth > 8 {
+			return src, false, nil
+		}
+		b := src.Bounds()
+		w, h := b.Dx(), b.Dy()
+		dst := image.NewGray(image.Rect(0, 0, w, h))
+		bilevel := true
+		for y := range h {
+			srcRow := src.Pix[y*src.Stride : y*src.Stride+w*2]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+			for x := range w {
+				v := srcRow[x*2]
+				dstRow[x] = v
+				if v != 0 && v != 255 {
+					bilevel = false
+				}
+			}
+		}
+		return dst, bilevel, nil
+	case *image.NRGBA:
+		if source.colorSpace == ImageColorGray {
+			b := src.Bounds()
+			w, h := b.Dx(), b.Dy()
 			dst := image.NewGray(image.Rect(0, 0, w, h))
 			bilevel := true
 			for y := range h {
+				srcRow := src.Pix[y*src.Stride : y*src.Stride+w*4]
+				dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
 				for x := range w {
-					v := uint8(n64.NRGBA64At(bounds.Min.X+x, bounds.Min.Y+y).R >> 8)
-					dst.SetGray(x, y, color.Gray{Y: v})
+					v := srcRow[x*4]
+					dstRow[x] = v
 					if v != 0 && v != 255 {
 						bilevel = false
 					}
@@ -417,27 +465,76 @@ func rasterImageToLosslessGoImage(source *rasterImage) (image.Image, bool, error
 			}
 			return dst, bilevel, nil
 		}
-		dst := image.NewGray16(image.Rect(0, 0, w, h))
+		return src, false, nil
+	case *image.NRGBA64:
+		bounds := src.Bounds()
+		w, h := bounds.Dx(), bounds.Dy()
+		if source.colorSpace == ImageColorGray {
+			if source.bitDepth <= 8 {
+				dst := image.NewGray(image.Rect(0, 0, w, h))
+				bilevel := true
+				for y := range h {
+					srcRow := src.Pix[y*src.Stride : y*src.Stride+w*8]
+					dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w]
+					for x := range w {
+						v := srcRow[x*8]
+						dstRow[x] = v
+						if v != 0 && v != 255 {
+							bilevel = false
+						}
+					}
+				}
+				return dst, bilevel, nil
+			}
+			dst := image.NewGray16(image.Rect(0, 0, w, h))
+			for y := range h {
+				srcRow := src.Pix[y*src.Stride : y*src.Stride+w*8]
+				dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*2]
+				for x := range w {
+					dstRow[x*2], dstRow[x*2+1] = srcRow[x*8], srcRow[x*8+1]
+				}
+			}
+			return dst, false, nil
+		}
+		if source.bitDepth <= 8 {
+			dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+			for y := range h {
+				srcRow := src.Pix[y*src.Stride : y*src.Stride+w*8]
+				dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
+				for x := range w {
+					si, di := x*8, x*4
+					dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = srcRow[si], srcRow[si+2], srcRow[si+4], srcRow[si+6]
+				}
+			}
+			return dst, false, nil
+		}
+		return src, false, nil
+	default:
+		bounds := source.pixels.Bounds()
+		w, h := bounds.Dx(), bounds.Dy()
+		if source.bitDepth <= 8 {
+			dst := image.NewNRGBA(image.Rect(0, 0, w, h))
+			for y := range h {
+				dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
+				for x := range w {
+					c := imagePixel(source.pixels, bounds.Min.X+x, bounds.Min.Y+y)
+					di := x * 4
+					dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = byte(c.R>>8), byte(c.G>>8), byte(c.B>>8), byte(c.A>>8)
+				}
+			}
+			return dst, false, nil
+		}
+		dst := image.NewNRGBA64(image.Rect(0, 0, w, h))
 		for y := range h {
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*8]
 			for x := range w {
-				dst.SetGray16(x, y, color.Gray16{Y: n64.NRGBA64At(bounds.Min.X+x, bounds.Min.Y+y).R})
+				c := imagePixel(source.pixels, bounds.Min.X+x, bounds.Min.Y+y)
+				di := x * 8
+				dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3], dstRow[di+4], dstRow[di+5], dstRow[di+6], dstRow[di+7] = byte(c.R>>8), byte(c.R), byte(c.G>>8), byte(c.G), byte(c.B>>8), byte(c.B), byte(c.A>>8), byte(c.A)
 			}
 		}
 		return dst, false, nil
 	}
-	if source.bitDepth <= 8 {
-		dst := image.NewNRGBA(image.Rect(0, 0, w, h))
-		for y := range h {
-			row := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
-			for x := range w {
-				c := n64.NRGBA64At(bounds.Min.X+x, bounds.Min.Y+y)
-				off := x * 4
-				row[off], row[off+1], row[off+2], row[off+3] = uint8(c.R>>8), uint8(c.G>>8), uint8(c.B>>8), uint8(c.A>>8)
-			}
-		}
-		return dst, false, nil
-	}
-	return n64, false, nil
 }
 
 // recompressTIFFLossless 在保留位深、色彩空间、DPI与内嵌ICC的前提下尝试最优无损TIFF压缩编码
@@ -537,47 +634,51 @@ func recompressJXRLossless(ctx context.Context, data []byte, maxPixels uint64, p
 	return out.Bytes(), nil
 }
 
-// encodeCompactPNG 使用最高压缩级别编码标准PNG并写入合法pHYs物理分辨率
+// encodeCompactPNG 使用池化gfxgo最高压缩级别编码标准PNG并写入合法pHYs物理分辨率
 // 入参: ctx 取消Context, img 源Go图像, dpix 水平DPI, dpiy 垂直DPI, maxBytes 字节上限
 // 返回: []byte 紧凑PNG字节, error 编码、预算或取消错误
 func encodeCompactPNG(ctx context.Context, img image.Image, dpix, dpiy float64, maxBytes int64) ([]byte, error) {
+	return encodeGoImagePNGLevel(ctx, img, 9, dpix, dpiy, nil, maxBytes)
+}
+
+// areaDownsampleNRGBA 在预乘Alpha空间降采样NRGBA图像，不透明图直走gfxgo高精度盒滤波，含透明图走两遍可分离盒滤波
+// 入参: ctx 取消Context, src 源八位非预乘图像, dstW 目标宽度, dstH 目标高度, opaque 是否全不透明, budget 工作预算
+// 返回: *image.NRGBA 降采样后独立图像, error 预算或取消错误
+func areaDownsampleNRGBA(ctx context.Context, src *image.NRGBA, dstW, dstH int, opaque bool, budget *resourceMergeBudget) (*image.NRGBA, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	if _, _, err := encodePNGPhysPixels(dpix, dpiy); err != nil {
-		return nil, err
+	if opaque {
+		if err := budget.charge(1 + (dstH-1)/16); err != nil {
+			return nil, err
+		}
+		resized, err := gfxgo.ResizeImageContext(ctx, src, dstW, dstH, gfxgo.FilterAuto)
+		if err != nil {
+			return nil, err
+		}
+		return &image.NRGBA{Pix: resized.Pix, Stride: resized.Stride, Rect: resized.Rect}, nil
 	}
-	var raw bytes.Buffer
-	counted := packageOutput{writer: &raw, context: ctx, limit: maxBytes}
-	encoder := png.Encoder{CompressionLevel: png.BestCompression}
-	if err := encoder.Encode(&counted, img); err != nil {
-		return nil, err
-	}
-	data := raw.Bytes()
-	const insertPos = 33
-	var out bytes.Buffer
-	outCounted := packageOutput{writer: &out, context: ctx, limit: maxBytes}
-	if _, err := outCounted.Write(data[:insertPos]); err != nil {
-		return nil, err
-	}
-	if err := encodePNGMetaChunks(&outCounted, dpix, dpiy, nil); err != nil {
-		return nil, err
-	}
-	if _, err := outCounted.Write(data[insertPos:]); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
-}
-
-// areaDownsampleNRGBA 在预乘Alpha空间使用精确浮点覆盖面积加权平均将NRGBA图像降采样至目标尺寸
-// 入参: ctx 取消Context, src 源八位非预乘图像, dstW 目标宽度, dstH 目标高度, budget 工作预算
-// 返回: *image.NRGBA 降采样后独立图像, error 预算或取消错误
-func areaDownsampleNRGBA(ctx context.Context, src *image.NRGBA, dstW, dstH int, budget *resourceMergeBudget) (*image.NRGBA, error) {
 	sb := src.Bounds()
 	srcW, srcH := sb.Dx(), sb.Dy()
 	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
 	scaleX := float64(srcW) / float64(dstW)
 	scaleY := float64(srcH) / float64(dstH)
+	spans := make([]areaDownsampleSpan, dstW)
+	for dx := range dstW {
+		sx0 := float64(dx) * scaleX
+		sx1 := float64(dx+1) * scaleX
+		ix0 := max(0, int(math.Floor(sx0)))
+		ix1 := min(srcW-1, int(math.Ceil(sx1))-1)
+		wFirst := min(sx1, float64(ix0+1)) - max(sx0, float64(ix0))
+		wLast := 0.0
+		if ix1 > ix0 {
+			wLast = min(sx1, float64(ix1+1)) - max(sx0, float64(ix1))
+		}
+		spans[dx] = areaDownsampleSpan{ix0: ix0, ix1: ix1, wFirst: wFirst, wLast: wLast, totalW: sx1 - sx0}
+	}
+	horiz := make([]float64, dstW*4)
+	acc := make([]float64, dstW*4)
+	cachedSY := -1
 	for dy := range dstH {
 		if dy&15 == 0 {
 			if err := checkContext(ctx); err != nil {
@@ -591,44 +692,61 @@ func areaDownsampleNRGBA(ctx context.Context, src *image.NRGBA, dstW, dstH int, 
 		sy1 := float64(dy+1) * scaleY
 		iy0 := max(0, int(math.Floor(sy0)))
 		iy1 := min(srcH-1, int(math.Ceil(sy1))-1)
-		dstRow := dst.Pix[dy*dst.Stride : dy*dst.Stride+dstW*4]
-		for dx := range dstW {
-			sx0 := float64(dx) * scaleX
-			sx1 := float64(dx+1) * scaleX
-			ix0 := max(0, int(math.Floor(sx0)))
-			ix1 := min(srcW-1, int(math.Ceil(sx1))-1)
-			var sumR, sumG, sumB, sumA, totalW float64
-			for sy := iy0; sy <= iy1; sy++ {
-				wy := min(sy1, float64(sy+1)) - max(sy0, float64(sy))
-				if wy <= 0 {
-					continue
-				}
-				srcRowOff := sy * src.Stride
-				for sx := ix0; sx <= ix1; sx++ {
-					wx := min(sx1, float64(sx+1)) - max(sx0, float64(sx))
-					if wx <= 0 {
-						continue
-					}
-					w := wx * wy
-					off := srcRowOff + sx*4
-					a := float64(src.Pix[off+3]) / 255.0
-					wa := w * a
-					sumR += float64(src.Pix[off]) * wa
-					sumG += float64(src.Pix[off+1]) * wa
-					sumB += float64(src.Pix[off+2]) * wa
-					sumA += a * w
-					totalW += w
-				}
+		clear(acc)
+		totalWY := 0.0
+		for sy := iy0; sy <= iy1; sy++ {
+			wy := min(sy1, float64(sy+1)) - max(sy0, float64(sy))
+			if wy <= 0 {
+				continue
 			}
-			dstOff := dx * 4
+			totalWY += wy
+			if sy != cachedSY {
+				srcRow := src.Pix[sy*src.Stride : sy*src.Stride+srcW*4]
+				for dx, sp := range spans {
+					var hR, hG, hB, hA float64
+					for sx := sp.ix0; sx <= sp.ix1; sx++ {
+						wx := 1.0
+						if sx == sp.ix0 {
+							wx = sp.wFirst
+						} else if sx == sp.ix1 {
+							wx = sp.wLast
+						}
+						off := sx * 4
+						a := float64(srcRow[off+3]) * (1.0 / 255.0)
+						wa := wx * a
+						hR += float64(srcRow[off]) * wa
+						hG += float64(srcRow[off+1]) * wa
+						hB += float64(srcRow[off+2]) * wa
+						hA += wa
+					}
+					hi := dx * 4
+					horiz[hi], horiz[hi+1], horiz[hi+2], horiz[hi+3] = hR, hG, hB, hA
+				}
+				cachedSY = sy
+			}
+			for i := 0; i < dstW*4; i += 4 {
+				acc[i] += horiz[i] * wy
+				acc[i+1] += horiz[i+1] * wy
+				acc[i+2] += horiz[i+2] * wy
+				acc[i+3] += horiz[i+3] * wy
+			}
+		}
+		if totalWY <= 0 {
+			continue
+		}
+		dstRow := dst.Pix[dy*dst.Stride : dy*dst.Stride+dstW*4]
+		for dx, sp := range spans {
+			ai := dx * 4
+			sumA := acc[ai+3]
+			totalW := sp.totalW * totalWY
 			if totalW <= 0 || sumA <= 0 {
 				continue
 			}
-			avgA := sumA / totalW
-			dstRow[dstOff] = uint8(min(255, max(0, int(math.Round(sumR/sumA)))))
-			dstRow[dstOff+1] = uint8(min(255, max(0, int(math.Round(sumG/sumA)))))
-			dstRow[dstOff+2] = uint8(min(255, max(0, int(math.Round(sumB/sumA)))))
-			dstRow[dstOff+3] = uint8(min(255, max(0, int(math.Round(avgA*255.0)))))
+			invA := 1.0 / sumA
+			dstRow[ai] = uint8(min(255, max(0, int(math.Round(acc[ai]*invA)))))
+			dstRow[ai+1] = uint8(min(255, max(0, int(math.Round(acc[ai+1]*invA)))))
+			dstRow[ai+2] = uint8(min(255, max(0, int(math.Round(acc[ai+2]*invA)))))
+			dstRow[ai+3] = uint8(min(255, max(0, int(math.Round((sumA/totalW)*255.0)))))
 		}
 	}
 	return dst, nil
@@ -709,7 +827,7 @@ func recompressImageLossy(ctx context.Context, media string, data []byte, maxPix
 	bounds := nrgba.Bounds()
 	srcW, srcH := bounds.Dx(), bounds.Dy()
 	oldDPIX, oldDPIY := decoded.dpi.X, decoded.dpi.Y
-	if !geometryFinite(oldDPIX, oldDPIY) || oldDPIX <= 0 || oldDPIY <= 0 {
+	if !finite2(oldDPIX, oldDPIY) || oldDPIX <= 0 || oldDPIY <= 0 {
 		oldDPIX, oldDPIY = 96, 96
 	}
 	hasAlpha := !goImageIsOpaque(nrgba)
@@ -721,7 +839,7 @@ func recompressImageLossy(ctx context.Context, media string, data []byte, maxPix
 		needW := math.Ceil(dispInX * maxDPI)
 		needH := math.Ceil(dispInY * maxDPI)
 		ratio := max(needW/float64(srcW), needH/float64(srcH))
-		if geometryFinite(ratio) && ratio > 0 && ratio < 1 {
+		if finite1(ratio) && ratio > 0 && ratio < 1 {
 			candW := max(1, int(math.Ceil(float64(srcW)*ratio)))
 			candH := max(1, int(math.Ceil(float64(srcH)*ratio)))
 			candDPIX := oldDPIX * float64(candW) / float64(srcW)
@@ -741,7 +859,7 @@ func recompressImageLossy(ctx context.Context, media string, data []byte, maxPix
 	}
 	workImg := nrgba
 	if dstW < srcW || dstH < srcH {
-		workImg, err = areaDownsampleNRGBA(ctx, nrgba, dstW, dstH, budget)
+		workImg, err = areaDownsampleNRGBA(ctx, nrgba, dstW, dstH, !hasAlpha, budget)
 		if err != nil {
 			return nil, "", err
 		}

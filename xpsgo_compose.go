@@ -449,12 +449,12 @@ func normalizeCompositionPageTransform(page ComposePage) (compositionPageTransfo
 	var crop *Rect
 	if page.CropBox != nil {
 		r := *page.CropBox
-		if !geometryFinite(r.X) || !geometryFinite(r.Y) || !geometryFinite(r.Width) || !geometryFinite(r.Height) || r.Width <= 0 || r.Height <= 0 {
+		if !finite1(r.X) || !finite1(r.Y) || !finite1(r.Width) || !finite1(r.Height) || r.Width <= 0 || r.Height <= 0 {
 			return compositionPageTransform{}, false, fmt.Errorf("%w: composition page crop box", ErrInvalid)
 		}
 		crop = &r
 	}
-	if !geometryFinite(page.TargetWidth) || !geometryFinite(page.TargetHeight) || page.TargetWidth < 0 || page.TargetHeight < 0 {
+	if !finite1(page.TargetWidth) || !finite1(page.TargetHeight) || page.TargetWidth < 0 || page.TargetHeight < 0 {
 		return compositionPageTransform{}, false, fmt.Errorf("%w: composition page target size", ErrInvalid)
 	}
 	active := page.Rotate != 0 || crop != nil || page.TargetWidth > 0 || page.TargetHeight > 0

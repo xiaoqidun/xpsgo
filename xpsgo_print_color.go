@@ -352,7 +352,7 @@ func (c *printColorRuntime) previewSample(sample printNativeSample) sceneSample 
 // 返回: printNativeSample 原生采样器, error 画刷、资源或预算错误
 func (c *printColorRuntime) brush(brush *Brush, transform Matrix, aliased bool, depth int, alphaOnly bool) (printNativeSample, error) {
 	r := c.renderer
-	if brush == nil || !geometryFinite(brush.Opacity) || brush.Opacity < 0 || brush.Opacity > 1 {
+	if brush == nil || !finite1(brush.Opacity) || brush.Opacity < 0 || brush.Opacity > 1 {
 		return nil, fmt.Errorf("%w: print brush opacity", ErrInvalid)
 	}
 	if err := r.charge(1 + uint64(len(brush.Stops))); err != nil {
@@ -917,7 +917,7 @@ func (p *printImageSampler) releaseFilter() {
 // 入参: point 当前覆盖位置, center 设备像素中心
 // 返回: printNativeColor 非预乘多通道工作颜色, error 采样、预算或数值错误
 func (p *printImageSampler) sample(point, center Point) (printNativeColor, error) {
-	if !geometryFinite(point.X, point.Y, center.X, center.Y) {
+	if !finite4(point.X, point.Y, center.X, center.Y) {
 		return printNativeColor{}, fmt.Errorf("%w: image device coordinates", ErrLimit)
 	}
 	s := p.base
@@ -2494,7 +2494,7 @@ func (c *printColorRuntime) sourceTransform(profile *iccProfile, raster bool) (*
 // 入参: x, y 输出坐标, value 合成结果, r 场景渲染器
 // 返回: error 转换、预算或数值错误
 func (s *deviceRenderState) printPixel(x, y int, value printNativeColor, r *sceneRenderer) error {
-	if !geometryFinite(value.alpha) || value.alpha < 0 || value.alpha > 1 {
+	if !finite1(value.alpha) || value.alpha < 0 || value.alpha > 1 {
 		return fmt.Errorf("%w: print output alpha", ErrLimit)
 	}
 	var channels [iccMaxChannels]float64
@@ -2544,7 +2544,7 @@ func (s *deviceRenderState) printPixel(x, y int, value printNativeColor, r *scen
 	}
 	at := (y-s.result.Rect.Min.Y)*s.result.Stride + (x-s.result.Rect.Min.X)*(s.result.Channels+1)
 	for i := range s.result.Channels {
-		if !geometryFinite(channels[i]) {
+		if !finite1(channels[i]) {
 			return fmt.Errorf("%w: print output component", ErrLimit)
 		}
 		s.result.Pix[at+i] = uint16(math.Floor(colorClamp(channels[i])*65535 + 0.5))

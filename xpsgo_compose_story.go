@@ -1308,12 +1308,12 @@ func rewriteCompositionSignatureMarkup(value packagePart, options compositionSig
 		var newX, newY string
 		var replaceX, replaceY bool
 		if spotMatrix != nil {
-			if !geometryFinite(startX, startY) {
+			if !finite2(startX, startY) {
 				return fmt.Errorf("%w: non-finite composition signature coordinates", ErrInvalid)
 			}
 			tx := spotMatrix.A*startX + spotMatrix.C*startY + spotMatrix.E
 			ty := spotMatrix.B*startX + spotMatrix.D*startY + spotMatrix.F
-			if !geometryFinite(tx, ty) {
+			if !finite2(tx, ty) {
 				return fmt.Errorf("%w: non-finite transformed composition signature coordinates", ErrInvalid)
 			}
 			newX = encodeSignatureDefinitionDouble(tx)

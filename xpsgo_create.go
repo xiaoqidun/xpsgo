@@ -1680,11 +1680,11 @@ func (n *createdNavigation) validateCollect(page string, graph *resourceGraph, c
 		}
 		if target, present := node.attribute("FixedPage.NavigateUri"); present {
 			if err := n.target(page, target); err != nil {
-				wrapped := &PartError{Part: graph.Parts[node], Element: node.Name.Local, Err: fmt.Errorf("FixedPage.NavigateUri: %w", err)}
+				wrapped := &PartError{Part: graph.partOf(node), Element: node.Name.Local, Err: fmt.Errorf("FixedPage.NavigateUri: %w", err)}
 				if onErr == nil {
 					return wrapped
 				}
-				if cancelErr := onErr(graph.Parts[node], node.Name.Local, "FixedPage.NavigateUri", wrapped); cancelErr != nil {
+				if cancelErr := onErr(graph.partOf(node), node.Name.Local, "FixedPage.NavigateUri", wrapped); cancelErr != nil {
 					return cancelErr
 				}
 			}
@@ -1970,7 +1970,7 @@ func validateCreatedFontsCollect(cache *fontCache, graph *resourceGraph, format 
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		nodePart := graph.Parts[node]
+		nodePart := graph.partOf(node)
 		text, _ := node.attribute("FontUri")
 		uri, index, present, err := ParseFontURI(strings.Trim(text, " \t\r\n"))
 		if err != nil {
@@ -2227,7 +2227,7 @@ func validateCreatedContextColorsCollect(graph *resourceGraph, channels map[stri
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
-		nodePart := graph.Parts[node]
+		nodePart := graph.partOf(node)
 		for _, attribute := range node.Attr {
 			if attribute.Name.Space != "" || !requiredColorAttribute(node.Name.Local, attribute.Name.Local) || graph.Bindings[node][attribute.Name.Local] != nil {
 				continue

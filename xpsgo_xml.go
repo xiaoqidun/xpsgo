@@ -19,7 +19,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/binary"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -52,6 +51,9 @@ var xmlW3CDTFPattern = regexp.MustCompile(`^([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2
 
 // canonicalLineFeeds 规范化注释和处理指令中的字面换行，不解释实体或字符引用
 var canonicalLineFeeds = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
+// emptyXMLAttrs 共享零长度非nil属性切片，保持与标准库xml.Decoder的reflect.DeepEqual完全一致且零分配
+var emptyXMLAttrs = []xml.Attr{}
 
 // xmlElement 保存已解析的元素、属性及命名空间作用域
 type xmlElement struct {
@@ -201,6 +203,230 @@ type canonicalWriter struct {
 	nodes         int
 }
 
+// Write 在扩展属性转义缓冲区前检查剩余字节与取消状态
+// 入参: data 转义片段
+// 返回: int 已写入字节数, error 资源或取消错误
+func (b *xmlRewriteBuffer) Write(data []byte) (int, error) {
+	if err := checkContext(b.context); err != nil {
+		return 0, err
+	}
+	if int64(len(data)) > b.maximum-int64(b.Len()) {
+		return 0, fmt.Errorf("%w: XML attribute escape byte budget", ErrLimit)
+	}
+	if len(data) > b.Available() {
+		capacity := int(b.maximum)
+		if int64(b.Cap()) <= b.maximum/2 {
+			capacity = max(b.Len()+len(data), b.Cap()*2)
+		}
+		buffer := make([]byte, b.Len(), capacity)
+		copy(buffer, b.Bytes())
+		b.Buffer = *bytes.NewBuffer(buffer)
+	}
+	return b.Buffer.Write(data)
+}
+
+// Read 为标准库XML解码器提供批量字节读取能力，彻底消除逐字节虚函数调用与上下文检查
+// 入参: output 接收缓冲
+// 返回: int 已读字节数, error 输入、编码或结束信息
+func (s *xmlTokenInput) Read(output []byte) (int, error) {
+	if len(output) == 0 {
+		return 0, nil
+	}
+	if r, ok := s.reader.(io.Reader); ok {
+		n, err := r.Read(output)
+		if n > 0 && s.data == nil {
+			s.buffer = append(s.buffer, output[:n]...)
+		}
+		return n, err
+	}
+	for index := range output {
+		value, err := s.ReadByte()
+		if err != nil {
+			return index, err
+		}
+		output[index] = value
+	}
+	return len(output), nil
+}
+
+// ReadByte 保存前向词元的原始字节，完整字节输入不额外复制
+// 返回: byte UTF-8字节, error 输入或结束信息
+func (s *xmlTokenInput) ReadByte() (byte, error) {
+	value, err := s.reader.ReadByte()
+	if err == nil && s.data == nil {
+		s.buffer = append(s.buffer, value)
+	}
+	return value, err
+}
+
+// Read 批量校验并输出UTF-8字节块，在纯ASCII与多字节UTF-8路径下绕过逐字节包装
+// 入参: output 接收缓冲
+// 返回: int 已写入字节数, error 输入、编码、预算、取消或结束信息
+func (s *xmlUTF8Stream) Read(output []byte) (int, error) {
+	if len(output) == 0 {
+		return 0, nil
+	}
+	if err := checkContext(s.context); err != nil {
+		return 0, err
+	}
+	written := 0
+	for s.position < s.count && written < len(output) {
+		output[written] = s.pending[s.position]
+		s.position++
+		written++
+	}
+	if written == len(output) {
+		return written, nil
+	}
+	if s.encoding == "utf-8" {
+		rem := len(output) - written
+		avail := s.reader.Buffered()
+		if avail == 0 {
+			if _, err := s.reader.Peek(1); err != nil && err != io.EOF {
+				return written, err
+			}
+			avail = s.reader.Buffered()
+		}
+		if avail > 0 {
+			take := min(rem, avail)
+			if int64(take) > s.limit-s.consumed {
+				take = int(s.limit - s.consumed)
+				if take <= 0 {
+					if written > 0 {
+						return written, nil
+					}
+					return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
+				}
+			}
+			peeked, _ := s.reader.Peek(take)
+			validLen := 0
+			for validLen < len(peeked) {
+				b := peeked[validLen]
+				if b < utf8.RuneSelf {
+					if b < 0x20 && b != '\t' && b != '\r' && b != '\n' {
+						if validLen > 0 {
+							copy(output[written:], peeked[:validLen])
+							_, _ = s.reader.Discard(validLen)
+							s.consumed += int64(validLen)
+							return written + validLen, nil
+						}
+						if written > 0 {
+							return written, nil
+						}
+						return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, b)
+					}
+					validLen++
+					continue
+				}
+				if !utf8.FullRune(peeked[validLen:]) {
+					break
+				}
+				c, size := utf8.DecodeRune(peeked[validLen:])
+				if c == utf8.RuneError && size == 1 {
+					if validLen > 0 {
+						copy(output[written:], peeked[:validLen])
+						_, _ = s.reader.Discard(validLen)
+						s.consumed += int64(validLen)
+						return written + validLen, nil
+					}
+					if written > 0 {
+						return written, nil
+					}
+					return 0, fmt.Errorf("%w: invalid UTF-8", ErrInvalid)
+				}
+				if c == 0xfffe || c == 0xffff {
+					if validLen > 0 {
+						copy(output[written:], peeked[:validLen])
+						_, _ = s.reader.Discard(validLen)
+						s.consumed += int64(validLen)
+						return written + validLen, nil
+					}
+					if written > 0 {
+						return written, nil
+					}
+					return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, c)
+				}
+				validLen += size
+			}
+			if validLen > 0 {
+				copy(output[written:], peeked[:validLen])
+				_, _ = s.reader.Discard(validLen)
+				s.consumed += int64(validLen)
+				return written + validLen, nil
+			}
+		}
+	}
+	for written < len(output) {
+		if written&4095 == 0 {
+			if err := checkContext(s.context); err != nil {
+				return written, err
+			}
+		}
+		if s.position == s.count {
+			character, err := s.readRune()
+			if err != nil {
+				if written > 0 && err == io.EOF {
+					return written, nil
+				}
+				return written, err
+			}
+			if character < 0x20 && character != '\t' && character != '\r' && character != '\n' || character == 0xfffe || character == 0xffff {
+				return written, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, character)
+			}
+			s.position, s.count = 0, utf8.EncodeRune(s.pending[:], character)
+		}
+		for s.position < s.count && written < len(output) {
+			output[written] = s.pending[s.position]
+			s.position++
+			written++
+		}
+	}
+	return written, nil
+}
+
+// ReadByte 转换一个完整Unicode字符后逐字节输出UTF-8，拒绝非法编码和XML禁止字符
+// 返回: byte 已校验UTF-8字节, error 输入、编码、预算、取消或结束信息
+func (s *xmlUTF8Stream) ReadByte() (byte, error) {
+	if s.consumed&4095 == 0 {
+		if err := checkContext(s.context); err != nil {
+			return 0, err
+		}
+	}
+	if s.position == s.count {
+		if s.encoding == "utf-8" {
+			value, err := s.reader.ReadByte()
+			if err != nil {
+				return 0, err
+			}
+			s.consumed++
+			if s.consumed > s.limit {
+				return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
+			}
+			if value < utf8.RuneSelf {
+				if value < 0x20 && value != '\t' && value != '\r' && value != '\n' {
+					return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, value)
+				}
+				return value, nil
+			}
+			if err := s.reader.UnreadByte(); err != nil {
+				return 0, err
+			}
+			s.consumed--
+		}
+		character, err := s.readRune()
+		if err != nil {
+			return 0, err
+		}
+		if character < 0x20 && character != '\t' && character != '\r' && character != '\n' || character == 0xfffe || character == 0xffff {
+			return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, character)
+		}
+		s.position, s.count = 0, utf8.EncodeRune(s.pending[:], character)
+	}
+	value := s.pending[s.position]
+	s.position++
+	return value, nil
+}
+
 // decodeXML 解析UTF编码的XML并限制深度与节点数量
 // 入参: data XML数据, limits 资源上限
 // 返回: *xmlElement 根元素, error 错误信息
@@ -218,6 +444,35 @@ func decodeXMLVisit(data []byte, limits Limits, visit xmlTokenVisitor) (*xmlElem
 	return decodeXMLVisitSpan(data, limits, func(token xml.Token, node *xmlElement, _, _ int64) error { return visit(token, node) })
 }
 
+// decodeXMLContext 在取消检查下解码内存XML字节，优先使用零反射快速UTF-8扫描与块Arena
+// 入参: data 原始XML字节, limits 资源上限, ctx 取消Context
+// 返回: *xmlElement 根元素, error 编码、XML、预算或取消错误
+func decodeXMLContext(data []byte, limits Limits, ctx context.Context) (*xmlElement, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	decoded, encoding, err := xmlDecodedUTF8WithLimit(data, limits.MaxPartBytes)
+	if err != nil {
+		return nil, err
+	}
+	if root, ok, ferr := parseFastUTF8XML(decoded, encoding, limits, ctx); ok || ferr != nil {
+		if ferr != nil {
+			return nil, ferr
+		}
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		return root, nil
+	}
+	var visit xmlTokenSpanVisitor
+	if ctx != nil && ctx.Done() != nil {
+		visit = func(_ xml.Token, _ *xmlElement, _, _ int64) error {
+			return checkContext(ctx)
+		}
+	}
+	return parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(decoded), data: decoded}, encoding, limits, visit, true)
+}
+
 // decodeXMLVisitSpan 沿用XML校验及命名空间处理，同时提供词元在解码后原始UTF-8中的范围
 // 入参: data XML数据, limits 资源上限, visit 可选范围访问函数
 // 返回: *xmlElement 根元素, error XML、资源或访问错误
@@ -226,7 +481,628 @@ func decodeXMLVisitSpan(data []byte, limits Limits, visit xmlTokenSpanVisitor) (
 	if err != nil {
 		return nil, err
 	}
+	if visit == nil {
+		if root, ok, ferr := parseFastUTF8XML(decoded, encoding, limits, nil); ok || ferr != nil {
+			return root, ferr
+		}
+	}
 	return parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(decoded), data: decoded}, encoding, limits, visit, true)
+}
+
+// isASCIINCNameStart 判断ASCII字节是否为XML NCName合法起始字符
+// 入参: b 待检查字节
+// 返回: bool 是否合法起始字符
+func isASCIINCNameStart(b byte) bool {
+	return b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == '_'
+}
+
+// isASCIINCNameChar 判断ASCII字节是否为XML NCName合法后续字符
+// 入参: b 待检查字节
+// 返回: bool 是否合法后续字符
+func isASCIINCNameChar(b byte) bool {
+	return b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.'
+}
+
+// xmlValidChar 判断Unicode标量值是否属于XML 1.0允许的字符集合
+// 入参: r Unicode码点
+// 返回: bool 是否合法XML 1.0字符
+func xmlValidChar(r rune) bool {
+	return r == 0x9 || r == 0xA || r == 0xD || r >= 0x20 && r <= 0xD7FF || r >= 0xE000 && r <= 0xFFFD || r >= 0x10000 && r <= 0x10FFFF
+}
+
+// parseFastXMLEntity 解码从&开始的单个XML预定义实体或十进制/十六进制字符引用
+// 入参: s 完整UTF-8文本, pos '&'字节偏移
+// 返回: rune 解码后的Unicode字符, int 分号之后的字节偏移, error 非法实体或字符错误
+func parseFastXMLEntity(s string, pos int) (rune, int, error) {
+	end := strings.IndexByte(s[pos+1:], ';')
+	if end < 0 {
+		return 0, pos, fmt.Errorf("%w: unterminated XML entity", ErrInvalid)
+	}
+	body := s[pos+1 : pos+1+end]
+	next := pos + 2 + end
+	if len(body) == 0 {
+		return 0, pos, fmt.Errorf("%w: empty XML entity", ErrInvalid)
+	}
+	if body[0] == '#' {
+		if len(body) < 2 {
+			return 0, pos, fmt.Errorf("%w: empty XML character reference", ErrInvalid)
+		}
+		var val uint32
+		if body[1] == 'x' {
+			if len(body) < 3 {
+				return 0, pos, fmt.Errorf("%w: empty XML hex character reference", ErrInvalid)
+			}
+			for i := 2; i < len(body); i++ {
+				c := body[i]
+				var d uint32
+				switch {
+				case c >= '0' && c <= '9':
+					d = uint32(c - '0')
+				case c >= 'a' && c <= 'f':
+					d = uint32(c-'a') + 10
+				case c >= 'A' && c <= 'F':
+					d = uint32(c-'A') + 10
+				default:
+					return 0, pos, fmt.Errorf("%w: invalid XML hex character reference", ErrInvalid)
+				}
+				if val <= 0x10ffff {
+					val = val*16 + d
+				}
+			}
+		} else {
+			for i := 1; i < len(body); i++ {
+				c := body[i]
+				if c < '0' || c > '9' {
+					return 0, pos, fmt.Errorf("%w: invalid XML decimal character reference", ErrInvalid)
+				}
+				if val <= 0x10ffff {
+					val = val*10 + uint32(c-'0')
+				}
+			}
+		}
+		r := rune(val)
+		if val > 0x10ffff || !xmlValidChar(r) {
+			return 0, pos, fmt.Errorf("%w: forbidden XML character reference", ErrInvalid)
+		}
+		return r, next, nil
+	}
+	switch body {
+	case "lt":
+		return '<', next, nil
+	case "gt":
+		return '>', next, nil
+	case "amp":
+		return '&', next, nil
+	case "quot":
+		return '"', next, nil
+	case "apos":
+		return '\'', next, nil
+	default:
+		return 0, pos, fmt.Errorf("%w: unknown XML entity &%s;", ErrInvalid, body)
+	}
+}
+
+// decodeFastXMLAttrValue 执行XML 1.0属性值空白规范化与实体解码，保留字符引用对应的原始空白字符
+// 入参: raw 引号内的原始属性值文本, buf 复用字节缓冲
+// 返回: string 规范化解码后的属性值, []byte 复用缓冲, error 语法或实体错误
+func decodeFastXMLAttrValue(raw string, buf []byte) (string, []byte, error) {
+	needDecode := false
+	for i := range len(raw) {
+		c := raw[i]
+		if c == '<' {
+			return "", buf, fmt.Errorf("%w: unescaped < in XML attribute", ErrInvalid)
+		}
+		if c == '&' || c == '\t' || c == '\r' || c == '\n' {
+			needDecode = true
+		}
+	}
+	if !needDecode {
+		return raw, buf, nil
+	}
+	buf = buf[:0]
+	for i := 0; i < len(raw); {
+		c := raw[i]
+		switch c {
+		case '&':
+			r, next, err := parseFastXMLEntity(raw, i)
+			if err != nil {
+				return "", buf, err
+			}
+			buf = utf8.AppendRune(buf, r)
+			i = next
+		case '\r':
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i++
+			}
+			buf = append(buf, ' ')
+			i++
+		case '\t', '\n':
+			buf = append(buf, ' ')
+			i++
+		default:
+			buf = append(buf, c)
+			i++
+		}
+	}
+	return string(buf), buf, nil
+}
+
+// decodeFastXMLText 解码元素文本中的XML换行规范化、实体及字符引用，拒绝裸露]]>序列
+// 入参: raw 原始文本段, buf 复用字节缓冲
+// 返回: string 解码后的文本, []byte 复用缓冲, error 语法或实体错误
+func decodeFastXMLText(raw string, buf []byte) (string, []byte, error) {
+	needDecode := false
+	for i := range len(raw) {
+		c := raw[i]
+		if c == '&' || c == '\r' {
+			needDecode = true
+		} else if c == ']' && i+2 < len(raw) && raw[i+1] == ']' && raw[i+2] == '>' {
+			return "", buf, fmt.Errorf("%w: forbidden ]]> in XML character data", ErrInvalid)
+		}
+	}
+	if !needDecode {
+		return raw, buf, nil
+	}
+	buf = buf[:0]
+	for i := 0; i < len(raw); {
+		c := raw[i]
+		switch c {
+		case '&':
+			r, next, err := parseFastXMLEntity(raw, i)
+			if err != nil {
+				return "", buf, err
+			}
+			buf = utf8.AppendRune(buf, r)
+			i = next
+		case '\r':
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i++
+			}
+			buf = append(buf, '\n')
+			i++
+		default:
+			buf = append(buf, c)
+			i++
+		}
+	}
+	return string(buf), buf, nil
+}
+
+// scanFastXMLQName 读取纯ASCII限定名称，遇到非ASCII名称时返回fallback=true回退通用解码器
+// 入参: s 完整XML文本, pos 起始偏移
+// 返回: xml.Name 原始限定名, int 结束偏移, bool 是否需回退通用解码器, error 名称语法错误
+func scanFastXMLQName(s string, pos int) (xml.Name, int, bool, error) {
+	n := len(s)
+	if pos >= n {
+		return xml.Name{}, pos, false, fmt.Errorf("%w: unexpected EOF in XML name", ErrInvalid)
+	}
+	if s[pos] >= utf8.RuneSelf {
+		return xml.Name{}, pos, true, nil
+	}
+	if !isASCIINCNameStart(s[pos]) {
+		return xml.Name{}, pos, false, fmt.Errorf("%w: invalid XML name start", ErrInvalid)
+	}
+	start := pos
+	colon := -1
+	pos++
+	for pos < n {
+		c := s[pos]
+		if c >= utf8.RuneSelf {
+			return xml.Name{}, pos, true, nil
+		}
+		if isASCIINCNameChar(c) {
+			pos++
+			continue
+		}
+		if c == ':' {
+			if colon >= 0 {
+				return xml.Name{}, pos, false, fmt.Errorf("%w: multiple colons in XML name", ErrInvalid)
+			}
+			colon = pos
+			pos++
+			if pos >= n {
+				return xml.Name{}, pos, false, fmt.Errorf("%w: empty XML local name", ErrInvalid)
+			}
+			if s[pos] >= utf8.RuneSelf {
+				return xml.Name{}, pos, true, nil
+			}
+			if !isASCIINCNameStart(s[pos]) {
+				return xml.Name{}, pos, false, fmt.Errorf("%w: invalid XML local name start", ErrInvalid)
+			}
+			pos++
+			continue
+		}
+		break
+	}
+	if colon >= 0 {
+		return xml.Name{Space: s[start:colon], Local: s[colon+1 : pos]}, pos, false, nil
+	}
+	return xml.Name{Local: s[start:pos]}, pos, false, nil
+}
+
+// parseFastUTF8XML 使用零反射单遍扫描与节点/属性块Arena快速解析已校验UTF-8 XML，遇到非ASCII名称或CDATA时安全回退
+// 入参: decoded 已去除BOM并校验合法XML字符的UTF-8字节, encoding 原始编码名, limits 深度/节点/命名空间上限, ctx 可选取消Context
+// 返回: *xmlElement 完整XML树, bool 是否由快速路径处理完成, error XML或资源预算错误
+func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx context.Context) (*xmlElement, bool, error) {
+	namespaceLimit := limits.MaxXMLBindings
+	if namespaceLimit == 0 {
+		namespaceLimit = DefaultLimits().MaxXMLBindings
+	}
+	if namespaceLimit < 1 {
+		return nil, true, fmt.Errorf("%w: XML namespace binding limit", ErrInvalid)
+	}
+	s := string(decoded)
+	n := len(s)
+	pos := 0
+	namespaceWork := 0
+	var root *xmlElement
+	var stack []*xmlElement
+	var decodedNS []string
+	decodedHasMCE := false
+	recordNS := func(space string) {
+		if space == mcNamespace {
+			decodedHasMCE = true
+			return
+		}
+		if space == xmlNamespace {
+			return
+		}
+		for _, existing := range decodedNS {
+			if existing == space {
+				return
+			}
+		}
+		decodedNS = append(decodedNS, space)
+	}
+	nodeChunkCap := min(max(16, n/128), 4096)
+	nodeArena := make([]xmlElement, 0, nodeChunkCap)
+	allocNode := func() *xmlElement {
+		if len(nodeArena) == cap(nodeArena) {
+			nextCap := min(cap(nodeArena)*2, 4096)
+			nodeArena = make([]xmlElement, 0, nextCap)
+		}
+		idx := len(nodeArena)
+		nodeArena = nodeArena[:idx+1]
+		return &nodeArena[idx]
+	}
+	attrChunkCap := min(max(32, n/48), 8192)
+	attrArena := make([]xml.Attr, 0, attrChunkCap)
+	var attrScratch []xml.Attr
+	var decodeBuf []byte
+	count := 0
+	started := false
+	nextCheck := 0
+	for pos < n {
+		if ctx != nil && pos >= nextCheck {
+			nextCheck = pos + 4096
+			if err := checkContext(ctx); err != nil {
+				return nil, true, err
+			}
+		}
+		if s[pos] != '<' {
+			textStart := pos
+			lt := strings.IndexByte(s[pos:], '<')
+			if lt < 0 {
+				pos = n
+			} else {
+				pos += lt
+			}
+			chunk := s[textStart:pos]
+			if len(stack) == 0 {
+				if !xmlWhitespace(chunk) {
+					return nil, true, fmt.Errorf("%w: text outside XML root", ErrInvalid)
+				}
+			} else {
+				decodedText, nextBuf, err := decodeFastXMLText(chunk, decodeBuf)
+				decodeBuf = nextBuf
+				if err != nil {
+					return nil, true, err
+				}
+				parent := stack[len(stack)-1]
+				if len(parent.text) == 0 && parent.Text == "" {
+					parent.Text = decodedText
+				} else {
+					if len(parent.text) == 0 {
+						parent.text = append(parent.text, parent.Text...)
+						parent.Text = ""
+					}
+					parent.text = append(parent.text, decodedText...)
+				}
+			}
+			started = true
+			continue
+		}
+		if pos+1 >= n {
+			return nil, true, fmt.Errorf("%w: unexpected EOF after <", ErrInvalid)
+		}
+		switch s[pos+1] {
+		case '!':
+			if strings.HasPrefix(s[pos:], "<!--") {
+				end := strings.Index(s[pos+4:], "-->")
+				if end < 0 {
+					return nil, true, fmt.Errorf("%w: unclosed XML comment", ErrInvalid)
+				}
+				body := s[pos+4 : pos+4+end]
+				if strings.Contains(body, "--") || strings.HasSuffix(body, "-") {
+					return nil, true, fmt.Errorf("%w: invalid -- in XML comment", ErrInvalid)
+				}
+				pos += 4 + end + 3
+				started = true
+				continue
+			}
+			if strings.HasPrefix(s[pos:], "<![CDATA[") {
+				return nil, false, nil
+			}
+			return nil, true, fmt.Errorf("%w: XML document type declarations are forbidden", ErrInvalid)
+		case '?':
+			end := strings.Index(s[pos+2:], "?>")
+			if end < 0 {
+				return nil, true, fmt.Errorf("%w: unclosed XML processing instruction", ErrInvalid)
+			}
+			piRaw := s[pos : pos+2+end+2]
+			inner := s[pos+2 : pos+2+end]
+			tEnd := 0
+			for tEnd < len(inner) && !xmlSpace(inner[tEnd]) {
+				tEnd++
+			}
+			target := inner[:tEnd]
+			if !xmlNCName(target) {
+				return nil, true, fmt.Errorf("%w: invalid XML processing instruction", ErrInvalid)
+			}
+			sep := 2 + len(target)
+			if sep >= len(piRaw) || !xmlSpace(piRaw[sep]) && piRaw[sep:] != "?>" {
+				return nil, true, fmt.Errorf("%w: invalid XML processing instruction", ErrInvalid)
+			}
+			if strings.EqualFold(target, "xml") {
+				if started || target != "xml" {
+					return nil, true, fmt.Errorf("%w: misplaced XML declaration", ErrInvalid)
+				}
+				inst := strings.TrimLeft(inner[tEnd:], " \t\r\n")
+				if err := xmlDeclaration([]byte(inst), encoding); err != nil {
+					return nil, true, err
+				}
+			}
+			pos += 2 + end + 2
+			started = true
+			continue
+		case '/':
+			pos += 2
+			endName, nextPos, fallback, err := scanFastXMLQName(s, pos)
+			if fallback {
+				return nil, false, nil
+			}
+			if err != nil {
+				return nil, true, err
+			}
+			pos = nextPos
+			for pos < n && xmlSpace(s[pos]) {
+				pos++
+			}
+			if pos >= n || s[pos] != '>' {
+				return nil, true, fmt.Errorf("%w: unclosed XML end tag", ErrInvalid)
+			}
+			pos++
+			if len(stack) == 0 || stack[len(stack)-1].rawName != endName {
+				return nil, true, fmt.Errorf("%w: mismatched XML end element", ErrInvalid)
+			}
+			node := stack[len(stack)-1]
+			if len(node.text) != 0 {
+				node.Text = string(node.text)
+				node.text = nil
+			}
+			stack[len(stack)-1] = nil
+			stack = stack[:len(stack)-1]
+			started = true
+			continue
+		}
+		pos++
+		rawName, nextPos, fallback, err := scanFastXMLQName(s, pos)
+		if fallback {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, true, err
+		}
+		pos = nextPos
+		attrScratch = attrScratch[:0]
+		selfClosing := false
+		for {
+			wsStart := pos
+			for pos < n && xmlSpace(s[pos]) {
+				pos++
+			}
+			if pos >= n {
+				return nil, true, fmt.Errorf("%w: incomplete start tag", ErrInvalid)
+			}
+			if s[pos] == '>' {
+				pos++
+				break
+			}
+			if s[pos] == '/' {
+				if pos+1 >= n || s[pos+1] != '>' {
+					return nil, true, fmt.Errorf("%w: malformed empty XML element", ErrInvalid)
+				}
+				selfClosing = true
+				pos += 2
+				break
+			}
+			if pos == wsStart {
+				return nil, true, fmt.Errorf("%w: missing whitespace between XML attributes", ErrInvalid)
+			}
+			attrName, afterName, attrFallback, attrErr := scanFastXMLQName(s, pos)
+			if attrFallback {
+				return nil, false, nil
+			}
+			if attrErr != nil {
+				return nil, true, attrErr
+			}
+			pos = afterName
+			for pos < n && xmlSpace(s[pos]) {
+				pos++
+			}
+			if pos >= n || s[pos] != '=' {
+				return nil, true, fmt.Errorf("%w: missing XML attribute assignment", ErrInvalid)
+			}
+			pos++
+			for pos < n && xmlSpace(s[pos]) {
+				pos++
+			}
+			if pos >= n || s[pos] != '"' && s[pos] != '\'' {
+				return nil, true, fmt.Errorf("%w: unquoted XML attribute", ErrInvalid)
+			}
+			quote := s[pos]
+			pos++
+			valStart := pos
+			qIdx := strings.IndexByte(s[pos:], quote)
+			if qIdx < 0 {
+				return nil, true, fmt.Errorf("%w: incomplete XML attribute", ErrInvalid)
+			}
+			valEnd := pos + qIdx
+			pos = valEnd + 1
+			val, nextBuf, valErr := decodeFastXMLAttrValue(s[valStart:valEnd], decodeBuf)
+			decodeBuf = nextBuf
+			if valErr != nil {
+				return nil, true, valErr
+			}
+			attrScratch = append(attrScratch, xml.Attr{Name: attrName, Value: val})
+		}
+		count++
+		if count > limits.MaxXMLNodes || len(stack) >= limits.MaxXMLDepth {
+			return nil, true, fmt.Errorf("%w: XML complexity", ErrLimit)
+		}
+		node := allocNode()
+		node.rawName = rawName
+		if len(attrScratch) > 0 {
+			need := len(attrScratch)
+			if len(attrArena)+need > cap(attrArena) {
+				nextCap := max(need, min(cap(attrArena)*2, 8192))
+				attrArena = make([]xml.Attr, 0, nextCap)
+			}
+			base := len(attrArena)
+			attrArena = attrArena[:base+need]
+			copy(attrArena[base:], attrScratch)
+			node.Attr = attrArena[base : base+need : base+need]
+		} else {
+			node.Attr = emptyXMLAttrs
+		}
+		if len(stack) > 0 {
+			parent := stack[len(stack)-1]
+			node.Namespaces = parent.Namespaces
+			node.namespaceOwner = parent.namespaceOwner
+			parent.Children = append(parent.Children, node)
+		} else if root != nil {
+			return nil, true, fmt.Errorf("%w: multiple XML roots", ErrInvalid)
+		} else {
+			node.Namespaces = map[string]string{"xml": xmlNamespace}
+			node.namespaceOwner = node
+			namespaceWork++
+			root = node
+		}
+		var seen map[xml.Name]bool
+		useMap := len(node.Attr) > 12
+		if useMap {
+			seen = make(map[xml.Name]bool, len(node.Attr))
+		}
+		declarations := false
+		for i, attr := range node.Attr {
+			if useMap {
+				if seen[attr.Name] {
+					return nil, true, fmt.Errorf("%w: duplicate XML attribute %s", ErrInvalid, attr.Name.Local)
+				}
+				seen[attr.Name] = true
+			} else {
+				for j := range i {
+					if node.Attr[j].Name == attr.Name {
+						return nil, true, fmt.Errorf("%w: duplicate XML attribute %s", ErrInvalid, attr.Name.Local)
+					}
+				}
+			}
+			if attr.Name.Space == "xmlns" || attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+				if !declarations && len(stack) > 0 {
+					parent := node.Namespaces
+					if len(parent) > namespaceLimit-namespaceWork {
+						return nil, true, fmt.Errorf("%w: XML namespace copy budget", ErrLimit)
+					}
+					namespaceWork += len(parent)
+					node.Namespaces = make(map[string]string, len(parent)+1)
+					node.namespaceOwner = node
+					maps.Copy(node.Namespaces, parent)
+				}
+				declarations = true
+				prefix := attr.Name.Local
+				if attr.Name.Space == "" {
+					prefix = ""
+				}
+				if _, exists := node.Namespaces[prefix]; !exists {
+					if namespaceWork == namespaceLimit {
+						return nil, true, fmt.Errorf("%w: XML namespace binding budget", ErrLimit)
+					}
+					namespaceWork++
+				}
+				if err := xmlBindNamespace(node.Namespaces, prefix, attr.Value); err != nil {
+					return nil, true, err
+				}
+				if attr.Value != "" {
+					recordNS(attr.Value)
+				}
+			}
+		}
+		node.Name, err = xmlExpandedName(node.Namespaces, rawName, true)
+		if err != nil {
+			return nil, true, err
+		}
+		recordNS(node.Name.Space)
+		if useMap {
+			clear(seen)
+		}
+		for i, attr := range node.Attr {
+			if attr.Name.Space == "xmlns" {
+				node.Attr[i].Name.Space = xmlnsNamespace
+				continue
+			}
+			if attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+				continue
+			}
+			expanded, err := xmlExpandedName(node.Namespaces, attr.Name, false)
+			if err != nil {
+				return nil, true, err
+			}
+			if useMap {
+				if seen[expanded] {
+					return nil, true, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, expanded.Local)
+				}
+				seen[expanded] = true
+			} else {
+				for j := range i {
+					prev := node.Attr[j].Name
+					if prev.Space == xmlnsNamespace || prev.Space == "" && prev.Local == "xmlns" {
+						continue
+					}
+					if prev == expanded {
+						return nil, true, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, expanded.Local)
+					}
+				}
+			}
+			node.Attr[i].Name = expanded
+			if expanded.Space != "" {
+				recordNS(expanded.Space)
+			}
+		}
+		if !selfClosing {
+			stack = append(stack, node)
+		}
+		started = true
+	}
+	if root == nil {
+		return nil, true, fmt.Errorf("%w: empty XML", ErrInvalid)
+	}
+	if len(stack) != 0 {
+		return nil, true, fmt.Errorf("%w: unclosed XML element", ErrInvalid)
+	}
+	root.decodedTree = true
+	root.decodedHasMCE = decodedHasMCE
+	root.decodedNamespaces = decodedNS
+	return root, true, nil
 }
 
 // xmlDecodedUTF8 校验输入编码与字节序标记并转换为合法XML字符的UTF-8字节
@@ -1289,28 +2165,6 @@ func rewriteXMLAttributes(original []byte, limits Limits, ctx context.Context, n
 	return output, true, nil
 }
 
-// Write 在扩展属性转义缓冲区前检查剩余字节与取消状态
-// 入参: data 转义片段
-// 返回: int 已写入字节数, error 资源或取消错误
-func (b *xmlRewriteBuffer) Write(data []byte) (int, error) {
-	if err := checkContext(b.context); err != nil {
-		return 0, err
-	}
-	if int64(len(data)) > b.maximum-int64(b.Len()) {
-		return 0, fmt.Errorf("%w: XML attribute escape byte budget", ErrLimit)
-	}
-	if len(data) > b.Available() {
-		capacity := int(b.maximum)
-		if int64(b.Cap()) <= b.maximum/2 {
-			capacity = max(b.Len()+len(data), b.Cap()*2)
-		}
-		buffer := make([]byte, b.Len(), capacity)
-		copy(buffer, b.Bytes())
-		b.Buffer = *bytes.NewBuffer(buffer)
-	}
-	return b.Buffer.Write(data)
-}
-
 // xmlStartAttributeFullRanges 从已校验的起始标签同步提取每个属性的完整声明范围与引号内值范围，识别两种引号及自闭合标记
 // 入参: tag 一个完整起始标签
 // 返回: []xmlAttributeRange 含前导空白的完整属性范围, []xmlAttributeRange 引号内值范围, error 标签范围或词法错误
@@ -1422,6 +2276,33 @@ func decodeXMLInput(input io.Reader, limits Limits, ctx context.Context, visit x
 			return nil, err
 		}
 	}
+	if tree && visit == nil && encoding == "utf-8" {
+		if _, peekErr := reader.Peek(streamBufferBytes); peekErr == io.EOF && int64(bom)+int64(reader.Buffered()) <= maximum {
+			buf := make([]byte, reader.Buffered())
+			if _, readErr := io.ReadFull(reader, buf); readErr == nil {
+				if err := validateUTF8XMLBytes(buf); err != nil {
+					return nil, err
+				}
+				if root, ok, ferr := parseFastUTF8XML(buf, encoding, limits, ctx); ok || ferr != nil {
+					if ferr != nil {
+						return nil, ferr
+					}
+					if err := checkContext(ctx); err != nil {
+						return nil, err
+					}
+					return root, nil
+				}
+				root, err := parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(buf), data: buf}, encoding, limits, nil, true)
+				if err != nil {
+					return nil, err
+				}
+				if err := checkContext(ctx); err != nil {
+					return nil, err
+				}
+				return root, nil
+			}
+		}
+	}
 	stream := &xmlUTF8Stream{reader: reader, context: ctx, encoding: encoding, limit: maximum, consumed: int64(bom)}
 	if stream.consumed > maximum {
 		return nil, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
@@ -1445,28 +2326,29 @@ func decodeXMLInput(input io.Reader, limits Limits, ctx context.Context, visit x
 	return root, nil
 }
 
-// Read 为标准库XML解码器提供字节读取能力，不跨过当前调用要求的范围
-// 入参: output 接收缓冲
-// 返回: int 已读字节数, error 输入、编码或结束信息
-func (s *xmlTokenInput) Read(output []byte) (int, error) {
-	for index := range output {
-		value, err := s.ReadByte()
-		if err != nil {
-			return index, err
+// validateUTF8XMLBytes 单遍校验UTF-8合法性及XML 1.0禁止控制字符与非字符码点
+// 入参: data 待校验UTF-8字节切片
+// 返回: error 非法UTF-8或禁止XML字符错误
+func validateUTF8XMLBytes(data []byte) error {
+	for i := 0; i < len(data); {
+		b := data[i]
+		if b < utf8.RuneSelf {
+			if b < 0x20 && b != '\t' && b != '\r' && b != '\n' {
+				return fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, b)
+			}
+			i++
+			continue
 		}
-		output[index] = value
+		c, size := utf8.DecodeRune(data[i:])
+		if c == utf8.RuneError && size == 1 {
+			return fmt.Errorf("%w: invalid UTF-8", ErrInvalid)
+		}
+		if c == 0xfffe || c == 0xffff {
+			return fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, c)
+		}
+		i += size
 	}
-	return len(output), nil
-}
-
-// ReadByte 保存前向词元的原始字节，完整字节输入不额外复制
-// 返回: byte UTF-8字节, error 输入或结束信息
-func (s *xmlTokenInput) ReadByte() (byte, error) {
-	value, err := s.reader.ReadByte()
-	if err == nil && s.data == nil {
-		s.buffer = append(s.buffer, value)
-	}
-	return value, err
+	return nil
 }
 
 // span 返回当前词元已经确认的UTF-8原文，仅供同步校验使用
@@ -1485,50 +2367,15 @@ func (s *xmlTokenInput) discard(end int64) {
 	if s.data != nil {
 		return
 	}
-	remaining := copy(s.buffer, s.buffer[end-s.base:])
+	offset := int(end - s.base)
+	if offset >= len(s.buffer) {
+		s.buffer = s.buffer[:0]
+		s.base = end
+		return
+	}
+	remaining := copy(s.buffer, s.buffer[offset:])
 	s.buffer = s.buffer[:remaining]
 	s.base = end
-}
-
-// ReadByte 转换一个完整Unicode字符后逐字节输出UTF-8，拒绝非法编码和XML禁止字符
-// 返回: byte 已校验UTF-8字节, error 输入、编码、预算、取消或结束信息
-func (s *xmlUTF8Stream) ReadByte() (byte, error) {
-	if err := checkContext(s.context); err != nil {
-		return 0, err
-	}
-	if s.position == s.count {
-		if s.encoding == "utf-8" {
-			value, err := s.reader.ReadByte()
-			if err != nil {
-				return 0, err
-			}
-			s.consumed++
-			if s.consumed > s.limit {
-				return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-			}
-			if value < utf8.RuneSelf {
-				if value < 0x20 && value != '\t' && value != '\r' && value != '\n' {
-					return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, value)
-				}
-				return value, nil
-			}
-			if err := s.reader.UnreadByte(); err != nil {
-				return 0, err
-			}
-			s.consumed--
-		}
-		character, err := s.readRune()
-		if err != nil {
-			return 0, err
-		}
-		if character < 0x20 && character != '\t' && character != '\r' && character != '\n' || character == 0xfffe || character == 0xffff {
-			return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, character)
-		}
-		s.position, s.count = 0, utf8.EncodeRune(s.pending[:], character)
-	}
-	value := s.pending[s.position]
-	s.position++
-	return value, nil
 }
 
 // readRune 读取原编码中的完整字符，不把分片结束处的半个字符当作替代字符
@@ -1574,19 +2421,29 @@ func (s *xmlUTF8Stream) readRune() (rune, error) {
 // readUnit 读取一个原始UTF-16编码单元并检查实际输入预算
 // 返回: uint16 编码单元, error 输入、截断、预算或结束信息
 func (s *xmlUTF8Stream) readUnit() (uint16, error) {
-	var data [2]byte
-	n, err := io.ReadFull(s.reader, data[:])
-	s.consumed += int64(n)
-	if s.consumed > s.limit {
-		return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-	}
+	b0, err := s.reader.ReadByte()
 	if err != nil {
 		return 0, err
 	}
-	if s.encoding == "utf-16le" {
-		return binary.LittleEndian.Uint16(data[:]), nil
+	s.consumed++
+	if s.consumed > s.limit {
+		return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
 	}
-	return binary.BigEndian.Uint16(data[:]), nil
+	b1, err := s.reader.ReadByte()
+	if err != nil {
+		if err == io.EOF {
+			return 0, io.ErrUnexpectedEOF
+		}
+		return 0, err
+	}
+	s.consumed++
+	if s.consumed > s.limit {
+		return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
+	}
+	if s.encoding == "utf-16le" {
+		return uint16(b0) | uint16(b1)<<8, nil
+	}
+	return uint16(b0)<<8 | uint16(b1), nil
 }
 
 // preprocessXMLContext 在兼容性处理步骤检查取消信号，无MCE且命名空间全部受理解时原树零克隆直返

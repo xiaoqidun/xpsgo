@@ -417,11 +417,11 @@ func finalizeResolvedColor(result *ResolvedColor, linear [3]float64, opts ColorR
 // 入参: value 待解析颜色, opts 色彩解析选项
 // 返回: ResolvedColor 解析后的多空间颜色结果, error 参数、色彩空间、能力或数值范围错误
 func resolveLocalColor(value Color, opts ColorResolveOptions) (ResolvedColor, error) {
-	if !geometryFinite(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
+	if !finite1(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
 		return ResolvedColor{}, fmt.Errorf("%w: invalid color alpha", ErrInvalid)
 	}
 	for _, component := range value.Components {
-		if !geometryFinite(component) {
+		if !finite1(component) {
 			return ResolvedColor{}, fmt.Errorf("%w: non-finite color component", ErrInvalid)
 		}
 	}
@@ -482,11 +482,11 @@ func (r *Reader) resolveColorWithCache(ctx context.Context, basePart string, val
 	if value.Space != ColorContext {
 		return resolveLocalColor(value, cfg)
 	}
-	if !geometryFinite(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
+	if !finite1(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
 		return ResolvedColor{}, fmt.Errorf("%w: invalid color alpha", ErrInvalid)
 	}
 	for _, component := range value.Components {
-		if !geometryFinite(component) {
+		if !finite1(component) {
 			return ResolvedColor{}, fmt.Errorf("%w: non-finite color component", ErrInvalid)
 		}
 	}
@@ -631,7 +631,7 @@ func applyPrintLinearColor(linear [3]float64, negative bool, mode PrintColorMode
 		for i := range 3 {
 			linear[i] = renderSignedSRGBToLinear(1 - renderSignedLinearToSRGB(linear[i]))
 		}
-		if !geometryFinite(linear[0], linear[1], linear[2]) {
+		if !finite3(linear[0], linear[1], linear[2]) {
 			return [3]float64{}, 0, fmt.Errorf("%w: negative color arithmetic", ErrLimit)
 		}
 	}
@@ -737,7 +737,7 @@ func colorComponents(text string, minimum, maximum int) ([]float64, error) {
 			return nil, fmt.Errorf("%w: invalid color decimal %q", ErrInvalid, token)
 		}
 		value, err := strconv.ParseFloat(token, 64)
-		if err != nil || !geometryFinite(value) {
+		if err != nil || !finite1(value) {
 			return nil, fmt.Errorf("%w: non-finite color component %q", ErrInvalid, token)
 		}
 		values = append(values, value)
@@ -798,11 +798,11 @@ func renderColorFromColor(c Color, space renderColorSpace) (renderColor, error) 
 	if space != renderSRGB && space != renderScRGB {
 		return renderColor{}, fmt.Errorf("%w: compositor color space", ErrUnsupported)
 	}
-	if !geometryFinite(c.Alpha) {
+	if !finite1(c.Alpha) {
 		return renderColor{}, fmt.Errorf("%w: non-finite color alpha", ErrInvalid)
 	}
 	for _, value := range c.Components {
-		if !geometryFinite(value) {
+		if !finite1(value) {
 			return renderColor{}, fmt.Errorf("%w: non-finite color component", ErrInvalid)
 		}
 	}
@@ -869,7 +869,7 @@ func renderLinearToSRGB(value float64) float64 {
 // validate 检查工作颜色的有限性及透明色合同，不裁剪扩展RGB分量
 // 返回: error 非法数值或未支持的零alpha发光分量错误
 func (c renderColor) validate() error {
-	if !geometryFinite(c.r, c.g, c.b, c.a) || c.a < 0 || c.a > 1 {
+	if !finite4(c.r, c.g, c.b, c.a) || c.a < 0 || c.a > 1 {
 		return fmt.Errorf("%w: invalid compositor color", ErrInvalid)
 	}
 	if c.a == 0 && (c.r != 0 || c.g != 0 || c.b != 0) {
@@ -895,7 +895,7 @@ func renderSourceOver(source, destination renderColor) (renderColor, error) {
 		source.b + destination.b*remaining,
 		source.a + destination.a*remaining,
 	}
-	if !geometryFinite(result.r, result.g, result.b, result.a) {
+	if !finite4(result.r, result.g, result.b, result.a) {
 		return renderColor{}, fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
 	}
 	return result, nil
@@ -908,7 +908,7 @@ func renderColorModulate(c renderColor, opacity, coverage float64) (renderColor,
 	if err := c.validate(); err != nil {
 		return renderColor{}, err
 	}
-	if !geometryFinite(opacity, coverage) || opacity < 0 || opacity > 1 || coverage < 0 || coverage > 1 {
+	if !finite2(opacity, coverage) || opacity < 0 || opacity > 1 || coverage < 0 || coverage > 1 {
 		return renderColor{}, fmt.Errorf("%w: opacity or coverage outside unit range", ErrInvalid)
 	}
 	factor := opacity * coverage
@@ -1116,7 +1116,7 @@ func parseICCCurve(data []byte) (iccCurve, int, error) {
 // 入参: value 有限输入分量
 // 返回: float64 单位区间输出, error 非实数函数或输入错误
 func (c iccCurve) evaluate(value float64) (float64, error) {
-	if !geometryFinite(value) {
+	if !finite1(value) {
 		return 0, fmt.Errorf("%w: ICC curve input", ErrInvalid)
 	}
 	value = colorClamp(value)
@@ -1184,7 +1184,7 @@ func (c iccCurve) evaluate(value float64) (float64, error) {
 // 入参: value 有限输入分量
 // 返回: float64 无裁剪曲线输出, error 非实数函数或输入错误
 func (c iccCurve) evaluateExtended(value float64) (float64, error) {
-	if !geometryFinite(value) {
+	if !finite1(value) {
 		return 0, fmt.Errorf("%w: ICC curve input", ErrInvalid)
 	}
 	var result float64
@@ -1264,7 +1264,7 @@ func (c iccCurve) evaluateExtended(value float64) (float64, error) {
 	default:
 		return 0, fmt.Errorf("%w: ICC curve kind", ErrInvalid)
 	}
-	if !geometryFinite(result) {
+	if !finite1(result) {
 		return 0, fmt.Errorf("%w: non-real ICC curve value", ErrInvalid)
 	}
 	return result, nil
@@ -1531,7 +1531,7 @@ func (p *iccPipeline) evaluate(input []float64) ([iccMaxChannels]float64, error)
 	}
 	var values [iccMaxChannels]float64
 	for i, value := range input {
-		if !geometryFinite(value) {
+		if !finite1(value) {
 			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC pipeline input", ErrInvalid)
 		}
 		if p.floating {
@@ -1551,7 +1551,7 @@ func (p *iccPipeline) evaluate(input []float64) ([iccMaxChannels]float64, error)
 			for row := range 3 {
 				m := stage.matrix[row*3:]
 				v := m[0]*original[0] + m[1]*original[1] + m[2]*original[2] + stage.matrix[9+row]
-				if !geometryFinite(v) {
+				if !finite1(v) {
 					return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC matrix stage range", ErrLimit)
 				}
 				if p.floating {
@@ -1572,7 +1572,7 @@ func (p *iccPipeline) evaluate(input []float64) ([iccMaxChannels]float64, error)
 				for col := range stage.inputs {
 					sum += stage.floatMatrix[rowBase+col] * values[col]
 				}
-				if !geometryFinite(sum) {
+				if !finite1(sum) {
 					return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC float matrix stage range", ErrLimit)
 				}
 				next[row] = sum
@@ -1635,7 +1635,7 @@ func (s iccStage) lookup(input []float64) ([iccMaxChannels]float64, error) {
 		}
 		curStride := cells
 		cells *= s.grid[i]
-		if !geometryFinite(input[i]) {
+		if !finite1(input[i]) {
 			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT input", ErrInvalid)
 		}
 		position := colorClamp(input[i]) * float64(s.grid[i]-1)
@@ -1675,7 +1675,7 @@ func (s iccStage) lookup(input []float64) ([iccMaxChannels]float64, error) {
 				value = float64(binary.BigEndian.Uint16(s.data[(index+channel)*2:])) / 65535
 			case 4:
 				value = float64(math.Float32frombits(binary.BigEndian.Uint32(s.data[(index+channel)*4:])))
-				if !geometryFinite(value) {
+				if !finite1(value) {
 					return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT float value", ErrInvalid)
 				}
 			}
@@ -1683,7 +1683,7 @@ func (s iccStage) lookup(input []float64) ([iccMaxChannels]float64, error) {
 		}
 	}
 	for channel := range s.outputs {
-		if !geometryFinite(out[channel]) {
+		if !finite1(out[channel]) {
 			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT output range", ErrLimit)
 		}
 		if s.precision != 4 {
@@ -1862,7 +1862,7 @@ func iccEmbeddedCLUT(data []byte, inputs, outputs int) (iccStage, int, error) {
 // 返回: float64 有限浮点值, error 非有限数值错误
 func iccFloat32(data []byte) (float64, error) {
 	value := float64(math.Float32frombits(binary.BigEndian.Uint32(data)))
-	if !geometryFinite(value) {
+	if !finite1(value) {
 		return 0, fmt.Errorf("%w: ICC non-finite float32", ErrInvalid)
 	}
 	return value, nil
@@ -2157,7 +2157,7 @@ func parseICCSegmentedCurve(data []byte) (iccSegmentedCurve, error) {
 // 入参: x 有限浮点输入
 // 返回: float64 有限浮点输出, error 输入或求值错误
 func (c iccSegmentedCurve) evaluate(x float64) (float64, error) {
-	if !geometryFinite(x) || len(c.segments) == 0 {
+	if !finite1(x) || len(c.segments) == 0 {
 		return 0, fmt.Errorf("%w: ICC segmented curve input", ErrInvalid)
 	}
 	idx := len(c.segments) - 1
@@ -2236,7 +2236,7 @@ func (s iccFloatCurveSegment) evaluateAt(x, lo, hi float64) (float64, error) {
 			return 0, fmt.Errorf("%w: ICC formula curve function", ErrUnsupported)
 		}
 	}
-	if !geometryFinite(result) {
+	if !finite1(result) {
 		return 0, fmt.Errorf("%w: non-finite ICC segmented curve value", ErrInvalid)
 	}
 	return result, nil
@@ -2464,7 +2464,7 @@ func cicpChromaticityToSRGB(xy [3][2]float64, whiteXY [2]float64) ([9]float64, f
 	xyzToSRGB := cicpMulMatrix3(iccXYZD65ToLinearRGB, cat)
 	out := cicpMulMatrix3(xyzToSRGB, primaries)
 	for _, v := range out {
-		if !geometryFinite(v) {
+		if !finite1(v) {
 			return [9]float64{}, 0, 0, false
 		}
 	}
@@ -2549,10 +2549,10 @@ func cicpHDRInverseTransfer(value float64, transfer uint8) float64 {
 // 返回: [3]float64 相对peakNits归一化的显示光RGB
 func cicpHLGDisplayLight(rgb, weights [3]float64, peakNits float64) [3]float64 {
 	luma := weights[0]*rgb[0] + weights[1]*rgb[1] + weights[2]*rgb[2]
-	if !(luma > 0) || !geometryFinite(luma) {
+	if !(luma > 0) || !finite1(luma) {
 		return [3]float64{}
 	}
-	if !(peakNits > 0) || !geometryFinite(peakNits) {
+	if !(peakNits > 0) || !finite1(peakNits) {
 		peakNits = 1000
 	}
 	gamma := 1.2
@@ -2571,8 +2571,8 @@ func cicpHLGDisplayLight(rgb, weights [3]float64, peakNits float64) [3]float64 {
 		if rgb[i] == 0 {
 			continue
 		}
-		if geometryFinite(gain) {
-			if value := rgb[i] * gain; geometryFinite(value) {
+		if finite1(gain) {
+			if value := rgb[i] * gain; finite1(value) {
 				rgb[i] = value
 				continue
 			}
@@ -2580,12 +2580,12 @@ func cicpHLGDisplayLight(rgb, weights [3]float64, peakNits float64) [3]float64 {
 		if !hasFallback {
 			lumaGamma, lumaLog, hasFallback = math.Pow(luma, gamma), math.Log(luma), true
 		}
-		if value := (rgb[i] / luma) * lumaGamma; geometryFinite(value) {
+		if value := (rgb[i] / luma) * lumaGamma; finite1(value) {
 			rgb[i] = value
 			continue
 		}
 		value := math.Copysign(math.Exp(math.Log(math.Abs(rgb[i]))+(gamma-1)*lumaLog), rgb[i])
-		if !geometryFinite(value) {
+		if !finite1(value) {
 			value = math.Copysign(math.MaxFloat64, rgb[i])
 		}
 		rgb[i] = value
@@ -2597,7 +2597,7 @@ func cicpHLGDisplayLight(rgb, weights [3]float64, peakNits float64) [3]float64 {
 // 入参: linearSRGB 相对100 cd/m²归一化的线性scRGB, peakNits HDR标称峰值亮度（cd/m²）
 // 返回: [3]float64 映射后的100 cd/m²线性sRGB
 func renderBT2446MethodA(linearSRGB [3]float64, peakNits float64) [3]float64 {
-	if !(peakNits > 0) || !geometryFinite(peakNits) {
+	if !(peakNits > 0) || !finite1(peakNits) {
 		return linearSRGB
 	}
 	var clamped [3]float64
