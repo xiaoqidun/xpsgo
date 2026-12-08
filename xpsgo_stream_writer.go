@@ -293,14 +293,16 @@ type StreamWriter struct {
 	copyBuf            []byte
 }
 
-// PreparedPage 保存已完成模型校验与XML序列化的流式页面预备结果，可并发预备后按序写入StreamWriter
+// PreparedPage 保存已完成模型校验、单遍XML直写及元数据收集的流式页面预备结果，可并发预备后按序写入StreamWriter
 type PreparedPage struct {
 	page            Page
 	encodedPart     string
-	root            *xmlElement
 	data            []byte
 	pageTargetNames []string
 	pageNavs        []string
+	deps            []streamResourceRef
+	glyphUsages     []encodedGlyphUsage
+	ready           bool
 }
 
 // String 返回逐行流式图像色彩模型的可读名称
@@ -908,18 +910,22 @@ func (w *StreamWriter) recordDeferredFontGlyphsLocked(sourcePart string, root *x
 	walk(root)
 }
 
+// recordDeferredFontGlyphUsagesLocked 直接依据单遍编码收集的Glyphs模型增量记录延迟字体的引用GID，避免解析Indices文本
+// 入参: usages 本页所有Glyphs元素的规范字体部件、面索引、原文与字形簇切片
+func (w *StreamWriter) recordDeferredFontGlyphUsagesLocked(usages []encodedGlyphUsage) {
+	if len(w.deferredFonts) == 0 {
+		return
+	}
+	for _, usage := range usages {
+		if df := w.deferredFonts[strings.ToLower(usage.fontPart)]; df != nil && !df.flushed {
+			collectDeferredGlyphsFromModel(df, usage.faceIndex, usage.text, usage.indices, w.limits.MaxXMLNodes)
+		}
+	}
+}
+
 // collectDeferredGlyphsFromNode 从单个Glyphs节点解析显式Indices或经UnicodeString查cmap收集目标字体面的引用GID
 // 入参: df 延迟字体状态, faceIdx 字体面索引, node Glyphs元素节点, maxNodes 最大允许的字形展开上限
 func collectDeferredGlyphsFromNode(df *streamDeferredFont, faceIdx uint32, node *xmlElement, maxNodes int) {
-	metrics := df.faceMetrics[faceIdx]
-	if metrics == nil {
-		return
-	}
-	used := df.usedGlyphs[faceIdx]
-	if used == nil {
-		used = map[uint16]bool{0: true}
-		df.usedGlyphs[faceIdx] = used
-	}
 	text, _ := node.attribute("UnicodeString")
 	if strings.HasPrefix(text, "{}") {
 		text = text[2:]
@@ -929,6 +935,21 @@ func collectDeferredGlyphsFromNode(df *streamDeferredFont, faceIdx uint32, node 
 		if parsed, err := ParseGlyphIndices(rawIndices); err == nil {
 			indices = parsed
 		}
+	}
+	collectDeferredGlyphsFromModel(df, faceIdx, text, indices, maxNodes)
+}
+
+// collectDeferredGlyphsFromModel 直接根据Glyphs模型的原始文本与字形簇收集目标字体面的引用GID
+// 入参: df 延迟字体状态, faceIdx 字体面索引, text 原始Unicode文本, indices 已解析字形簇切片, maxNodes 最大允许的字形展开上限
+func collectDeferredGlyphsFromModel(df *streamDeferredFont, faceIdx uint32, text string, indices []GlyphCluster, maxNodes int) {
+	metrics := df.faceMetrics[faceIdx]
+	if metrics == nil {
+		return
+	}
+	used := df.usedGlyphs[faceIdx]
+	if used == nil {
+		used = map[uint16]bool{0: true}
+		df.usedGlyphs[faceIdx] = used
 	}
 	g := &Glyphs{Text: text, Indices: indices, FontRenderingEmSize: 1}
 	cmap := df.faceCmaps[faceIdx]
@@ -1024,11 +1045,10 @@ func (w *StreamWriter) flushDeferredFontsLocked(ctx context.Context, releasedOnl
 		}
 		payload := outBytes
 		if df.obfuscate {
-			obf, err := ObfuscateFont(df.part, outBytes)
-			if err != nil {
+			if err := xorFontHeaderInPlace(df.part, outBytes); err != nil {
 				return err
 			}
-			payload = obf
+			payload = outBytes
 		}
 		if err := w.writePartLocked(ctx, df.part, df.media, payload, true); err != nil {
 			return err
@@ -1191,7 +1211,7 @@ func (w *StreamWriter) AddImage(ctx context.Context, data []byte) (string, error
 	return w.AddImageWithOptions(ctx, data, nil)
 }
 
-// AddImageWithOptions 按魔数识别图像并支持流式摘要去重后立即落盘至底层流
+// AddImageWithOptions 按魔数与轻量容器头校验图像，锁外并行完成摘要、头探测、ICC校验与可选CRC计算，短持锁查重落盘
 // 入参: ctx 取消Context，nil采用Background, data 原始图像字节, options 嵌入选项，nil禁用去重
 // 返回: string 图像部件URI, error 格式、预算、取消或写出错误
 func (w *StreamWriter) AddImageWithOptions(ctx context.Context, data []byte, options *AddImageOptions) (string, error) {
@@ -1199,10 +1219,15 @@ func (w *StreamWriter) AddImageWithOptions(ctx context.Context, data []byte, opt
 	if err := checkContext(ctx); err != nil {
 		return "", err
 	}
-	if err := w.lock(ctx); err != nil {
+	if w == nil || w.archive == nil {
+		return "", fmt.Errorf("%w: nil stream writer", ErrInvalid)
+	}
+	w.mu.Lock()
+	if err := w.stateErrorLocked(); err != nil {
+		w.mu.Unlock()
 		return "", err
 	}
-	defer w.mu.Unlock()
+	w.mu.Unlock()
 	if len(data) == 0 {
 		return "", fmt.Errorf("%w: empty image data", ErrInvalid)
 	}
@@ -1214,24 +1239,34 @@ func (w *StreamWriter) AddImageWithOptions(ctx context.Context, data []byte, opt
 		return "", fmt.Errorf("%w: image byte budget", ErrLimit)
 	}
 	digest := sha256.Sum256(data)
-	if options != nil && options.Deduplicate {
+	dedup := options != nil && options.Deduplicate
+	if dedup {
+		w.mu.Lock()
+		if err := w.stateErrorLocked(); err != nil {
+			w.mu.Unlock()
+			return "", err
+		}
 		if existing, found := w.findHashLocked(digest, media, len(data)); found {
+			w.mu.Unlock()
 			return existing, nil
 		}
+		w.mu.Unlock()
 	}
-	pattern := "/Resources/Images/%d." + ext
-	part, err := w.newNameLocked(pattern, ctx)
+	var pendingWarnings []Diagnostic
+	var collect func(Diagnostic)
+	if w.warning != nil {
+		collect = func(diag Diagnostic) {
+			pendingWarnings = append(pendingWarnings, diag)
+		}
+	}
+	maxProfileBytes := max(int64(64<<20), w.limits.MaxPartBytes)
+	meta, err := inspectImageMetadata(ctx, data, media, w.maxImagePixels, uint64(w.limits.MaxPartBytes), maxProfileBytes, "", collect)
 	if err != nil {
 		return "", err
 	}
-	collect, flush := newWarningBuffer(w.warning)
-	img, err := decodeRasterImageWithWarning(ctx, data, media, w.maxImagePixels, uint64(w.limits.MaxPartBytes), part, collect)
-	if err != nil {
-		return "", err
-	}
-	if len(img.profile) != 0 {
-		profile := img.profile
-		if img.profileCompressed {
+	if len(meta.profile) != 0 {
+		profile := meta.profile
+		if meta.profileCompressed {
 			profile, err = inflatePNGProfile(profile, w.limits.MaxMetadataBytes)
 			if err != nil {
 				return "", err
@@ -1245,12 +1280,45 @@ func (w *StreamWriter) AddImageWithOptions(ctx context.Context, data []byte, opt
 			return "", fmt.Errorf("%w: ICC profile class cannot be embedded in an image", ErrInvalid)
 		}
 	}
-	if err := w.writePartLocked(ctx, part, media, data, true); err != nil {
+	useDirectStore := w.interleaveBytes == 0 && (w.compression == CompressionStore || (w.compression == CompressionDeflate || w.compression == CompressionOptimize) && isPrecompressedMediaExt(ext))
+	var preCRC uint32
+	if useDirectStore {
+		preCRC, err = zipChunkedCRC32(ctx, data, 32<<10)
+		if err != nil {
+			return "", err
+		}
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	if dedup {
+		if existing, found := w.findHashLocked(digest, media, len(data)); found {
+			w.mu.Unlock()
+			return existing, nil
+		}
+	}
+	pattern := "/Resources/Images/%d." + ext
+	part, err := w.newNameLocked(pattern, ctx)
+	if err != nil {
+		w.mu.Unlock()
+		return "", err
+	}
+	if useDirectStore {
+		err = w.writePartStorePreCRCLocked(ctx, part, media, data, preCRC)
+	} else {
+		err = w.writePartLocked(ctx, part, media, data, true)
+	}
+	if err != nil {
+		w.mu.Unlock()
 		return "", err
 	}
 	w.commitNameLocked(pattern, part)
 	w.recordHashLocked(digest, part, media, len(data))
-	flush()
+	w.mu.Unlock()
+	for _, diag := range pendingWarnings {
+		diag.Part = part
+		emitWarning(w.warning, diag)
+	}
 	return part, nil
 }
 
@@ -2464,7 +2532,7 @@ func (w *StreamWriter) addPartLocked(ctx context.Context, canonical, media strin
 	return nil
 }
 
-// PreparePage 无锁执行页面模型校验与XML序列化，可在多Goroutine中并发预备后由AddPreparedPage按序落盘
+// PreparePage 无锁单遍执行页面模型校验、标准XML直写及依赖/字形元数据收集，可在多Goroutine中并发预备后由AddPreparedPage按序落盘
 // 页面Part预先指定时直接按目标部件计算资源相对路径，未指定时AddPreparedPage会在分配最终部件名后按需重编码
 // 入参: ctx 取消Context，nil采用Background, page 页面模型
 // 返回: *PreparedPage 预备页面结果, error 模型、预算或取消错误
@@ -2489,20 +2557,22 @@ func (w *StreamWriter) PreparePage(ctx context.Context, page *Page) (*PreparedPa
 		value.Part = part
 		encodedPart = part
 	}
-	root, data, err := encodePageTree(ctx, &value, &EncodeOptions{Format: w.format, Limits: w.limits, Compact: w.compact})
+	encoded, err := encodePageDirect(ctx, &value, &EncodeOptions{Format: w.format, Limits: w.limits, Compact: w.compact})
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > w.limits.MaxPartBytes {
+	if int64(len(encoded.data)) > w.limits.MaxPartBytes {
 		return nil, fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
 	}
 	return &PreparedPage{
 		page:            value,
 		encodedPart:     encodedPart,
-		root:            root,
-		data:            data,
-		pageTargetNames: createdPageTargets(root),
-		pageNavs:        collectStreamNodeNavigateURIs(root),
+		data:            encoded.data,
+		pageTargetNames: encoded.pageTargetNames,
+		pageNavs:        encoded.pageNavs,
+		deps:            encoded.deps,
+		glyphUsages:     encoded.glyphUsages,
+		ready:           true,
 	}, nil
 }
 
@@ -2514,7 +2584,7 @@ func (w *StreamWriter) AddPreparedPage(ctx context.Context, prepared *PreparedPa
 	if err := checkContext(ctx); err != nil {
 		return "", err
 	}
-	if prepared == nil || prepared.root == nil {
+	if prepared == nil || !prepared.ready {
 		return "", fmt.Errorf("%w: nil prepared stream page", ErrInvalid)
 	}
 	if err := w.lock(ctx); err != nil {
@@ -2599,31 +2669,32 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 		return "", err
 	}
 	value.Part = part
-	var root *xmlElement
 	var data []byte
 	var pageTargetNames []string
 	var pageNavs []string
+	var deps []streamResourceRef
+	var glyphUsages []encodedGlyphUsage
 	if prepared != nil && prepared.encodedPart == part {
-		root = prepared.root
 		data = prepared.data
 		pageTargetNames = prepared.pageTargetNames
 		pageNavs = prepared.pageNavs
+		deps = prepared.deps
+		glyphUsages = prepared.glyphUsages
 	} else {
-		root, data, err = encodePageTree(ctx, &value, &EncodeOptions{Format: w.format, Limits: w.limits, Compact: w.compact})
+		encoded, err := encodePageDirect(ctx, &value, &EncodeOptions{Format: w.format, Limits: w.limits, Compact: w.compact})
 		if err != nil {
 			return "", err
 		}
-		if int64(len(data)) > w.limits.MaxPartBytes {
+		if int64(len(encoded.data)) > w.limits.MaxPartBytes {
 			return "", fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
 		}
-		pageTargetNames = createdPageTargets(root)
-		pageNavs = collectStreamNodeNavigateURIs(root)
+		data = encoded.data
+		pageTargetNames = encoded.pageTargetNames
+		pageNavs = encoded.pageNavs
+		deps = encoded.deps
+		glyphUsages = encoded.glyphUsages
 	}
 	targets, err := validateExplicitLinkTargetsForPage(w.format, w.documents, value.LinkTargets, pageTargetNames, docIdx, -1)
-	if err != nil {
-		return "", err
-	}
-	deps, err := collectStreamNodeDependencies(part, root)
 	if err != nil {
 		return "", err
 	}
@@ -2764,7 +2835,7 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 		return "", err
 	}
 	w.commitNameLocked(pattern, part)
-	w.recordDeferredFontGlyphsLocked(part, root)
+	w.recordDeferredFontGlyphUsagesLocked(glyphUsages)
 	pageIndex := len(w.allPages)
 	w.allPages = append(w.allPages, part)
 	w.documents[docIdx].Pages = append(w.documents[docIdx].Pages, ref)
@@ -3686,6 +3757,21 @@ func (w *StreamWriter) buildDiscardHintsLocked() []DiscardHint {
 	return hints
 }
 
+// stateErrorLocked 在持有互斥锁时检查流式写出器是否处于关闭、失败或活跃流式图像写入状态
+// 返回: error 状态错误
+func (w *StreamWriter) stateErrorLocked() error {
+	if w.closed {
+		return ErrClosed
+	}
+	if w.failed != nil {
+		return w.failed
+	}
+	if w.activeStreamPart != "" {
+		return fmt.Errorf("%w: active streaming image writer %s must be closed first", ErrInvalid, w.activeStreamPart)
+	}
+	return nil
+}
+
 // lock 校验流式写出器状态、获取互斥锁并刷新底层输出与ZIP写出器的取消Context
 // 入参: ctx 已规范化取消Context
 // 返回: error 空指针、已关闭或已失败状态错误
@@ -3694,22 +3780,53 @@ func (w *StreamWriter) lock(ctx context.Context) error {
 		return fmt.Errorf("%w: nil stream writer", ErrInvalid)
 	}
 	w.mu.Lock()
-	if w.closed {
-		w.mu.Unlock()
-		return ErrClosed
-	}
-	if w.failed != nil {
-		err := w.failed
+	if err := w.stateErrorLocked(); err != nil {
 		w.mu.Unlock()
 		return err
 	}
-	if w.activeStreamPart != "" {
-		part := w.activeStreamPart
-		w.mu.Unlock()
-		return fmt.Errorf("%w: active streaming image writer %s must be closed first", ErrInvalid, part)
-	}
 	w.counted.context = ctx
 	w.archive.context = ctx
+	return nil
+}
+
+// writePartStorePreCRCLocked 使用锁外预计算的IEEE CRC32以无压缩Store方式校验并直写整部件至ZIP流
+// 入参: ctx 已规范化取消Context, part 已规范化部件URI, media 内容类型, data 部件字节, crc 预计算CRC32
+// 返回: error 类型、冲突、预算、取消或写出错误
+func (w *StreamWriter) writePartStorePreCRCLocked(ctx context.Context, part, media string, data []byte, crc uint32) error {
+	if err := validatePackageMediaForFormat(w.format, media); err != nil {
+		return err
+	}
+	if err := w.validateEarlyContentTypeLocked(part, media); err != nil {
+		return err
+	}
+	if int64(len(data)) > w.limits.MaxPartBytes {
+		return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
+	}
+	if int64(len(data)) > w.limits.MaxPackageBytes-w.partBytes {
+		return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
+	}
+	key := strings.ToLower(part)
+	if _, exists := w.parts[key]; exists {
+		return fmt.Errorf("%w: duplicate stream part %s", ErrInvalid, part)
+	}
+	if !w.registry.has(part) {
+		if err := w.registry.available(part); err != nil {
+			return err
+		}
+		if w.registry.count() >= w.limits.MaxPartCount {
+			return fmt.Errorf("%w: stream package part count", ErrLimit)
+		}
+	}
+	if w.entryCount >= streamMaxPhysicalEntries(w.limits.MaxPartCount) {
+		return fmt.Errorf("%w: stream ZIP entry count", ErrLimit)
+	}
+	w.entryCount++
+	header := zip.FileHeader{Name: strings.TrimPrefix(part, "/"), Method: zip.Store, Modified: w.fixedTime}
+	if err := writeZIPStoreRawEntry(ctx, w.archive, header, data, crc, w.copyBuf); err != nil {
+		w.failed = err
+		return err
+	}
+	w.registerPartMetaLocked(part, media, int64(len(data)))
 	return nil
 }
 
@@ -3764,7 +3881,7 @@ func (w *StreamWriter) registerPartMetaLocked(part, media string, size int64) {
 func (w *StreamWriter) writeRawEntryLocked(ctx context.Context, part string, data []byte, allowInterleave bool) error {
 	baseName := strings.TrimPrefix(part, "/")
 	pieceSize := int(w.interleaveBytes)
-	if allowInterleave && pieceSize == 0 && w.earlyContentTypes && w.compression == CompressionDeflate && len(data) > compressionBufferLimit {
+	if allowInterleave && pieceSize == 0 && w.earlyContentTypes && w.compression == CompressionDeflate && !isPrecompressedMediaEntry(baseName) && len(data) > compressionBufferLimit {
 		pieceSize = streamEarlyAutoPieceBytes
 	}
 	if !allowInterleave || pieceSize == 0 {
@@ -3816,7 +3933,8 @@ func (w *StreamWriter) writeZIPPayloadLocked(ctx context.Context, entryName stri
 	}
 	w.entryCount++
 	header := zip.FileHeader{Name: entryName, Method: zip.Deflate, Modified: w.fixedTime}
-	if w.earlyContentTypes && w.compression == CompressionDeflate && len(data) <= compressionBufferLimit {
+	precompressed := isPrecompressedMediaEntry(entryName)
+	if w.earlyContentTypes && w.compression == CompressionDeflate && !precompressed && len(data) <= compressionBufferLimit {
 		if w.deflater == nil {
 			fw, err := flate.NewWriter(io.Discard, flate.DefaultCompression)
 			if err != nil {
@@ -3888,7 +4006,11 @@ func (s *streamPieceSink) Write(p []byte) (int, error) {
 				return 0, fmt.Errorf("%w: stream ZIP entry count", ErrLimit)
 			}
 			s.writer.entryCount++
-			header := zip.FileHeader{Name: strings.TrimPrefix(s.part, "/"), Method: zip.Deflate, Modified: s.writer.fixedTime}
+			method := zip.Deflate
+			if isPrecompressedMediaEntry(s.part) {
+				method = zip.Store
+			}
+			header := zip.FileHeader{Name: strings.TrimPrefix(s.part, "/"), Method: method, Modified: s.writer.fixedTime}
 			s.touched = true
 			out, err := s.writer.archive.CreateHeader(&header)
 			if err != nil {

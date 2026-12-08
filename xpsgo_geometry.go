@@ -434,56 +434,76 @@ func (g *Geometry) Bounds() (Rect, error) {
 	if g == nil {
 		return Rect{}, fmt.Errorf("%w: nil geometry", ErrInvalid)
 	}
+	update := func(p Point) error {
+		if !geometryFinite(p.X, p.Y) {
+			return fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrLimit)
+		}
+		if !have {
+			minX, minY, maxX, maxY, have = p.X, p.Y, p.X, p.Y, true
+			return nil
+		}
+		minX, minY = math.Min(minX, p.X), math.Min(minY, p.Y)
+		maxX, maxY = math.Max(maxX, p.X), math.Max(maxY, p.Y)
+		return nil
+	}
+	var ctrlBuf [4]Point
+	var arcBuf [8]Point
 	for _, f := range g.Figures {
 		current := f.StartPoint
 		if !geometryFinite(current.X, current.Y) {
 			return Rect{}, fmt.Errorf("%w: non-finite figure coordinate", ErrInvalid)
 		}
-		points := []Point{current}
+		if err := update(current); err != nil {
+			return Rect{}, err
+		}
 		for _, s := range f.Segments {
 			if !geometryFinite(s.Point.X, s.Point.Y) {
 				return Rect{}, fmt.Errorf("%w: non-finite segment coordinate", ErrInvalid)
 			}
-			points = append(points, s.Point)
+			if err := update(s.Point); err != nil {
+				return Rect{}, err
+			}
 			switch s.Kind {
 			case GeometryLine:
 			case GeometryQuadratic, GeometryCubic:
-				controls := []Point{current, s.Control1, s.Point}
+				var controls []Point
 				if s.Kind == GeometryCubic {
-					controls = []Point{current, s.Control1, s.Control2, s.Point}
+					ctrlBuf[0], ctrlBuf[1], ctrlBuf[2], ctrlBuf[3] = current, s.Control1, s.Control2, s.Point
+					controls = ctrlBuf[:4]
+				} else {
+					ctrlBuf[0], ctrlBuf[1], ctrlBuf[2] = current, s.Control1, s.Point
+					controls = ctrlBuf[:3]
 				}
 				for _, p := range controls {
 					if !geometryFinite(p.X, p.Y) {
 						return Rect{}, fmt.Errorf("%w: non-finite curve coordinate", ErrInvalid)
 					}
 				}
-				for _, axis := range []bool{false, true} {
-					for _, t := range geometryExtrema(controls, axis) {
+				for axis := range 2 {
+					roots, count := geometryExtremaArray(controls, axis == 1)
+					for i := range count {
+						t := roots[i]
 						if t > 0 && t < 1 {
-							points = append(points, geometryBezier(controls, t))
+							if err := update(geometryBezier(controls, t)); err != nil {
+								return Rect{}, err
+							}
 						}
 					}
 				}
 			case GeometryArc:
-				extrema, err := geometryArcExtrema(current, s)
+				extrema, err := geometryArcExtremaInto(arcBuf[:0], current, s)
 				if err != nil {
 					return Rect{}, err
 				}
-				points = append(points, extrema...)
+				for _, p := range extrema {
+					if err := update(p); err != nil {
+						return Rect{}, err
+					}
+				}
 			default:
 				return Rect{}, fmt.Errorf("%w: unknown geometry segment kind %d", ErrInvalid, s.Kind)
 			}
 			current = s.Point
-		}
-		for _, p := range points {
-			if !geometryFinite(p.X, p.Y) {
-				return Rect{}, fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrLimit)
-			}
-			if !have {
-				minX, minY, maxX, maxY, have = p.X, p.Y, p.X, p.Y, true
-			}
-			minX, minY = math.Min(minX, p.X), math.Min(minY, p.Y)
-			maxX, maxY = math.Max(maxX, p.X), math.Max(maxY, p.Y)
 		}
 	}
 	r := Rect{minX, minY, maxX - minX, maxY - minY}
@@ -499,33 +519,33 @@ func (g *Geometry) Bounds() (Rect, error) {
 	return r, nil
 }
 
-// geometryArcExtrema 由椭圆弧端点参数方程求解轴向极值候选点
-// 入参: start 圆弧起点, s 具有绝对终点的圆弧线段
+// geometryArcExtremaInto 由椭圆弧端点参数方程求解轴向极值候选点并写入调用方缓冲
+// 入参: dst 复用目标切片, start 圆弧起点, s 具有绝对终点的圆弧线段
 // 返回: []Point 轴向边界候选点，各点仅一个分量对应弧段极值, error 错误信息
-func geometryArcExtrema(start Point, s GeometrySegment) ([]Point, error) {
+func geometryArcExtremaInto(dst []Point, start Point, s GeometrySegment) ([]Point, error) {
 	rx, ry := s.RadiusX, s.RadiusY
 	if !geometryFinite(rx, ry, s.RotationAngle) || rx < 0 || ry < 0 {
 		return nil, fmt.Errorf("%w: invalid arc radii or rotation", ErrInvalid)
 	}
 	if start == s.Point || rx == 0 || ry == 0 {
-		return nil, nil
+		return dst, nil
 	}
 	if max(math.Abs(start.X), math.Abs(start.Y), math.Abs(s.Point.X), math.Abs(s.Point.Y), rx, ry) < 0x1p-500 {
 		scaled := s
 		scaled.RadiusX, scaled.RadiusY = math.Ldexp(rx, 512), math.Ldexp(ry, 512)
 		scaled.Point = Point{math.Ldexp(s.Point.X, 512), math.Ldexp(s.Point.Y, 512)}
-		points, err := geometryArcExtrema(Point{math.Ldexp(start.X, 512), math.Ldexp(start.Y, 512)}, scaled)
+		var tmp [4]Point
+		points, err := geometryArcExtremaInto(tmp[:0], Point{math.Ldexp(start.X, 512), math.Ldexp(start.Y, 512)}, scaled)
 		if err != nil {
 			return nil, err
 		}
-		var result []Point
 		for _, p := range points {
-			low, high := Point{}, Point{}
+			var low, high Point
 			low.X, high.X = geometryUnscaleInterval(p.X, 512)
 			low.Y, high.Y = geometryUnscaleInterval(p.Y, 512)
-			result = append(result, low, high)
+			dst = append(dst, low, high)
 		}
-		return result, nil
+		return dst, nil
 	}
 	sin, cos := geometryArcRotation(s.RotationAngle)
 	dx, dy := geometryHalfDifference(start.X, s.Point.X), geometryHalfDifference(start.Y, s.Point.Y)
@@ -561,8 +581,9 @@ func geometryArcExtrema(start Point, s GeometrySegment) ([]Point, error) {
 		sweep = 2*math.Pi - sweep
 	}
 	ax, bx, ay, by := rx*cos, -ry*sin, rx*sin, ry*cos
-	var points []Point
-	for axis, coefficients := range [][2]float64{{ax, bx}, {ay, by}} {
+	axes := [2][2]float64{{ax, bx}, {ay, by}}
+	signs := [2]float64{1, -1}
+	for axis, coefficients := range axes {
 		support := math.Hypot(coefficients[0], coefficients[1])
 		if !geometryFinite(support) {
 			return nil, fmt.Errorf("%w: arc axis radius exceeds finite float64 range", ErrLimit)
@@ -581,7 +602,7 @@ func geometryArcExtrema(start Point, s GeometrySegment) ([]Point, error) {
 		perpendicular := math.Copysign(math.Sqrt((1-projection)*(1+projection)), geometryLinearCombination(0, coefficients[1], u, -coefficients[0], v))
 		midpoint := geometryHalfDifference(first, -last)
 		tolerance := 32 * 0x1p-52 * min(1, sweep)
-		for _, sign := range []float64{1, -1} {
+		for _, sign := range signs {
 			cross := sign * math.FMA(h, perpendicular, -k*projection)
 			angle := math.Atan2(cross, sign*math.FMA(h, projection, k*perpendicular))
 			if !s.SweepClockwise {
@@ -607,10 +628,10 @@ func geometryArcExtrema(start Point, s GeometrySegment) ([]Point, error) {
 			} else {
 				p.Y = value
 			}
-			points = append(points, p)
+			dst = append(dst, p)
 		}
 	}
-	return points, nil
+	return dst, nil
 }
 
 // geometryUnscaleInterval 将缩放结果转换为向外舍入的区间，保留次正规数边界
@@ -702,10 +723,10 @@ func geometryProductSquare(factor, value float64) float64 {
 	return math.Ldexp(mf*mv*mv, ef+2*ev)
 }
 
-// geometryExtrema 求贝塞尔单轴驻点
+// geometryExtremaArray 在栈数组内求贝塞尔单轴驻点，避免堆切片分配
 // 入参: points 控制点, y 是否使用纵坐标
-// 返回: []float64 导数的实根候选值
-func geometryExtrema(points []Point, y bool) []float64 {
+// 返回: [2]float64 导数的实根候选值, int 有效候选数量
+func geometryExtremaArray(points []Point, y bool) ([2]float64, int) {
 	var v [4]float64
 	scale := 0.0
 	for i, p := range points {
@@ -716,7 +737,7 @@ func geometryExtrema(points []Point, y bool) []float64 {
 		scale = math.Max(scale, math.Abs(v[i]))
 	}
 	if scale == 0 {
-		return nil
+		return [2]float64{}, 0
 	}
 	for i := range points {
 		v[i] /= scale
@@ -724,26 +745,39 @@ func geometryExtrema(points []Point, y bool) []float64 {
 	u, w := v[1]-v[0], v[2]-v[1]
 	if len(points) == 3 {
 		if u == w {
-			return nil
+			return [2]float64{}, 0
 		}
-		return []float64{u / (u - w)}
+		return [2]float64{u / (u - w)}, 1
 	}
 	a, b, c := u-2*w+(v[3]-v[2]), 2*(w-u), u
 	if a == 0 {
 		if b == 0 {
-			return nil
+			return [2]float64{}, 0
 		}
-		return []float64{-c / b}
+		return [2]float64{-c / b}, 1
 	}
 	d := b*b - 4*a*c
 	if d < 0 {
-		return nil
+		return [2]float64{}, 0
 	}
 	if d == 0 {
-		return []float64{-b / (2 * a)}
+		return [2]float64{-b / (2 * a)}, 1
 	}
 	q := -0.5 * (b + math.Copysign(math.Sqrt(d), b))
-	return []float64{q / a, c / q}
+	return [2]float64{q / a, c / q}, 2
+}
+
+// geometryExtrema 求贝塞尔单轴驻点
+// 入参: points 控制点, y 是否使用纵坐标
+// 返回: []float64 导数的实根候选值
+func geometryExtrema(points []Point, y bool) []float64 {
+	roots, count := geometryExtremaArray(points, y)
+	if count == 0 {
+		return nil
+	}
+	out := make([]float64, count)
+	copy(out, roots[:count])
+	return out
 }
 
 // geometryBezier 通过de Casteljau插值计算贝塞尔曲线点

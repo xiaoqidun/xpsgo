@@ -1306,7 +1306,8 @@ func ParseGlyphIndices(text string) ([]GlyphCluster, error) {
 		return nil, nil
 	}
 	entries := strings.Count(text, ";") + 1
-	var clusters []GlyphCluster
+	clusters := make([]GlyphCluster, 0, entries)
+	flat := make([]GlyphIndex, 0, entries)
 	for i := 0; i < entries; {
 		entry, remaining, _ := strings.Cut(text, ";")
 		text = remaining
@@ -1336,7 +1337,7 @@ func ParseGlyphIndices(text string) ([]GlyphCluster, error) {
 		if count > entries-i {
 			return nil, fmt.Errorf("%w: glyph entry %d: incomplete cluster of %d glyphs", ErrInvalid, i, count)
 		}
-		cluster.Glyphs = make([]GlyphIndex, 0, count)
+		start := len(flat)
 		for j := 0; j < count; j++ {
 			if j > 0 {
 				entry, remaining, _ = strings.Cut(text, ";")
@@ -1349,8 +1350,9 @@ func ParseGlyphIndices(text string) ([]GlyphCluster, error) {
 			if !glyph.HasIndex && count > 1 {
 				return nil, fmt.Errorf("%w: glyph entry %d: explicit cluster requires a glyph index", ErrInvalid, i+j)
 			}
-			cluster.Glyphs = append(cluster.Glyphs, glyph)
+			flat = append(flat, glyph)
 		}
+		cluster.Glyphs = flat[start:len(flat):len(flat)]
 		clusters = append(clusters, cluster)
 		i += count
 	}

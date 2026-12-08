@@ -49,19 +49,28 @@ type sceneBitmapIndex struct {
 	nodes  []sceneBitmapNode
 }
 
+// boldEdgeY 标识斜边与扫描带纵坐标的唯一交点键，用于统一近似与精确交点坐标
+type boldEdgeY struct {
+	line geometryEdge
+	y    float64
+}
+
 // boldBoundary 汇总实心梯形的有向边，消除内部共边及水平边的部分重合
 type boldBoundary struct {
 	lines      map[geometryEdge][]boldBoundaryEvent
 	horizontal map[float64][]boldBoundaryEvent
+	edgeX      map[boldEdgeY]float64
+	conflicts  map[boldEdgeY]struct{}
 	count      int
 	limit      int
 }
 
-// boldBoundaryEvent 保存有向区间的排序坐标、几何端点及变化量
+// boldBoundaryEvent 保存有向区间的排序坐标、几何端点、来源斜边及变化量
 type boldBoundaryEvent struct {
 	value float64
 	point Point
 	delta int
+	line  geometryEdge
 }
 
 // glyphPaint 定位字形并按独立填充规则合并为单次文字绘制，遵循ECMA-388不改变粗体基线原点
@@ -110,7 +119,7 @@ func (r *sceneRenderer) glyphPaint(glyphs *Glyphs, transform Matrix, aliased boo
 		if err := r.charge(0); err != nil {
 			return nil, err
 		}
-		geometry, err := source.glyphOutline(glyph.gid)
+		geometry, err := source.glyphOutlineCached(glyph.gid)
 		if err != nil {
 			return nil, err
 		}
@@ -121,9 +130,9 @@ func (r *sceneRenderer) glyphPaint(glyphs *Glyphs, transform Matrix, aliased boo
 		}
 		var region rasterRegion
 		if run.bold {
-			region, err = r.bold(&geometry, run.boldRadius, matrix, aliased)
+			region, err = r.bold(geometry, run.boldRadius, matrix, aliased)
 		} else {
-			region, err = r.fill(&geometry, matrix, aliased)
+			region, err = r.fill(geometry, matrix, aliased)
 		}
 		if err != nil {
 			return nil, err
@@ -502,7 +511,7 @@ func (r *sceneRenderer) bold(geometry *Geometry, radius float64, transform Matri
 	}
 	slices.Sort(vertices)
 	vertices = slices.Compact(vertices)
-	boundary := boldBoundary{lines: make(map[geometryEdge][]boldBoundaryEvent), horizontal: make(map[float64][]boldBoundaryEvent), limit: rasterMaxEdges}
+	boundary := boldBoundary{lines: make(map[geometryEdge][]boldBoundaryEvent), horizontal: make(map[float64][]boldBoundaryEvent), edgeX: make(map[boldEdgeY]float64), limit: rasterMaxEdges}
 	active := make([]rasterEdge, 0, len(prepared))
 	band := make([]rasterBandEdge, 0, len(prepared))
 	regions := []rasterRegion{{rule: geometry.FillRule}}
@@ -525,6 +534,26 @@ func (r *sceneRenderer) bold(geometry *Geometry, radius float64, transform Matri
 		}
 		if !geometryFinite(lo, hi) || hi <= lo || left.lo > right.lo || left.hi > right.hi {
 			return fmt.Errorf("%w: bold span numerical range", ErrLimit)
+		}
+		if lo == 0 {
+			lo = 0
+		}
+		if hi == 0 {
+			hi = 0
+		}
+		left.lo, left.hi = boldCanonicalZero(left.lo), boldCanonicalZero(left.hi)
+		right.lo, right.hi = boldCanonicalZero(right.lo), boldCanonicalZero(right.hi)
+		if err := boundary.recordEdgeX(left.edge, lower, lo, left.lo, &r.exact); err != nil {
+			return err
+		}
+		if err := boundary.recordEdgeX(left.edge, upper, hi, left.hi, &r.exact); err != nil {
+			return err
+		}
+		if err := boundary.recordEdgeX(right.edge, lower, lo, right.lo, &r.exact); err != nil {
+			return err
+		}
+		if err := boundary.recordEdgeX(right.edge, upper, hi, right.hi, &r.exact); err != nil {
+			return err
 		}
 		return boundary.add(lo, hi, left, right)
 	}
@@ -661,6 +690,43 @@ func boldCancelEdges(edges []geometryEdge, charge func(uint64) error) ([]geometr
 	return result, nil
 }
 
+// boldCanonicalZero 将负零规范为正零，避免浮点符号差异影响端点匹配
+// 入参: v 有限浮点数
+// 返回: float64 规范化后的浮点数
+func boldCanonicalZero(v float64) float64 {
+	if v == 0 {
+		return 0
+	}
+	return v
+}
+
+// recordEdgeX 记录斜边在指定纵坐标处的交点横坐标，若同边同纵坐标因近似与精确分支产生差异则统一升级为精确有理数交点
+// 入参: edge 扫描边, pos 扫描带纵坐标, y 浮点纵坐标, x 当前横坐标, exact 精确有理数预算
+// 返回: error 精确计算预算不足错误
+func (b *boldBoundary) recordEdgeX(edge rasterEdge, pos rasterBandPosition, y, x float64, exact *int) error {
+	key := boldEdgeY{line: geometryEdge{edge.start, edge.end}, y: y}
+	prev, ok := b.edgeX[key]
+	if !ok {
+		b.edgeX[key] = x
+		return nil
+	}
+	if prev == x {
+		return nil
+	}
+	if b.conflicts == nil {
+		b.conflicts = make(map[boldEdgeY]struct{})
+	}
+	if _, resolved := b.conflicts[key]; !resolved {
+		exactX, err := rasterBandExactFloat(edge, pos, exact)
+		if err != nil {
+			return err
+		}
+		b.edgeX[key] = boldCanonicalZero(exactX)
+		b.conflicts[key] = struct{}{}
+	}
+	return nil
+}
+
 // add 加入实心梯形边界，沿同一原始直线保留端点事件，避免扫描带引入额外转角
 // 入参: lo 上端纵坐标, hi 下端纵坐标, left 左侧有向原边及交点, right 右侧有向原边及交点
 // 返回: error 中间边数超限错误
@@ -669,13 +735,12 @@ func (b *boldBoundary) add(lo, hi float64, left, right rasterBandEdge) error {
 		return fmt.Errorf("%w: bold boundary edge budget", ErrLimit)
 	}
 	b.count += 4
-	b.horizontal[lo] = append(b.horizontal[lo], boldBoundaryEvent{left.lo, Point{left.lo, lo}, 1}, boldBoundaryEvent{right.lo, Point{right.lo, lo}, -1})
-	b.horizontal[hi] = append(b.horizontal[hi], boldBoundaryEvent{left.hi, Point{left.hi, hi}, -1}, boldBoundaryEvent{right.hi, Point{right.hi, hi}, 1})
-	for i, edge := range []rasterBandEdge{left, right} {
-		direction := 2*i - 1
-		line := geometryEdge{edge.edge.start, edge.edge.end}
-		b.lines[line] = append(b.lines[line], boldBoundaryEvent{lo, Point{edge.lo, lo}, direction}, boldBoundaryEvent{hi, Point{edge.hi, hi}, -direction})
-	}
+	leftLine := geometryEdge{left.edge.start, left.edge.end}
+	rightLine := geometryEdge{right.edge.start, right.edge.end}
+	b.horizontal[lo] = append(b.horizontal[lo], boldBoundaryEvent{value: left.lo, point: Point{left.lo, lo}, delta: 1, line: leftLine}, boldBoundaryEvent{value: right.lo, point: Point{right.lo, lo}, delta: -1, line: rightLine})
+	b.horizontal[hi] = append(b.horizontal[hi], boldBoundaryEvent{value: left.hi, point: Point{left.hi, hi}, delta: -1, line: leftLine}, boldBoundaryEvent{value: right.hi, point: Point{right.hi, hi}, delta: 1, line: rightLine})
+	b.lines[leftLine] = append(b.lines[leftLine], boldBoundaryEvent{value: lo, point: Point{left.lo, lo}, delta: -1, line: leftLine}, boldBoundaryEvent{value: hi, point: Point{left.hi, hi}, delta: 1, line: leftLine})
+	b.lines[rightLine] = append(b.lines[rightLine], boldBoundaryEvent{value: lo, point: Point{right.lo, lo}, delta: 1, line: rightLine}, boldBoundaryEvent{value: hi, point: Point{right.hi, hi}, delta: -1, line: rightLine})
 	return nil
 }
 
@@ -683,6 +748,26 @@ func (b *boldBoundary) add(lo, hi float64, left, right rasterBandEdge) error {
 // 入参: charge 工作量及取消检查函数
 // 返回: [][]Point 闭合轮廓，不重复末尾首点, error 边界、预算或取消错误
 func (b *boldBoundary) contours(charge func(uint64) error) ([][]Point, error) {
+	if len(b.conflicts) != 0 {
+		for line, events := range b.lines {
+			for i := range events {
+				key := boldEdgeY{line: line, y: events[i].value}
+				if _, hit := b.conflicts[key]; hit {
+					events[i].point.X = b.edgeX[key]
+				}
+			}
+		}
+		for y, events := range b.horizontal {
+			for i := range events {
+				key := boldEdgeY{line: events[i].line, y: y}
+				if _, hit := b.conflicts[key]; hit {
+					cx := b.edgeX[key]
+					events[i].value = cx
+					events[i].point.X = cx
+				}
+			}
+		}
+	}
 	outgoing := make(map[Point][]Point)
 	add := func(a, c Point, direction int) {
 		if direction < 0 {

@@ -566,6 +566,9 @@ func Read(ctx context.Context, input io.Reader, options *StreamReadOptions) (*Re
 	}
 	r.warning = finalWarning
 	r.pkg.warning = finalWarning
+	if r.fontCache != nil {
+		r.fontCache.warning = finalWarning
+	}
 	readerFlush()
 	topFlush()
 	success, valid = true, true

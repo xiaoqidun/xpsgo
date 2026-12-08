@@ -38,6 +38,9 @@ const (
 	FormatOpenXPS
 )
 
+// defaultReaderFontCacheBytes 定义阅读器跨页共享只读字体缓存的默认字节上限
+const defaultReaderFontCacheBytes = 64 << 20
+
 // ErrClosed 表示阅读器已经关闭
 var ErrClosed = errors.New("reader is closed")
 
@@ -75,6 +78,41 @@ type Limits struct {
 	MaxPageCount     int
 }
 
+// readerCachedFontData 保存单个字体部件解压并解混淆后的只读字节与原始混淆标志
+type readerCachedFontData struct {
+	data       []byte
+	obfuscated bool
+}
+
+// readerFontKey 区分阅读器共享字体缓存中的部件、集合索引与宽松解析模式
+type readerFontKey struct {
+	part    string
+	index   uint32
+	lenient bool
+}
+
+// readerFontCall 协调并发加载同一字体面的singleflight单次执行状态
+type readerFontCall struct {
+	done       chan struct{}
+	source     *fontSource
+	obfuscated bool
+	err        error
+}
+
+// readerFontCache 为Reader提供受RWMutex与singleflight保护的有界只读字体数据与fontSource共享缓存
+type readerFontCache struct {
+	mu        sync.RWMutex
+	maxBytes  int64
+	usedBytes int64
+	warning   func(Diagnostic)
+	data      map[string]readerCachedFontData
+	dataOrder []string
+	faces     map[readerFontKey]*fontSource
+	partFaces map[string][]readerFontKey
+	inflight  map[readerFontKey]*readerFontCall
+	closed    bool
+}
+
 // Reader 持有文档结构和封装资源，支持并发读取
 type Reader struct {
 	mu        sync.RWMutex
@@ -88,6 +126,7 @@ type Reader struct {
 	documents []Document
 	pages     []PageReference
 	fixedXML  func(string) (*xmlElement, bool, error)
+	fontCache *readerFontCache
 }
 
 // ReaderOptions 设置打开文档时的读取选项，Limits中的零值字段采用DefaultLimits
@@ -218,7 +257,7 @@ func NewReader(ctx context.Context, input io.ReaderAt, size int64, options *Read
 	if err != nil {
 		return nil, err
 	}
-	r := &Reader{pkg: pkg, limits: limits, warning: warning}
+	r := &Reader{pkg: pkg, limits: limits, warning: warning, fontCache: newReaderFontCache(defaultReaderFontCacheBytes, warning)}
 	if err := r.readSequenceContext(ctx); err != nil {
 		return nil, err
 	}
@@ -253,7 +292,7 @@ func (r *Reader) bufferedWarningView() (*Reader, func()) {
 	collect, flush := newWarningBuffer(r.warning)
 	pkg := *r.pkg
 	pkg.warning = collect
-	return &Reader{pkg: &pkg, format: r.format, limits: r.limits, warning: collect, sequence: r.sequence, documents: r.documents, pages: r.pages, fixedXML: r.fixedXML}, flush
+	return &Reader{pkg: &pkg, format: r.format, limits: r.limits, warning: collect, sequence: r.sequence, documents: r.documents, pages: r.pages, fixedXML: r.fixedXML, fontCache: r.fontCache}, flush
 }
 
 // Close 关闭阅读器，等待正在进行的读取结束后释放自有文件
@@ -270,6 +309,10 @@ func (r *Reader) Close() error {
 	r.closed = true
 	r.pkg = nil
 	r.fixedXML = nil
+	if r.fontCache != nil {
+		r.fontCache.clear()
+		r.fontCache = nil
+	}
 	closer := r.closer
 	r.closer = nil
 	if closer != nil {
@@ -364,6 +407,222 @@ func (r *Reader) Relationships(ctx context.Context, source string) ([]Relationsh
 		}
 	}
 	return r.pkg.relationshipsContext(ctx, source)
+}
+
+// newReaderFontCache 创建指定字节预算上限的阅读器共享只读字体缓存
+// 入参: maxBytes 缓存字节上限, warning 阅读器顶层持久警告回调
+// 返回: *readerFontCache 字体缓存实例
+func newReaderFontCache(maxBytes int64, warning func(Diagnostic)) *readerFontCache {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	return &readerFontCache{maxBytes: maxBytes, warning: warning}
+}
+
+// clear 清空所有缓存字体字节与解析后的字体面并标记关闭，在Reader.Close期间调用
+func (c *readerFontCache) clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.data = nil
+	c.dataOrder = nil
+	c.faces = nil
+	c.partFaces = nil
+	c.usedBytes = 0
+	c.mu.Unlock()
+}
+
+// loadCachedFontSource 通过跨页有界共享缓存与singleflight获取只读fontSource，仅未命中时短暂持读锁读取与解混淆
+// 入参: ctx 取消Context, part 字体部件URI, index 字体集合索引, maxBytes 本次调用允许的字节预算上限
+// 返回: *fontSource 共享只读字体源, bool 原字体部件是否为ODTTF混淆格式, error 读取、解析、预算、关闭或取消错误
+func (r *Reader) loadCachedFontSource(ctx context.Context, part string, index uint32, maxBytes int64) (*fontSource, bool, error) {
+	canonical, err := opcPartName(part)
+	if err != nil {
+		return nil, false, wrapPartError(part, "", err)
+	}
+	partKey := strings.ToLower(canonical)
+	lenient := r.warning != nil
+	key := readerFontKey{part: partKey, index: index, lenient: lenient}
+	cache := r.fontCache
+	if cache == nil {
+		return r.loadUncachedFontSource(ctx, canonical, index, maxBytes, r.warning, lenient)
+	}
+	for {
+		cache.mu.RLock()
+		closed := cache.closed
+		src := cache.faces[key]
+		entry := cache.data[partKey]
+		cache.mu.RUnlock()
+		if closed {
+			return nil, false, ErrClosed
+		}
+		if src != nil {
+			if maxBytes >= 0 && int64(len(src.face.data)) > maxBytes {
+				return nil, false, wrapPartError(canonical, "", fmt.Errorf("%w: font byte budget", ErrLimit))
+			}
+			return src, entry.obfuscated, nil
+		}
+		cache.mu.Lock()
+		if cache.closed {
+			cache.mu.Unlock()
+			return nil, false, ErrClosed
+		}
+		if src = cache.faces[key]; src != nil {
+			obf := cache.data[partKey].obfuscated
+			cache.mu.Unlock()
+			if maxBytes >= 0 && int64(len(src.face.data)) > maxBytes {
+				return nil, false, wrapPartError(canonical, "", fmt.Errorf("%w: font byte budget", ErrLimit))
+			}
+			return src, obf, nil
+		}
+		if existing := cache.inflight[key]; existing != nil {
+			cache.mu.Unlock()
+			select {
+			case <-existing.done:
+			case <-ctx.Done():
+				return nil, false, ctx.Err()
+			}
+			if existing.err == nil {
+				if maxBytes >= 0 && int64(len(existing.source.face.data)) > maxBytes {
+					return nil, false, wrapPartError(canonical, "", fmt.Errorf("%w: font byte budget", ErrLimit))
+				}
+				return existing.source, existing.obfuscated, nil
+			}
+			if errors.Is(existing.err, context.Canceled) || errors.Is(existing.err, context.DeadlineExceeded) || errors.Is(existing.err, ErrLimit) {
+				if err := checkContext(ctx); err != nil {
+					return nil, false, err
+				}
+				continue
+			}
+			return nil, false, existing.err
+		}
+		call := &readerFontCall{done: make(chan struct{})}
+		if cache.inflight == nil {
+			cache.inflight = make(map[readerFontKey]*readerFontCall)
+		}
+		cache.inflight[key] = call
+		cachedData, hasData := cache.data[partKey]
+		cache.mu.Unlock()
+		var loadedSrc *fontSource
+		var loadedObf bool
+		var loadErr error
+		func() {
+			defer func() {
+				cache.mu.Lock()
+				delete(cache.inflight, key)
+				if loadErr == nil && loadedSrc != nil && !cache.closed {
+					cache.storeLocked(partKey, key, loadedSrc, loadedObf)
+				}
+				call.source, call.obfuscated, call.err = loadedSrc, loadedObf, loadErr
+				close(call.done)
+				cache.mu.Unlock()
+			}()
+			if hasData {
+				if maxBytes >= 0 && int64(len(cachedData.data)) > maxBytes {
+					loadErr = wrapPartError(canonical, "", fmt.Errorf("%w: font byte budget", ErrLimit))
+					return
+				}
+				var face *fontFace
+				face, loadErr = parseFontFace(cachedData.data, index)
+				if loadErr != nil {
+					loadErr = wrapPartError(canonical, "", loadErr)
+					return
+				}
+				loadedSrc, loadErr = newFontSourceWithWarning(face, canonical, cache.warning)
+				if loadErr != nil {
+					loadErr = wrapPartError(canonical, "", loadErr)
+					return
+				}
+				loadedSrc.lenientCmap = key.lenient
+				if key.lenient {
+					loadedSrc.deferCmapWarn = true
+				}
+				loadedObf = cachedData.obfuscated
+				return
+			}
+			loadedSrc, loadedObf, loadErr = r.loadUncachedFontSource(ctx, canonical, index, maxBytes, cache.warning, key.lenient)
+		}()
+		if loadErr != nil {
+			return nil, false, loadErr
+		}
+		return loadedSrc, loadedObf, nil
+	}
+}
+
+// storeLocked 在持有写锁时按字节上限与先入先出策略写入字体字节与解析后的只读字体源
+// 入参: partKey 小写规范部件键, key 字体面缓存键, src 只读字体源, obfuscated 是否为ODTTF混淆字体
+func (c *readerFontCache) storeLocked(partKey string, key readerFontKey, src *fontSource, obfuscated bool) {
+	if c.maxBytes <= 0 {
+		return
+	}
+	raw := src.face.data
+	size := int64(len(raw))
+	if size > c.maxBytes {
+		return
+	}
+	if c.data == nil {
+		c.data = make(map[string]readerCachedFontData)
+		c.faces = make(map[readerFontKey]*fontSource)
+		c.partFaces = make(map[string][]readerFontKey)
+	}
+	if _, hasData := c.data[partKey]; !hasData {
+		for len(c.dataOrder) > 0 && c.usedBytes+size > c.maxBytes {
+			evictPart := c.dataOrder[0]
+			c.dataOrder = c.dataOrder[1:]
+			evicted := c.data[evictPart]
+			delete(c.data, evictPart)
+			c.usedBytes -= int64(len(evicted.data))
+			for _, fk := range c.partFaces[evictPart] {
+				delete(c.faces, fk)
+			}
+			delete(c.partFaces, evictPart)
+		}
+		c.data[partKey] = readerCachedFontData{data: raw, obfuscated: obfuscated}
+		c.dataOrder = append(c.dataOrder, partKey)
+		c.usedBytes += size
+	}
+	if _, exists := c.faces[key]; !exists {
+		c.faces[key] = src
+		c.partFaces[partKey] = append(c.partFaces[partKey], key)
+	}
+}
+
+// loadUncachedFontSource 在短暂读锁保护下直接读取、解混淆并构造只读字体源
+// 入参: ctx 取消Context, canonical 规范化字体部件URI, index 字体集合索引, maxBytes 字节预算上限, warn 持久警告回调, lenient 是否启用宽松cmap解析
+// 返回: *fontSource 只读字体源, bool 是否原为ODTTF混淆格式, error 读取、解析、预算、关闭或取消错误
+func (r *Reader) loadUncachedFontSource(ctx context.Context, canonical string, index uint32, maxBytes int64, warn func(Diagnostic), lenient bool) (*fontSource, bool, error) {
+	if err := r.readLock(); err != nil {
+		return nil, false, err
+	}
+	defer r.mu.RUnlock()
+	if maxBytes >= 0 {
+		size, err := r.pkg.partSize(strings.ToLower(canonical))
+		if err != nil {
+			return nil, false, wrapPartError(canonical, "", err)
+		}
+		if size > uint64(maxBytes) {
+			return nil, false, wrapPartError(canonical, "", fmt.Errorf("%w: font byte budget", ErrLimit))
+		}
+	}
+	limit := r.pkg.limits.MaxPartBytes
+	if maxBytes >= 0 {
+		limit = min(limit, maxBytes)
+	}
+	face, obfuscated, err := r.pkg.readFontFaceInfo(ctx, canonical, index, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	source, err := newFontSourceWithWarning(face, canonical, warn)
+	if err != nil {
+		return nil, false, wrapPartError(canonical, "", err)
+	}
+	source.lenientCmap = lenient
+	if lenient {
+		source.deferCmapWarn = true
+	}
+	return source, obfuscated, nil
 }
 
 // wrapWarning 为警告回调附加互斥保护，确保并发读取或渲染时串行触发

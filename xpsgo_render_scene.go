@@ -17,6 +17,7 @@ package xpsgo
 import (
 	"context"
 	"encoding/binary"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"image"
@@ -407,7 +408,7 @@ func (p *sceneParser) parseDictionary(ctx context.Context, container *xmlElement
 	return &ResourceDictionary{Entries: entries}, nil
 }
 
-// elementValue 将绘制节点转换为保留局部属性的类型化元素
+// elementValue 将绘制节点单遍校验并转换为保留局部属性的类型化元素，消除属性映射与重复解析
 // 入参: node 绘制节点
 // 返回: Element 绘制元素, error 错误信息
 func (p *sceneParser) elementValue(node *xmlElement) (Element, error) {
@@ -420,45 +421,17 @@ func (p *sceneParser) elementValue(node *xmlElement) (Element, error) {
 	if err := p.budget.resource(node); err != nil {
 		return nil, p.elementError(node, err)
 	}
-	if err := validateVisual(node, p.format); err != nil {
-		return nil, p.elementError(node, err)
-	}
-	properties, err := p.elementProperties(node)
-	if err != nil {
-		return nil, err
-	}
 	var result Element
+	var err error
 	switch node.Name.Local {
 	case "Canvas":
-		value := NewCanvas()
-		value.ElementProperties = properties
-		edgeMode, _ := node.attribute("RenderOptions.EdgeMode")
-		value.EdgeMode = EdgeMode(edgeMode)
-		value.AutomationName, _ = node.attribute("AutomationProperties.Name")
-		value.AutomationHelpText, _ = node.attribute("AutomationProperties.HelpText")
-		for _, child := range node.Children {
-			if child.Name.Local == "Canvas.Resources" {
-				dict, err := p.parseDictionary(p.context, child)
-				if err != nil {
-					return nil, err
-				}
-				value.Resources = dict
-				continue
-			}
-			if strings.HasPrefix(child.Name.Local, "Canvas.") {
-				continue
-			}
-			element, err := p.elementValue(child)
-			if err != nil {
-				return nil, err
-			}
-			value.Elements = append(value.Elements, element)
-		}
-		result = value
+		result, err = p.parseCanvasElement(node)
 	case "Path":
-		result, err = p.pathValue(node, properties)
+		result, err = p.parsePathElement(node)
 	case "Glyphs":
-		result, err = p.glyphValue(node, properties)
+		result, err = p.parseGlyphElement(node)
+	default:
+		return nil, p.elementError(node, fmt.Errorf("%w: unknown visual element %s", ErrInvalid, node.Name.Local))
 	}
 	if err != nil {
 		return nil, err
@@ -467,87 +440,583 @@ func (p *sceneParser) elementValue(node *xmlElement) (Element, error) {
 	return result, nil
 }
 
-// elementProperties 读取绘制元素的公共局部属性，不合并祖先状态
-// 入参: node 绘制节点
-// 返回: ElementProperties 局部属性, error 错误信息
-func (p *sceneParser) elementProperties(node *xmlElement) (ElementProperties, error) {
-	value := ElementProperties{Part: p.resources.Parts[node], Opacity: 1, source: node}
-	value.Name, _ = node.attribute("Name")
-	if text, present := node.attributeNS(xmlNamespace, "lang"); present {
-		text = strings.Trim(text, " \t\r\n")
-		value.Language = &text
-	}
-	if text, present := node.attribute("FixedPage.NavigateUri"); present {
-		value.NavigateURI = &text
-	}
-	if text, present := node.attribute("Opacity"); present {
-		value.Opacity, _ = xmlNumber(text)
-	}
-	var err error
-	value.RenderTransform, value.RenderTransformResource, err = p.matrixPropertyKey(node, "RenderTransform")
-	if err != nil {
-		return value, err
-	}
-	value.Clip, err = p.geometryProperty(node, "Clip")
-	if err != nil {
-		return value, err
-	}
-	value.OpacityMask, err = p.brushProperty(node, "OpacityMask")
-	return value, err
+// visualIgnoreAttr 判断属性是否为视觉元素通用可忽略的命名空间声明或资源字典键
+// 入参: attr XML属性, keySpace 当前方言资源字典键命名空间
+// 返回: bool 是否应跳过常规属性白名单校验
+func visualIgnoreAttr(attr xml.Attr, keySpace string) bool {
+	return attr.Name.Space == xmlnsNamespace || attr.Name.Space == "" && attr.Name.Local == "xmlns" || attr.Name.Space == keySpace && attr.Name.Local == "Key"
 }
 
-// pathValue 读取已校验路径的填充、描边及缺省参数
-// 入参: node 路径节点, properties 公共局部属性
-// 返回: *Path 路径元素, error 错误信息
-func (p *sceneParser) pathValue(node *xmlElement, properties ElementProperties) (*Path, error) {
-	value := NewPath(nil)
-	value.ElementProperties = properties
+// parseVisualBool 解析视觉元素可选布尔属性值，空值使用缺省，非法字面量返回ErrInvalid
+// 入参: name 属性名称, text 原始属性值
+// 返回: bool 解析结果, error 非法布尔值错误
+func parseVisualBool(name, text string) (bool, error) {
+	switch strings.Trim(text, " \t\r\n") {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%w: invalid boolean %s %q", ErrInvalid, name, text)
+	}
+}
+
+// parseCanvasElement 单遍校验属性与子元素顺序并构建Canvas元素
+// 入参: node Canvas元素节点
+// 返回: *Canvas 画布元素, error 校验或子元素解析错误
+func (p *sceneParser) parseCanvasElement(node *xmlElement) (*Canvas, error) {
+	ns := formatNamespace(p.format)
+	keySpace := ns + "/resourcedictionary-key"
+	value := NewCanvas()
+	value.ElementProperties = ElementProperties{Part: p.resources.Parts[node], Opacity: 1, source: node}
+	var renderTransformText, clipText, opacityMaskText string
+	var hasRenderTransform, hasClip, hasOpacityMask bool
+	for _, attr := range node.Attr {
+		if visualIgnoreAttr(attr, keySpace) {
+			continue
+		}
+		if attr.Name.Space == xmlNamespace && attr.Name.Local == "lang" {
+			if attr.Value != "" && !fixedLanguageTag(attr.Value) {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid xml:lang on Canvas", ErrInvalid))
+			}
+			lang := strings.Trim(attr.Value, " \t\r\n")
+			value.Language = &lang
+			continue
+		}
+		if attr.Name.Space != "" {
+			return nil, p.elementError(node, fmt.Errorf("%w: unexpected attribute {%s}%s on Canvas", ErrInvalid, attr.Name.Space, attr.Name.Local))
+		}
+		switch attr.Name.Local {
+		case "RenderTransform":
+			renderTransformText, hasRenderTransform = attr.Value, true
+		case "Clip":
+			clipText, hasClip = attr.Value, true
+		case "Opacity":
+			n, err := xmlNumber(attr.Value)
+			if err != nil || n < 0 || n > 1 {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid Opacity %q", ErrInvalid, attr.Value))
+			}
+			value.Opacity = n
+		case "OpacityMask":
+			opacityMaskText, hasOpacityMask = attr.Value, true
+		case "Name":
+			value.Name = attr.Value
+		case "FixedPage.NavigateUri":
+			nav := attr.Value
+			value.NavigateURI = &nav
+		case "RenderOptions.EdgeMode":
+			if EdgeMode(attr.Value) != EdgeModeAliased {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid EdgeMode %q", ErrInvalid, attr.Value))
+			}
+			value.EdgeMode = EdgeMode(attr.Value)
+		case "AutomationProperties.Name":
+			value.AutomationName = attr.Value
+		case "AutomationProperties.HelpText":
+			value.AutomationHelpText = attr.Value
+		default:
+			return nil, p.elementError(node, fmt.Errorf("%w: unexpected attribute {%s}%s on Canvas", ErrInvalid, attr.Name.Space, attr.Name.Local))
+		}
+	}
+	var resourcesChild, renderTransformChild, clipChild, opacityMaskChild *xmlElement
+	last := -1
+	visualCount := 0
+	for _, child := range node.Children {
+		if child.Name.Space != ns {
+			return nil, p.elementError(node, fmt.Errorf("%w: visual child namespace %s", ErrInvalid, child.Name.Space))
+		}
+		switch child.Name.Local {
+		case "Path", "Glyphs", "Canvas":
+			last = 4
+			visualCount++
+		case "Canvas.Resources":
+			if 0 <= last {
+				return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+			}
+			last = 0
+			resourcesChild = child
+		case "Canvas.RenderTransform":
+			if 1 <= last {
+				return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+			}
+			if hasRenderTransform {
+				return nil, p.elementError(node, fmt.Errorf("%w: attribute and element both specify RenderTransform", ErrInvalid))
+			}
+			last = 1
+			renderTransformChild = child
+		case "Canvas.Clip":
+			if 2 <= last {
+				return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+			}
+			if hasClip {
+				return nil, p.elementError(node, fmt.Errorf("%w: attribute and element both specify Clip", ErrInvalid))
+			}
+			last = 2
+			clipChild = child
+		case "Canvas.OpacityMask":
+			if 3 <= last {
+				return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+			}
+			if hasOpacityMask {
+				return nil, p.elementError(node, fmt.Errorf("%w: attribute and element both specify OpacityMask", ErrInvalid))
+			}
+			last = 3
+			opacityMaskChild = child
+		default:
+			return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+		}
+	}
 	var err error
-	value.Data, err = p.geometryProperty(node, "Data")
+	value.RenderTransform, value.RenderTransformResource, err = p.matrixPropertyKeyValue(node, renderTransformChild, "RenderTransform", renderTransformText, hasRenderTransform)
 	if err != nil {
 		return nil, err
 	}
-	value.Fill, err = p.brushProperty(node, "Fill")
+	value.Clip, err = p.geometryPropertyValue(node, clipChild, "Clip", clipText, hasClip)
 	if err != nil {
 		return nil, err
 	}
-	value.Stroke, err = p.brushProperty(node, "Stroke")
+	value.OpacityMask, err = p.brushPropertyValue(node, opacityMaskChild, "OpacityMask", opacityMaskText, hasOpacityMask)
 	if err != nil {
 		return nil, err
 	}
-	for _, item := range []struct {
-		name   string
-		target *float64
-	}{{"StrokeThickness", &value.StrokeThickness}, {"StrokeMiterLimit", &value.StrokeMiterLimit}, {"StrokeDashOffset", &value.StrokeDashOffset}} {
-		if text, present := node.attribute(item.name); present {
-			*item.target, _ = xmlNumber(text)
+	if resourcesChild != nil {
+		dict, err := p.parseDictionary(p.context, resourcesChild)
+		if err != nil {
+			return nil, err
+		}
+		value.Resources = dict
+	}
+	if visualCount > 0 {
+		value.Elements = make([]Element, 0, visualCount)
+		for _, child := range node.Children {
+			switch child.Name.Local {
+			case "Path", "Glyphs", "Canvas":
+				element, err := p.elementValue(child)
+				if err != nil {
+					return nil, err
+				}
+				value.Elements = append(value.Elements, element)
+			}
 		}
 	}
-	for _, item := range []struct {
-		name   string
-		target *LineCap
-	}{{"StrokeDashCap", &value.StrokeDashCap}, {"StrokeStartLineCap", &value.StrokeStartLineCap}, {"StrokeEndLineCap", &value.StrokeEndLineCap}} {
-		if text, present := node.attribute(item.name); present {
-			*item.target = LineCap(text)
+	return value, nil
+}
+
+// parsePathElement 单遍校验属性与子元素顺序并构建Path元素，避免二次解析描边与虚线数组
+// 入参: node Path元素节点
+// 返回: *Path 路径元素, error 校验或属性解析错误
+func (p *sceneParser) parsePathElement(node *xmlElement) (*Path, error) {
+	ns := formatNamespace(p.format)
+	keySpace := ns + "/resourcedictionary-key"
+	value := NewPath(nil)
+	value.ElementProperties = ElementProperties{Part: p.resources.Parts[node], Opacity: 1, source: node}
+	var renderTransformText, clipText, opacityMaskText, fillText, strokeText, dataText string
+	var hasRenderTransform, hasClip, hasOpacityMask, hasFill, hasStroke, hasData bool
+	for _, attr := range node.Attr {
+		if visualIgnoreAttr(attr, keySpace) {
+			continue
+		}
+		if attr.Name.Space == xmlNamespace && attr.Name.Local == "lang" {
+			if attr.Value != "" && !fixedLanguageTag(attr.Value) {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid xml:lang on Path", ErrInvalid))
+			}
+			lang := strings.Trim(attr.Value, " \t\r\n")
+			value.Language = &lang
+			continue
+		}
+		if attr.Name.Space != "" {
+			return nil, p.elementError(node, fmt.Errorf("%w: unexpected attribute {%s}%s on Path", ErrInvalid, attr.Name.Space, attr.Name.Local))
+		}
+		switch attr.Name.Local {
+		case "RenderTransform":
+			renderTransformText, hasRenderTransform = attr.Value, true
+		case "Clip":
+			clipText, hasClip = attr.Value, true
+		case "Opacity":
+			n, err := xmlNumber(attr.Value)
+			if err != nil || n < 0 || n > 1 {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid Opacity %q", ErrInvalid, attr.Value))
+			}
+			value.Opacity = n
+		case "OpacityMask":
+			opacityMaskText, hasOpacityMask = attr.Value, true
+		case "Name":
+			value.Name = attr.Value
+		case "FixedPage.NavigateUri":
+			nav := attr.Value
+			value.NavigateURI = &nav
+		case "Data":
+			dataText, hasData = attr.Value, true
+		case "Fill":
+			fillText, hasFill = attr.Value, true
+		case "Stroke":
+			strokeText, hasStroke = attr.Value, true
+		case "StrokeThickness":
+			n, err := xmlNumber(attr.Value)
+			if err != nil || n < 0 {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid StrokeThickness %q", ErrInvalid, attr.Value))
+			}
+			value.StrokeThickness = n
+		case "StrokeMiterLimit":
+			n, err := xmlNumber(attr.Value)
+			if err != nil || n < 1 {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid StrokeMiterLimit %q", ErrInvalid, attr.Value))
+			}
+			value.StrokeMiterLimit = n
+		case "StrokeDashOffset":
+			n, err := xmlNumber(attr.Value)
+			if err != nil {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid StrokeDashOffset %q", ErrInvalid, attr.Value))
+			}
+			value.StrokeDashOffset = n
+		case "StrokeDashCap":
+			if !strokeOutlineCapValid(LineCap(attr.Value)) {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid StrokeDashCap %q", ErrInvalid, attr.Value))
+			}
+			value.StrokeDashCap = LineCap(attr.Value)
+		case "StrokeStartLineCap":
+			if !strokeOutlineCapValid(LineCap(attr.Value)) {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid StrokeStartLineCap %q", ErrInvalid, attr.Value))
+			}
+			value.StrokeStartLineCap = LineCap(attr.Value)
+		case "StrokeEndLineCap":
+			if !strokeOutlineCapValid(LineCap(attr.Value)) {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid StrokeEndLineCap %q", ErrInvalid, attr.Value))
+			}
+			value.StrokeEndLineCap = LineCap(attr.Value)
+		case "StrokeLineJoin":
+			join := LineJoin(attr.Value)
+			if join != LineJoinMiter && join != LineJoinBevel && join != LineJoinRound {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid StrokeLineJoin %q", ErrInvalid, attr.Value))
+			}
+			value.StrokeLineJoin = join
+		case "SnapsToDevicePixels":
+			flag, err := parseVisualBool("SnapsToDevicePixels", attr.Value)
+			if err != nil {
+				return nil, p.elementError(node, err)
+			}
+			value.SnapsToDevicePixels = &flag
+		case "StrokeDashArray":
+			dashes, err := parseStrokeDashArray(attr.Value)
+			if err != nil {
+				return nil, p.elementError(node, err)
+			}
+			value.StrokeDashArray = dashes
+		case "AutomationProperties.Name":
+			value.AutomationName = attr.Value
+		case "AutomationProperties.HelpText":
+			value.AutomationHelpText = attr.Value
+		default:
+			return nil, p.elementError(node, fmt.Errorf("%w: unexpected attribute {%s}%s on Path", ErrInvalid, attr.Name.Space, attr.Name.Local))
 		}
 	}
-	if text, present := node.attribute("StrokeLineJoin"); present {
-		value.StrokeLineJoin = LineJoin(text)
-	}
-	for _, item := range []struct {
-		name   string
-		target *string
-	}{{"AutomationProperties.Name", &value.AutomationName}, {"AutomationProperties.HelpText", &value.AutomationHelpText}} {
-		if text, present := node.attribute(item.name); present {
-			*item.target = text
+	var renderTransformChild, clipChild, opacityMaskChild, fillChild, strokeChild, dataChild *xmlElement
+	last := -1
+	for _, child := range node.Children {
+		if child.Name.Space != ns {
+			return nil, p.elementError(node, fmt.Errorf("%w: visual child namespace %s", ErrInvalid, child.Name.Space))
+		}
+		switch child.Name.Local {
+		case "Path.RenderTransform":
+			if 0 <= last {
+				return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+			}
+			if hasRenderTransform {
+				return nil, p.elementError(node, fmt.Errorf("%w: attribute and element both specify RenderTransform", ErrInvalid))
+			}
+			last = 0
+			renderTransformChild = child
+		case "Path.Clip":
+			if 1 <= last {
+				return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+			}
+			if hasClip {
+				return nil, p.elementError(node, fmt.Errorf("%w: attribute and element both specify Clip", ErrInvalid))
+			}
+			last = 1
+			clipChild = child
+		case "Path.OpacityMask":
+			if 2 <= last {
+				return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+			}
+			if hasOpacityMask {
+				return nil, p.elementError(node, fmt.Errorf("%w: attribute and element both specify OpacityMask", ErrInvalid))
+			}
+			last = 2
+			opacityMaskChild = child
+		case "Path.Fill":
+			if 3 <= last {
+				return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+			}
+			if hasFill {
+				return nil, p.elementError(node, fmt.Errorf("%w: attribute and element both specify Fill", ErrInvalid))
+			}
+			last = 3
+			fillChild = child
+		case "Path.Stroke":
+			if 4 <= last {
+				return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+			}
+			if hasStroke {
+				return nil, p.elementError(node, fmt.Errorf("%w: attribute and element both specify Stroke", ErrInvalid))
+			}
+			last = 4
+			strokeChild = child
+		case "Path.Data":
+			if 5 <= last {
+				return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+			}
+			if hasData {
+				return nil, p.elementError(node, fmt.Errorf("%w: attribute and element both specify Data", ErrInvalid))
+			}
+			last = 5
+			dataChild = child
+		default:
+			return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
 		}
 	}
-	if text, present := node.attribute("StrokeDashArray"); present {
-		value.StrokeDashArray, _ = parseStrokeDashArray(text)
+	var err error
+	value.RenderTransform, value.RenderTransformResource, err = p.matrixPropertyKeyValue(node, renderTransformChild, "RenderTransform", renderTransformText, hasRenderTransform)
+	if err != nil {
+		return nil, err
 	}
-	if text, present := node.attribute("SnapsToDevicePixels"); present {
-		flag := strings.Trim(text, " \t\r\n") == "true"
-		value.SnapsToDevicePixels = &flag
+	value.Clip, err = p.geometryPropertyValue(node, clipChild, "Clip", clipText, hasClip)
+	if err != nil {
+		return nil, err
+	}
+	value.OpacityMask, err = p.brushPropertyValue(node, opacityMaskChild, "OpacityMask", opacityMaskText, hasOpacityMask)
+	if err != nil {
+		return nil, err
+	}
+	value.Data, err = p.geometryPropertyValue(node, dataChild, "Data", dataText, hasData)
+	if err != nil {
+		return nil, err
+	}
+	value.Fill, err = p.brushPropertyValue(node, fillChild, "Fill", fillText, hasFill)
+	if err != nil {
+		return nil, err
+	}
+	value.Stroke, err = p.brushPropertyValue(node, strokeChild, "Stroke", strokeText, hasStroke)
+	if err != nil {
+		return nil, err
+	}
+	return value, nil
+}
+
+// parseGlyphElement 单遍校验属性与子元素顺序并构建Glyphs元素，消除FontUri与Indices二次解析
+// 入参: node Glyphs元素节点
+// 返回: *Glyphs 字形序列元素, error 校验或属性解析错误
+func (p *sceneParser) parseGlyphElement(node *xmlElement) (*Glyphs, error) {
+	ns := formatNamespace(p.format)
+	keySpace := ns + "/resourcedictionary-key"
+	value := NewGlyphs("", 0, "")
+	value.ElementProperties = ElementProperties{Part: p.resources.Parts[node], Opacity: 1, source: node}
+	var renderTransformText, clipText, opacityMaskText, fillText string
+	var rawUnicode, rawIndices, rawCaretStops string
+	var hasRenderTransform, hasClip, hasOpacityMask, hasFill bool
+	var hasFontURI, hasEmSize, hasOriginX, hasOriginY, hasCaretStops bool
+	var fontPartURI string
+	for _, attr := range node.Attr {
+		if visualIgnoreAttr(attr, keySpace) {
+			continue
+		}
+		if attr.Name.Space == xmlNamespace && attr.Name.Local == "lang" {
+			if attr.Value != "" && !fixedLanguageTag(attr.Value) {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid xml:lang on Glyphs", ErrInvalid))
+			}
+			lang := strings.Trim(attr.Value, " \t\r\n")
+			value.Language = &lang
+			continue
+		}
+		if attr.Name.Space != "" {
+			return nil, p.elementError(node, fmt.Errorf("%w: unexpected attribute {%s}%s on Glyphs", ErrInvalid, attr.Name.Space, attr.Name.Local))
+		}
+		switch attr.Name.Local {
+		case "RenderTransform":
+			renderTransformText, hasRenderTransform = attr.Value, true
+		case "Clip":
+			clipText, hasClip = attr.Value, true
+		case "Opacity":
+			n, err := xmlNumber(attr.Value)
+			if err != nil || n < 0 || n > 1 {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid Opacity %q", ErrInvalid, attr.Value))
+			}
+			value.Opacity = n
+		case "OpacityMask":
+			opacityMaskText, hasOpacityMask = attr.Value, true
+		case "Name":
+			value.Name = attr.Value
+		case "FixedPage.NavigateUri":
+			nav := attr.Value
+			value.NavigateURI = &nav
+		case "FontUri":
+			value.FontURI = attr.Value
+			font, index, hasIndex, err := ParseFontURI(strings.Trim(attr.Value, " \t\r\n"))
+			if err != nil {
+				return nil, p.elementError(node, fmt.Errorf("FontUri: %w", err))
+			}
+			fontPartURI = font
+			value.CollectionIndex, value.HasCollectionIndex = index, hasIndex
+			hasFontURI = true
+		case "FontRenderingEmSize":
+			n, err := xmlNumber(attr.Value)
+			if err != nil || n < 0 {
+				return nil, p.elementError(node, fmt.Errorf("%w: missing or invalid FontRenderingEmSize", ErrInvalid))
+			}
+			value.FontRenderingEmSize = n
+			hasEmSize = true
+		case "OriginX":
+			n, err := xmlNumber(attr.Value)
+			if err != nil {
+				return nil, p.elementError(node, fmt.Errorf("%w: missing or invalid OriginX", ErrInvalid))
+			}
+			value.Origin.X = n
+			hasOriginX = true
+		case "OriginY":
+			n, err := xmlNumber(attr.Value)
+			if err != nil {
+				return nil, p.elementError(node, fmt.Errorf("%w: missing or invalid OriginY", ErrInvalid))
+			}
+			value.Origin.Y = n
+			hasOriginY = true
+		case "Fill":
+			fillText, hasFill = attr.Value, true
+		case "BidiLevel":
+			level, err := strconv.ParseInt(strings.Trim(attr.Value, " \t\r\n"), 10, 8)
+			if err != nil || level < 0 || level > 61 {
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid BidiLevel %q", ErrInvalid, attr.Value))
+			}
+			value.BidiLevel = int(level)
+		case "IsSideways":
+			flag, err := parseVisualBool("IsSideways", attr.Value)
+			if err != nil {
+				return nil, p.elementError(node, err)
+			}
+			value.IsSideways = flag
+		case "StyleSimulations":
+			sim := StyleSimulation(attr.Value)
+			switch sim {
+			case StyleSimulationNone, StyleSimulationItalic, StyleSimulationBold, StyleSimulationBoldItalic:
+			default:
+				return nil, p.elementError(node, fmt.Errorf("%w: invalid StyleSimulations %q", ErrInvalid, attr.Value))
+			}
+			value.StyleSimulations = sim
+		case "UnicodeString":
+			if err := validateUnicodeString(attr.Value, p.format); err != nil {
+				return nil, p.elementError(node, fmt.Errorf("UnicodeString: %w", err))
+			}
+			rawUnicode = attr.Value
+			value.Text = strings.TrimPrefix(attr.Value, "{}")
+		case "DeviceFontName":
+			if err := validateUnicodeString(attr.Value, p.format); err != nil {
+				return nil, p.elementError(node, fmt.Errorf("DeviceFontName: %w", err))
+			}
+			value.DeviceFontName = strings.TrimPrefix(attr.Value, "{}")
+		case "Indices":
+			rawIndices = attr.Value
+		case "CaretStops":
+			rawCaretStops = attr.Value
+			hasCaretStops = true
+		default:
+			return nil, p.elementError(node, fmt.Errorf("%w: unexpected attribute {%s}%s on Glyphs", ErrInvalid, attr.Name.Space, attr.Name.Local))
+		}
+	}
+	var renderTransformChild, clipChild, opacityMaskChild, fillChild *xmlElement
+	last := -1
+	for _, child := range node.Children {
+		if child.Name.Space != ns {
+			return nil, p.elementError(node, fmt.Errorf("%w: visual child namespace %s", ErrInvalid, child.Name.Space))
+		}
+		switch child.Name.Local {
+		case "Glyphs.RenderTransform":
+			if 0 <= last {
+				return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+			}
+			if hasRenderTransform {
+				return nil, p.elementError(node, fmt.Errorf("%w: attribute and element both specify RenderTransform", ErrInvalid))
+			}
+			last = 0
+			renderTransformChild = child
+		case "Glyphs.Clip":
+			if 1 <= last {
+				return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+			}
+			if hasClip {
+				return nil, p.elementError(node, fmt.Errorf("%w: attribute and element both specify Clip", ErrInvalid))
+			}
+			last = 1
+			clipChild = child
+		case "Glyphs.OpacityMask":
+			if 2 <= last {
+				return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+			}
+			if hasOpacityMask {
+				return nil, p.elementError(node, fmt.Errorf("%w: attribute and element both specify OpacityMask", ErrInvalid))
+			}
+			last = 2
+			opacityMaskChild = child
+		case "Glyphs.Fill":
+			if 3 <= last {
+				return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+			}
+			if hasFill {
+				return nil, p.elementError(node, fmt.Errorf("%w: attribute and element both specify Fill", ErrInvalid))
+			}
+			last = 3
+			fillChild = child
+		default:
+			return nil, p.elementError(node, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local))
+		}
+	}
+	if !hasEmSize {
+		return nil, p.elementError(node, fmt.Errorf("%w: missing or invalid FontRenderingEmSize", ErrInvalid))
+	}
+	if !hasOriginX {
+		return nil, p.elementError(node, fmt.Errorf("%w: missing or invalid OriginX", ErrInvalid))
+	}
+	if !hasOriginY {
+		return nil, p.elementError(node, fmt.Errorf("%w: missing or invalid OriginY", ErrInvalid))
+	}
+	if !hasFontURI {
+		return nil, p.elementError(node, fmt.Errorf("%w: missing FontUri", ErrInvalid))
+	}
+	if value.IsSideways && value.BidiLevel%2 != 0 {
+		return nil, p.elementError(node, fmt.Errorf("%w: sideways Glyphs cannot use an odd BidiLevel", ErrInvalid))
+	}
+	var err error
+	if rawIndices != "" {
+		value.Indices, err = ParseGlyphIndices(rawIndices)
+		if err != nil {
+			return nil, p.elementError(node, fmt.Errorf("Indices: %w", err))
+		}
+	}
+	if err := ValidateGlyphIndices(value.Indices, rawUnicode); err != nil {
+		return nil, p.elementError(node, err)
+	}
+	if hasCaretStops {
+		if _, err := ParseCaretStops(rawCaretStops, rawUnicode); err != nil {
+			return nil, p.elementError(node, err)
+		}
+		value.CaretStops = strings.Trim(rawCaretStops, " \t\r\n")
+	}
+	value.FontPart, err = resolvePart(value.Part, fontPartURI)
+	if err != nil {
+		return nil, p.elementError(node, err)
+	}
+	value.RenderTransform, value.RenderTransformResource, err = p.matrixPropertyKeyValue(node, renderTransformChild, "RenderTransform", renderTransformText, hasRenderTransform)
+	if err != nil {
+		return nil, err
+	}
+	value.Clip, err = p.geometryPropertyValue(node, clipChild, "Clip", clipText, hasClip)
+	if err != nil {
+		return nil, err
+	}
+	value.OpacityMask, err = p.brushPropertyValue(node, opacityMaskChild, "OpacityMask", opacityMaskText, hasOpacityMask)
+	if err != nil {
+		return nil, err
+	}
+	value.Fill, err = p.brushPropertyValue(node, fillChild, "Fill", fillText, hasFill)
+	if err != nil {
+		return nil, err
 	}
 	return value, nil
 }
@@ -568,46 +1037,76 @@ func (p *sceneParser) glyphValue(node *xmlElement, properties ElementProperties)
 		return nil, p.elementError(node, err)
 	}
 	value.CollectionIndex, value.HasCollectionIndex = index, hasIndex
-	for _, item := range []struct {
-		name   string
-		target *float64
-	}{{"FontRenderingEmSize", &value.FontRenderingEmSize}, {"OriginX", &value.Origin.X}, {"OriginY", &value.Origin.Y}} {
-		text, _ := node.attribute(item.name)
-		*item.target, _ = xmlNumber(text)
+	if text, ok := node.attribute("FontRenderingEmSize"); ok {
+		value.FontRenderingEmSize, _ = xmlNumber(text)
 	}
-	if text, present := node.attribute("BidiLevel"); present {
+	if text, ok := node.attribute("OriginX"); ok {
+		value.Origin.X, _ = xmlNumber(text)
+	}
+	if text, ok := node.attribute("OriginY"); ok {
+		value.Origin.Y, _ = xmlNumber(text)
+	}
+	if text, ok := node.attribute("BidiLevel"); ok {
 		value.BidiLevel, _ = strconv.Atoi(strings.Trim(text, " \t\r\n"))
 	}
-	if text, present := node.attribute("IsSideways"); present {
+	if text, ok := node.attribute("IsSideways"); ok {
 		value.IsSideways = strings.Trim(text, " \t\r\n") == "true"
 	}
-	if text, present := node.attribute("StyleSimulations"); present {
+	if text, ok := node.attribute("StyleSimulations"); ok {
 		value.StyleSimulations = StyleSimulation(text)
 	}
-	text, _ := node.attribute("UnicodeString")
-	value.Text = strings.TrimPrefix(text, "{}")
-	text, _ = node.attribute("DeviceFontName")
-	value.DeviceFontName = strings.TrimPrefix(text, "{}")
-	text, _ = node.attribute("Indices")
-	value.Indices, _ = ParseGlyphIndices(text)
-	text, _ = node.attribute("CaretStops")
-	value.CaretStops = strings.Trim(text, " \t\r\n")
-	value.Fill, err = p.brushProperty(node, "Fill")
-	return value, err
-}
-
-// brushProperty 读取颜色、画刷引用或内联画刷属性
-// 入参: node 属性所属节点, name 属性名称
-// 返回: *Brush 画刷，未指定时为nil, error 错误信息
-func (p *sceneParser) brushProperty(node *xmlElement, name string) (*Brush, error) {
-	inline, err := p.property(node, name)
+	if text, ok := node.attribute("UnicodeString"); ok {
+		value.Text = strings.TrimPrefix(text, "{}")
+	}
+	if text, ok := node.attribute("DeviceFontName"); ok {
+		value.DeviceFontName = strings.TrimPrefix(text, "{}")
+	}
+	if text, ok := node.attribute("Indices"); ok {
+		value.Indices, _ = ParseGlyphIndices(text)
+	}
+	if text, ok := node.attribute("CaretStops"); ok {
+		value.CaretStops = strings.Trim(text, " \t\r\n")
+	}
+	inline, err := p.property(node, "Fill")
 	if err != nil {
 		return nil, err
 	}
 	if inline != nil {
+		value.Fill, err = p.brush(inline, false)
+		return value, err
+	}
+	fillText, hasFill := node.attribute("Fill")
+	value.Fill, err = p.brushPropertyValue(node, nil, "Fill", fillText, hasFill)
+	return value, err
+}
+
+// propertyChild 校验已定位的单值属性元素并返回其唯一子节点
+// 入参: node 属性所属元素, child 已定位的属性元素节点, name 属性名称
+// 返回: *xmlElement 内联属性值节点, error 结构或属性错误
+func (p *sceneParser) propertyChild(node, child *xmlElement, name string) (*xmlElement, error) {
+	if child == nil {
+		return nil, nil
+	}
+	if len(child.Children) != 1 {
+		return nil, p.elementError(node, fmt.Errorf("%w: invalid or repeated %s property", ErrInvalid, name))
+	}
+	if _, err := geometryXMLAttributes(child, formatNamespace(p.format), child.Name.Local, false); err != nil {
+		return nil, p.elementError(child, err)
+	}
+	return child.Children[0], nil
+}
+
+// brushPropertyValue 按已定位的属性元素或属性值解析画刷，避免重复扫描属性与子元素列表
+// 入参: node 属性所属节点, child 已定位的属性元素节点, name 属性名, text 属性值, present 是否存在该属性
+// 返回: *Brush 画刷，未指定时为nil, error 错误信息
+func (p *sceneParser) brushPropertyValue(node, child *xmlElement, name, text string, present bool) (*Brush, error) {
+	if child != nil {
+		inline, err := p.propertyChild(node, child, name)
+		if err != nil {
+			return nil, err
+		}
 		return p.brush(inline, false)
 	}
-	text, present := node.attribute(name)
 	if !present {
 		return nil, nil
 	}
@@ -651,6 +1150,88 @@ func (p *sceneParser) brushProperty(node *xmlElement, name string) (*Brush, erro
 		return nil, p.elementError(node, err)
 	}
 	return &Brush{Kind: BrushSolidColor, Part: p.resources.Parts[node], Opacity: 1, Color: color}, nil
+}
+
+// geometryPropertyValue 按已定位的属性元素或属性值解析几何，避免重复扫描属性与子元素列表
+// 入参: node 属性所属元素, child 已定位的属性元素节点, name 属性名称, text 属性值, present 是否存在该属性
+// 返回: *Geometry 几何数据，未指定时为nil, error 错误信息
+func (p *sceneParser) geometryPropertyValue(node, child *xmlElement, name, text string, present bool) (*Geometry, error) {
+	if child != nil {
+		inline, err := p.propertyChild(node, child, name)
+		if err != nil {
+			return nil, err
+		}
+		return p.geometry(inline, false)
+	}
+	if !present {
+		return nil, nil
+	}
+	key, reference, err := parseResourceReference(text)
+	if err != nil {
+		return nil, p.elementError(node, err)
+	}
+	if reference {
+		definition, err := p.binding(node, name, key, "PathGeometry")
+		if err != nil {
+			return nil, err
+		}
+		if definition == nil {
+			return nil, nil
+		}
+		return p.geometry(definition.Element, true)
+	}
+	if err := p.budget.charge(1, 0); err != nil {
+		return nil, p.elementError(node, err)
+	}
+	value, err := parseGeometryLimited(text, p.budget.charge)
+	if err != nil {
+		return nil, p.elementError(node, err)
+	}
+	return value, nil
+}
+
+// matrixPropertyKeyValue 按已定位的属性元素或属性值解析矩阵与静态资源键，避免重复扫描属性与子元素列表
+// 入参: node 属性所属元素, child 已定位的属性元素节点, name 属性名称, text 属性值, present 是否存在该属性
+// 返回: *Matrix 仿射矩阵，未指定时为nil, string 静态资源键, error 错误信息
+func (p *sceneParser) matrixPropertyKeyValue(node, child *xmlElement, name, text string, present bool) (*Matrix, string, error) {
+	if child != nil {
+		inline, err := p.propertyChild(node, child, name)
+		if err != nil {
+			return nil, "", err
+		}
+		value, err := p.matrix(inline, false)
+		if err != nil {
+			return nil, "", err
+		}
+		return &value, "", nil
+	}
+	if !present {
+		return nil, "", nil
+	}
+	key, reference, err := parseResourceReference(text)
+	if err != nil {
+		return nil, "", p.elementError(node, err)
+	}
+	var value Matrix
+	if reference {
+		definition, err := p.binding(node, name, key, "MatrixTransform")
+		if err != nil {
+			return nil, "", err
+		}
+		if definition == nil {
+			return nil, key, nil
+		}
+		value, err = p.matrix(definition.Element, true)
+		if err != nil {
+			return nil, "", p.elementError(node, err)
+		}
+		return &value, key, nil
+	}
+	value, err = ParseMatrix(text)
+	if err != nil {
+		return nil, "", p.elementError(node, err)
+	}
+	return &value, "", nil
 }
 
 // brush 解析画刷并在原定义作用域中绑定视觉内容
@@ -770,31 +1351,7 @@ func (p *sceneParser) geometryProperty(node *xmlElement, name string) (*Geometry
 		return p.geometry(inline, false)
 	}
 	text, present := node.attribute(name)
-	if !present {
-		return nil, nil
-	}
-	key, reference, err := parseResourceReference(text)
-	if err != nil {
-		return nil, p.elementError(node, err)
-	}
-	if reference {
-		definition, err := p.binding(node, name, key, "PathGeometry")
-		if err != nil {
-			return nil, err
-		}
-		if definition == nil {
-			return nil, nil
-		}
-		return p.geometry(definition.Element, true)
-	}
-	if err := p.budget.charge(1, 0); err != nil {
-		return nil, p.elementError(node, err)
-	}
-	value, err := parseGeometryLimited(text, p.budget.charge)
-	if err != nil {
-		return nil, p.elementError(node, err)
-	}
-	return value, nil
+	return p.geometryPropertyValue(node, nil, name, text, present)
 }
 
 // matrixPropertyKey 读取矩阵属性并同步返回静态资源键，内联或字面量变换时键为空字符串
@@ -813,33 +1370,7 @@ func (p *sceneParser) matrixPropertyKey(node *xmlElement, name string) (*Matrix,
 		return &value, "", nil
 	}
 	text, present := node.attribute(name)
-	if !present {
-		return nil, "", nil
-	}
-	key, reference, err := parseResourceReference(text)
-	if err != nil {
-		return nil, "", p.elementError(node, err)
-	}
-	var value Matrix
-	if reference {
-		definition, err := p.binding(node, name, key, "MatrixTransform")
-		if err != nil {
-			return nil, "", err
-		}
-		if definition == nil {
-			return nil, key, nil
-		}
-		value, err = p.matrix(definition.Element, true)
-		if err != nil {
-			return nil, "", p.elementError(node, err)
-		}
-		return &value, key, nil
-	}
-	value, err = ParseMatrix(text)
-	if err != nil {
-		return nil, "", p.elementError(node, err)
-	}
-	return &value, "", nil
+	return p.matrixPropertyKeyValue(node, nil, name, text, present)
 }
 
 // property 读取单值属性元素并拒绝重复的属性表示

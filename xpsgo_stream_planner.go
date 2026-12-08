@@ -1563,6 +1563,18 @@ func (s *StreamPrintSheet) Font(ctx context.Context, fontURI string) (*FontResou
 	return r.Font(fontCtx, fontURI)
 }
 
+// ResolveGlyphsOutlines 在OnSheet回调期间按需解析单行字形事件的矢量轮廓列表，回调完成后返回ErrClosed
+// 入参: ctx 取消Context，nil沿用流读取Context, event Walk回调交付的字形绘制事件
+// 返回: []*Geometry 只读轮廓视图切片, error 参数、字体、纯位图无矢量轮廓、限额、取消或关闭错误
+func (s *StreamPrintSheet) ResolveGlyphsOutlines(ctx context.Context, event WalkGlyphsEvent) ([]*Geometry, error) {
+	r, outlineCtx, cleanup, err := s.prepareCall(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	return r.ResolveGlyphsOutlines(outlineCtx, event)
+}
+
 // Image 在OnSheet回调期间读取已到达的包根图像资源，回调完成后返回ErrClosed
 // 入参: ctx 取消Context，nil沿用流读取Context, part 包根图像部件URI, options 图像参数，nil采用默认值
 // 返回: *ImageResource 独立图像数据, error 输入、解码、资源、取消或关闭错误

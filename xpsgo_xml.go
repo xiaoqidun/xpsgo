@@ -65,6 +65,9 @@ type xmlElement struct {
 	namespaceOwner      *xmlElement
 	rawName             xml.Name
 	text                []byte
+	decodedTree         bool
+	decodedHasMCE       bool
+	decodedNamespaces   []string
 }
 
 // xmlTokenVisitor 接收已校验的XML词元及所属元素，起始词元保留原始前缀和规范化后的属性值
@@ -245,10 +248,20 @@ func xmlDecodedUTF8WithLimit(data []byte, maxBytes int64) ([]byte, string, error
 	if err != nil {
 		return nil, "", err
 	}
-	for _, c := range string(decoded) {
-		if c < 0x20 && c != '\t' && c != '\r' && c != '\n' || c == 0xfffe || c == 0xffff {
+	for i := 0; i < len(decoded); {
+		b := decoded[i]
+		if b < utf8.RuneSelf {
+			if b < 0x20 && b != '\t' && b != '\r' && b != '\n' {
+				return nil, "", fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, b)
+			}
+			i++
+			continue
+		}
+		c, size := utf8.DecodeRune(decoded[i:])
+		if c == 0xfffe || c == 0xffff {
 			return nil, "", fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, c)
 		}
+		i += size
 	}
 	return decoded, encoding, nil
 }
@@ -277,6 +290,23 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 	}
 	var root *xmlElement
 	var stack []*xmlElement
+	var decodedNS []string
+	decodedHasMCE := false
+	recordNS := func(space string) {
+		if space == mcNamespace {
+			decodedHasMCE = true
+			return
+		}
+		if space == xmlNamespace {
+			return
+		}
+		for _, existing := range decodedNS {
+			if existing == space {
+				return
+			}
+		}
+		decodedNS = append(decodedNS, space)
+	}
 	count := 0
 	started := false
 	for {
@@ -330,13 +360,25 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 				namespaceWork++
 				root = node
 			}
-			seen := make(map[xml.Name]bool, len(node.Attr))
+			var seen map[xml.Name]bool
+			useMap := len(node.Attr) > 12
+			if useMap {
+				seen = make(map[xml.Name]bool, len(node.Attr))
+			}
 			declarations := false
-			for _, attr := range node.Attr {
-				if seen[attr.Name] {
-					return nil, fmt.Errorf("%w: duplicate XML attribute %s", ErrInvalid, attr.Name.Local)
+			for i, attr := range node.Attr {
+				if useMap {
+					if seen[attr.Name] {
+						return nil, fmt.Errorf("%w: duplicate XML attribute %s", ErrInvalid, attr.Name.Local)
+					}
+					seen[attr.Name] = true
+				} else {
+					for j := range i {
+						if node.Attr[j].Name == attr.Name {
+							return nil, fmt.Errorf("%w: duplicate XML attribute %s", ErrInvalid, attr.Name.Local)
+						}
+					}
 				}
-				seen[attr.Name] = true
 				if attr.Name.Space == "xmlns" || attr.Name.Space == "" && attr.Name.Local == "xmlns" {
 					if !declarations && len(stack) > 0 {
 						parent := node.Namespaces
@@ -362,13 +404,19 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 					if err := xmlBindNamespace(node.Namespaces, prefix, attr.Value); err != nil {
 						return nil, err
 					}
+					if attr.Value != "" {
+						recordNS(attr.Value)
+					}
 				}
 			}
 			node.Name, err = xmlExpandedName(node.Namespaces, token.Name, true)
 			if err != nil {
 				return nil, err
 			}
-			clear(seen)
+			recordNS(node.Name.Space)
+			if useMap {
+				clear(seen)
+			}
 			for i, attr := range node.Attr {
 				if attr.Name.Space == "xmlns" {
 					node.Attr[i].Name.Space = xmlnsNamespace
@@ -381,11 +429,26 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 				if err != nil {
 					return nil, err
 				}
-				if seen[name] {
-					return nil, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, name.Local)
+				if useMap {
+					if seen[name] {
+						return nil, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, name.Local)
+					}
+					seen[name] = true
+				} else {
+					for j := range i {
+						prev := node.Attr[j].Name
+						if prev.Space == xmlnsNamespace || prev.Space == "" && prev.Local == "xmlns" {
+							continue
+						}
+						if prev == name {
+							return nil, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, name.Local)
+						}
+					}
 				}
-				seen[name] = true
 				node.Attr[i].Name = name
+				if name.Space != "" {
+					recordNS(name.Space)
+				}
 			}
 			stack = append(stack, node)
 		case xml.EndElement:
@@ -394,13 +457,15 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 			}
 			node := stack[len(stack)-1]
 			current = node
-			node.Text = string(node.text)
-			node.text = nil
+			if len(node.text) != 0 {
+				node.Text = string(node.text)
+				node.text = nil
+			}
 			stack[len(stack)-1] = nil
 			stack = stack[:len(stack)-1]
 		case xml.CharData:
 			if len(stack) == 0 {
-				if !xmlWhitespace(string(input.span(start, d.InputOffset()))) {
+				if !xmlWhitespaceBytes(input.span(start, d.InputOffset())) {
 					return nil, fmt.Errorf("%w: text outside XML root", ErrInvalid)
 				}
 			} else if tree {
@@ -440,6 +505,11 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 	}
 	if len(stack) != 0 {
 		return nil, fmt.Errorf("%w: unclosed XML element", ErrInvalid)
+	}
+	if tree {
+		root.decodedTree = true
+		root.decodedHasMCE = decodedHasMCE
+		root.decodedNamespaces = decodedNS
 	}
 	return root, nil
 }
@@ -591,6 +661,18 @@ func xmlDeclaration(text []byte, encoding string) error {
 		}
 	}
 	return nil
+}
+
+// xmlWhitespaceBytes 检查字节切片是否只包含XML定义的空白字符
+// 入参: text 待检查字节切片
+// 返回: bool 是否全部为空白
+func xmlWhitespaceBytes(text []byte) bool {
+	for _, b := range text {
+		if !xmlSpace(b) {
+			return false
+		}
+	}
+	return true
 }
 
 // xmlWhitespace 检查文本是否只包含XML定义的空白字符
@@ -1507,10 +1589,25 @@ func (s *xmlUTF8Stream) readUnit() (uint16, error) {
 	return binary.BigEndian.Uint16(data[:]), nil
 }
 
-// preprocessXMLContext 在兼容性处理步骤检查取消信号，不改变普通预处理的分支选择规则
+// preprocessXMLContext 在兼容性处理步骤检查取消信号，无MCE且命名空间全部受理解时原树零克隆直返
 // 入参: root 原始元素树, understood 明确理解的命名空间, ctx 取消Context
 // 返回: *xmlElement 唯一过滤根元素, error 兼容性或取消错误
 func preprocessXMLContext(root *xmlElement, understood []string, ctx context.Context) (*xmlElement, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if root != nil && root.decodedTree && !root.decodedHasMCE && len(root.PreservedElements) == 0 && len(root.PreservedAttributes) == 0 {
+		allUnderstood := true
+		for _, ns := range root.decodedNamespaces {
+			if !slices.Contains(understood, ns) {
+				allUnderstood = false
+				break
+			}
+		}
+		if allUnderstood {
+			return root, nil
+		}
+	}
 	p := compatibilityProcessor{understood: map[string]bool{mcNamespace: true, xmlNamespace: true}, context: ctx}
 	for _, namespace := range understood {
 		p.understood[namespace] = true

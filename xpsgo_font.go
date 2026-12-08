@@ -718,7 +718,7 @@ func (p FontEmbeddingPermission) String() string {
 	}
 }
 
-// Font 按包内字体URI读取并解析字体资源，支持ODTTF自动解混淆及TTC集合索引片段
+// Font 按包内字体URI读取并解析字体资源，支持ODTTF自动解混淆、TTC集合索引及跨页只读字体缓存复用
 // 入参: ctx 取消Context，nil采用Background, fontURI 相对或包根字体URI，可附#index集合索引
 // 返回: *FontResource 独立只读字体资源, error URI、读取、格式、权限或取消错误
 func (r *Reader) Font(ctx context.Context, fontURI string) (*FontResource, error) {
@@ -729,7 +729,8 @@ func (r *Reader) Font(ctx context.Context, fontURI string) (*FontResource, error
 	if err := r.readLock(); err != nil {
 		return nil, err
 	}
-	defer r.mu.RUnlock()
+	maxPartBytes := r.pkg.limits.MaxPartBytes
+	r.mu.RUnlock()
 	partURI, collectionIndex, hasCollectionIndex, err := ParseFontURI(strings.Trim(fontURI, " \t\r\n"))
 	if err != nil {
 		return nil, err
@@ -738,15 +739,11 @@ func (r *Reader) Font(ctx context.Context, fontURI string) (*FontResource, error
 	if err != nil {
 		return nil, err
 	}
-	face, obfuscated, err := r.pkg.readFontFaceInfo(ctx, part, collectionIndex, r.pkg.limits.MaxPartBytes)
+	source, obfuscated, err := r.loadCachedFontSource(ctx, part, collectionIndex, maxPartBytes)
 	if err != nil {
 		return nil, err
 	}
-	source, err := newFontSourceWithWarning(face, part, r.warning)
-	if err != nil {
-		return nil, &PartError{Part: part, Err: err}
-	}
-	source.deferCmapWarn = true
+	face := source.face
 	fsType, permission, _ := fontResourceEmbedding(source.metrics.os2)
 	names := parseFontResourceNames(face)
 	style := fontResourceStyle(face, source.metrics)
@@ -1038,7 +1035,7 @@ func (f *FontResource) GlyphRunes(gid uint16) []rune {
 		return nil
 	}
 	runes := f.source.glyphRunes(gid)
-	if f.source.cmapErr == nil {
+	if f.source.cmapReady.Load() && f.source.cmapErr == nil {
 		f.source.flushCmapWarnings()
 	}
 	return runes
@@ -1462,7 +1459,7 @@ func DeobfuscateFont(fontURI string, data []byte) ([]byte, error) {
 	return xorFontHeader(fontURI, data)
 }
 
-// xorFontHeader 实现两次相同密钥的字体头部XOR运算
+// xorFontHeader 实现两次相同密钥的字体头部XOR运算并返回独立副本
 // 入参: fontURI 字体URI, data 原始数据
 // 返回: []byte 转换后的独立副本, error 错误信息
 func xorFontHeader(fontURI string, data []byte) ([]byte, error) {
@@ -1475,10 +1472,27 @@ func xorFontHeader(fontURI string, data []byte) ([]byte, error) {
 	}
 	result := make([]byte, len(data))
 	copy(result, data)
-	for i := 0; i < 32; i++ {
-		result[i] ^= key[i%len(key)]
+	for i := range 32 {
+		result[i] ^= key[i&15]
 	}
 	return result, nil
+}
+
+// xorFontHeaderInPlace 原地对调用方独占字体缓冲的前32字节执行XOR混淆或解混淆
+// 入参: fontURI 含GUID名称的字体URI, data 至少包含32字节的独占字体数据
+// 返回: error 长度或GUID解析错误
+func xorFontHeaderInPlace(fontURI string, data []byte) error {
+	if len(data) < 32 {
+		return fmt.Errorf("%w: font data must contain at least 32 bytes", ErrInvalid)
+	}
+	key, err := FontObfuscationKey(fontURI)
+	if err != nil {
+		return err
+	}
+	for i := range 32 {
+		data[i] ^= key[i&15]
+	}
+	return nil
 }
 
 // validateCreatedFontMetadata 校验生产者字体的必需表、基础度量及名称表结构，不解码轮廓或字符映射

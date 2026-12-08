@@ -332,6 +332,46 @@ func validateWriteEntry(file *zip.File, buffer []byte, ctx context.Context) erro
 	}
 }
 
+// isPrecompressedMediaExt 判断文件扩展名是否属于不可再压缩的已压缩图像媒体格式
+// 入参: ext 不含前导点的扩展名
+// 返回: bool 是否为已压缩媒体扩展名
+func isPrecompressedMediaExt(ext string) bool {
+	return strings.EqualFold(ext, "jpg") || strings.EqualFold(ext, "jpeg") || strings.EqualFold(ext, "png") || strings.EqualFold(ext, "wdp") || strings.EqualFold(ext, "jxr") || strings.EqualFold(ext, "hdp") || strings.EqualFold(ext, "hdphoto")
+}
+
+// isPrecompressedMediaEntry 判断ZIP条目名称（含OPC交错分片路径）是否对应已压缩图像媒体
+// 入参: name ZIP物理条目路径
+// 返回: bool 是否应直接采用Store存储
+func isPrecompressedMediaEntry(name string) bool {
+	if strings.HasSuffix(name, ".piece") {
+		if idx := strings.LastIndex(name, "/["); idx > 0 {
+			tail := name[idx+2 : len(name)-len(".piece")]
+			tail = strings.TrimSuffix(tail, ".last")
+			if len(tail) > 1 && tail[len(tail)-1] == ']' {
+				digits := tail[:len(tail)-1]
+				allDigit := true
+				for i := range len(digits) {
+					if digits[i] < '0' || digits[i] > '9' {
+						allDigit = false
+						break
+					}
+				}
+				if allDigit {
+					name = name[:idx]
+				}
+			}
+		}
+	}
+	if slash := strings.LastIndexByte(name, '/'); slash >= 0 {
+		name = name[slash+1:]
+	}
+	dot := strings.LastIndexByte(name, '.')
+	if dot < 0 || dot == len(name)-1 {
+		return false
+	}
+	return isPrecompressedMediaExt(name[dot+1:])
+}
+
 // rewriteEntry 重写单个物理条目的压缩封装，不拼接交错部件或修改内容字节
 // 入参: archive 输出ZIP, file 输入条目, compression 压缩方式, buffer 复用缓冲区, ctx 取消Context
 // 返回: error 读取、取消或输出错误
@@ -341,7 +381,7 @@ func rewriteEntry(archive zipEntryWriter, file *zip.File, compression Compressio
 		return err
 	}
 	header.Method = zip.Store
-	if compression == CompressionDeflate {
+	if compression == CompressionDeflate && !isPrecompressedMediaEntry(file.Name) {
 		header.Method = zip.Deflate
 	}
 	writer, err := archive.CreateHeader(&header)
@@ -478,10 +518,16 @@ func (b *compressionBuffer) reset(limit int) {
 	b.limit = limit
 }
 
-// optimizeWriteEntry 尝试最佳级别Deflate，仅在压缩载荷更小且未超缓冲上限时替换原载荷
+// optimizeWriteEntry 尝试最佳级别Deflate，仅在压缩载荷更小且未超缓冲上限时替换原载荷，已压缩媒体直接Store存储
 // 入参: archive 输出ZIP, file 输入条目, buffer 读取缓冲区, ctx 取消Context, compressor 本次写出独占的压缩器, candidate 本次写出复用的候选缓冲
 // 返回: error 读取、取消或写出错误
 func optimizeWriteEntry(archive zipEntryWriter, file *zip.File, buffer []byte, ctx context.Context, compressor *flate.Writer, candidate *compressionBuffer) error {
+	if isPrecompressedMediaEntry(file.Name) {
+		if file.Method == zip.Store {
+			return copyWriteEntry(archive, file, buffer)
+		}
+		return rewriteEntry(archive, file, CompressionStore, buffer, ctx)
+	}
 	limit := compressionBufferLimit
 	if file.CompressedSize64 < uint64(limit) {
 		limit = int(file.CompressedSize64)
@@ -957,12 +1003,36 @@ func (w *zipMetadataWriter) Close() error {
 	return checkContext(w.context)
 }
 
-// writeZIPBufferEntry 将内存载荷按指定压缩策略写入单个ZIP条目，支持Store、Deflate与无损Optimize模式
+// writeZIPStoreRawEntry 使用已知IEEE CRC32以无压缩Store方式通过CreateRaw写入ZIP条目，保持时间戳和UTF-8标志一致
+// 入参: ctx 已规范化取消Context, archive 输出ZIP写入器, header 目标条目头, data 载荷字节, crc 已计算的IEEE CRC32, buffer 复制缓冲区
+// 返回: error 取消或ZIP写出错误
+func writeZIPStoreRawEntry(ctx context.Context, archive zipEntryWriter, header zip.FileHeader, data []byte, crc uint32, buffer []byte) error {
+	header.Method = zip.Store
+	header.CRC32 = crc
+	header.UncompressedSize64, header.CompressedSize64 = uint64(len(data)), uint64(len(data))
+	header.UncompressedSize, header.CompressedSize = 0, 0
+	if header.UncompressedSize64 < uint64(^uint32(0)) {
+		header.UncompressedSize, header.CompressedSize = uint32(len(data)), uint32(len(data))
+	}
+	header.Flags &^= 0xe
+	header.ReaderVersion, header.CreatorVersion = 20, header.CreatorVersion&0xff00|20
+	prepareRawZIPHeader(&header)
+	writer, err := archive.CreateRaw(&header)
+	if err != nil {
+		return err
+	}
+	return writeCompressionInput(writer, bytes.NewReader(data), buffer, ctx)
+}
+
+// writeZIPBufferEntry 将内存载荷按指定压缩策略写入单个ZIP条目，支持Store、Deflate与无损Optimize模式，已压缩媒体直接Store存储
 // 入参: ctx 已规范化取消Context, archive 输出ZIP写入器, header 目标条目头, data 未压缩载荷字节, compression 压缩策略, optimizer Optimize模式复用压缩器, candidate Optimize模式复用候选缓冲, buffer 复制缓冲区
 // 返回: error 压缩、取消或ZIP写出错误
 func writeZIPBufferEntry(ctx context.Context, archive zipEntryWriter, header zip.FileHeader, data []byte, compression Compression, optimizer *flate.Writer, candidate *compressionBuffer, buffer []byte) error {
 	if err := checkContext(ctx); err != nil {
 		return err
+	}
+	if (compression == CompressionDeflate || compression == CompressionOptimize) && isPrecompressedMediaEntry(header.Name) {
+		compression = CompressionStore
 	}
 	if compression == CompressionStore {
 		header.Method = zip.Store
@@ -1016,20 +1086,7 @@ func writeZIPBufferEntry(ctx context.Context, archive zipEntryWriter, header zip
 		if err != nil {
 			return err
 		}
-		header.CRC32 = crc
-		header.UncompressedSize64, header.CompressedSize64 = uint64(len(data)), uint64(len(data))
-		header.UncompressedSize, header.CompressedSize = 0, 0
-		if header.UncompressedSize64 < uint64(^uint32(0)) {
-			header.UncompressedSize, header.CompressedSize = uint32(len(data)), uint32(len(data))
-		}
-		header.Flags &^= 0xe
-		header.ReaderVersion, header.CreatorVersion = 20, header.CreatorVersion&0xff00|20
-		prepareRawZIPHeader(&header)
-		writer, err := archive.CreateRaw(&header)
-		if err != nil {
-			return err
-		}
-		return writeCompressionInput(writer, bytes.NewReader(data), buffer, ctx)
+		return writeZIPStoreRawEntry(ctx, archive, header, data, crc, buffer)
 	}
 	writer, err := archive.CreateHeader(&header)
 	if err != nil {

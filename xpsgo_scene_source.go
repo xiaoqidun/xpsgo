@@ -34,6 +34,7 @@ type SceneSource interface {
 	Format() Format
 	ReadPart(ctx context.Context, name string) ([]byte, error)
 	Font(ctx context.Context, fontURI string) (*FontResource, error)
+	ResolveGlyphsOutlines(ctx context.Context, event WalkGlyphsEvent) ([]*Geometry, error)
 	Image(ctx context.Context, part string, options *ImageOptions) (*ImageResource, error)
 	ImageInfo(ctx context.Context, part string) (*ImageInfo, error)
 	DecodeImageRows(ctx context.Context, part string, options *ImageOptions, convert *ImageConvertOptions, fn func(y int, nrgba []byte) error) error

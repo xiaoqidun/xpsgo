@@ -203,11 +203,13 @@ type pngHeaderState struct {
 	metadata             rasterMetadata
 }
 
-// jpegHeaderState 保存JPEG单遍标记段解析状态，供ImageInfo与解码元数据提取共用
+// jpegHeaderState 保存JPEG单遍标记段解析状态，供ImageInfo、轻量头探测与解码元数据提取共用
 type jpegHeaderState struct {
 	width        int
 	height       int
 	hasFrame     bool
+	hasScan      bool
+	sofPayload   []byte
 	part         string
 	warning      func(Diagnostic)
 	exif         Point
@@ -219,6 +221,14 @@ type jpegHeaderState struct {
 	profileCount int
 	profileSize  int64
 	metadata     rasterMetadata
+}
+
+// inspectedImageMetadata 保存轻量容器头探测提取的尺寸与内嵌ICC配置信息，不含解码像素
+type inspectedImageMetadata struct {
+	width             int
+	height            int
+	profile           []byte
+	profileCompressed bool
 }
 
 // rasterMetadata 保存图像分辨率、原生通道数、颜色空间、位深、透明度及颜色提示元数据
@@ -2451,6 +2461,7 @@ func (s *jpegHeaderState) consumeSegment(marker byte, payload []byte, maxProfile
 			return fmt.Errorf("%w: JPEG image dimensions", ErrLimit)
 		}
 		s.width, s.height = w, h
+		s.sofPayload = payload
 		s.metadata.bitDepth = int(payload[0])
 		s.metadata.channels = nf
 		s.metadata.jpegProcess = marker
@@ -2960,20 +2971,37 @@ func pngImageMetadataWithWarning(data []byte, part string, warning func(Diagnost
 // 入参: data 完整JPEG数据, maxProfileBytes 配置文件字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: rasterMetadata 图像元数据, error 标记、元数据或资源错误
 func jpegImageMetadataWithWarning(data []byte, maxProfileBytes int64, part string, warning func(Diagnostic)) (rasterMetadata, error) {
+	state, err := parseJPEGMetadataState(nil, data, maxProfileBytes, part, warning)
+	if err != nil {
+		return rasterMetadata{}, err
+	}
+	return state.metadata, nil
+}
+
+// parseJPEGMetadataState 扫描JPEG标记段并利用字节索引快扫跳过熵编码扫描体，校验EOI并拼接全部APP2 ICC分片
+// 入参: ctx 可选取消Context, data 完整JPEG字节, maxProfileBytes ICC配置字节预算上限, part 所属图像部件URI, warning 非标准恢复警告回调
+// 返回: jpegHeaderState 完整标记段解析状态, error 标记、结构、ICC分片、预算或取消错误
+func parseJPEGMetadataState(ctx context.Context, data []byte, maxProfileBytes int64, part string, warning func(Diagnostic)) (jpegHeaderState, error) {
 	if !bytes.HasPrefix(data, []byte{0xff, 0xd8}) {
-		return rasterMetadata{}, fmt.Errorf("%w: JPEG signature", ErrInvalid)
+		return jpegHeaderState{}, fmt.Errorf("%w: JPEG signature", ErrInvalid)
 	}
 	state := newJPEGHeaderState()
 	collect, flush := newWarningBuffer(warning)
 	state.part, state.warning = part, collect
 	entropy := false
 	for pos := 2; pos < len(data); {
+		if err := checkContext(ctx); err != nil {
+			return jpegHeaderState{}, err
+		}
 		if data[pos] != 0xff {
 			if !entropy {
-				return rasterMetadata{}, fmt.Errorf("%w: JPEG marker", ErrInvalid)
+				return jpegHeaderState{}, fmt.Errorf("%w: JPEG marker", ErrInvalid)
 			}
-			pos++
-			continue
+			next := bytes.IndexByte(data[pos:], 0xff)
+			if next < 0 {
+				break
+			}
+			pos += next
 		}
 		for pos < len(data) && data[pos] == 0xff {
 			pos++
@@ -2994,7 +3022,7 @@ func jpegImageMetadataWithWarning(data []byte, maxProfileBytes int64, part strin
 			if state.profileCount != 0 {
 				for i := 1; i <= state.profileCount; i++ {
 					if state.profiles[i] == nil {
-						return rasterMetadata{}, fmt.Errorf("%w: missing JPEG ICC fragment", ErrInvalid)
+						return jpegHeaderState{}, fmt.Errorf("%w: missing JPEG ICC fragment", ErrInvalid)
 					}
 				}
 				state.metadata.profile = make([]byte, 0, int(state.profileSize))
@@ -3003,7 +3031,7 @@ func jpegImageMetadataWithWarning(data []byte, maxProfileBytes int64, part strin
 				}
 			}
 			flush()
-			return state.metadata, nil
+			return state, nil
 		}
 		if marker == 1 {
 			continue
@@ -3013,16 +3041,189 @@ func jpegImageMetadataWithWarning(data []byte, maxProfileBytes int64, part strin
 		}
 		size := int(binary.BigEndian.Uint16(data[pos:]))
 		if size < 2 || size > len(data)-pos {
-			return rasterMetadata{}, fmt.Errorf("%w: JPEG marker length", ErrInvalid)
+			return jpegHeaderState{}, fmt.Errorf("%w: JPEG marker length", ErrInvalid)
 		}
 		payload := data[pos+2 : pos+size]
 		pos += size
 		if err := state.consumeSegment(marker, payload, maxProfileBytes, true); err != nil {
-			return rasterMetadata{}, err
+			return jpegHeaderState{}, err
 		}
-		entropy = marker == 0xda
+		if marker == 0xda {
+			state.hasScan = true
+			entropy = true
+		}
 	}
-	return rasterMetadata{}, fmt.Errorf("%w: truncated JPEG", ErrInvalid)
+	return jpegHeaderState{}, fmt.Errorf("%w: truncated JPEG", ErrInvalid)
+}
+
+// inspectImageMetadata 轻量校验PNG、JPEG、TIFF或JPEG XR容器头、结构完整性、像素上限并提取内嵌ICC，完全跳过像素解码
+// 入参: ctx 已规范化取消Context, data 完整图像字节, media 已识别媒体类型, maxPixels 最大允许像素数, maxBytes 最大图像字节数, maxProfileBytes ICC配置字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
+// 返回: inspectedImageMetadata 轻量探测结果, error 容器头、CRC、结构、能力、预算或取消错误
+func inspectImageMetadata(ctx context.Context, data []byte, media string, maxPixels, maxBytes uint64, maxProfileBytes int64, part string, warning func(Diagnostic)) (inspectedImageMetadata, error) {
+	if err := checkContext(ctx); err != nil {
+		return inspectedImageMetadata{}, err
+	}
+	collect, flush := newWarningBuffer(warning)
+	switch strings.ToLower(media) {
+	case "image/png":
+		state := newPNGHeaderState()
+		state.part, state.warning = part, collect
+		if err := walkPNGChunks(ctx, data, func(_ uint64, kind string, payload []byte) error {
+			if kind == "IEND" {
+				if !state.hasIHDR || !state.imageSeen {
+					return fmt.Errorf("%w: incomplete PNG stream", ErrInvalid)
+				}
+				return nil
+			}
+			return state.consumeChunk(kind, payload)
+		}); err != nil {
+			return inspectedImageMetadata{}, err
+		}
+		pixels := uint64(state.width) * uint64(state.height)
+		if pixels > maxPixels || pixels > uint64(^uint(0)>>1)/8 {
+			return inspectedImageMetadata{}, fmt.Errorf("%w: decoded image pixels", ErrLimit)
+		}
+		meta := state.finalize()
+		flush()
+		return inspectedImageMetadata{width: state.width, height: state.height, profile: meta.profile, profileCompressed: meta.profileCompressed}, nil
+	case "image/jpeg":
+		state, err := parseJPEGMetadataState(ctx, data, maxProfileBytes, part, collect)
+		if err != nil {
+			return inspectedImageMetadata{}, err
+		}
+		if !state.hasFrame || !state.hasScan {
+			return inspectedImageMetadata{}, fmt.Errorf("%w: incomplete JPEG stream", ErrInvalid)
+		}
+		pixels := uint64(state.width) * uint64(state.height)
+		if pixels > maxPixels || pixels > uint64(^uint(0)>>1)/8 {
+			return inspectedImageMetadata{}, fmt.Errorf("%w: decoded image pixels", ErrLimit)
+		}
+		if state.metadata.jpegProcess == 0xc3 {
+			if err := validateLosslessJPEGHeader(state.sofPayload, state.metadata, maxPixels); err != nil {
+				return inspectedImageMetadata{}, err
+			}
+		} else {
+			config, err := jpeg.DecodeConfig(bytes.NewReader(data))
+			if err != nil {
+				return inspectedImageMetadata{}, rasterImageDecodeError(err)
+			}
+			if config.Width != state.width || config.Height != state.height {
+				return inspectedImageMetadata{}, fmt.Errorf("%w: inconsistent JPEG dimensions", ErrInvalid)
+			}
+		}
+		flush()
+		return inspectedImageMetadata{width: state.width, height: state.height, profile: state.metadata.profile}, nil
+	case "image/tiff":
+		profileLimit := uint64(0)
+		if maxProfileBytes > 0 {
+			profileLimit = uint64(maxProfileBytes)
+		}
+		spec, err := parseTIFFDecodeSpec(data, maxPixels, profileLimit, true, part, collect)
+		if err != nil {
+			return inspectedImageMetadata{}, err
+		}
+		flush()
+		return inspectedImageMetadata{width: int(spec.hdr.width), height: int(spec.hdr.height), profile: spec.profile}, nil
+	case "image/vnd.ms-photo":
+		if maxPixels == 0 {
+			return inspectedImageMetadata{}, fmt.Errorf("%w: JPEG XR document pixel capacity", ErrLimit)
+		}
+		if maxBytes > 0 && uint64(len(data)) > maxBytes {
+			return inspectedImageMetadata{}, fmt.Errorf("%w: JPEG XR input byte budget", ErrLimit)
+		}
+		memoryLimit := jxrDecodeMemoryLimit(uint64(len(data)), maxPixels, maxBytes)
+		limits := jxrgo.Limits{MaxInputBytes: uint64(max(1, len(data))), MaxPixels: maxPixels, MaxMemoryBytes: memoryLimit}
+		decoder, err := jxrgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), jxrDecodeOptions(1, limits, part, collect))
+		if err != nil {
+			return inspectedImageMetadata{}, jxrImageError(err)
+		}
+		defer decoder.Close()
+		if decoder.Info().Format != jxrgo.FormatJXR {
+			return inspectedImageMetadata{}, fmt.Errorf("%w: JPEG XR requires a file container", ErrInvalid)
+		}
+		_, info, err := selectJXRPrimaryImage(ctx, decoder)
+		if err != nil {
+			return inspectedImageMetadata{}, err
+		}
+		stride := info.Channels
+		if info.Alpha {
+			stride++
+		}
+		if info.Channels < 1 || info.Channels > iccMaxChannels || len(info.Components) != stride {
+			return inspectedImageMetadata{}, fmt.Errorf("%w: JPEG XR component count", ErrUnsupported)
+		}
+		ycc := false
+		switch info.ColorSpace {
+		case jxrgo.ColorGray, jxrgo.ColorRGB, jxrgo.ColorCMYK, jxrgo.ColorCMYKDirect, jxrgo.ColorMultiChannel:
+		case jxrgo.ColorYCC:
+			if info.Channels != 3 {
+				return inspectedImageMetadata{}, fmt.Errorf("%w: JPEG XR YCC component count", ErrUnsupported)
+			}
+			ycc = true
+		default:
+			return inspectedImageMetadata{}, fmt.Errorf("%w: JPEG XR document color interpretation", ErrUnsupported)
+		}
+		storage := 0
+		for _, component := range info.Components {
+			if !ycc && (component.Bounds != info.Bounds || component.XStep != 1 || component.YStep != 1) {
+				return inspectedImageMetadata{}, fmt.Errorf("%w: JPEG XR subsampled document components", ErrUnsupported)
+			}
+			width := 2
+			if component.Precision == 32 && (component.Format == jxrgo.SampleFloat || component.Format == jxrgo.SampleFixed) {
+				width = 4
+			}
+			storage += width
+		}
+		units := uint64((storage + 7) / 8)
+		count := uint64(info.Bounds.Dx()) * uint64(info.Bounds.Dy())
+		if info.Bounds.Min != (image.Point{}) || info.Bounds.Empty() || info.Bounds.Dx() > rasterMaxDimension || info.Bounds.Dy() > rasterMaxDimension || count > maxPixels/units {
+			return inspectedImageMetadata{}, fmt.Errorf("%w: JPEG XR document pixel capacity", ErrLimit)
+		}
+		flush()
+		return inspectedImageMetadata{width: info.Bounds.Dx(), height: info.Bounds.Dy(), profile: bytes.Clone(info.ICCProfile)}, nil
+	default:
+		return inspectedImageMetadata{}, fmt.Errorf("%w: unexpected image content type %q", ErrInvalid, media)
+	}
+}
+
+// validateLosslessJPEGHeader 校验无损JPEG(SOF3)帧头精度、分量数、采样因子与色彩解释，不解码熵流
+// 入参: frame SOF3帧载荷, metadata 已解析元数据, maxPixels 最大允许像素数
+// 返回: error 帧结构、色彩解释、能力或预算错误
+func validateLosslessJPEGHeader(frame []byte, metadata rasterMetadata, maxPixels uint64) error {
+	components := metadata.channels
+	if components != 1 && components != 3 && components != 4 {
+		return fmt.Errorf("%w: lossless JPEG color component interpretation", ErrUnsupported)
+	}
+	if len(frame) != 6+3*components || frame[0] < 2 || frame[0] > 16 {
+		return fmt.Errorf("%w: lossless JPEG frame", ErrInvalid)
+	}
+	width, height := int(binary.BigEndian.Uint16(frame[3:])), int(binary.BigEndian.Uint16(frame[1:]))
+	if width == 0 || height == 0 {
+		return fmt.Errorf("%w: lossless JPEG frame dimensions", ErrInvalid)
+	}
+	pixels := uint64(width) * uint64(height)
+	if pixels > maxPixels || pixels > uint64(^uint(0)>>1)/8 || pixels > rasterMaxWork/uint64(components) {
+		return fmt.Errorf("%w: lossless JPEG decoded pixels", ErrLimit)
+	}
+	var identities [256]bool
+	var ids [4]byte
+	for c := range components {
+		identity := frame[6+c*3]
+		if identities[identity] || frame[8+c*3] != 0 {
+			return fmt.Errorf("%w: lossless JPEG frame component", ErrInvalid)
+		}
+		identities[identity] = true
+		if frame[7+c*3] != 0x11 {
+			return fmt.Errorf("%w: subsampled lossless JPEG components", ErrUnsupported)
+		}
+		if c < len(ids) {
+			ids[c] = identity
+		}
+	}
+	if _, err := resolveLosslessJPEGColor(components, ids, metadata.jpegJFIF, metadata.jpegAdobe, metadata.jpegAdobeTransform); err != nil {
+		return err
+	}
+	return nil
 }
 
 // exifImageMetadata 从EXIF首个图像目录读取分辨率与绝对物理单位标志，按ECMA-388忽略Tag 274方向

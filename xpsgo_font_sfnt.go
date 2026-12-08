@@ -26,6 +26,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -60,6 +61,14 @@ const (
 // fontGlyphRunesLimit 限制单次GlyphRunes反向查询返回的最大Unicode码点数量，防止Format 13单组展开内存放大
 const fontGlyphRunesLimit = 1024
 
+// fontOutlineCacheMaxEntries 等常量定义单字体源轮廓与粗体轮廓缓存的有界条目与字节上限
+const (
+	fontOutlineCacheMaxEntries     = 4096
+	fontOutlineCacheMaxBytes       = 8 << 20
+	fontBoldOutlineCacheMaxEntries = 2048
+	fontBoldOutlineCacheMaxBytes   = 8 << 20
+)
+
 // cffFontDict 保存字体字典、私有参数及显式矩阵，缺省矩阵由坐标转换层解释
 type cffFontDict struct {
 	dict    cffDict
@@ -88,27 +97,63 @@ type cffFontParser struct {
 	private map[[2]uint32]cffPrivate
 }
 
-// fontSource 持有共享的只读字体数据，字符映射、轮廓和位图索引分别按需解析
+// boldOutlineCacheKey 以字形编号、扩张半径、容差及边排序模式唯一标识粗体轮廓缓存条目
+type boldOutlineCacheKey struct {
+	gid           uint16
+	radiusBits    uint64
+	toleranceBits uint64
+	sorted        bool
+}
+
+// cachedBoldResult 保存单个字形粗体扩张的只读结果或确定性几何错误
+type cachedBoldResult struct {
+	geom *Geometry
+	err  error
+}
+
+// fontOutlineCache 保存单字体源的并发安全有界只读字形轮廓缓存
+type fontOutlineCache struct {
+	mu    sync.RWMutex
+	items map[uint16]*Geometry
+	order []uint16
+	sizes map[uint16]int64
+	bytes int64
+}
+
+// fontBoldOutlineCache 保存单字体源的并发安全有界只读粗体轮廓缓存
+type fontBoldOutlineCache struct {
+	mu    sync.RWMutex
+	items map[boldOutlineCacheKey]cachedBoldResult
+	order []boldOutlineCacheKey
+	sizes map[boldOutlineCacheKey]int64
+	bytes int64
+}
+
+// fontSource 持有共享的只读字体数据，字符映射、轮廓、粗体轮廓和位图索引分别按需解析与缓存
 type fontSource struct {
-	face          *fontFace
-	metrics       *fontMetrics
-	part          string
-	warning       func(Diagnostic)
-	deferCmapWarn bool
-	cmapOnce      sync.Once
-	cmapWarnOnce  sync.Once
-	cmapDiags     []Diagnostic
-	cmap          *fontCmap
-	cmapErr       error
-	outlineOnce   sync.Once
-	trueType      *trueTypeFont
-	cff           *cffFont
-	outlineErr    error
-	bitmapMutex   sync.Mutex
-	bitmapLoaded  bool
-	bitmaps       *fontBitmaps
-	bitmapErr     error
-	bitmapScale   fontSourceBitmapScale
+	face             *fontFace
+	metrics          *fontMetrics
+	part             string
+	warning          func(Diagnostic)
+	lenientCmap      bool
+	deferCmapWarn    bool
+	cmapOnce         sync.Once
+	cmapReady        atomic.Bool
+	cmapWarnOnce     sync.Once
+	cmapDiags        []Diagnostic
+	cmap             *fontCmap
+	cmapErr          error
+	outlineOnce      sync.Once
+	trueType         *trueTypeFont
+	cff              *cffFont
+	outlineErr       error
+	outlineCache     fontOutlineCache
+	boldOutlineCache fontBoldOutlineCache
+	bitmapMutex      sync.Mutex
+	bitmapLoaded     bool
+	bitmaps          *fontBitmaps
+	bitmapErr        error
+	bitmapScale      fontSourceBitmapScale
 }
 
 // fontSourceBitmapScale 保存单个字体访问器独立的EBSC懒加载状态
@@ -581,7 +626,7 @@ func newFontSourceWithWarning(face *fontFace, part string, warning func(Diagnost
 	if err != nil {
 		return nil, err
 	}
-	return &fontSource{face: face, metrics: metrics, part: part, warning: warning}, nil
+	return &fontSource{face: face, metrics: metrics, part: part, warning: warning, lenientCmap: warning != nil}, nil
 }
 
 // loadCmap 初始化选定字符映射，结果及错误由一次性初始化机制保护
@@ -589,7 +634,7 @@ func (f *fontSource) loadCmap() {
 	data, err := f.face.table("cmap")
 	if err == nil {
 		var collect func(Diagnostic)
-		if f.warning != nil {
+		if f.lenientCmap || f.warning != nil {
 			collect = func(d Diagnostic) {
 				f.cmapDiags = append(f.cmapDiags, d)
 			}
@@ -597,16 +642,27 @@ func (f *fontSource) loadCmap() {
 		f.cmap, err = parseFontCmapWithWarning(data, uint32(f.metrics.numGlyphs), f.part, collect)
 	}
 	f.cmapErr = err
+	f.cmapReady.Store(true)
 }
 
 // flushCmapWarnings 在确认本次操作成功后单次幂等触发已暂存的cmap非标准警告
 func (f *fontSource) flushCmapWarnings() {
-	if len(f.cmapDiags) != 0 && f.warning != nil {
+	if f.warning != nil && f.cmapReady.Load() && len(f.cmapDiags) != 0 {
 		f.cmapWarnOnce.Do(func() {
 			for _, d := range f.cmapDiags {
 				f.warning(d)
 			}
 		})
+	}
+}
+
+// replayCmapWarnings 在cmap已安全发布后将已暂存的非标准cmap诊断回放给当前调用方
+// 入参: emit 当前调用方的警告回调
+func (f *fontSource) replayCmapWarnings(emit func(Diagnostic)) {
+	if emit != nil && f.cmapReady.Load() && len(f.cmapDiags) != 0 {
+		for _, d := range f.cmapDiags {
+			emit(d)
+		}
 	}
 }
 
@@ -974,86 +1030,261 @@ func (f *fontSource) trueTypeOriginShift(glyph *trueTypeGlyph) (float64, error) 
 	return -origin.X, nil
 }
 
-// glyphOutline 返回以水平字符原点为基准的独立设计单位轮廓，纵轴向上且不应用页面变换或样式模拟
+// geometryMemBytes 估算单个字形轮廓几何占用的堆字节数，用于有界缓存淘汰计费
+// 入参: g 待估算的只读几何指针
+// 返回: int64 估算字节数
+func geometryMemBytes(g *Geometry) int64 {
+	if g == nil {
+		return 64
+	}
+	total := int64(64) + int64(len(g.Figures))*48
+	for i := range g.Figures {
+		total += int64(len(g.Figures[i].Segments)) * 80
+	}
+	return total
+}
+
+// cloneGeometryValue 深拷贝几何结构及全部子路径切片，避免调用方修改污染共享只读缓存
+// 入参: src 源只读几何
+// 返回: Geometry 独立可修改副本
+func cloneGeometryValue(src Geometry) Geometry {
+	out := src
+	if src.Transform != nil {
+		m := *src.Transform
+		out.Transform = &m
+	}
+	if len(src.Figures) != 0 {
+		out.Figures = make([]GeometryFigure, len(src.Figures))
+		for i, fig := range src.Figures {
+			if len(fig.Segments) != 0 {
+				fig.Segments = slices.Clone(fig.Segments)
+			}
+			out.Figures[i] = fig
+		}
+	}
+	return out
+}
+
+// get 从有界轮廓缓存读取只读字形几何指针
+// 入参: gid 字形编号
+// 返回: *Geometry 只读几何指针, bool 是否命中
+func (c *fontOutlineCache) get(gid uint16) (*Geometry, bool) {
+	c.mu.RLock()
+	geom, ok := c.items[gid]
+	c.mu.RUnlock()
+	return geom, ok
+}
+
+// put 将不可变字形几何写入有界缓存，超出条目或字节上限时按先入先出淘汰旧项
+// 入参: gid 字形编号, geom 不可变几何指针
+func (c *fontOutlineCache) put(gid uint16, geom *Geometry) {
+	cost := geometryMemBytes(geom)
+	if cost > fontOutlineCacheMaxBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.items[gid]; exists {
+		return
+	}
+	if c.items == nil {
+		c.items = make(map[uint16]*Geometry, 64)
+		c.sizes = make(map[uint16]int64, 64)
+	}
+	for len(c.order) > 0 && (len(c.items) >= fontOutlineCacheMaxEntries || c.bytes+cost > fontOutlineCacheMaxBytes) {
+		evict := c.order[0]
+		c.order = c.order[1:]
+		delete(c.items, evict)
+		c.bytes -= c.sizes[evict]
+		delete(c.sizes, evict)
+	}
+	c.items[gid] = geom
+	c.sizes[gid] = cost
+	c.order = append(c.order, gid)
+	c.bytes += cost
+}
+
+// get 从有界粗体轮廓缓存读取只读加粗结果或确定性错误
+// 入参: key 粗体轮廓缓存键
+// 返回: cachedBoldResult 缓存结果, bool 是否命中
+func (c *fontBoldOutlineCache) get(key boldOutlineCacheKey) (cachedBoldResult, bool) {
+	c.mu.RLock()
+	res, ok := c.items[key]
+	c.mu.RUnlock()
+	return res, ok
+}
+
+// put 将粗体扩张结果或确定性错误写入有界缓存，超出条目或字节上限时按先入先出淘汰旧项
+// 入参: key 粗体轮廓缓存键, res 只读结果或确定性错误
+func (c *fontBoldOutlineCache) put(key boldOutlineCacheKey, res cachedBoldResult) {
+	cost := geometryMemBytes(res.geom)
+	if cost > fontBoldOutlineCacheMaxBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.items[key]; exists {
+		return
+	}
+	if c.items == nil {
+		c.items = make(map[boldOutlineCacheKey]cachedBoldResult, 32)
+		c.sizes = make(map[boldOutlineCacheKey]int64, 32)
+	}
+	for len(c.order) > 0 && (len(c.items) >= fontBoldOutlineCacheMaxEntries || c.bytes+cost > fontBoldOutlineCacheMaxBytes) {
+		evict := c.order[0]
+		c.order = c.order[1:]
+		delete(c.items, evict)
+		c.bytes -= c.sizes[evict]
+		delete(c.sizes, evict)
+	}
+	c.items[key] = res
+	c.sizes[key] = cost
+	c.order = append(c.order, key)
+	c.bytes += cost
+}
+
+// glyphOutlineCached 返回以水平字符原点为基准的只读共享设计单位轮廓，调用方不得修改返回的Geometry及其切片
 // 入参: gid 当前物理字体面的字形编号
-// 返回: Geometry 未hint的非零填充轮廓, error 轮廓、矩阵或尚未支持的绘制方式错误
-func (f *fontSource) glyphOutline(gid uint16) (Geometry, error) {
+// 返回: *Geometry 不可变未hint的非零填充轮廓, error 轮廓、矩阵或尚未支持的绘制方式错误
+func (f *fontSource) glyphOutlineCached(gid uint16) (*Geometry, error) {
 	if gid >= f.metrics.numGlyphs {
-		return Geometry{}, fmt.Errorf("%w: font glyph index %d", ErrInvalid, gid)
+		return nil, fmt.Errorf("%w: font glyph index %d", ErrInvalid, gid)
 	}
 	f.outlineOnce.Do(f.loadOutline)
 	if f.outlineErr != nil {
-		return Geometry{}, f.outlineErr
+		return nil, f.outlineErr
 	}
+	if cached, ok := f.outlineCache.get(gid); ok {
+		return cached, nil
+	}
+	var geom Geometry
 	if f.trueType != nil {
-		glyph, err := f.trueType.glyph(gid)
+		glyph, err := f.trueType.glyphOutline(gid)
 		if err != nil {
-			return Geometry{}, err
+			return nil, err
 		}
 		x, err := f.trueTypeOriginShift(glyph)
 		if err != nil {
-			return Geometry{}, err
+			return nil, err
 		}
 		if x != 0 {
 			if err := fontTransformOutline(&glyph.geometry, Matrix{A: 1, D: 1, E: x}); err != nil {
-				return Geometry{}, err
+				return nil, err
 			}
 		}
-		return glyph.geometry, nil
+		geom = glyph.geometry
+	} else {
+		if f.cff.paintType != 0 {
+			return nil, fmt.Errorf("%w: CFF PaintType %g outline painting", ErrUnsupported, f.cff.paintType)
+		}
+		glyph, err := f.cff.glyph(gid)
+		if err != nil {
+			return nil, err
+		}
+		matrix, err := f.cff.designMatrix(gid, f.metrics.unitsPerEm)
+		if err != nil {
+			return nil, err
+		}
+		if err := fontTransformOutline(&glyph.geometry, matrix); err != nil {
+			return nil, err
+		}
+		geom = glyph.geometry
 	}
-	if f.cff.paintType != 0 {
-		return Geometry{}, fmt.Errorf("%w: CFF PaintType %g outline painting", ErrUnsupported, f.cff.paintType)
-	}
-	glyph, err := f.cff.glyph(gid)
+	out := &geom
+	f.outlineCache.put(gid, out)
+	return out, nil
+}
+
+// glyphOutline 返回以水平字符原点为基准的独立设计单位轮廓，纵轴向上且不应用页面变换或样式模拟
+// 入参: gid 当前物理字体面的字形编号
+// 返回: Geometry 未hint的非零填充轮廓独立副本, error 轮廓、矩阵或尚未支持的绘制方式错误
+func (f *fontSource) glyphOutline(gid uint16) (Geometry, error) {
+	cached, err := f.glyphOutlineCached(gid)
 	if err != nil {
 		return Geometry{}, err
 	}
-	matrix, err := f.cff.designMatrix(gid, f.metrics.unitsPerEm)
+	return cloneGeometryValue(*cached), nil
+}
+
+// glyphBoldOutlineCached 按字形编号、扩张半径与容差缓存粗体向量扩张结果，返回不可变只读几何指针
+// 入参: ctx 取消Context, gid 字形编号, radius 正的设计单位扩张半径, tolerance 扁平化容差, edges 剩余边数预算指针, work 剩余工作量预算指针, exact 剩余精确计算预算指针, sorted 是否按边序排序后再闭合
+// 返回: *Geometry 不可变加粗轮廓, error 字形、轮廓、数值、预算或取消错误
+func (f *fontSource) glyphBoldOutlineCached(ctx context.Context, gid uint16, radius, tolerance float64, edges *int, work *uint64, exact *int, sorted bool) (*Geometry, error) {
+	outline, err := f.glyphOutlineCached(gid)
 	if err != nil {
-		return Geometry{}, err
+		return nil, err
 	}
-	if err := fontTransformOutline(&glyph.geometry, matrix); err != nil {
-		return Geometry{}, err
+	if len(outline.Figures) == 0 {
+		return outline, nil
 	}
-	return glyph.geometry, nil
+	key := boldOutlineCacheKey{gid: gid, radiusBits: math.Float64bits(radius), toleranceBits: math.Float64bits(tolerance), sorted: sorted}
+	if cached, ok := f.boldOutlineCache.get(key); ok {
+		return cached.geom, cached.err
+	}
+	options := defaultSceneRenderOptions()
+	options.context = ctx
+	options.tolerance = tolerance
+	renderer := sceneRenderer{options: options, edges: options.edges, work: options.work, exact: rasterMaxExact}
+	if edges != nil {
+		renderer.edges = *edges
+	}
+	if work != nil {
+		renderer.work = *work
+	}
+	if exact != nil {
+		renderer.exact = *exact
+	}
+	region, err := renderer.bold(outline, radius, IdentityMatrix(), true)
+	if edges != nil {
+		*edges = max(0, renderer.edges)
+	}
+	if work != nil {
+		*work = renderer.work
+	}
+	if exact != nil {
+		*exact = max(0, renderer.exact)
+	}
+	if err != nil {
+		if !fontBitmapRetry(err) && ctx.Err() == nil {
+			f.boldOutlineCache.put(key, cachedBoldResult{err: err})
+		}
+		return nil, err
+	}
+	if sorted {
+		slices.SortFunc(region.edges, func(a, b geometryEdge) int {
+			if c := cmp.Compare(a.start.X, b.start.X); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.start.Y, b.start.Y); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.end.X, b.end.X); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.end.Y, b.end.Y)
+		})
+	}
+	geom, err := edgesToClosedGeometryContext(ctx, region.edges, false)
+	if err != nil {
+		if !fontBitmapRetry(err) && ctx.Err() == nil {
+			f.boldOutlineCache.put(key, cachedBoldResult{err: err})
+		}
+		return nil, err
+	}
+	f.boldOutlineCache.put(key, cachedBoldResult{geom: geom})
+	return geom, nil
 }
 
 // glyphBoldOutline 对指定字形的设计单位轮廓执行粗体向量扩张并返回非零填充闭合几何
 // 入参: gid 字形编号, radius 正的设计单位扩张半径
 // 返回: Geometry 独立加粗矢量轮廓, error 字形、轮廓、数值或预算错误
 func (f *fontSource) glyphBoldOutline(gid uint16, radius float64) (Geometry, error) {
-	outline, err := f.glyphOutline(gid)
+	tolerance := min(max(0.25, float64(f.metrics.unitsPerEm)/256), max(0.25, radius/2))
+	cached, err := f.glyphBoldOutlineCached(context.Background(), gid, radius, tolerance, nil, nil, nil, true)
 	if err != nil {
 		return Geometry{}, err
 	}
-	if len(outline.Figures) == 0 {
-		return outline, nil
-	}
-	options := defaultSceneRenderOptions()
-	options.context = context.Background()
-	options.tolerance = min(max(0.25, float64(f.metrics.unitsPerEm)/256), max(0.25, radius/2))
-	renderer := sceneRenderer{options: options, edges: options.edges, work: options.work, exact: rasterMaxExact}
-	region, err := renderer.bold(&outline, radius, IdentityMatrix(), true)
-	if err != nil {
-		return Geometry{}, err
-	}
-	slices.SortFunc(region.edges, func(a, b geometryEdge) int {
-		if c := cmp.Compare(a.start.X, b.start.X); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.start.Y, b.start.Y); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.end.X, b.end.X); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.end.Y, b.end.Y)
-	})
-	geom, err := edgesToClosedGeometryContext(options.context, region.edges, false)
-	if err != nil {
-		return Geometry{}, err
-	}
-	return *geom, nil
+	return cloneGeometryValue(*cached), nil
 }
 
 // glyphBitmapOutline 按请求尺寸与书写方向解码指定位图字形，并将非零像素行程导出为UnitsPerEm设计单位闭合几何
@@ -1379,21 +1610,34 @@ func (f *fontSource) glyphDesignBox(gid uint16) (Rect, bool, error) {
 		}
 		return Rect{X: float64(bearing), Y: yMin, Width: xMax - xMin, Height: yMax - yMin}, true, nil
 	}
-	geometry, err := f.glyphOutline(gid)
+	cached, err := f.glyphOutlineCached(gid)
 	if err != nil {
 		return Rect{}, false, err
 	}
-	figures := geometry.Figures[:0]
-	for _, figure := range geometry.Figures {
-		if len(figure.Segments) != 0 {
-			figures = append(figures, figure)
+	allNonEmpty := true
+	nonEmptyCount := 0
+	for i := range cached.Figures {
+		if len(cached.Figures[i].Segments) == 0 {
+			allNonEmpty = false
+		} else {
+			nonEmptyCount++
 		}
 	}
-	if len(figures) == 0 {
+	if nonEmptyCount == 0 {
 		return Rect{}, false, nil
 	}
-	geometry.Figures = figures
-	bounds, err := geometry.Bounds()
+	target := cached
+	if !allNonEmpty {
+		filtered := make([]GeometryFigure, 0, nonEmptyCount)
+		for _, figure := range cached.Figures {
+			if len(figure.Segments) != 0 {
+				filtered = append(filtered, figure)
+			}
+		}
+		copyGeom := Geometry{FillRule: cached.FillRule, Figures: filtered}
+		target = &copyGeom
+	}
+	bounds, err := target.Bounds()
 	if err != nil {
 		return Rect{}, false, err
 	}
@@ -1603,10 +1847,22 @@ func parseTrueType(face *fontFace) (*trueTypeFont, error) {
 	return f, nil
 }
 
-// glyph 展开TrueType简单或复合字形，返回独立设计单位轮廓及原始声明边界
+// glyph 展开TrueType简单或复合字形，返回独立设计单位轮廓、原始声明边界及独立指令副本
 // 入参: gid 字形索引
 // 返回: *trueTypeGlyph y向上的NonZero轮廓, error 结构错误或资源上限错误
 func (f *trueTypeFont) glyph(gid uint16) (*trueTypeGlyph, error) {
+	g, err := f.glyphOutline(gid)
+	if err != nil {
+		return nil, err
+	}
+	g.instructions = append([]byte(nil), g.instructions...)
+	return g, nil
+}
+
+// glyphOutline 仅抽取TrueType简单或复合字形的设计单位轮廓与边界，跳过hinting指令切片克隆
+// 入参: gid 字形索引
+// 返回: *trueTypeGlyph y向上的NonZero轮廓, error 结构错误或资源上限错误
+func (f *trueTypeFont) glyphOutline(gid uint16) (*trueTypeGlyph, error) {
 	if f == nil || gid >= f.numGlyphs {
 		return nil, fmt.Errorf("%w: TrueType glyph index %d", ErrInvalid, gid)
 	}
@@ -1615,7 +1871,6 @@ func (f *trueTypeFont) glyph(gid uint16) (*trueTypeGlyph, error) {
 		return nil, err
 	}
 	g.geometry = trueTypeGeometry(g.points, g.endPoints)
-	g.instructions = append([]byte(nil), g.instructions...)
 	return g, nil
 }
 

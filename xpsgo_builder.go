@@ -833,7 +833,9 @@ func (b *GlyphsBuilder) BuildText(ctx context.Context, text string, origin Point
 		boldExtra = 2
 	}
 	omitDefaultAdv := opts.OmitDefaultAdvanceWidth && opts.Tracking == 0
-	clusters := make([]GlyphCluster, 0, len(text))
+	runeCount := utf8.RuneCountInString(text)
+	clusters := make([]GlyphCluster, 0, runeCount)
+	flat := make([]GlyphIndex, 0, runeCount)
 	for _, r := range text {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -866,7 +868,9 @@ func (b *GlyphsBuilder) BuildText(ctx context.Context, text string, origin Point
 			codeUnits = 2
 			hasMapping = true
 		}
-		clusters = append(clusters, GlyphCluster{CodeUnitCount: codeUnits, HasMapping: hasMapping, Glyphs: []GlyphIndex{entry}})
+		idx := len(flat)
+		flat = append(flat, entry)
+		clusters = append(clusters, GlyphCluster{CodeUnitCount: codeUnits, HasMapping: hasMapping, Glyphs: flat[idx : idx+1 : idx+1]})
 	}
 	glyphs.Indices = clusters
 	return glyphs, nil
@@ -890,6 +894,7 @@ func (b *GlyphsBuilder) BuildClusters(ctx context.Context, clusters []GlyphBuild
 	}
 	var textBuilder strings.Builder
 	hasAnyText := false
+	totalGlyphs := 0
 	for _, cluster := range clusters {
 		if !utf8.ValidString(cluster.Text) {
 			return nil, fmt.Errorf("%w: invalid UTF-8 in cluster text", ErrInvalid)
@@ -898,6 +903,7 @@ func (b *GlyphsBuilder) BuildClusters(ctx context.Context, clusters []GlyphBuild
 			hasAnyText = true
 			textBuilder.WriteString(cluster.Text)
 		}
+		totalGlyphs += len(cluster.Glyphs)
 	}
 	glyphs.Text = textBuilder.String()
 	if glyphs.CaretStops != "" {
@@ -910,7 +916,12 @@ func (b *GlyphsBuilder) BuildClusters(ctx context.Context, clusters []GlyphBuild
 		boldExtra = 2
 	}
 	omitDefaultAdv := opts.OmitDefaultAdvanceWidth && opts.Tracking == 0 && b.font != nil
-	indices := make([]GlyphCluster, 0, len(clusters))
+	clusterCap := len(clusters)
+	if !hasAnyText {
+		clusterCap = totalGlyphs
+	}
+	indices := make([]GlyphCluster, 0, clusterCap)
+	flat := make([]GlyphIndex, 0, totalGlyphs)
 	for _, cluster := range clusters {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -937,7 +948,7 @@ func (b *GlyphsBuilder) BuildClusters(ctx context.Context, clusters []GlyphBuild
 				}
 			}
 		}
-		entries := make([]GlyphIndex, 0, len(cluster.Glyphs))
+		start := len(flat)
 		for _, item := range cluster.Glyphs {
 			hasIndex := !item.OmitGlyphID
 			var resolvedGID uint16
@@ -987,7 +998,7 @@ func (b *GlyphsBuilder) BuildClusters(ctx context.Context, clusters []GlyphBuild
 			if hasV && !geometryFinite(item.VOffset) {
 				return nil, fmt.Errorf("%w: invalid cluster glyph VOffset", ErrInvalid)
 			}
-			entries = append(entries, GlyphIndex{
+			flat = append(flat, GlyphIndex{
 				Index:           item.GlyphID,
 				HasIndex:        hasIndex,
 				AdvanceWidth:    advVal,
@@ -998,9 +1009,10 @@ func (b *GlyphsBuilder) BuildClusters(ctx context.Context, clusters []GlyphBuild
 				HasVOffset:      hasV,
 			})
 		}
+		entries := flat[start:len(flat):len(flat)]
 		if !hasAnyText {
-			for _, entry := range entries {
-				indices = append(indices, GlyphCluster{CodeUnitCount: 1, Glyphs: []GlyphIndex{entry}})
+			for k := range len(entries) {
+				indices = append(indices, GlyphCluster{CodeUnitCount: 1, Glyphs: flat[start+k : start+k+1 : start+k+1]})
 			}
 			continue
 		}
