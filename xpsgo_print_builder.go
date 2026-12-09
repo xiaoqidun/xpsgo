@@ -340,6 +340,687 @@ func BuildPrintCapabilities(spec PrintCapabilitiesSpec) (*PrintCapabilities, err
 	return &PrintCapabilities{Version: parsed.Version, Elements: parsed.Elements}, nil
 }
 
+// BuildPrintTicket 按声明式票据规格构造合规的标准PrintTicket模型
+// 入参: spec 打印票据参数规格
+// 返回: *PrintSettings 可直接用于编码、布局、计划与规范化的打印设置, error 规格非法或冲突错误
+func BuildPrintTicket(spec PrintTicketSpec) (*PrintSettings, error) {
+	version := spec.Version
+	if version == 0 {
+		version = 1
+	}
+	if version != 1 && version != 2 {
+		return nil, fmt.Errorf("%w: unsupported print ticket version %d", ErrUnsupported, version)
+	}
+	configuration, err := printSettingsOptions(context.Background(), nil)
+	if err != nil {
+		return nil, err
+	}
+	var elements []PrintSetting
+	var params []PrintSetting
+	addIntParam := func(local string, value int64) {
+		params = append(params, PrintSetting{
+			Kind: PrintSettingParameterInit,
+			Name: xml.Name{Space: printKeywordsNS, Local: local},
+			Children: []PrintSetting{{
+				Kind:  PrintSettingValue,
+				Value: &PrintValue{Type: xml.Name{Space: printValueNS, Local: "integer"}, Text: strconv.FormatInt(value, 10)},
+			}},
+		})
+	}
+	addStringParam := func(local, value string) {
+		params = append(params, PrintSetting{
+			Kind: PrintSettingParameterInit,
+			Name: xml.Name{Space: printKeywordsNS, Local: local},
+			Children: []PrintSetting{{
+				Kind:  PrintSettingValue,
+				Value: &PrintValue{Type: xml.Name{Space: printValueNS, Local: "string"}, Text: value},
+			}},
+		})
+	}
+	if spec.MediaStandardName != "" && (spec.CustomWidthMicrons != 0 || spec.CustomHeightMicrons != 0) {
+		return nil, fmt.Errorf("%w: standard media and custom media are mutually exclusive", ErrInvalid)
+	}
+	if spec.RollLengthMicrons < 0 {
+		return nil, fmt.Errorf("%w: negative roll media length", ErrInvalid)
+	}
+	if spec.MediaStandardName != "" {
+		dims, ok := printMediaSizes[spec.MediaStandardName]
+		if !ok {
+			return nil, fmt.Errorf("%w: unsupported standard media %s", ErrInvalid, spec.MediaStandardName)
+		}
+		if dims[1] == 0 {
+			if spec.RollLengthMicrons <= 0 {
+				return nil, fmt.Errorf("%w: roll media %s requires positive RollLengthMicrons", ErrInvalid, spec.MediaStandardName)
+			}
+			elements = append(elements, PrintSetting{
+				Kind: PrintSettingFeature,
+				Name: xml.Name{Space: printKeywordsNS, Local: "PageMediaSize"},
+				Children: []PrintSetting{{
+					Kind: PrintSettingOption,
+					Name: xml.Name{Space: printKeywordsNS, Local: spec.MediaStandardName},
+					Children: []PrintSetting{
+						printBuildIntScored("MediaSizeWidth", int64(dims[0])),
+						printBuildRefScored("MediaSizeHeight", xml.Name{Space: printKeywordsNS, Local: "PageMediaSizeMediaSizeHeight"}),
+					},
+				}},
+			})
+			addIntParam("PageMediaSizeMediaSizeHeight", spec.RollLengthMicrons)
+		} else {
+			if spec.RollLengthMicrons != 0 {
+				return nil, fmt.Errorf("%w: RollLengthMicrons only applies to roll media", ErrInvalid)
+			}
+			elements = append(elements, PrintSetting{
+				Kind: PrintSettingFeature,
+				Name: xml.Name{Space: printKeywordsNS, Local: "PageMediaSize"},
+				Children: []PrintSetting{{
+					Kind: PrintSettingOption,
+					Name: xml.Name{Space: printKeywordsNS, Local: spec.MediaStandardName},
+					Children: []PrintSetting{
+						printBuildIntScored("MediaSizeWidth", int64(dims[0])),
+						printBuildIntScored("MediaSizeHeight", int64(dims[1])),
+					},
+				}},
+			})
+		}
+	} else if spec.RollLengthMicrons != 0 {
+		return nil, fmt.Errorf("%w: RollLengthMicrons requires a standard roll MediaStandardName", ErrInvalid)
+	} else if spec.CustomWidthMicrons != 0 || spec.CustomHeightMicrons != 0 {
+		if spec.CustomWidthMicrons <= 0 || spec.CustomHeightMicrons <= 0 {
+			return nil, fmt.Errorf("%w: invalid custom media dimensions", ErrInvalid)
+		}
+		elements = append(elements, PrintSetting{
+			Kind: PrintSettingFeature,
+			Name: xml.Name{Space: printKeywordsNS, Local: "PageMediaSize"},
+			Children: []PrintSetting{{
+				Kind: PrintSettingOption,
+				Name: xml.Name{Space: printKeywordsNS, Local: "CustomMediaSize"},
+				Children: []PrintSetting{
+					printBuildRefScored("MediaSizeWidth", xml.Name{Space: printKeywordsNS, Local: "PageMediaSizeMediaSizeWidth"}),
+					printBuildRefScored("MediaSizeHeight", xml.Name{Space: printKeywordsNS, Local: "PageMediaSizeMediaSizeHeight"}),
+				},
+			}},
+		})
+		addIntParam("PageMediaSizeMediaSizeWidth", spec.CustomWidthMicrons)
+		addIntParam("PageMediaSizeMediaSizeHeight", spec.CustomHeightMicrons)
+	}
+	if spec.Resolution != nil {
+		if !finite2(spec.Resolution.X, spec.Resolution.Y) || spec.Resolution.X <= 0 || spec.Resolution.Y <= 0 || spec.Resolution.X > float64(math.MaxInt64/2) || spec.Resolution.Y > float64(math.MaxInt64/2) {
+			return nil, fmt.Errorf("%w: invalid ticket resolution", ErrInvalid)
+		}
+		if spec.Resolution.Qualitative != "" && !xmlNCName(spec.Resolution.Qualitative) {
+			return nil, fmt.Errorf("%w: invalid ticket resolution qualitative %s", ErrInvalid, spec.Resolution.Qualitative)
+		}
+		rx, ry := int64(math.Round(spec.Resolution.X)), int64(math.Round(spec.Resolution.Y))
+		if rx <= 0 || ry <= 0 {
+			return nil, fmt.Errorf("%w: invalid ticket resolution", ErrInvalid)
+		}
+		local := fmt.Sprintf("Res%dx%d", rx, ry)
+		if rx == ry {
+			local = fmt.Sprintf("Res%d", rx)
+		}
+		resChildren := []PrintSetting{
+			printBuildIntScored("ResolutionX", rx),
+			printBuildIntScored("ResolutionY", ry),
+		}
+		if spec.Resolution.Qualitative != "" {
+			resChildren = append(resChildren, printBuildQNameScored("QualitativeResolution", xml.Name{Space: printKeywordsNS, Local: spec.Resolution.Qualitative}))
+		}
+		elements = append(elements, PrintSetting{
+			Kind: PrintSettingFeature,
+			Name: xml.Name{Space: printKeywordsNS, Local: "PageResolution"},
+			Children: []PrintSetting{{
+				Kind:     PrintSettingOption,
+				Name:     xml.Name{Space: printBuilderNS, Local: local},
+				Children: resChildren,
+			}},
+		})
+	}
+	if spec.Orientation != "" {
+		if !slices.Contains(printAllowedOrientations, spec.Orientation) {
+			return nil, fmt.Errorf("%w: invalid ticket orientation %s", ErrInvalid, spec.Orientation)
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: "PageOrientation"},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.Orientation}}},
+		})
+	}
+	if spec.Borderless != nil {
+		opt := "None"
+		if *spec.Borderless {
+			opt = "Borderless"
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: "PageBorderless"},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: opt}}},
+		})
+	}
+	if spec.MirrorImage != "" {
+		if !slices.Contains(printAllowedMirrorImages, spec.MirrorImage) {
+			return nil, fmt.Errorf("%w: invalid ticket mirror image %s", ErrInvalid, spec.MirrorImage)
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: "PageMirrorImage"},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.MirrorImage}}},
+		})
+	}
+	if spec.ScaleOffsetAlignment != "" {
+		if !slices.Contains(printAllowedScaleOffsetAlignments, spec.ScaleOffsetAlignment) {
+			return nil, fmt.Errorf("%w: invalid ticket ScaleOffsetAlignment %s", ErrInvalid, spec.ScaleOffsetAlignment)
+		}
+	}
+	if spec.Scaling != "" || spec.ScaleOffsetAlignment != "" {
+		var featChildren []PrintSetting
+		if spec.Scaling != "" {
+			if !slices.Contains(printAllowedScalings, spec.Scaling) {
+				return nil, fmt.Errorf("%w: invalid ticket scaling %s", ErrInvalid, spec.Scaling)
+			}
+			var optChildren []PrintSetting
+			switch spec.Scaling {
+			case "Custom":
+				sw, sh := spec.ScaleWidth, spec.ScaleHeight
+				if sw == 0 {
+					sw = 100
+				}
+				if sh == 0 {
+					sh = 100
+				}
+				if sw < 0 || sh < 0 {
+					return nil, fmt.Errorf("%w: negative ticket scaling", ErrInvalid)
+				}
+				optChildren = []PrintSetting{
+					printBuildRefScored("ScaleWidth", xml.Name{Space: printKeywordsNS, Local: "PageScalingScaleWidth"}),
+					printBuildRefScored("ScaleHeight", xml.Name{Space: printKeywordsNS, Local: "PageScalingScaleHeight"}),
+					printBuildRefScored("OffsetWidth", xml.Name{Space: printKeywordsNS, Local: "PageScalingOffsetWidth"}),
+					printBuildRefScored("OffsetHeight", xml.Name{Space: printKeywordsNS, Local: "PageScalingOffsetHeight"}),
+				}
+				addIntParam("PageScalingScaleWidth", int64(sw))
+				addIntParam("PageScalingScaleHeight", int64(sh))
+				addIntParam("PageScalingOffsetWidth", spec.OffsetWidthMicrons)
+				addIntParam("PageScalingOffsetHeight", spec.OffsetHeightMicrons)
+			case "CustomSquare":
+				sc := spec.Scale
+				if sc == 0 {
+					sc = 100
+				}
+				if sc < 0 {
+					return nil, fmt.Errorf("%w: negative ticket square scaling", ErrInvalid)
+				}
+				optChildren = []PrintSetting{
+					printBuildRefScored("Scale", xml.Name{Space: printKeywordsNS, Local: "PageScalingScale"}),
+					printBuildRefScored("OffsetWidth", xml.Name{Space: printKeywordsNS, Local: "PageScalingOffsetWidth"}),
+					printBuildRefScored("OffsetHeight", xml.Name{Space: printKeywordsNS, Local: "PageScalingOffsetHeight"}),
+				}
+				addIntParam("PageScalingScale", int64(sc))
+				addIntParam("PageScalingOffsetWidth", spec.OffsetWidthMicrons)
+				addIntParam("PageScalingOffsetHeight", spec.OffsetHeightMicrons)
+			}
+			featChildren = append(featChildren, PrintSetting{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.Scaling}, Children: optChildren})
+		}
+		if spec.ScaleOffsetAlignment != "" {
+			featChildren = append(featChildren, PrintSetting{
+				Kind:     PrintSettingFeature,
+				Name:     xml.Name{Space: printKeywordsNS, Local: "ScaleOffsetAlignment"},
+				Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.ScaleOffsetAlignment}}},
+			})
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: "PageScaling"},
+			Children: featChildren,
+		})
+	}
+	if spec.OutputColor != nil {
+		if err := validatePrintColor(*spec.OutputColor); err != nil {
+			return nil, err
+		}
+		var colorLocal string
+		switch spec.OutputColor.Mode {
+		case PrintColorPreserve:
+			colorLocal = "Color"
+		case PrintColorGrayscale:
+			colorLocal = "Grayscale"
+		case PrintColorMonochrome:
+			colorLocal = "Monochrome"
+		default:
+			return nil, fmt.Errorf("%w: invalid ticket output color mode", ErrInvalid)
+		}
+		var optChildren []PrintSetting
+		if spec.OutputColor.DeviceBitsPerPixel > 0 {
+			optChildren = append(optChildren, printBuildIntScored("DeviceBitsPerPixel", int64(spec.OutputColor.DeviceBitsPerPixel)))
+		}
+		if spec.OutputColor.DriverBitsPerPixel > 0 {
+			optChildren = append(optChildren, printBuildIntScored("DriverBitsPerPixel", int64(spec.OutputColor.DriverBitsPerPixel)))
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: "PageOutputColor"},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: colorLocal}, Children: optChildren}},
+		})
+	}
+	if spec.ColorManagement != "" {
+		if !slices.Contains(printAllowedColorManagements, spec.ColorManagement) {
+			return nil, fmt.Errorf("%w: invalid ticket color management %s", ErrInvalid, spec.ColorManagement)
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: "PageColorManagement"},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.ColorManagement}}},
+		})
+	}
+	if spec.RenderingIntent != "" {
+		if !slices.Contains(printAllowedRenderingIntents, spec.RenderingIntent) {
+			return nil, fmt.Errorf("%w: invalid ticket rendering intent %s", ErrInvalid, spec.RenderingIntent)
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: "PageICMRenderingIntent"},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.RenderingIntent}}},
+		})
+	}
+	if spec.NegativeImage != nil {
+		opt := "None"
+		if *spec.NegativeImage {
+			opt = "Negative"
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: "PageNegativeImage"},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: opt}}},
+		})
+	}
+	if spec.OutputQuality != "" {
+		if !slices.Contains(printAllowedOutputQualities, spec.OutputQuality) {
+			return nil, fmt.Errorf("%w: invalid ticket output quality %s", ErrInvalid, spec.OutputQuality)
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: "PageOutputQuality"},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.OutputQuality}}},
+		})
+	}
+	if spec.PhotoPrintingIntent != "" {
+		if !slices.Contains(printAllowedPhotoPrintingIntents, spec.PhotoPrintingIntent) {
+			return nil, fmt.Errorf("%w: invalid ticket photo printing intent %s", ErrInvalid, spec.PhotoPrintingIntent)
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: "PagePhotoPrintingIntent"},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.PhotoPrintingIntent}}},
+		})
+	}
+	for _, item := range []struct {
+		feature string
+		option  string
+	}{
+		{"JobInputBin", spec.JobInputBin},
+		{"DocumentInputBin", spec.DocumentInputBin},
+		{"PageInputBin", spec.PageInputBin},
+		{"JobOutputBin", spec.JobOutputBin},
+		{"DocumentOutputBin", spec.DocumentOutputBin},
+		{"PageOutputBin", spec.PageOutputBin},
+		{"PageMediaType", spec.MediaType},
+	} {
+		if item.option == "" {
+			continue
+		}
+		if !xmlNCName(item.option) {
+			return nil, fmt.Errorf("%w: invalid ticket %s option %s", ErrInvalid, item.feature, item.option)
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: item.feature},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: item.option}}},
+		})
+	}
+	if spec.Watermark != nil {
+		wm := spec.Watermark
+		if wm.Text == "" || utf8.RuneCountInString(wm.Text) > printWatermarkTextLimit || !(finite4(wm.Origin.X, wm.Origin.Y, wm.FontSize, wm.Angle) && finite1(wm.Transparency)) || wm.FontSize <= 0 || wm.Angle < 0 || wm.Angle > 359 || wm.Transparency < 0 || wm.Transparency > 100 {
+			return nil, fmt.Errorf("%w: invalid ticket watermark", ErrInvalid)
+		}
+		scaledPt := math.Round(wm.FontSize * 72 / 96.0)
+		if !finite1(scaledPt) || scaledPt >= float64(math.MaxInt64) {
+			return nil, fmt.Errorf("%w: invalid ticket watermark font size", ErrInvalid)
+		}
+		fontSizePt := int64(scaledPt)
+		if fontSizePt < 1 {
+			fontSizePt = 1
+		}
+		originX, err := printUnitsToMicronsChecked(wm.Origin.X)
+		if err != nil {
+			return nil, err
+		}
+		originY, err := printUnitsToMicronsChecked(wm.Origin.Y)
+		if err != nil {
+			return nil, err
+		}
+		optChildren := []PrintSetting{
+			printBuildRefScored("OriginWidth", xml.Name{Space: printKeywordsNS, Local: "PageWatermarkOriginWidth"}),
+			printBuildRefScored("OriginHeight", xml.Name{Space: printKeywordsNS, Local: "PageWatermarkOriginHeight"}),
+			printBuildRefScored("Angle", xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTextAngle"}),
+			printBuildRefScored("FontSize", xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTextFontSize"}),
+			printBuildRefScored("FontColor", xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTextColor"}),
+			printBuildRefScored("Text", xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTextText"}),
+		}
+		addIntParam("PageWatermarkOriginWidth", originX)
+		addIntParam("PageWatermarkOriginHeight", originY)
+		addIntParam("PageWatermarkTextAngle", int64(math.Round(wm.Angle)))
+		addIntParam("PageWatermarkTextFontSize", fontSizePt)
+		addStringParam("PageWatermarkTextColor", fmt.Sprintf("#%02X%02X%02X%02X", wm.Color.A, wm.Color.R, wm.Color.G, wm.Color.B))
+		addStringParam("PageWatermarkTextText", wm.Text)
+		if wm.HasTransparency || wm.Transparency > 0 {
+			optChildren = append(optChildren, printBuildRefScored("Transparency", xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTransparency"}))
+			addIntParam("PageWatermarkTransparency", int64(math.Round(wm.Transparency)))
+		}
+		featChildren := []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: "Text"}, Children: optChildren}}
+		if wm.Layer == PrintWatermarkOverlay || wm.Layer == PrintWatermarkUnderlay {
+			featChildren = append(featChildren, PrintSetting{
+				Kind:     PrintSettingFeature,
+				Name:     xml.Name{Space: printKeywordsNS, Local: "Layering"},
+				Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: wm.Layer.String()}}},
+			})
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: "PageWatermark"},
+			Children: featChildren,
+		})
+	}
+	if spec.Copies < 0 || spec.DocumentCopies < 0 || spec.PageCopies < 0 {
+		return nil, fmt.Errorf("%w: negative ticket copies", ErrInvalid)
+	}
+	if spec.Copies > 0 {
+		addIntParam("JobCopiesAllDocuments", int64(spec.Copies))
+	}
+	if spec.DocumentCopies > 0 {
+		addIntParam("DocumentCopiesAllPages", int64(spec.DocumentCopies))
+	}
+	if spec.PageCopies > 0 {
+		addIntParam("PageCopies", int64(spec.PageCopies))
+	}
+	if spec.Collate != "" {
+		if !slices.Contains(printAllowedCollateModes, spec.Collate) {
+			return nil, fmt.Errorf("%w: invalid ticket collate %s", ErrInvalid, spec.Collate)
+		}
+		collateFeat := "JobCollateAllDocuments"
+		if spec.DocumentCollate == "" && spec.DocumentCopies > 0 && spec.Copies == 0 {
+			collateFeat = "DocumentCollate"
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: collateFeat},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.Collate}}},
+		})
+	}
+	if spec.DocumentCollate != "" {
+		if !slices.Contains(printAllowedCollateModes, spec.DocumentCollate) {
+			return nil, fmt.Errorf("%w: invalid ticket document collate %s", ErrInvalid, spec.DocumentCollate)
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: "DocumentCollate"},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.DocumentCollate}}},
+		})
+	}
+	if spec.Duplex != nil {
+		if *spec.Duplex > PrintDuplexShortEdge {
+			return nil, fmt.Errorf("%w: invalid ticket duplex", ErrInvalid)
+		}
+		var optChildren []PrintSetting
+		if *spec.Duplex != PrintSimplex && spec.ManualDuplex {
+			optChildren = append(optChildren, printBuildStringScored("DuplexMode", "Manual"))
+		}
+		duplexFeat := "DocumentDuplex"
+		if spec.JobLevelDuplex {
+			duplexFeat = "JobDuplexAllDocumentsContiguously"
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: duplexFeat},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.Duplex.String()}, Children: optChildren}},
+		})
+	}
+	if spec.NUp < 0 {
+		return nil, fmt.Errorf("%w: negative ticket NUp", ErrInvalid)
+	}
+	if spec.PresentationDirection != "" {
+		if !slices.Contains(printAllowedPresentationDirections, spec.PresentationDirection) {
+			return nil, fmt.Errorf("%w: invalid ticket presentation direction %s", ErrInvalid, spec.PresentationDirection)
+		}
+	}
+	if spec.NUp > 0 || spec.PresentationDirection != "" {
+		var featChildren []PrintSetting
+		if spec.NUp > 0 {
+			featChildren = append(featChildren, PrintSetting{
+				Kind:     PrintSettingOption,
+				Name:     xml.Name{Space: printBuilderNS, Local: fmt.Sprintf("PagesPerSheet%d", spec.NUp)},
+				Children: []PrintSetting{printBuildIntScored("PagesPerSheet", int64(spec.NUp))},
+			})
+		}
+		if spec.PresentationDirection != "" {
+			featChildren = append(featChildren, PrintSetting{
+				Kind:     PrintSettingFeature,
+				Name:     xml.Name{Space: printKeywordsNS, Local: "PresentationDirection"},
+				Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.PresentationDirection}}},
+			})
+		}
+		nupFeat := "DocumentNUp"
+		if spec.JobLevelNUp {
+			nupFeat = "JobNUpAllDocumentsContiguously"
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: nupFeat},
+			Children: featChildren,
+		})
+	}
+	if spec.PageOrder != "" {
+		if !slices.Contains(printAllowedPageOrders, spec.PageOrder) {
+			return nil, fmt.Errorf("%w: invalid ticket page order %s", ErrInvalid, spec.PageOrder)
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: "JobPageOrder"},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.PageOrder}}},
+		})
+	}
+	if spec.PageRanges != "" {
+		if utf8.RuneCountInString(spec.PageRanges) > printWatermarkTextLimit {
+			return nil, fmt.Errorf("%w: ticket page ranges exceed limit", ErrInvalid)
+		}
+		if _, err := parsePrintPageRangeSpans(spec.PageRanges, configuration); err != nil {
+			return nil, err
+		}
+		addStringParam("DocumentPageRanges", spec.PageRanges)
+	}
+	if spec.PosterSheets < 0 {
+		return nil, fmt.Errorf("%w: negative ticket poster sheets", ErrInvalid)
+	}
+	if spec.PosterSheets > 0 {
+		elements = append(elements, PrintSetting{
+			Kind: PrintSettingFeature,
+			Name: xml.Name{Space: printKeywordsNS, Local: "PagePoster"},
+			Children: []PrintSetting{{
+				Kind:     PrintSettingOption,
+				Name:     xml.Name{Space: printBuilderNS, Local: fmt.Sprintf("Poster%d", spec.PosterSheets)},
+				Children: []PrintSetting{printBuildIntScored("SheetsPerPage", int64(spec.PosterSheets))},
+			}},
+		})
+	}
+	if spec.Finishing != nil {
+		if spec.Finishing.Binding > PrintBindingTrim || !finite1(spec.Finishing.Gutter) || spec.Finishing.Gutter < 0 {
+			return nil, fmt.Errorf("%w: invalid ticket finishing", ErrInvalid)
+		}
+		featName := "DocumentBinding"
+		if spec.JobLevelFinishing {
+			featName = "JobBindAllDocuments"
+		}
+		var optChildren []PrintSetting
+		if spec.Finishing.Binding != PrintBindingNone && spec.Finishing.Gutter > 0 {
+			gutterMicrons, err := printUnitsToMicronsChecked(spec.Finishing.Gutter)
+			if err != nil {
+				return nil, err
+			}
+			optChildren = append(optChildren, printBuildIntScored("BindingGutter", gutterMicrons))
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: featName},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.Finishing.Binding.String()}, Children: optChildren}},
+		})
+	}
+	if spec.Staple != "" {
+		if !slices.Contains(printAllowedStapleOptions, spec.Staple) {
+			return nil, fmt.Errorf("%w: invalid ticket staple %s", ErrInvalid, spec.Staple)
+		}
+		featName := "DocumentStaple"
+		if spec.JobLevelFinishing {
+			featName = "JobStapleAllDocuments"
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: featName},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.Staple}}},
+		})
+	}
+	if spec.HolePunch != "" {
+		if !slices.Contains(printAllowedHolePunchOptions, spec.HolePunch) {
+			return nil, fmt.Errorf("%w: invalid ticket hole punch %s", ErrInvalid, spec.HolePunch)
+		}
+		featName := "DocumentHolePunch"
+		if spec.JobLevelFinishing {
+			featName = "JobHolePunch"
+		}
+		elements = append(elements, PrintSetting{
+			Kind:     PrintSettingFeature,
+			Name:     xml.Name{Space: printKeywordsNS, Local: featName},
+			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.HolePunch}}},
+		})
+	}
+	for _, custom := range spec.CustomFeatures {
+		feat, err := printBuildCustomTicketFeature(custom)
+		if err != nil {
+			return nil, err
+		}
+		elements = append(elements, feat)
+	}
+	for _, propSpec := range spec.CustomProperties {
+		prop, err := printBuildCustomProperty(propSpec)
+		if err != nil {
+			return nil, err
+		}
+		elements = append(elements, prop)
+	}
+	for _, paramSpec := range spec.CustomParameters {
+		paramInit, err := printBuildCustomParameterInit(paramSpec)
+		if err != nil {
+			return nil, err
+		}
+		params = append(params, paramInit)
+	}
+	elements = append(elements, params...)
+	return validatePrintSettingsModel(&PrintSettings{Version: version, Elements: elements}, configuration, printDocumentTicket)
+}
+
+// DerivePrintCapabilities 执行Windows V4 PDC核心派生：将PSF2 PDC转换为PSF1 PrintCapabilities，结合基准票据计算动态PageImageableSize、标注约束并输出规范化默认PrintTicket
+// 入参: ctx 取消Context，nil采用Background, pdc PSF2 PrintDeviceCapabilities结构, baseTicket 可选基准PrintTicket，nil按设备默认派生, opts 资源预算选项，Scope须为Unknown
+// 返回: *PrintCapabilities 派生后的PSF1能力文档, *PrintSettings 规范化后的默认PSF1票据, error 结构、能力、预算或取消错误
+func DerivePrintCapabilities(ctx context.Context, pdc *PrintSettings, baseTicket *PrintSettings, opts *PrintSettingsOptions) (*PrintCapabilities, *PrintSettings, error) {
+	var deriveOpts *PrintDeriveOptions
+	if opts != nil {
+		deriveOpts = &PrintDeriveOptions{Settings: *opts}
+	}
+	return DerivePrintCapabilitiesWithOptions(ctx, pdc, baseTicket, deriveOpts)
+}
+
+// DerivePrintCapabilitiesWithOptions 执行Windows V4 PDC核心派生并支持可选自定义动态约束回调，回调执行后会重新校验能力文档合法性
+// 入参: ctx 取消Context，nil采用Background, pdc PSF2 PrintDeviceCapabilities结构, baseTicket 可选基准PrintTicket，nil按设备默认派生, opts 资源预算与自定义约束回调选项，nil采用默认值
+// 返回: *PrintCapabilities 派生后的PSF1能力文档, *PrintSettings 规范化后的默认PSF1票据, error 结构、能力、回调、预算或取消错误
+func DerivePrintCapabilitiesWithOptions(ctx context.Context, pdc *PrintSettings, baseTicket *PrintSettings, opts *PrintDeriveOptions) (*PrintCapabilities, *PrintSettings, error) {
+	var settingsOpts *PrintSettingsOptions
+	var customConstraints func(context.Context, *PrintSettings, *PrintCapabilities) error
+	if opts != nil {
+		copySettings := opts.Settings
+		settingsOpts = &copySettings
+		customConstraints = opts.CustomConstraints
+	}
+	configuration, err := printSettingsOptions(ctx, settingsOpts)
+	if err != nil {
+		return nil, nil, err
+	}
+	if pdc == nil || configuration.Scope != PrintScopeUnknown {
+		return nil, nil, fmt.Errorf("%w: print capabilities derive parameters", ErrInvalid)
+	}
+	pdcModel, err := validatePrintSettingsModel(pdc, configuration, printDocumentDeviceCapabilities)
+	if err != nil {
+		return nil, nil, err
+	}
+	effectiveTicket, _, err := normalizePrintSettingsInternal(baseTicket, nil, pdcModel, printDocumentDeviceCapabilities, configuration, nil, true, false)
+	if err != nil {
+		return nil, nil, err
+	}
+	if effectiveTicket.Version != 1 {
+		effectiveTicket.Version = 1
+		effectiveTicket, err = validatePrintSettingsModel(effectiveTicket, configuration, printDocumentTicket)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := validatePrintSettingsOutputBudget(effectiveTicket, configuration, printDocumentTicket); err != nil {
+		return nil, nil, err
+	}
+	state := printExtractDeriveState(effectiveTicket, pdcModel, configuration)
+	capsElements := make([]PrintSetting, 0, len(pdcModel.Elements)+1)
+	replacedImageable := false
+	for _, element := range pdcModel.Elements {
+		if err := checkContext(configuration.context); err != nil {
+			return nil, nil, err
+		}
+		if element.Kind == PrintSettingProperty && printPublicKeywordSpace(element.Name.Space) && element.Name.Local == "PageImageableSize" {
+			if state.hasMedia {
+				capsElements = append(capsElements, printBuildPageImageableSizeProperty(state.imageableWidth, state.imageableHeight, state.originX, state.originY, state.extentW, state.extentH))
+				replacedImageable = true
+				continue
+			}
+		}
+		converted, keep := printConvertSettingToV1Cap(element)
+		if !keep {
+			continue
+		}
+		if converted.Kind == PrintSettingFeature {
+			printApplyDeriveConstraints(&converted, state)
+		}
+		capsElements = append(capsElements, converted)
+	}
+	if state.hasMedia && !replacedImageable {
+		capsElements = append(capsElements, printBuildPageImageableSizeProperty(state.imageableWidth, state.imageableHeight, state.originX, state.originY, state.extentW, state.extentH))
+	}
+	capModel, err := validatePrintSettingsModel(&PrintSettings{Version: 1, Elements: capsElements}, configuration, printDocumentCapabilities)
+	if err != nil {
+		return nil, nil, err
+	}
+	derived := &PrintCapabilities{Version: capModel.Version, Elements: capModel.Elements}
+	if customConstraints != nil {
+		if err := customConstraints(configuration.context, printCloneSettings(effectiveTicket), derived); err != nil {
+			return nil, nil, err
+		}
+		if derived.Version != 0 && derived.Version != 1 {
+			return nil, nil, fmt.Errorf("%w: derived print capabilities requires framework version 1", ErrInvalid)
+		}
+		rechecked, err := validatePrintSettingsModel(&PrintSettings{Version: 1, Elements: derived.Elements}, configuration, printDocumentCapabilities)
+		if err != nil {
+			return nil, nil, err
+		}
+		derived = &PrintCapabilities{Version: 1, Elements: rechecked.Elements}
+	}
+	if err := validatePrintSettingsOutputBudget(&PrintSettings{Version: 1, Elements: derived.Elements}, configuration, printDocumentCapabilities); err != nil {
+		return nil, nil, err
+	}
+	return derived, effectiveTicket, nil
+}
+
 // buildPrintCapabilitiesElements 根据PrintCapabilitiesSpec构造PSF1或PSF2能力根元素与默认纸型可打印区属性
 // 入参: spec 设备能力规格, isPDC 是否生成PSF2 PDC元素
 // 返回: []PrintSetting 能力根元素列表, *PrintSetting 可选PSF1 PageImageableSize属性, error 规格校验错误
@@ -1631,687 +2312,6 @@ func printBuildPageImageableSizeProperty(width, height, originX, originY, extent
 			},
 		},
 	}
-}
-
-// BuildPrintTicket 按声明式票据规格构造合规的标准PrintTicket模型
-// 入参: spec 打印票据参数规格
-// 返回: *PrintSettings 可直接用于编码、布局、计划与规范化的打印设置, error 规格非法或冲突错误
-func BuildPrintTicket(spec PrintTicketSpec) (*PrintSettings, error) {
-	version := spec.Version
-	if version == 0 {
-		version = 1
-	}
-	if version != 1 && version != 2 {
-		return nil, fmt.Errorf("%w: unsupported print ticket version %d", ErrUnsupported, version)
-	}
-	configuration, err := printSettingsOptions(context.Background(), nil)
-	if err != nil {
-		return nil, err
-	}
-	var elements []PrintSetting
-	var params []PrintSetting
-	addIntParam := func(local string, value int64) {
-		params = append(params, PrintSetting{
-			Kind: PrintSettingParameterInit,
-			Name: xml.Name{Space: printKeywordsNS, Local: local},
-			Children: []PrintSetting{{
-				Kind:  PrintSettingValue,
-				Value: &PrintValue{Type: xml.Name{Space: printValueNS, Local: "integer"}, Text: strconv.FormatInt(value, 10)},
-			}},
-		})
-	}
-	addStringParam := func(local, value string) {
-		params = append(params, PrintSetting{
-			Kind: PrintSettingParameterInit,
-			Name: xml.Name{Space: printKeywordsNS, Local: local},
-			Children: []PrintSetting{{
-				Kind:  PrintSettingValue,
-				Value: &PrintValue{Type: xml.Name{Space: printValueNS, Local: "string"}, Text: value},
-			}},
-		})
-	}
-	if spec.MediaStandardName != "" && (spec.CustomWidthMicrons != 0 || spec.CustomHeightMicrons != 0) {
-		return nil, fmt.Errorf("%w: standard media and custom media are mutually exclusive", ErrInvalid)
-	}
-	if spec.RollLengthMicrons < 0 {
-		return nil, fmt.Errorf("%w: negative roll media length", ErrInvalid)
-	}
-	if spec.MediaStandardName != "" {
-		dims, ok := printMediaSizes[spec.MediaStandardName]
-		if !ok {
-			return nil, fmt.Errorf("%w: unsupported standard media %s", ErrInvalid, spec.MediaStandardName)
-		}
-		if dims[1] == 0 {
-			if spec.RollLengthMicrons <= 0 {
-				return nil, fmt.Errorf("%w: roll media %s requires positive RollLengthMicrons", ErrInvalid, spec.MediaStandardName)
-			}
-			elements = append(elements, PrintSetting{
-				Kind: PrintSettingFeature,
-				Name: xml.Name{Space: printKeywordsNS, Local: "PageMediaSize"},
-				Children: []PrintSetting{{
-					Kind: PrintSettingOption,
-					Name: xml.Name{Space: printKeywordsNS, Local: spec.MediaStandardName},
-					Children: []PrintSetting{
-						printBuildIntScored("MediaSizeWidth", int64(dims[0])),
-						printBuildRefScored("MediaSizeHeight", xml.Name{Space: printKeywordsNS, Local: "PageMediaSizeMediaSizeHeight"}),
-					},
-				}},
-			})
-			addIntParam("PageMediaSizeMediaSizeHeight", spec.RollLengthMicrons)
-		} else {
-			if spec.RollLengthMicrons != 0 {
-				return nil, fmt.Errorf("%w: RollLengthMicrons only applies to roll media", ErrInvalid)
-			}
-			elements = append(elements, PrintSetting{
-				Kind: PrintSettingFeature,
-				Name: xml.Name{Space: printKeywordsNS, Local: "PageMediaSize"},
-				Children: []PrintSetting{{
-					Kind: PrintSettingOption,
-					Name: xml.Name{Space: printKeywordsNS, Local: spec.MediaStandardName},
-					Children: []PrintSetting{
-						printBuildIntScored("MediaSizeWidth", int64(dims[0])),
-						printBuildIntScored("MediaSizeHeight", int64(dims[1])),
-					},
-				}},
-			})
-		}
-	} else if spec.RollLengthMicrons != 0 {
-		return nil, fmt.Errorf("%w: RollLengthMicrons requires a standard roll MediaStandardName", ErrInvalid)
-	} else if spec.CustomWidthMicrons != 0 || spec.CustomHeightMicrons != 0 {
-		if spec.CustomWidthMicrons <= 0 || spec.CustomHeightMicrons <= 0 {
-			return nil, fmt.Errorf("%w: invalid custom media dimensions", ErrInvalid)
-		}
-		elements = append(elements, PrintSetting{
-			Kind: PrintSettingFeature,
-			Name: xml.Name{Space: printKeywordsNS, Local: "PageMediaSize"},
-			Children: []PrintSetting{{
-				Kind: PrintSettingOption,
-				Name: xml.Name{Space: printKeywordsNS, Local: "CustomMediaSize"},
-				Children: []PrintSetting{
-					printBuildRefScored("MediaSizeWidth", xml.Name{Space: printKeywordsNS, Local: "PageMediaSizeMediaSizeWidth"}),
-					printBuildRefScored("MediaSizeHeight", xml.Name{Space: printKeywordsNS, Local: "PageMediaSizeMediaSizeHeight"}),
-				},
-			}},
-		})
-		addIntParam("PageMediaSizeMediaSizeWidth", spec.CustomWidthMicrons)
-		addIntParam("PageMediaSizeMediaSizeHeight", spec.CustomHeightMicrons)
-	}
-	if spec.Resolution != nil {
-		if !finite2(spec.Resolution.X, spec.Resolution.Y) || spec.Resolution.X <= 0 || spec.Resolution.Y <= 0 || spec.Resolution.X > float64(math.MaxInt64/2) || spec.Resolution.Y > float64(math.MaxInt64/2) {
-			return nil, fmt.Errorf("%w: invalid ticket resolution", ErrInvalid)
-		}
-		if spec.Resolution.Qualitative != "" && !xmlNCName(spec.Resolution.Qualitative) {
-			return nil, fmt.Errorf("%w: invalid ticket resolution qualitative %s", ErrInvalid, spec.Resolution.Qualitative)
-		}
-		rx, ry := int64(math.Round(spec.Resolution.X)), int64(math.Round(spec.Resolution.Y))
-		if rx <= 0 || ry <= 0 {
-			return nil, fmt.Errorf("%w: invalid ticket resolution", ErrInvalid)
-		}
-		local := fmt.Sprintf("Res%dx%d", rx, ry)
-		if rx == ry {
-			local = fmt.Sprintf("Res%d", rx)
-		}
-		resChildren := []PrintSetting{
-			printBuildIntScored("ResolutionX", rx),
-			printBuildIntScored("ResolutionY", ry),
-		}
-		if spec.Resolution.Qualitative != "" {
-			resChildren = append(resChildren, printBuildQNameScored("QualitativeResolution", xml.Name{Space: printKeywordsNS, Local: spec.Resolution.Qualitative}))
-		}
-		elements = append(elements, PrintSetting{
-			Kind: PrintSettingFeature,
-			Name: xml.Name{Space: printKeywordsNS, Local: "PageResolution"},
-			Children: []PrintSetting{{
-				Kind:     PrintSettingOption,
-				Name:     xml.Name{Space: printBuilderNS, Local: local},
-				Children: resChildren,
-			}},
-		})
-	}
-	if spec.Orientation != "" {
-		if !slices.Contains(printAllowedOrientations, spec.Orientation) {
-			return nil, fmt.Errorf("%w: invalid ticket orientation %s", ErrInvalid, spec.Orientation)
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: "PageOrientation"},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.Orientation}}},
-		})
-	}
-	if spec.Borderless != nil {
-		opt := "None"
-		if *spec.Borderless {
-			opt = "Borderless"
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: "PageBorderless"},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: opt}}},
-		})
-	}
-	if spec.MirrorImage != "" {
-		if !slices.Contains(printAllowedMirrorImages, spec.MirrorImage) {
-			return nil, fmt.Errorf("%w: invalid ticket mirror image %s", ErrInvalid, spec.MirrorImage)
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: "PageMirrorImage"},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.MirrorImage}}},
-		})
-	}
-	if spec.ScaleOffsetAlignment != "" {
-		if !slices.Contains(printAllowedScaleOffsetAlignments, spec.ScaleOffsetAlignment) {
-			return nil, fmt.Errorf("%w: invalid ticket ScaleOffsetAlignment %s", ErrInvalid, spec.ScaleOffsetAlignment)
-		}
-	}
-	if spec.Scaling != "" || spec.ScaleOffsetAlignment != "" {
-		var featChildren []PrintSetting
-		if spec.Scaling != "" {
-			if !slices.Contains(printAllowedScalings, spec.Scaling) {
-				return nil, fmt.Errorf("%w: invalid ticket scaling %s", ErrInvalid, spec.Scaling)
-			}
-			var optChildren []PrintSetting
-			switch spec.Scaling {
-			case "Custom":
-				sw, sh := spec.ScaleWidth, spec.ScaleHeight
-				if sw == 0 {
-					sw = 100
-				}
-				if sh == 0 {
-					sh = 100
-				}
-				if sw < 0 || sh < 0 {
-					return nil, fmt.Errorf("%w: negative ticket scaling", ErrInvalid)
-				}
-				optChildren = []PrintSetting{
-					printBuildRefScored("ScaleWidth", xml.Name{Space: printKeywordsNS, Local: "PageScalingScaleWidth"}),
-					printBuildRefScored("ScaleHeight", xml.Name{Space: printKeywordsNS, Local: "PageScalingScaleHeight"}),
-					printBuildRefScored("OffsetWidth", xml.Name{Space: printKeywordsNS, Local: "PageScalingOffsetWidth"}),
-					printBuildRefScored("OffsetHeight", xml.Name{Space: printKeywordsNS, Local: "PageScalingOffsetHeight"}),
-				}
-				addIntParam("PageScalingScaleWidth", int64(sw))
-				addIntParam("PageScalingScaleHeight", int64(sh))
-				addIntParam("PageScalingOffsetWidth", spec.OffsetWidthMicrons)
-				addIntParam("PageScalingOffsetHeight", spec.OffsetHeightMicrons)
-			case "CustomSquare":
-				sc := spec.Scale
-				if sc == 0 {
-					sc = 100
-				}
-				if sc < 0 {
-					return nil, fmt.Errorf("%w: negative ticket square scaling", ErrInvalid)
-				}
-				optChildren = []PrintSetting{
-					printBuildRefScored("Scale", xml.Name{Space: printKeywordsNS, Local: "PageScalingScale"}),
-					printBuildRefScored("OffsetWidth", xml.Name{Space: printKeywordsNS, Local: "PageScalingOffsetWidth"}),
-					printBuildRefScored("OffsetHeight", xml.Name{Space: printKeywordsNS, Local: "PageScalingOffsetHeight"}),
-				}
-				addIntParam("PageScalingScale", int64(sc))
-				addIntParam("PageScalingOffsetWidth", spec.OffsetWidthMicrons)
-				addIntParam("PageScalingOffsetHeight", spec.OffsetHeightMicrons)
-			}
-			featChildren = append(featChildren, PrintSetting{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.Scaling}, Children: optChildren})
-		}
-		if spec.ScaleOffsetAlignment != "" {
-			featChildren = append(featChildren, PrintSetting{
-				Kind:     PrintSettingFeature,
-				Name:     xml.Name{Space: printKeywordsNS, Local: "ScaleOffsetAlignment"},
-				Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.ScaleOffsetAlignment}}},
-			})
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: "PageScaling"},
-			Children: featChildren,
-		})
-	}
-	if spec.OutputColor != nil {
-		if err := validatePrintColor(*spec.OutputColor); err != nil {
-			return nil, err
-		}
-		var colorLocal string
-		switch spec.OutputColor.Mode {
-		case PrintColorPreserve:
-			colorLocal = "Color"
-		case PrintColorGrayscale:
-			colorLocal = "Grayscale"
-		case PrintColorMonochrome:
-			colorLocal = "Monochrome"
-		default:
-			return nil, fmt.Errorf("%w: invalid ticket output color mode", ErrInvalid)
-		}
-		var optChildren []PrintSetting
-		if spec.OutputColor.DeviceBitsPerPixel > 0 {
-			optChildren = append(optChildren, printBuildIntScored("DeviceBitsPerPixel", int64(spec.OutputColor.DeviceBitsPerPixel)))
-		}
-		if spec.OutputColor.DriverBitsPerPixel > 0 {
-			optChildren = append(optChildren, printBuildIntScored("DriverBitsPerPixel", int64(spec.OutputColor.DriverBitsPerPixel)))
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: "PageOutputColor"},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: colorLocal}, Children: optChildren}},
-		})
-	}
-	if spec.ColorManagement != "" {
-		if !slices.Contains(printAllowedColorManagements, spec.ColorManagement) {
-			return nil, fmt.Errorf("%w: invalid ticket color management %s", ErrInvalid, spec.ColorManagement)
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: "PageColorManagement"},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.ColorManagement}}},
-		})
-	}
-	if spec.RenderingIntent != "" {
-		if !slices.Contains(printAllowedRenderingIntents, spec.RenderingIntent) {
-			return nil, fmt.Errorf("%w: invalid ticket rendering intent %s", ErrInvalid, spec.RenderingIntent)
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: "PageICMRenderingIntent"},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.RenderingIntent}}},
-		})
-	}
-	if spec.NegativeImage != nil {
-		opt := "None"
-		if *spec.NegativeImage {
-			opt = "Negative"
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: "PageNegativeImage"},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: opt}}},
-		})
-	}
-	if spec.OutputQuality != "" {
-		if !slices.Contains(printAllowedOutputQualities, spec.OutputQuality) {
-			return nil, fmt.Errorf("%w: invalid ticket output quality %s", ErrInvalid, spec.OutputQuality)
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: "PageOutputQuality"},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.OutputQuality}}},
-		})
-	}
-	if spec.PhotoPrintingIntent != "" {
-		if !slices.Contains(printAllowedPhotoPrintingIntents, spec.PhotoPrintingIntent) {
-			return nil, fmt.Errorf("%w: invalid ticket photo printing intent %s", ErrInvalid, spec.PhotoPrintingIntent)
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: "PagePhotoPrintingIntent"},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.PhotoPrintingIntent}}},
-		})
-	}
-	for _, item := range []struct {
-		feature string
-		option  string
-	}{
-		{"JobInputBin", spec.JobInputBin},
-		{"DocumentInputBin", spec.DocumentInputBin},
-		{"PageInputBin", spec.PageInputBin},
-		{"JobOutputBin", spec.JobOutputBin},
-		{"DocumentOutputBin", spec.DocumentOutputBin},
-		{"PageOutputBin", spec.PageOutputBin},
-		{"PageMediaType", spec.MediaType},
-	} {
-		if item.option == "" {
-			continue
-		}
-		if !xmlNCName(item.option) {
-			return nil, fmt.Errorf("%w: invalid ticket %s option %s", ErrInvalid, item.feature, item.option)
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: item.feature},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: item.option}}},
-		})
-	}
-	if spec.Watermark != nil {
-		wm := spec.Watermark
-		if wm.Text == "" || utf8.RuneCountInString(wm.Text) > printWatermarkTextLimit || !(finite4(wm.Origin.X, wm.Origin.Y, wm.FontSize, wm.Angle) && finite1(wm.Transparency)) || wm.FontSize <= 0 || wm.Angle < 0 || wm.Angle > 359 || wm.Transparency < 0 || wm.Transparency > 100 {
-			return nil, fmt.Errorf("%w: invalid ticket watermark", ErrInvalid)
-		}
-		scaledPt := math.Round(wm.FontSize * 72 / 96.0)
-		if !finite1(scaledPt) || scaledPt >= float64(math.MaxInt64) {
-			return nil, fmt.Errorf("%w: invalid ticket watermark font size", ErrInvalid)
-		}
-		fontSizePt := int64(scaledPt)
-		if fontSizePt < 1 {
-			fontSizePt = 1
-		}
-		originX, err := printUnitsToMicronsChecked(wm.Origin.X)
-		if err != nil {
-			return nil, err
-		}
-		originY, err := printUnitsToMicronsChecked(wm.Origin.Y)
-		if err != nil {
-			return nil, err
-		}
-		optChildren := []PrintSetting{
-			printBuildRefScored("OriginWidth", xml.Name{Space: printKeywordsNS, Local: "PageWatermarkOriginWidth"}),
-			printBuildRefScored("OriginHeight", xml.Name{Space: printKeywordsNS, Local: "PageWatermarkOriginHeight"}),
-			printBuildRefScored("Angle", xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTextAngle"}),
-			printBuildRefScored("FontSize", xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTextFontSize"}),
-			printBuildRefScored("FontColor", xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTextColor"}),
-			printBuildRefScored("Text", xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTextText"}),
-		}
-		addIntParam("PageWatermarkOriginWidth", originX)
-		addIntParam("PageWatermarkOriginHeight", originY)
-		addIntParam("PageWatermarkTextAngle", int64(math.Round(wm.Angle)))
-		addIntParam("PageWatermarkTextFontSize", fontSizePt)
-		addStringParam("PageWatermarkTextColor", fmt.Sprintf("#%02X%02X%02X%02X", wm.Color.A, wm.Color.R, wm.Color.G, wm.Color.B))
-		addStringParam("PageWatermarkTextText", wm.Text)
-		if wm.HasTransparency || wm.Transparency > 0 {
-			optChildren = append(optChildren, printBuildRefScored("Transparency", xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTransparency"}))
-			addIntParam("PageWatermarkTransparency", int64(math.Round(wm.Transparency)))
-		}
-		featChildren := []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: "Text"}, Children: optChildren}}
-		if wm.Layer == PrintWatermarkOverlay || wm.Layer == PrintWatermarkUnderlay {
-			featChildren = append(featChildren, PrintSetting{
-				Kind:     PrintSettingFeature,
-				Name:     xml.Name{Space: printKeywordsNS, Local: "Layering"},
-				Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: wm.Layer.String()}}},
-			})
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: "PageWatermark"},
-			Children: featChildren,
-		})
-	}
-	if spec.Copies < 0 || spec.DocumentCopies < 0 || spec.PageCopies < 0 {
-		return nil, fmt.Errorf("%w: negative ticket copies", ErrInvalid)
-	}
-	if spec.Copies > 0 {
-		addIntParam("JobCopiesAllDocuments", int64(spec.Copies))
-	}
-	if spec.DocumentCopies > 0 {
-		addIntParam("DocumentCopiesAllPages", int64(spec.DocumentCopies))
-	}
-	if spec.PageCopies > 0 {
-		addIntParam("PageCopies", int64(spec.PageCopies))
-	}
-	if spec.Collate != "" {
-		if !slices.Contains(printAllowedCollateModes, spec.Collate) {
-			return nil, fmt.Errorf("%w: invalid ticket collate %s", ErrInvalid, spec.Collate)
-		}
-		collateFeat := "JobCollateAllDocuments"
-		if spec.DocumentCollate == "" && spec.DocumentCopies > 0 && spec.Copies == 0 {
-			collateFeat = "DocumentCollate"
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: collateFeat},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.Collate}}},
-		})
-	}
-	if spec.DocumentCollate != "" {
-		if !slices.Contains(printAllowedCollateModes, spec.DocumentCollate) {
-			return nil, fmt.Errorf("%w: invalid ticket document collate %s", ErrInvalid, spec.DocumentCollate)
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: "DocumentCollate"},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.DocumentCollate}}},
-		})
-	}
-	if spec.Duplex != nil {
-		if *spec.Duplex > PrintDuplexShortEdge {
-			return nil, fmt.Errorf("%w: invalid ticket duplex", ErrInvalid)
-		}
-		var optChildren []PrintSetting
-		if *spec.Duplex != PrintSimplex && spec.ManualDuplex {
-			optChildren = append(optChildren, printBuildStringScored("DuplexMode", "Manual"))
-		}
-		duplexFeat := "DocumentDuplex"
-		if spec.JobLevelDuplex {
-			duplexFeat = "JobDuplexAllDocumentsContiguously"
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: duplexFeat},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.Duplex.String()}, Children: optChildren}},
-		})
-	}
-	if spec.NUp < 0 {
-		return nil, fmt.Errorf("%w: negative ticket NUp", ErrInvalid)
-	}
-	if spec.PresentationDirection != "" {
-		if !slices.Contains(printAllowedPresentationDirections, spec.PresentationDirection) {
-			return nil, fmt.Errorf("%w: invalid ticket presentation direction %s", ErrInvalid, spec.PresentationDirection)
-		}
-	}
-	if spec.NUp > 0 || spec.PresentationDirection != "" {
-		var featChildren []PrintSetting
-		if spec.NUp > 0 {
-			featChildren = append(featChildren, PrintSetting{
-				Kind:     PrintSettingOption,
-				Name:     xml.Name{Space: printBuilderNS, Local: fmt.Sprintf("PagesPerSheet%d", spec.NUp)},
-				Children: []PrintSetting{printBuildIntScored("PagesPerSheet", int64(spec.NUp))},
-			})
-		}
-		if spec.PresentationDirection != "" {
-			featChildren = append(featChildren, PrintSetting{
-				Kind:     PrintSettingFeature,
-				Name:     xml.Name{Space: printKeywordsNS, Local: "PresentationDirection"},
-				Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.PresentationDirection}}},
-			})
-		}
-		nupFeat := "DocumentNUp"
-		if spec.JobLevelNUp {
-			nupFeat = "JobNUpAllDocumentsContiguously"
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: nupFeat},
-			Children: featChildren,
-		})
-	}
-	if spec.PageOrder != "" {
-		if !slices.Contains(printAllowedPageOrders, spec.PageOrder) {
-			return nil, fmt.Errorf("%w: invalid ticket page order %s", ErrInvalid, spec.PageOrder)
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: "JobPageOrder"},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.PageOrder}}},
-		})
-	}
-	if spec.PageRanges != "" {
-		if utf8.RuneCountInString(spec.PageRanges) > printWatermarkTextLimit {
-			return nil, fmt.Errorf("%w: ticket page ranges exceed limit", ErrInvalid)
-		}
-		if _, err := parsePrintPageRangeSpans(spec.PageRanges, configuration); err != nil {
-			return nil, err
-		}
-		addStringParam("DocumentPageRanges", spec.PageRanges)
-	}
-	if spec.PosterSheets < 0 {
-		return nil, fmt.Errorf("%w: negative ticket poster sheets", ErrInvalid)
-	}
-	if spec.PosterSheets > 0 {
-		elements = append(elements, PrintSetting{
-			Kind: PrintSettingFeature,
-			Name: xml.Name{Space: printKeywordsNS, Local: "PagePoster"},
-			Children: []PrintSetting{{
-				Kind:     PrintSettingOption,
-				Name:     xml.Name{Space: printBuilderNS, Local: fmt.Sprintf("Poster%d", spec.PosterSheets)},
-				Children: []PrintSetting{printBuildIntScored("SheetsPerPage", int64(spec.PosterSheets))},
-			}},
-		})
-	}
-	if spec.Finishing != nil {
-		if spec.Finishing.Binding > PrintBindingTrim || !finite1(spec.Finishing.Gutter) || spec.Finishing.Gutter < 0 {
-			return nil, fmt.Errorf("%w: invalid ticket finishing", ErrInvalid)
-		}
-		featName := "DocumentBinding"
-		if spec.JobLevelFinishing {
-			featName = "JobBindAllDocuments"
-		}
-		var optChildren []PrintSetting
-		if spec.Finishing.Binding != PrintBindingNone && spec.Finishing.Gutter > 0 {
-			gutterMicrons, err := printUnitsToMicronsChecked(spec.Finishing.Gutter)
-			if err != nil {
-				return nil, err
-			}
-			optChildren = append(optChildren, printBuildIntScored("BindingGutter", gutterMicrons))
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: featName},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.Finishing.Binding.String()}, Children: optChildren}},
-		})
-	}
-	if spec.Staple != "" {
-		if !slices.Contains(printAllowedStapleOptions, spec.Staple) {
-			return nil, fmt.Errorf("%w: invalid ticket staple %s", ErrInvalid, spec.Staple)
-		}
-		featName := "DocumentStaple"
-		if spec.JobLevelFinishing {
-			featName = "JobStapleAllDocuments"
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: featName},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.Staple}}},
-		})
-	}
-	if spec.HolePunch != "" {
-		if !slices.Contains(printAllowedHolePunchOptions, spec.HolePunch) {
-			return nil, fmt.Errorf("%w: invalid ticket hole punch %s", ErrInvalid, spec.HolePunch)
-		}
-		featName := "DocumentHolePunch"
-		if spec.JobLevelFinishing {
-			featName = "JobHolePunch"
-		}
-		elements = append(elements, PrintSetting{
-			Kind:     PrintSettingFeature,
-			Name:     xml.Name{Space: printKeywordsNS, Local: featName},
-			Children: []PrintSetting{{Kind: PrintSettingOption, Name: xml.Name{Space: printKeywordsNS, Local: spec.HolePunch}}},
-		})
-	}
-	for _, custom := range spec.CustomFeatures {
-		feat, err := printBuildCustomTicketFeature(custom)
-		if err != nil {
-			return nil, err
-		}
-		elements = append(elements, feat)
-	}
-	for _, propSpec := range spec.CustomProperties {
-		prop, err := printBuildCustomProperty(propSpec)
-		if err != nil {
-			return nil, err
-		}
-		elements = append(elements, prop)
-	}
-	for _, paramSpec := range spec.CustomParameters {
-		paramInit, err := printBuildCustomParameterInit(paramSpec)
-		if err != nil {
-			return nil, err
-		}
-		params = append(params, paramInit)
-	}
-	elements = append(elements, params...)
-	return validatePrintSettingsModel(&PrintSettings{Version: version, Elements: elements}, configuration, printDocumentTicket)
-}
-
-// DerivePrintCapabilities 执行Windows V4 PDC核心派生：将PSF2 PDC转换为PSF1 PrintCapabilities，结合基准票据计算动态PageImageableSize、标注约束并输出规范化默认PrintTicket
-// 入参: ctx 取消Context，nil采用Background, pdc PSF2 PrintDeviceCapabilities结构, baseTicket 可选基准PrintTicket，nil按设备默认派生, opts 资源预算选项，Scope须为Unknown
-// 返回: *PrintCapabilities 派生后的PSF1能力文档, *PrintSettings 规范化后的默认PSF1票据, error 结构、能力、预算或取消错误
-func DerivePrintCapabilities(ctx context.Context, pdc *PrintSettings, baseTicket *PrintSettings, opts *PrintSettingsOptions) (*PrintCapabilities, *PrintSettings, error) {
-	var deriveOpts *PrintDeriveOptions
-	if opts != nil {
-		deriveOpts = &PrintDeriveOptions{Settings: *opts}
-	}
-	return DerivePrintCapabilitiesWithOptions(ctx, pdc, baseTicket, deriveOpts)
-}
-
-// DerivePrintCapabilitiesWithOptions 执行Windows V4 PDC核心派生并支持可选自定义动态约束回调，回调执行后会重新校验能力文档合法性
-// 入参: ctx 取消Context，nil采用Background, pdc PSF2 PrintDeviceCapabilities结构, baseTicket 可选基准PrintTicket，nil按设备默认派生, opts 资源预算与自定义约束回调选项，nil采用默认值
-// 返回: *PrintCapabilities 派生后的PSF1能力文档, *PrintSettings 规范化后的默认PSF1票据, error 结构、能力、回调、预算或取消错误
-func DerivePrintCapabilitiesWithOptions(ctx context.Context, pdc *PrintSettings, baseTicket *PrintSettings, opts *PrintDeriveOptions) (*PrintCapabilities, *PrintSettings, error) {
-	var settingsOpts *PrintSettingsOptions
-	var customConstraints func(context.Context, *PrintSettings, *PrintCapabilities) error
-	if opts != nil {
-		copySettings := opts.Settings
-		settingsOpts = &copySettings
-		customConstraints = opts.CustomConstraints
-	}
-	configuration, err := printSettingsOptions(ctx, settingsOpts)
-	if err != nil {
-		return nil, nil, err
-	}
-	if pdc == nil || configuration.Scope != PrintScopeUnknown {
-		return nil, nil, fmt.Errorf("%w: print capabilities derive parameters", ErrInvalid)
-	}
-	pdcModel, err := validatePrintSettingsModel(pdc, configuration, printDocumentDeviceCapabilities)
-	if err != nil {
-		return nil, nil, err
-	}
-	effectiveTicket, _, err := normalizePrintSettingsInternal(baseTicket, nil, pdcModel, printDocumentDeviceCapabilities, configuration, nil, true, false)
-	if err != nil {
-		return nil, nil, err
-	}
-	if effectiveTicket.Version != 1 {
-		effectiveTicket.Version = 1
-		effectiveTicket, err = validatePrintSettingsModel(effectiveTicket, configuration, printDocumentTicket)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-	if err := validatePrintSettingsOutputBudget(effectiveTicket, configuration, printDocumentTicket); err != nil {
-		return nil, nil, err
-	}
-	state := printExtractDeriveState(effectiveTicket, pdcModel, configuration)
-	capsElements := make([]PrintSetting, 0, len(pdcModel.Elements)+1)
-	replacedImageable := false
-	for _, element := range pdcModel.Elements {
-		if err := checkContext(configuration.context); err != nil {
-			return nil, nil, err
-		}
-		if element.Kind == PrintSettingProperty && printPublicKeywordSpace(element.Name.Space) && element.Name.Local == "PageImageableSize" {
-			if state.hasMedia {
-				capsElements = append(capsElements, printBuildPageImageableSizeProperty(state.imageableWidth, state.imageableHeight, state.originX, state.originY, state.extentW, state.extentH))
-				replacedImageable = true
-				continue
-			}
-		}
-		converted, keep := printConvertSettingToV1Cap(element)
-		if !keep {
-			continue
-		}
-		if converted.Kind == PrintSettingFeature {
-			printApplyDeriveConstraints(&converted, state)
-		}
-		capsElements = append(capsElements, converted)
-	}
-	if state.hasMedia && !replacedImageable {
-		capsElements = append(capsElements, printBuildPageImageableSizeProperty(state.imageableWidth, state.imageableHeight, state.originX, state.originY, state.extentW, state.extentH))
-	}
-	capModel, err := validatePrintSettingsModel(&PrintSettings{Version: 1, Elements: capsElements}, configuration, printDocumentCapabilities)
-	if err != nil {
-		return nil, nil, err
-	}
-	derived := &PrintCapabilities{Version: capModel.Version, Elements: capModel.Elements}
-	if customConstraints != nil {
-		if err := customConstraints(configuration.context, printCloneSettings(effectiveTicket), derived); err != nil {
-			return nil, nil, err
-		}
-		if derived.Version != 0 && derived.Version != 1 {
-			return nil, nil, fmt.Errorf("%w: derived print capabilities requires framework version 1", ErrInvalid)
-		}
-		rechecked, err := validatePrintSettingsModel(&PrintSettings{Version: 1, Elements: derived.Elements}, configuration, printDocumentCapabilities)
-		if err != nil {
-			return nil, nil, err
-		}
-		derived = &PrintCapabilities{Version: 1, Elements: rechecked.Elements}
-	}
-	if err := validatePrintSettingsOutputBudget(&PrintSettings{Version: 1, Elements: derived.Elements}, configuration, printDocumentCapabilities); err != nil {
-		return nil, nil, err
-	}
-	return derived, effectiveTicket, nil
 }
 
 // printExtractDeriveState 从规范化基准票据与PDC提取动态PageImageableSize（涵盖卷纸、自定义纸型与任意参数化介质）及约束判定状态

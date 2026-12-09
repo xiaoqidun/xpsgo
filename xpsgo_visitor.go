@@ -548,41 +548,6 @@ func (r *Reader) WalkPart(ctx context.Context, part string, visitor *SceneVisito
 	return r.walkPageModelWithOwnership(ctx, page, globalIndex, docIndex, localIndex, visitor, config, true)
 }
 
-// walkPageModel 在不持有阅读器读锁的条件下遍历已加载的只读页面场景树，供随机及流式页面视图共用
-// 入参: ctx 取消Context, page 已加载只读页面, globalIndex 全局零基页号, docIndex 文档序号, localIndex 文档内局部页号, visitor 事件回调集合, config 归一化遍历配置
-// 返回: error 遍历、资源上限、取消或回调错误
-func (r *Reader) walkPageModel(ctx context.Context, page *Page, globalIndex, docIndex, localIndex int, visitor *SceneVisitor, config walkConfiguration) error {
-	return r.walkPageModelWithOwnership(ctx, page, globalIndex, docIndex, localIndex, visitor, config, false)
-}
-
-// walkPageModelWithOwnership 按页面所有权模式遍历页面场景树，独占页面省去字形簇切片深拷贝
-// 入参: ctx 取消Context, page 已加载页面, globalIndex 全局零基页号, docIndex 文档序号, localIndex 文档内局部页号, visitor 事件回调集合, config 归一化遍历配置, ownedPage 页面是否为本次遍历独占且不暴露给外部修改
-// 返回: error 遍历、资源上限、取消或回调错误
-func (r *Reader) walkPageModelWithOwnership(ctx context.Context, page *Page, globalIndex, docIndex, localIndex int, visitor *SceneVisitor, config walkConfiguration, ownedPage bool) error {
-	walker := newSceneWalker(r, visitor, config)
-	walker.ownedPage = ownedPage
-	initial := WalkState{
-		PagePart:       page.Part,
-		PageWidth:      page.Width,
-		PageHeight:     page.Height,
-		PageContentBox: page.ContentBox,
-		PageBleedBox:   page.BleedBox,
-		Index:          globalIndex,
-		DocumentIndex:  docIndex,
-		PageIndex:      localIndex,
-		PlacementIndex: -1,
-		Matrix:         config.rootTransform,
-		Clip:           walkPageRootClips(page, config.rootTransform),
-		Opacity:        1,
-		Language:       page.Language,
-	}
-	if err := walker.walkPageElements(ctx, page.Diagnostics, page.Elements, initial); err != nil {
-		return err
-	}
-	walker.warnFlush()
-	return nil
-}
-
 // ResolveGlyphsOutlines 按需解析单行字形事件的矢量轮廓列表，与WalkOptions.ResolveGlyphOutlines返回顺序和变换完全一致，并共享Reader字体与轮廓缓存
 // 入参: ctx 取消Context，nil采用Background, event Walk回调交付的字形绘制事件
 // 返回: []*Geometry 按event.Glyphs顺序排列的只读轮廓视图切片（含对应Transform）, error 参数、字体、纯位图无矢量轮廓、限额、关闭或取消错误
@@ -823,6 +788,41 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 	return nil
 }
 
+// walkPageModel 在不持有阅读器读锁的条件下遍历已加载的只读页面场景树，供随机及流式页面视图共用
+// 入参: ctx 取消Context, page 已加载只读页面, globalIndex 全局零基页号, docIndex 文档序号, localIndex 文档内局部页号, visitor 事件回调集合, config 归一化遍历配置
+// 返回: error 遍历、资源上限、取消或回调错误
+func (r *Reader) walkPageModel(ctx context.Context, page *Page, globalIndex, docIndex, localIndex int, visitor *SceneVisitor, config walkConfiguration) error {
+	return r.walkPageModelWithOwnership(ctx, page, globalIndex, docIndex, localIndex, visitor, config, false)
+}
+
+// walkPageModelWithOwnership 按页面所有权模式遍历页面场景树，独占页面省去字形簇切片深拷贝
+// 入参: ctx 取消Context, page 已加载页面, globalIndex 全局零基页号, docIndex 文档序号, localIndex 文档内局部页号, visitor 事件回调集合, config 归一化遍历配置, ownedPage 页面是否为本次遍历独占且不暴露给外部修改
+// 返回: error 遍历、资源上限、取消或回调错误
+func (r *Reader) walkPageModelWithOwnership(ctx context.Context, page *Page, globalIndex, docIndex, localIndex int, visitor *SceneVisitor, config walkConfiguration, ownedPage bool) error {
+	walker := newSceneWalker(r, visitor, config)
+	walker.ownedPage = ownedPage
+	initial := WalkState{
+		PagePart:       page.Part,
+		PageWidth:      page.Width,
+		PageHeight:     page.Height,
+		PageContentBox: page.ContentBox,
+		PageBleedBox:   page.BleedBox,
+		Index:          globalIndex,
+		DocumentIndex:  docIndex,
+		PageIndex:      localIndex,
+		PlacementIndex: -1,
+		Matrix:         config.rootTransform,
+		Clip:           walkPageRootClips(page, config.rootTransform),
+		Opacity:        1,
+		Language:       page.Language,
+	}
+	if err := walker.walkPageElements(ctx, page.Diagnostics, page.Elements, initial); err != nil {
+		return err
+	}
+	walker.warnFlush()
+	return nil
+}
+
 // checkWalkPrintSideSignatures 在短暂读锁保护下按纸面最低签名策略验证文档签名，回调阶段不持锁
 // 入参: ctx 取消Context, limits 本次遍历的资源上限, minimum 纸面要求的最低签名策略, options 可选签名验证参数
 // 返回: error 策略非法、签名拒绝、读取或取消错误
@@ -902,7 +902,11 @@ func (r *Reader) loadScenePageByIndex(ctx context.Context, index int, limits Lim
 	}
 	defer r.mu.RUnlock()
 	scoped := r.scopedWalkReader(limits)
-	page, err := scoped.readPageSceneLoaders(index, false, nil, nil, ctx)
+	page, err := scoped.readPageHeader(index, nil, ctx)
+	if err != nil {
+		return nil, -1, -1, err
+	}
+	page, err = scoped.readPageSceneContentMode(page, false, true, nil, ctx)
 	if err != nil {
 		return nil, -1, -1, err
 	}
@@ -923,7 +927,7 @@ func (r *Reader) loadScenePageByPart(ctx context.Context, part string, limits Li
 	if err != nil {
 		return nil, -1, -1, -1, err
 	}
-	page, err = scoped.readPageSceneContent(page, false, nil, ctx)
+	page, err = scoped.readPageSceneContentMode(page, false, true, nil, ctx)
 	if err != nil {
 		return nil, -1, -1, -1, err
 	}

@@ -15,6 +15,7 @@
 package xpsgo
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -23,6 +24,10 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"math/big"
+	"math/bits"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,8 +49,28 @@ const (
 // renderSurfacePoolMax 定义标准渲染表面复用池的单缓冲区像素上限
 const renderSurfacePoolMax = 32 * 8 * 32 * 8
 
+const (
+	// rasterMaxDimension 限制光栅化单边最大像素尺寸
+	rasterMaxDimension = 1 << 20
+	// rasterMaxPixels 限制默认光栅化最大像素总数
+	rasterMaxPixels = 1 << 24
+	// rasterMaxEdges 限制默认几何展开最大边数
+	rasterMaxEdges = 1 << 20
+	// rasterMaxWork 限制默认光栅化最大扫描线工作预算
+	rasterMaxWork = 1 << 27
+	// rasterMaxExact 限制精确几何交点求解最大步数
+	rasterMaxExact = 1 << 16
+	// rasterMaxRegions 限制默认裁剪区域最大数量
+	rasterMaxRegions = 1 << 10
+	// rasterAtOrRightEps 定义扫描线坐标右边界判定浮点容差
+	rasterAtOrRightEps = 0x1p-49
+)
+
 // renderSurfacePool 复用隔离合成与图块光栅化所需的像素缓冲
 var renderSurfacePool sync.Pool
+
+// rasterFullMaskRow 保存用于快速填充的满覆盖率掩模行模板
+var rasterFullMaskRow = makeRasterFullMaskRow()
 
 // RenderLimits 规定单次绘制的资源上限，零值字段采用DefaultRenderLimits默认值，负值返回ErrInvalid
 // MaxPixels累计输出与活动隔离表面像素，MaxImagePixels按RGBA64容量计入原生图像存储，MaxWork累计节点、边与像素操作
@@ -145,6 +170,130 @@ type sceneColorCache struct {
 	sourceIntent    RenderingIntent
 }
 
+// sceneBitmapGlyph 保存位图字形的设备空间逆变换、源覆盖与重采样度量
+type sceneBitmapGlyph struct {
+	mask    *image.Alpha
+	inverse Matrix
+	width   int
+	height  int
+	radiusX float64
+	radiusY float64
+	bounds  image.Rectangle
+}
+
+// sceneBitmapNode 保存平衡包围盒树节点，叶节点以负子节点标识单个字形
+type sceneBitmapNode struct {
+	bounds image.Rectangle
+	left   int
+	right  int
+	glyph  int
+}
+
+// sceneBitmapIndex 保存仅与字形数量成比例的空间索引，不按设备面积或图块数量分配
+type sceneBitmapIndex struct {
+	glyphs []sceneBitmapGlyph
+	nodes  []sceneBitmapNode
+}
+
+// boldEdgeY 标识斜边与扫描带纵坐标的唯一交点键，用于统一近似与精确交点坐标
+type boldEdgeY struct {
+	line geometryEdge
+	y    float64
+}
+
+// boldBoundary 汇总实心梯形的有向边，消除内部共边及水平边的部分重合
+type boldBoundary struct {
+	lines      map[geometryEdge][]boldBoundaryEvent
+	horizontal map[float64][]boldBoundaryEvent
+	edgeX      map[boldEdgeY]float64
+	conflicts  map[boldEdgeY]struct{}
+	count      int
+	limit      int
+}
+
+// boldBoundaryEvent 保存有向区间的排序坐标、几何端点、来源斜边及变化量
+type boldBoundaryEvent struct {
+	value float64
+	point Point
+	delta int
+	line  geometryEdge
+}
+
+// rasterRegion 保存设备空间闭合边集及其独立填充规则
+type rasterRegion struct {
+	edges []geometryEdge
+	rule  GeometryFillRule
+}
+
+// rasterEdge 保存按纵坐标递增排列的端点、有效扫描范围及原始方向
+type rasterEdge struct {
+	start, end  Point
+	first, last int
+	direction   int
+	region      int
+}
+
+// rasterAliasedCrossing 保存像素中心扫描线的整数列交点及方向
+type rasterAliasedCrossing struct {
+	col       int
+	direction int
+	region    int
+}
+
+// rasterScratch 保存单工作Goroutine独占的可复用扫描线缓冲，减少重复堆分配
+type rasterScratch struct {
+	prepared   []rasterEdge
+	active     []rasterEdge
+	aliased    []rasterAliasedCrossing
+	band       []rasterBandEdge
+	divisions  []float64
+	difference []float64
+	winding    []int
+}
+
+// rasterAreaBoundary 保存横向线性边界的精确积分参数，端点按横坐标排序
+type rasterAreaBoundary struct {
+	low   big.Rat
+	high  big.Rat
+	width big.Rat
+}
+
+// rasterAreaInterval 保存包含精确结果的向外舍入区间，不用于修改几何拓扑
+type rasterAreaInterval struct {
+	low  float64
+	high float64
+}
+
+// rasterBandEdge 保存扫描带两端的交点及原始有向边
+type rasterBandEdge struct {
+	edge rasterEdge
+	lo   float64
+	hi   float64
+}
+
+// rasterBandPosition 保留交叉事件的精确纵坐标，普通顶点直接使用原始浮点值
+type rasterBandPosition struct {
+	value float64
+	exact *big.Rat
+}
+
+// rasterRegionYEdge 保存按纵坐标升序排列的非水平边及水平范围，供视觉画刷快速区间射线判定使用
+type rasterRegionYEdge struct {
+	a, b      Point
+	minX      float64
+	maxX      float64
+	direction int
+}
+
+// rasterRegionYIndex 保存单个填充区域的Y轴排序边表与前缀最大上界，加速VisualBrush逐点包含检测
+type rasterRegionYIndex struct {
+	minX       float64
+	minY       float64
+	maxY       float64
+	edges      []rasterRegionYEdge
+	prefixMaxY []float64
+}
+
 // String 返回ICC渲染意图的名称
 // 返回: string 渲染意图名称
 func (i RenderingIntent) String() string {
@@ -220,6 +369,59 @@ func (r *Reader) RenderPart(ctx context.Context, part string, options *RenderOpt
 	return img, nil
 }
 
+// RenderDevice 按显式目标ICC绘制页面，不经过八位sRGB预览或提交打印作业
+// ColorSpace未指定时采用scRGB合成以保留扩展色域，显式sRGB仍采用现有sRGB合成策略
+// 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的页面序号, device 必需的目标配置, options 绘制参数
+// 返回: *DeviceImage 独立设备分量，失败为nil, error 参数、资源、转换或取消错误
+func (r *Reader) RenderDevice(ctx context.Context, pageIndex int, device *DeviceColorTarget, options *RenderOptions) (*DeviceImage, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	configuration := deviceRenderConfiguration(options)
+	state, err := newDeviceRenderStateMode(ctx, device, configuration, false)
+	if err != nil {
+		return nil, err
+	}
+	view, flush := r.bufferedWarningView()
+	_, err = view.renderSelectedPage(ctx, &configuration, func(ctx context.Context) (*Page, error) {
+		return view.readPageHeader(pageIndex, nil, ctx)
+	}, state)
+	result, err := state.output(err)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return result, nil
+}
+
+// RenderPartDevice 按包内部件URI绘制辅助页面，与RenderDevice共用目标编码及预算
+// 入参: ctx 取消Context，nil采用Background, part 页面包根URI, device 必需的目标配置, options 绘制参数
+// 返回: *DeviceImage 独立设备分量，失败为nil, error 状态、资源、转换或取消错误
+func (r *Reader) RenderPartDevice(ctx context.Context, part string, device *DeviceColorTarget, options *RenderOptions) (*DeviceImage, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	configuration := deviceRenderConfiguration(options)
+	state, err := newDeviceRenderStateMode(ctx, device, configuration, false)
+	if err != nil {
+		return nil, err
+	}
+	view, flush := r.bufferedWarningView()
+	_, err = view.renderSelectedPage(ctx, &configuration, func(ctx context.Context) (*Page, error) {
+		return view.readPagePartHeader(part, nil, ctx)
+	}, state)
+	result, err := state.output(err)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return result, nil
+}
+
 // renderSelectedPage 在分配像素前验证页面头和输出范围，索引与部件入口共用绘制流程
 // 入参: ctx 取消Context, options 公开绘制参数, load 页面头读取器, device 可选设备输出状态
 // 返回: *image.NRGBA 独立图像，失败为nil, error 参数、读取、预算、绘制或取消错误
@@ -262,7 +464,7 @@ func (r *Reader) renderSelectedPage(ctx context.Context, options *RenderOptions,
 	if configuration.Limits.MaxWork == 0 {
 		settings.work = defaultScaledSceneWork(bounds, settings.samples, settings.work)
 	}
-	page, err = r.readPageSceneContent(page, false, nil, settings.context)
+	page, err = r.readPageSceneContentMode(page, false, true, nil, settings.context)
 	if err != nil {
 		return nil, err
 	}
@@ -403,59 +605,6 @@ func (s *deviceRenderState) printDiagnostic(element, message string) {
 		}
 	}
 	s.diagnostics = append(s.diagnostics, Diagnostic{Element: element, Message: message})
-}
-
-// RenderDevice 按显式目标ICC绘制页面，不经过八位sRGB预览或提交打印作业
-// ColorSpace未指定时采用scRGB合成以保留扩展色域，显式sRGB仍采用现有sRGB合成策略
-// 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的页面序号, device 必需的目标配置, options 绘制参数
-// 返回: *DeviceImage 独立设备分量，失败为nil, error 参数、资源、转换或取消错误
-func (r *Reader) RenderDevice(ctx context.Context, pageIndex int, device *DeviceColorTarget, options *RenderOptions) (*DeviceImage, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	configuration := deviceRenderConfiguration(options)
-	state, err := newDeviceRenderStateMode(ctx, device, configuration, false)
-	if err != nil {
-		return nil, err
-	}
-	view, flush := r.bufferedWarningView()
-	_, err = view.renderSelectedPage(ctx, &configuration, func(ctx context.Context) (*Page, error) {
-		return view.readPageHeader(pageIndex, nil, ctx)
-	}, state)
-	result, err := state.output(err)
-	if err != nil {
-		return nil, err
-	}
-	flush()
-	return result, nil
-}
-
-// RenderPartDevice 按包内部件URI绘制辅助页面，与RenderDevice共用目标编码及预算
-// 入参: ctx 取消Context，nil采用Background, part 页面包根URI, device 必需的目标配置, options 绘制参数
-// 返回: *DeviceImage 独立设备分量，失败为nil, error 状态、资源、转换或取消错误
-func (r *Reader) RenderPartDevice(ctx context.Context, part string, device *DeviceColorTarget, options *RenderOptions) (*DeviceImage, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	configuration := deviceRenderConfiguration(options)
-	state, err := newDeviceRenderStateMode(ctx, device, configuration, false)
-	if err != nil {
-		return nil, err
-	}
-	view, flush := r.bufferedWarningView()
-	_, err = view.renderSelectedPage(ctx, &configuration, func(ctx context.Context) (*Page, error) {
-		return view.readPagePartHeader(part, nil, ctx)
-	}, state)
-	result, err := state.output(err)
-	if err != nil {
-		return nil, err
-	}
-	flush()
-	return result, nil
 }
 
 // deviceRenderConfiguration 复制绘制配置并为设备输出选择缺省线性合成空间
@@ -1282,4 +1431,1964 @@ func (r *sceneRenderer) gradientBrush(brush *Brush) (*Brush, error) {
 		return converted, nil
 	}
 	return brush, nil
+}
+
+// glyphPaint 定位字形并按独立填充规则合并为单次文字绘制，遵循ECMA-388不改变粗体基线原点
+// 入参: glyphs 字形元素, transform 有效设备变换, aliased 是否按输出像素中心判断归属, depth 当前元素深度
+// 返回: []scenePaint 字形并集及画刷, error 字体、几何或能力错误
+func (r *sceneRenderer) glyphPaint(glyphs *Glyphs, transform Matrix, aliased bool, depth int) ([]scenePaint, error) {
+	if glyphs.Fill == nil || glyphs.FontRenderingEmSize == 0 {
+		return nil, nil
+	}
+	count, err := glyphRunCount(glyphs, r.glyphs)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.charge(uint64(count)); err != nil {
+		return nil, err
+	}
+	if r.options.font == nil {
+		return nil, fmt.Errorf("%w: scene font source is unavailable", ErrUnsupported)
+	}
+	source, err := r.options.font(glyphs)
+	if err != nil {
+		return nil, err
+	}
+	if source == nil || source.metrics == nil || source.face == nil {
+		return nil, fmt.Errorf("%w: missing scene font", ErrInvalid)
+	}
+	selection, bitmap, err := r.glyphBitmapStrike(source, glyphs, transform)
+	if err != nil {
+		return nil, err
+	}
+	if bitmap {
+		return r.glyphBitmapPaint(source, glyphs, selection, transform, aliased, depth, count)
+	}
+	run, err := resolveGlyphRunWithStep(glyphs, source.metrics, source.glyphIndex, source.glyphYMax, r.glyphs, func() error { return r.charge(1) })
+	if err != nil {
+		return nil, err
+	}
+	r.glyphs -= count
+	sample, err := r.brush(glyphs.Fill, transform, aliased, depth)
+	if err != nil {
+		return nil, err
+	}
+	meta := r.brushMeta
+	paint := scenePaint{sample: sample, sampleCached: meta.sampleCached, aliased: aliased, native: r.nativeSample, solid: meta.solid, solidColor: meta.solidColor, gradient: meta.gradient, image: meta.image, visual: meta.visual}
+	for _, glyph := range run.glyphs {
+		if err := r.charge(0); err != nil {
+			return nil, err
+		}
+		geometry, err := source.glyphOutlineCached(glyph.gid)
+		if err != nil {
+			return nil, err
+		}
+		local := glyph.matrix
+		matrix := strokePathCompose(transform, local)
+		if !geometryFillMatrixFinite(matrix) {
+			return nil, fmt.Errorf("%w: scene glyph transform range", ErrLimit)
+		}
+		var region rasterRegion
+		if run.bold {
+			region, err = r.bold(geometry, run.boldRadius, matrix, aliased)
+		} else {
+			region, err = r.fill(geometry, matrix, aliased)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(region.edges) != 0 {
+			paint.regions = append(paint.regions, region)
+		}
+	}
+	if len(paint.regions) == 0 {
+		return nil, nil
+	}
+	return []scenePaint{paint}, nil
+}
+
+// glyphBitmapStrike 为纯位图字体优先选择精确或EBSC代用strike，无匹配时按欧氏距离选取最近strike
+// 入参: source 已加载字体, glyphs 字形元素, transform 元素到设备的有效变换
+// 返回: fontBitmapSelection 选中的strike与比例, bool 是否使用位图, error 尺寸、字体、预算或取消错误
+func (r *sceneRenderer) glyphBitmapStrike(source *fontSource, glyphs *Glyphs, transform Matrix) (fontBitmapSelection, bool, error) {
+	if !fontIsBitmapOnly(source.face) {
+		return fontBitmapSelection{}, false, nil
+	}
+	if r.options.bitmapDensity != nil {
+		transform = strokePathCompose(*r.options.bitmapDensity, transform)
+	}
+	x, y := math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D)
+	if glyphs.IsSideways {
+		x, y = y, x
+	}
+	x, y = x*glyphs.FontRenderingEmSize, y*glyphs.FontRenderingEmSize
+	if !finite2(x, y) || x <= 0 || y <= 0 {
+		return fontBitmapSelection{}, false, fmt.Errorf("%w: bitmap glyph requires positive finite device ppem", ErrUnsupported)
+	}
+	if err := r.charge(uint64(source.face.tables["EBLC"].length) + uint64(source.face.tables["EBSC"].length) + 1); err != nil {
+		return fontBitmapSelection{}, false, err
+	}
+	selection, present, err := source.selectBitmapStrikeNearest(x, y, glyphs.IsSideways, r.charge)
+	if err != nil {
+		return fontBitmapSelection{}, false, err
+	}
+	if !present {
+		return fontBitmapSelection{}, false, fmt.Errorf("%w: no matching page bitmap strike", ErrUnsupported)
+	}
+	return selection, true, nil
+}
+
+// glyphBitmapPaint 解码位图字形并合并覆盖索引，按单次覆盖结果采样画刷
+// 入参: source 字体, glyphs 字形元素, selection 所选strike, transform 设备变换, aliased 像素中心模式, depth 元素深度, count 字形数量
+// 返回: []scenePaint 单次覆盖绘制或空白结果, error 定位、解码、画刷、预算或取消错误
+func (r *sceneRenderer) glyphBitmapPaint(source *fontSource, glyphs *Glyphs, selection fontBitmapSelection, transform Matrix, aliased bool, depth, count int) ([]scenePaint, error) {
+	capacity := min(fontBitmapMaxPixels, max(0, r.options.pixels-r.live), int(min(r.work/2, uint64(^uint(0)>>1))))
+	components := min(fontBitmapMaxComponents, int(min(r.work/2, uint64(^uint(0)>>1))))
+	decoder := fontBitmapDecode{font: source.bitmaps, strike: &source.bitmaps.strikes[selection.strike], path: make(map[uint16]bool), cache: make(map[uint16]fontBitmapDecoded), components: components, pixels: capacity}
+	bitmapLive := 0
+	committed := false
+	defer func() {
+		if !committed && bitmapLive != 0 {
+			r.releaseLive(bitmapLive)
+		}
+	}()
+	decode := func(gid uint16) (fontBitmapDecoded, error) {
+		if err := r.charge(0); err != nil {
+			return fontBitmapDecoded{}, err
+		}
+		allowance := int(min(r.work/2, uint64(^uint(0)>>1)))
+		decoder.components = min(decoder.components, allowance)
+		decoder.pixels = min(decoder.pixels, allowance, max(0, r.options.pixels-r.live))
+		beforeComponents, beforePixels := decoder.components, decoder.pixels
+		decoded, present, err := decoder.decode(gid)
+		consumed := beforePixels - decoder.pixels
+		r.live += consumed
+		bitmapLive += consumed
+		if charged := r.charge(uint64(beforeComponents-decoder.components) + uint64(consumed)); charged != nil {
+			return fontBitmapDecoded{}, charged
+		}
+		if err != nil {
+			return fontBitmapDecoded{}, err
+		}
+		if !present {
+			return fontBitmapDecoded{}, fmt.Errorf("%w: selected page bitmap glyph %d is absent", ErrUnsupported, gid)
+		}
+		return decoded, nil
+	}
+	yMax := func(gid uint16) (float64, error) {
+		decoded, err := decode(gid)
+		if err != nil {
+			return 0, err
+		}
+		if decoded.mask == nil || decoded.mask.Rect.Empty() || decoded.metrics.width == 0 || decoded.metrics.height == 0 {
+			return 0, nil
+		}
+		if decoded.metrics.hasVertical {
+			return 0, nil
+		}
+		if !decoded.metrics.hasHorizontal {
+			return 0, fmt.Errorf("%w: bitmap glyph has no positioning metrics", ErrUnsupported)
+		}
+		return math.Round(float64(decoded.metrics.horizontal.bearingY)*selection.scaleY) * float64(source.metrics.unitsPerEm) / float64(selection.ppemY), nil
+	}
+	run, err := resolveGlyphRunWithStep(glyphs, source.metrics, source.glyphIndex, yMax, r.glyphs, func() error { return r.charge(1) })
+	if err != nil {
+		return nil, err
+	}
+	r.glyphs -= count
+	brush, err := r.brush(glyphs.Fill, transform, aliased, depth)
+	if err != nil {
+		return nil, err
+	}
+	brushMeta := r.brushMeta
+	paint := scenePaint{aliased: aliased, visual: brushMeta.visual}
+	native := r.nativeSample
+	var bitmaps []sceneBitmapGlyph
+	for _, glyph := range run.glyphs {
+		decoded, err := decode(glyph.gid)
+		if err != nil {
+			return nil, err
+		}
+		metrics := decoded.metrics
+		if decoded.mask == nil || decoded.mask.Rect.Empty() || metrics.width == 0 || metrics.height == 0 {
+			continue
+		}
+		axis := metrics.horizontal
+		local := glyph.matrix
+		vertical := run.sideways && metrics.hasVertical
+		if vertical {
+			axis = metrics.vertical
+			local.E, local.F = glyph.origin.X, glyph.origin.Y
+		} else if !metrics.hasHorizontal {
+			return nil, fmt.Errorf("%w: bitmap glyph has no horizontal bearing", ErrUnsupported)
+		}
+		width := int(math.Round(float64(metrics.width) * selection.scaleX))
+		height := int(math.Round(float64(metrics.height) * selection.scaleY))
+		if width == 0 || height == 0 {
+			continue
+		}
+		unitsX := float64(source.metrics.unitsPerEm) / float64(selection.ppemX)
+		unitsY := float64(source.metrics.unitsPerEm) / float64(selection.ppemY)
+		bearingY := math.Round(float64(axis.bearingY) * selection.scaleY)
+		if vertical {
+			bearingY = -bearingY
+		}
+		pixels := Matrix{A: unitsX, D: -unitsY, E: math.Round(float64(axis.bearingX)*selection.scaleX) * unitsX, F: bearingY * unitsY}
+		matrix := strokePathCompose(transform, strokePathCompose(local, pixels))
+		if !geometryFillMatrixFinite(matrix) {
+			return nil, fmt.Errorf("%w: page bitmap transform range", ErrLimit)
+		}
+		inverse, err := matrix.Inverse()
+		if err != nil {
+			return nil, err
+		}
+		bitmap := sceneBitmapGlyph{mask: decoded.mask, inverse: inverse, width: width, height: height}
+		if run.bold {
+			bitmap.radiusX, bitmap.radiusY = float64(selection.ppemX)/100, float64(selection.ppemY)/100
+		}
+		box := Rect{X: -bitmap.radiusX, Y: -bitmap.radiusY, Width: float64(width) + 2*bitmap.radiusX, Height: float64(height) + 2*bitmap.radiusY}
+		region, err := r.fill(renderBoxGeometry(box), matrix, aliased)
+		if err != nil {
+			return nil, err
+		}
+		bitmap.bounds = r.regionBounds(region, aliased)
+		paint.regions = append(paint.regions, region)
+		bitmaps = append(bitmaps, bitmap)
+	}
+	if len(bitmaps) == 0 {
+		return nil, nil
+	}
+	if len(bitmaps) > int(^uint(0)>>1)/2 {
+		return nil, fmt.Errorf("%w: bitmap index node count", ErrLimit)
+	}
+	levels := uint64(bits.Len(uint(len(bitmaps))) + 1)
+	if uint64(len(bitmaps)) > r.work/(levels*(levels+1)) {
+		return nil, fmt.Errorf("%w: bitmap index build work", ErrLimit)
+	}
+	if err := r.charge(2 * uint64(len(bitmaps))); err != nil {
+		return nil, err
+	}
+	index := sceneBitmapIndex{glyphs: bitmaps, nodes: make([]sceneBitmapNode, 0, 2*len(bitmaps)-1)}
+	if _, err := index.build(r, 0, len(bitmaps)); err != nil {
+		return nil, err
+	}
+	paint.sample = func(point, center Point) (renderColor, error) {
+		position := point
+		if aliased {
+			position = center
+		}
+		alpha, err := index.coverage(r, 0, position)
+		if err != nil {
+			return renderColor{}, err
+		}
+		if alpha == 0 {
+			return renderColor{}, nil
+		}
+		color, err := brush(point, center)
+		if err != nil {
+			return renderColor{}, err
+		}
+		return renderColorModulate(color, 1, float64(alpha)/255)
+	}
+	if brushMeta.sampleCached != nil {
+		brushCached := brushMeta.sampleCached
+		paint.sampleCached = func(point, center Point, cache *imageSampleCache) (renderColor, error) {
+			position := point
+			if aliased {
+				position = center
+			}
+			alpha, err := index.coverage(r, 0, position)
+			if err != nil {
+				return renderColor{}, err
+			}
+			if alpha == 0 {
+				return renderColor{}, nil
+			}
+			color, err := brushCached(point, center, cache)
+			if err != nil {
+				return renderColor{}, err
+			}
+			return renderColorModulate(color, 1, float64(alpha)/255)
+		}
+	}
+	if native != nil {
+		paint.native = func(point, center Point) (printNativeColor, error) {
+			position := point
+			if aliased {
+				position = center
+			}
+			alpha, err := index.coverage(r, 0, position)
+			if err != nil || alpha == 0 {
+				return printNativeColor{}, err
+			}
+			value, err := native(point, center)
+			value.alpha *= float64(alpha) / 255
+			return value, err
+		}
+	}
+	committed = true
+	if bitmapLive != 0 {
+		reserved := bitmapLive
+		r.registerCleanup(func() { r.releaseLive(reserved) })
+	}
+	return []scenePaint{paint}, nil
+}
+
+// build 按当前最长轴的中位数建立平衡树，排序和包围盒工作在执行前预留预算
+// 入参: r 当前绘制器, start 字形起始位置, end 字形结束位置，不包含该位置
+// 返回: int 当前节点位置, error 工作预算或取消错误
+func (s *sceneBitmapIndex) build(r *sceneRenderer, start, end int) (int, error) {
+	count := end - start
+	if err := r.charge(uint64(count) * uint64(1+2*bits.Len(uint(count)))); err != nil {
+		return 0, err
+	}
+	bounds := s.glyphs[start].bounds
+	for i := start + 1; i < end; i++ {
+		bounds = bounds.Union(s.glyphs[i].bounds)
+	}
+	node := len(s.nodes)
+	s.nodes = append(s.nodes, sceneBitmapNode{bounds: bounds, left: -1, right: -1, glyph: start})
+	if count == 1 {
+		return node, nil
+	}
+	glyphs := s.glyphs[start:end]
+	sort.Slice(glyphs, func(i, j int) bool {
+		a, b := glyphs[i].bounds, glyphs[j].bounds
+		if bounds.Dx() >= bounds.Dy() {
+			return int64(a.Min.X)+int64(a.Max.X) < int64(b.Min.X)+int64(b.Max.X)
+		}
+		return int64(a.Min.Y)+int64(a.Max.Y) < int64(b.Min.Y)+int64(b.Max.Y)
+	})
+	middle := start + count/2
+	left, err := s.build(r, start, middle)
+	if err != nil {
+		return 0, err
+	}
+	right, err := s.build(r, middle, end)
+	if err != nil {
+		return 0, err
+	}
+	s.nodes[node].left, s.nodes[node].right = left, right
+	return node, nil
+}
+
+// coverage 查询命中当前包围盒的候选字形并合并覆盖，完全不透明时提前结束
+// 入参: r 当前绘制器, node 索引节点位置, point 已选定采样模式的设备位置
+// 返回: uint8 候选覆盖的最大等级, error 工作预算或取消错误
+func (s *sceneBitmapIndex) coverage(r *sceneRenderer, node int, point Point) (uint8, error) {
+	if err := r.charge(1); err != nil {
+		return 0, err
+	}
+	n := s.nodes[node]
+	if point.X < float64(n.bounds.Min.X) || point.Y < float64(n.bounds.Min.Y) || point.X >= float64(n.bounds.Max.X) || point.Y >= float64(n.bounds.Max.Y) {
+		return 0, nil
+	}
+	if n.left < 0 {
+		return s.glyphs[n.glyph].coverage(r, point)
+	}
+	left, err := s.coverage(r, n.left, point)
+	if err != nil || left == 255 {
+		return left, err
+	}
+	right, err := s.coverage(r, n.right, point)
+	return max(left, right), err
+}
+
+// coverage 在设备采样点查询位图字形覆盖等级，粗体模式下按设计空间半径扩张采样
+// 入参: r 当前场景绘制器, point 设备空间覆盖采样位置
+// 返回: uint8 当前覆盖等级, error 变换、工作预算或取消错误
+func (b sceneBitmapGlyph) coverage(r *sceneRenderer, point Point) (uint8, error) {
+	if err := r.charge(1); err != nil {
+		return 0, err
+	}
+	p := b.inverse.Transform(point)
+	if !finite2(p.X, p.Y) {
+		return 0, fmt.Errorf("%w: bitmap sample coordinates", ErrLimit)
+	}
+	if p.X < -b.radiusX || p.Y < -b.radiusY || p.X >= float64(b.width)+b.radiusX || p.Y >= float64(b.height)+b.radiusY {
+		return 0, nil
+	}
+	if b.radiusX == 0 {
+		x, y := int(math.Floor(p.X)), int(math.Floor(p.Y))
+		return b.mask.AlphaAt((2*x+1)*b.mask.Rect.Dx()/(2*b.width), (2*y+1)*b.mask.Rect.Dy()/(2*b.height)).A, nil
+	}
+	alpha := uint8(0)
+	for y := max(0, int(math.Floor(p.Y-b.radiusY))); y < min(b.height, int(math.Ceil(p.Y+b.radiusY))); y++ {
+		for x := max(0, int(math.Floor(p.X-b.radiusX))); x < min(b.width, int(math.Ceil(p.X+b.radiusX))); x++ {
+			if err := r.charge(1); err != nil {
+				return 0, err
+			}
+			dx := max(float64(x)-p.X, 0, p.X-float64(x+1)) / b.radiusX
+			dy := max(float64(y)-p.Y, 0, p.Y-float64(y+1)) / b.radiusY
+			if dx*dx+dy*dy <= 1 {
+				alpha = max(alpha, b.mask.AlphaAt((2*x+1)*b.mask.Rect.Dx()/(2*b.width), (2*y+1)*b.mask.Rect.Dy()/(2*b.height)).A)
+			}
+		}
+	}
+	return alpha, nil
+}
+
+// bold 消除原填充区域内部共边后向外扩张粗体边界并应用斜体与设备变换
+// 入参: geometry 字体设计单位轮廓, radius 设计单位扩张半径, transform 有效设备变换, aliased 是否保留设备像素坐标
+// 返回: rasterRegion 独立粗体区域, error 几何、数值或资源错误
+func (r *sceneRenderer) bold(geometry *Geometry, radius float64, transform Matrix, aliased bool) (rasterRegion, error) {
+	if !finite1(radius) || radius <= 0 || !geometryFillMatrixFinite(transform) {
+		return rasterRegion{}, fmt.Errorf("%w: bold geometry parameters", ErrInvalid)
+	}
+	if err := r.geometryWork(geometry); err != nil {
+		return rasterRegion{}, err
+	}
+	scale := math.Hypot(math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D))
+	if !finite1(scale) || scale == 0 {
+		return rasterRegion{}, fmt.Errorf("%w: bold geometry scale", ErrLimit)
+	}
+	tolerance := r.options.tolerance / scale / 2
+	if !finite1(tolerance) || tolerance <= 0 {
+		return rasterRegion{}, fmt.Errorf("%w: bold geometry tolerance", ErrLimit)
+	}
+	edges, err := geometryFillEdges(geometry, IdentityMatrix(), tolerance, r.edges)
+	if err != nil {
+		return rasterRegion{}, err
+	}
+	if len(edges) > rasterMaxEdges {
+		return rasterRegion{}, fmt.Errorf("%w: bold source edge count", ErrLimit)
+	}
+	if err := r.charge(uint64(len(edges)) * 4); err != nil {
+		return rasterRegion{}, err
+	}
+	prepared := make([]rasterEdge, 0, len(edges))
+	vertices := make([]float64, 0, 2*len(edges))
+	for _, edge := range edges {
+		a, b, direction := edge.start, edge.end, 1
+		if a.Y == b.Y {
+			continue
+		}
+		if a.Y > b.Y {
+			a, b, direction = b, a, -1
+		}
+		prepared = append(prepared, rasterEdge{start: a, end: b, direction: direction})
+		vertices = append(vertices, a.Y, b.Y)
+	}
+	slices.Sort(vertices)
+	vertices = slices.Compact(vertices)
+	boundary := boldBoundary{lines: make(map[geometryEdge][]boldBoundaryEvent), horizontal: make(map[float64][]boldBoundaryEvent), edgeX: make(map[boldEdgeY]float64), limit: rasterMaxEdges}
+	active := make([]rasterEdge, 0, len(prepared))
+	band := make([]rasterBandEdge, 0, len(prepared))
+	regions := []rasterRegion{{rule: geometry.FillRule}}
+	winding := []int{0}
+	work, charged := uint64(0), uint64(0)
+	emit := func(lower, upper rasterBandPosition, left, right rasterBandEdge) error {
+		if err := r.charge(work - charged); err != nil {
+			return err
+		}
+		charged = work
+		if left.lo == right.lo && left.hi == right.hi {
+			return nil
+		}
+		lo, hi := lower.value, upper.value
+		if lower.exact != nil {
+			lo, _ = lower.exact.Float64()
+		}
+		if upper.exact != nil {
+			hi, _ = upper.exact.Float64()
+		}
+		if !finite2(lo, hi) || hi <= lo || left.lo > right.lo || left.hi > right.hi {
+			return fmt.Errorf("%w: bold span numerical range", ErrLimit)
+		}
+		if lo == 0 {
+			lo = 0
+		}
+		if hi == 0 {
+			hi = 0
+		}
+		left.lo, left.hi = boldCanonicalZero(left.lo), boldCanonicalZero(left.hi)
+		right.lo, right.hi = boldCanonicalZero(right.lo), boldCanonicalZero(right.hi)
+		if err := boundary.recordEdgeX(left.edge, lower, lo, left.lo, &r.exact); err != nil {
+			return err
+		}
+		if err := boundary.recordEdgeX(left.edge, upper, hi, left.hi, &r.exact); err != nil {
+			return err
+		}
+		if err := boundary.recordEdgeX(right.edge, lower, lo, right.lo, &r.exact); err != nil {
+			return err
+		}
+		if err := boundary.recordEdgeX(right.edge, upper, hi, right.hi, &r.exact); err != nil {
+			return err
+		}
+		return boundary.add(lo, hi, left, right)
+	}
+	for i := 1; i < len(vertices); i++ {
+		if err := r.charge(uint64(len(prepared))); err != nil {
+			return rasterRegion{}, err
+		}
+		lo, hi := vertices[i-1], vertices[i]
+		active = active[:0]
+		for _, edge := range prepared {
+			if edge.start.Y <= lo && edge.end.Y >= hi {
+				active = append(active, edge)
+			}
+		}
+		if err := rasterBandSpans(active, band, lo, hi, regions, 1, winding, &work, rasterMaxWork, &r.exact, emit); err != nil {
+			return rasterRegion{}, err
+		}
+		if err := r.charge(work - charged); err != nil {
+			return rasterRegion{}, err
+		}
+		charged = work
+	}
+	contours, err := boundary.contours(r.charge)
+	if err != nil {
+		return rasterRegion{}, err
+	}
+	builder := strokeOutlineBuilder{fill: geometryFillBuilder{tolerance: r.options.tolerance / 2, maxEdges: rasterMaxEdges}, transform: transform, radius: radius}
+	for _, points := range contours {
+		before := len(builder.fill.edges)
+		if err := builder.boldOutline(points); err != nil {
+			return rasterRegion{}, err
+		}
+		if err := r.charge(uint64(len(builder.fill.edges) - before)); err != nil {
+			return rasterRegion{}, err
+		}
+	}
+	expanded, err := boldCancelEdges(builder.fill.edges, r.charge)
+	if err != nil {
+		return rasterRegion{}, err
+	}
+	if len(expanded) > r.edges {
+		return rasterRegion{}, fmt.Errorf("%w: bold output edge budget", ErrLimit)
+	}
+	r.edges -= len(expanded)
+	return r.region(expanded, GeometryNonZero, aliased)
+}
+
+// boldOutline 沿闭合填充轮廓向外生成半笔宽条带与凸角圆弧并加入粗体区域
+// 入参: points 实心区域位于左侧的闭合轮廓，不重复首点
+// 返回: error 坐标、圆弧或预算错误
+func (b *strokeOutlineBuilder) boldOutline(points []Point) error {
+	if len(points) < 3 {
+		return fmt.Errorf("%w: bold boundary contour", ErrInvalid)
+	}
+	previous := strokeOutlineDirection(points[len(points)-1], points[0])
+	for i, p := range points {
+		q := points[(i+1)%len(points)]
+		direction := strokeOutlineDirection(p, q)
+		normal := Point{direction.Y, -direction.X}
+		center, err := b.outlinePoint(p, Point{}, 1)
+		if err != nil {
+			return err
+		}
+		end, err := b.outlinePoint(q, Point{}, 1)
+		if err != nil {
+			return err
+		}
+		outer, err := b.outlinePoint(p, normal, b.radius)
+		if err != nil {
+			return err
+		}
+		outerEnd, err := b.outlinePoint(q, normal, b.radius)
+		if err != nil {
+			return err
+		}
+		if err := b.fill.edge(center, end); err != nil {
+			return err
+		}
+		if err := b.devicePolygon([]Point{center, outer, outerEnd, end}); err != nil {
+			return err
+		}
+		if strokeOutlineTriangleSign([3]Point{{}, previous, direction}) > 0 {
+			if err := b.round(p, Point{previous.Y, -previous.X}, normal); err != nil {
+				return err
+			}
+		}
+		previous = direction
+	}
+	return nil
+}
+
+// boldCancelEdges 抵消完全重合的反向边，保留绕数及稳定的输出顺序，不焊接近似坐标
+// 入参: edges 有限有向边, charge 工作量及取消检查函数
+// 返回: []geometryEdge 复用原缓冲区的边, error 预算或取消错误
+func boldCancelEdges(edges []geometryEdge, charge func(uint64) error) ([]geometryEdge, error) {
+	if err := charge(uint64(len(edges)) * 2); err != nil {
+		return nil, err
+	}
+	counts := make(map[geometryEdge]int, len(edges))
+	for i, edge := range edges {
+		if i%1024 == 0 {
+			if err := charge(0); err != nil {
+				return nil, err
+			}
+		}
+		direction := 1
+		if edge.start.X > edge.end.X || edge.start.X == edge.end.X && edge.start.Y > edge.end.Y {
+			edge.start, edge.end, direction = edge.end, edge.start, -1
+		}
+		counts[edge] += direction
+	}
+	result := edges[:0]
+	for i, edge := range edges {
+		if i%1024 == 0 {
+			if err := charge(0); err != nil {
+				return nil, err
+			}
+		}
+		if edge.start.X > edge.end.X || edge.start.X == edge.end.X && edge.start.Y > edge.end.Y {
+			edge.start, edge.end = edge.end, edge.start
+		}
+		count := counts[edge]
+		if count == 0 {
+			continue
+		}
+		if count < 0 {
+			counts[edge] = count + 1
+			edge.start, edge.end = edge.end, edge.start
+		} else {
+			counts[edge] = count - 1
+		}
+		result = append(result, edge)
+	}
+	return result, nil
+}
+
+// boldCanonicalZero 将负零规范为正零，避免浮点符号差异影响端点匹配
+// 入参: v 有限浮点数
+// 返回: float64 规范化后的浮点数
+func boldCanonicalZero(v float64) float64 {
+	if v == 0 {
+		return 0
+	}
+	return v
+}
+
+// recordEdgeX 记录斜边在指定纵坐标处的交点横坐标，若同边同纵坐标因近似与精确分支产生差异则统一升级为精确有理数交点
+// 入参: edge 扫描边, pos 扫描带纵坐标, y 浮点纵坐标, x 当前横坐标, exact 精确有理数预算
+// 返回: error 精确计算预算不足错误
+func (b *boldBoundary) recordEdgeX(edge rasterEdge, pos rasterBandPosition, y, x float64, exact *int) error {
+	key := boldEdgeY{line: geometryEdge{edge.start, edge.end}, y: y}
+	prev, ok := b.edgeX[key]
+	if !ok {
+		b.edgeX[key] = x
+		return nil
+	}
+	if prev == x {
+		return nil
+	}
+	if b.conflicts == nil {
+		b.conflicts = make(map[boldEdgeY]struct{})
+	}
+	if _, resolved := b.conflicts[key]; !resolved {
+		exactX, err := rasterBandExactFloat(edge, pos, exact)
+		if err != nil {
+			return err
+		}
+		b.edgeX[key] = boldCanonicalZero(exactX)
+		b.conflicts[key] = struct{}{}
+	}
+	return nil
+}
+
+// add 加入实心梯形边界，沿同一原始直线保留端点事件，避免扫描带引入额外转角
+// 入参: lo 上端纵坐标, hi 下端纵坐标, left 左侧有向原边及交点, right 右侧有向原边及交点
+// 返回: error 中间边数超限错误
+func (b *boldBoundary) add(lo, hi float64, left, right rasterBandEdge) error {
+	if b.count > b.limit-4 {
+		return fmt.Errorf("%w: bold boundary edge budget", ErrLimit)
+	}
+	b.count += 4
+	leftLine := geometryEdge{left.edge.start, left.edge.end}
+	rightLine := geometryEdge{right.edge.start, right.edge.end}
+	b.horizontal[lo] = append(b.horizontal[lo], boldBoundaryEvent{value: left.lo, point: Point{left.lo, lo}, delta: 1, line: leftLine}, boldBoundaryEvent{value: right.lo, point: Point{right.lo, lo}, delta: -1, line: rightLine})
+	b.horizontal[hi] = append(b.horizontal[hi], boldBoundaryEvent{value: left.hi, point: Point{left.hi, hi}, delta: -1, line: leftLine}, boldBoundaryEvent{value: right.hi, point: Point{right.hi, hi}, delta: 1, line: rightLine})
+	b.lines[leftLine] = append(b.lines[leftLine], boldBoundaryEvent{value: lo, point: Point{left.lo, lo}, delta: -1, line: leftLine}, boldBoundaryEvent{value: hi, point: Point{left.hi, hi}, delta: 1, line: leftLine})
+	b.lines[rightLine] = append(b.lines[rightLine], boldBoundaryEvent{value: lo, point: Point{right.lo, lo}, delta: 1, line: rightLine}, boldBoundaryEvent{value: hi, point: Point{right.hi, hi}, delta: -1, line: rightLine})
+	return nil
+}
+
+// contours 将消除内部边后的有向边连接为闭合轮廓，分支按左侧实心区域选取转向
+// 入参: charge 工作量及取消检查函数
+// 返回: [][]Point 闭合轮廓，不重复末尾首点, error 边界、预算或取消错误
+func (b *boldBoundary) contours(charge func(uint64) error) ([][]Point, error) {
+	if len(b.conflicts) != 0 {
+		for line, events := range b.lines {
+			for i := range events {
+				key := boldEdgeY{line: line, y: events[i].value}
+				if _, hit := b.conflicts[key]; hit {
+					events[i].point.X = b.edgeX[key]
+				}
+			}
+		}
+		for y, events := range b.horizontal {
+			for i := range events {
+				key := boldEdgeY{line: events[i].line, y: y}
+				if _, hit := b.conflicts[key]; hit {
+					cx := b.edgeX[key]
+					events[i].value = cx
+					events[i].point.X = cx
+				}
+			}
+		}
+	}
+	outgoing := make(map[Point][]Point)
+	add := func(a, c Point, direction int) {
+		if direction < 0 {
+			a, c = c, a
+		}
+		outgoing[a] = append(outgoing[a], c)
+	}
+	collect := func(events []boldBoundaryEvent) error {
+		if err := charge(uint64(len(events)) * uint64(1+bits.Len(uint(len(events))))); err != nil {
+			return err
+		}
+		slices.SortFunc(events, func(a, c boldBoundaryEvent) int { return cmp.Compare(a.value, c.value) })
+		winding := 0
+		var start Point
+		for i := 0; i < len(events); {
+			value, point, before := events[i].value, events[i].point, winding
+			for i < len(events) && events[i].value == value {
+				winding += events[i].delta
+				i++
+			}
+			if winding != before {
+				if before != 0 {
+					add(start, point, before)
+				}
+				start = point
+			}
+		}
+		if winding != 0 {
+			return fmt.Errorf("%w: open bold boundary interval", ErrInvalid)
+		}
+		return nil
+	}
+	for _, events := range b.lines {
+		if err := collect(events); err != nil {
+			return nil, err
+		}
+	}
+	for _, events := range b.horizontal {
+		if err := collect(events); err != nil {
+			return nil, err
+		}
+	}
+	var contours [][]Point
+	for start, next := range outgoing {
+		for len(next) != 0 {
+			if err := charge(1); err != nil {
+				return nil, err
+			}
+			previous, current := start, next[len(next)-1]
+			outgoing[start] = next[:len(next)-1]
+			points := []Point{start}
+			for current != start {
+				points = append(points, current)
+				candidates := outgoing[current]
+				if err := charge(uint64(len(candidates) + 1)); err != nil {
+					return nil, err
+				}
+				if len(candidates) == 0 {
+					return nil, fmt.Errorf("%w: open bold boundary", ErrInvalid)
+				}
+				chosen, angle := 0, math.Inf(-1)
+				incoming := strokeOutlineDirection(previous, current)
+				for i, candidate := range candidates {
+					direction := strokeOutlineDirection(current, candidate)
+					turn := math.Atan2(incoming.X*direction.Y-incoming.Y*direction.X, incoming.X*direction.X+incoming.Y*direction.Y)
+					if turn > angle {
+						chosen, angle = i, turn
+					}
+				}
+				following := candidates[chosen]
+				candidates[chosen] = candidates[len(candidates)-1]
+				outgoing[current] = candidates[:len(candidates)-1]
+				previous, current = current, following
+			}
+			if len(points) >= 3 {
+				contours = append(contours, points)
+			}
+			next = outgoing[start]
+		}
+	}
+	return contours, nil
+}
+
+// makeRasterFullMaskRow 预构建全满覆盖字节块，用于快速填充整段二值掩模
+// 返回: [256]byte 全为255的常量填充块
+func makeRasterFullMaskRow() [256]byte {
+	var row [256]byte
+	for i := range row {
+		row[i] = 255
+	}
+	return row
+}
+
+// rasterFillOnes 将目标掩模切片全部置为满覆盖255
+// 入参: dst 待填充的连续字节区间
+func rasterFillOnes(dst []byte) {
+	if len(dst) <= 16 {
+		for i := range dst {
+			dst[i] = 255
+		}
+		return
+	}
+	for offset := 0; offset < len(dst); offset += len(rasterFullMaskRow) {
+		copy(dst[offset:], rasterFullMaskRow[:])
+	}
+}
+
+// rasterRegionsCoverageBudget 按调用方预算与整数溢出防线执行区域扫描，允许显式提高像素和边数上限
+// 入参: regions 非空独立区域列表, bounds 输出像素范围, aliased 是否禁用抗锯齿, required 所需命中区域数, maxPixels 最大像素预算, maxEdges 最大边数预算, maxWork 最大扫描工作量, dst 可选复用输出掩模, scratch 可选复用工作区
+// 返回: *image.Alpha 覆盖率图像, error 参数、闭合性或资源限制错误，失败时不返回部分图像
+func rasterRegionsCoverageBudget(regions []rasterRegion, bounds image.Rectangle, aliased bool, required int, maxPixels uint64, maxEdges int, maxWork uint64, dst *image.Alpha, scratch *rasterScratch) (*image.Alpha, error) {
+	if len(regions) == 0 || bounds.Min.X > bounds.Max.X || bounds.Min.Y > bounds.Max.Y || maxEdges < 0 {
+		return nil, fmt.Errorf("%w: raster regions or bounds", ErrInvalid)
+	}
+	if len(regions) > rasterMaxRegions {
+		return nil, fmt.Errorf("%w: raster region count", ErrLimit)
+	}
+	edgeCount := 0
+	for _, region := range regions {
+		if region.rule != GeometryEvenOdd && region.rule != GeometryNonZero {
+			return nil, fmt.Errorf("%w: raster fill rule", ErrInvalid)
+		}
+		if len(region.edges) > maxEdges-edgeCount {
+			return nil, fmt.Errorf("%w: raster edge count", ErrLimit)
+		}
+		edgeCount += len(region.edges)
+	}
+	if bounds.Min.X < -(1<<30) || bounds.Min.Y < -(1<<30) || bounds.Max.X > 1<<30 || bounds.Max.Y > 1<<30 {
+		return nil, fmt.Errorf("%w: raster coordinate range", ErrLimit)
+	}
+	width64, height64 := int64(bounds.Max.X)-int64(bounds.Min.X), int64(bounds.Max.Y)-int64(bounds.Min.Y)
+	if width64 > rasterMaxDimension || height64 > rasterMaxDimension || width64 > 0 && (uint64(height64) > maxPixels/uint64(width64) || uint64(height64) > uint64(^uint(0)>>1)/uint64(width64)) {
+		return nil, fmt.Errorf("%w: raster dimensions", ErrLimit)
+	}
+	width, height := int(width64), int(height64)
+	rows := height
+	var prepared []rasterEdge
+	if scratch != nil && cap(scratch.prepared) >= edgeCount {
+		prepared = scratch.prepared[:0]
+	} else {
+		prepared = make([]rasterEdge, 0, edgeCount)
+	}
+	empty := false
+	minYFloat, maxYFloat := float64(bounds.Min.Y), float64(bounds.Max.Y)
+	for index, region := range regions {
+		before := len(prepared)
+		for _, edge := range region.edges {
+			a, b, direction := edge.start, edge.end, 1
+			if !finite4(a.X, a.Y, b.X, b.Y) {
+				return nil, fmt.Errorf("%w: non-finite raster edge", ErrInvalid)
+			}
+			if a.Y == b.Y {
+				continue
+			}
+			if a.Y > b.Y {
+				a, b, direction = b, a, -1
+			}
+			lo := max(a.Y, minYFloat)
+			hi := min(b.Y, maxYFloat)
+			if lo >= hi {
+				continue
+			}
+			first, last := 0, 0
+			if aliased {
+				first = rasterFirstSample(lo, bounds.Min.Y, rows)
+				last = rasterFirstSample(hi, bounds.Min.Y, rows)
+			} else {
+				lower := math.Nextafter(lo-minYFloat, math.Inf(-1))
+				upper := math.Nextafter(hi-minYFloat, math.Inf(1))
+				first = max(0, int(math.Floor(lower)))
+				last = min(rows, int(math.Ceil(upper)))
+			}
+			if first < last {
+				prepared = append(prepared, rasterEdge{a, b, first, last, direction, index})
+			}
+		}
+		empty = empty || len(prepared) == before
+	}
+	if scratch != nil {
+		scratch.prepared = prepared[:0]
+	}
+	pixelCount := width * height
+	var mask *image.Alpha
+	if dst != nil {
+		if cap(dst.Pix) < pixelCount {
+			dst.Pix = make([]byte, pixelCount)
+		} else {
+			dst.Pix = dst.Pix[:pixelCount]
+			clear(dst.Pix)
+		}
+		dst.Stride = width
+		dst.Rect = bounds
+		mask = dst
+	} else {
+		mask = image.NewAlpha(bounds)
+	}
+	if width == 0 || height == 0 || len(prepared) == 0 || empty && required == len(regions) {
+		return mask, nil
+	}
+	if len(prepared) <= 16 {
+		for i := 1; i < len(prepared); i++ {
+			item := prepared[i]
+			j := i - 1
+			for j >= 0 && prepared[j].first > item.first {
+				prepared[j+1] = prepared[j]
+				j--
+			}
+			prepared[j+1] = item
+		}
+	} else {
+		slices.SortFunc(prepared, func(a, b rasterEdge) int { return cmp.Compare(a.first, b.first) })
+	}
+	var active []rasterEdge
+	if scratch != nil && cap(scratch.active) >= len(prepared) {
+		active = scratch.active[:0]
+	} else {
+		active = make([]rasterEdge, 0, len(prepared))
+	}
+	var winding []int
+	if scratch != nil && cap(scratch.winding) >= len(regions) {
+		winding = scratch.winding[:len(regions)]
+	} else {
+		winding = make([]int, len(regions))
+	}
+	work, next, exact := uint64(width)*uint64(height), 0, rasterMaxExact
+	if aliased {
+		var aliasedCrossings []rasterAliasedCrossing
+		if scratch != nil && cap(scratch.aliased) >= len(prepared) {
+			aliasedCrossings = scratch.aliased[:0]
+		} else {
+			aliasedCrossings = make([]rasterAliasedCrossing, 0, len(prepared))
+		}
+		work += uint64(edgeCount) * uint64(2+2*bits.Len(uint(rows)))
+		widthBits := bits.Len(uint(width))
+		for row := 0; row < rows; row++ {
+			retained := active[:0]
+			for _, edge := range active {
+				if edge.last > row {
+					retained = append(retained, edge)
+				}
+			}
+			active = retained
+			for next < len(prepared) && prepared[next].first <= row {
+				active = append(active, prepared[next])
+				next++
+			}
+			if len(active) == 0 {
+				jump := rows
+				if next < len(prepared) {
+					jump = min(rows, prepared[next].first)
+				}
+				skip := uint64(jump - row)
+				work += skip * uint64(len(regions)) * 2
+				if work > maxWork {
+					return nil, fmt.Errorf("%w: raster scan work", ErrLimit)
+				}
+				row = jump - 1
+				continue
+			}
+			cost := 3 + bits.Len(uint(len(active))) + widthBits
+			work += (uint64(len(active))*uint64(cost) + uint64(len(regions))) * 2
+			if work > maxWork {
+				return nil, fmt.Errorf("%w: raster scan work", ErrLimit)
+			}
+			y := float64(bounds.Min.Y+row) + 0.5
+			offset := row * mask.Stride
+			if err := rasterAliasedRow(active, aliasedCrossings[:0], mask.Pix[offset:offset+width], bounds.Min.X, width, y, regions, required, winding, &exact); err != nil {
+				return nil, err
+			}
+		}
+		if scratch != nil {
+			scratch.active = active[:0]
+			scratch.aliased = aliasedCrossings[:0]
+			scratch.winding = winding
+		}
+		return mask, nil
+	}
+	var band []rasterBandEdge
+	if scratch != nil && cap(scratch.band) >= len(prepared) {
+		band = scratch.band[:0]
+	} else {
+		band = make([]rasterBandEdge, 0, len(prepared))
+	}
+	var divisions []float64
+	if scratch != nil && cap(scratch.divisions) >= 2*len(prepared)+2 {
+		divisions = scratch.divisions[:0]
+	} else {
+		divisions = make([]float64, 0, 2*len(prepared)+2)
+	}
+	var difference []float64
+	if scratch != nil && cap(scratch.difference) >= width+1 {
+		difference = scratch.difference[:width+1]
+		clear(difference)
+	} else {
+		difference = make([]float64, width+1)
+	}
+	work += uint64(edgeCount) * 3
+	for row := 0; row < rows; row++ {
+		retained := active[:0]
+		for _, edge := range active {
+			if edge.last > row {
+				retained = append(retained, edge)
+			}
+		}
+		active = retained
+		for next < len(prepared) && prepared[next].first <= row {
+			active = append(active, prepared[next])
+			next++
+		}
+		if len(active) == 0 {
+			jump := rows
+			if next < len(prepared) {
+				jump = min(rows, prepared[next].first)
+			}
+			skip := uint64(jump - row)
+			work += skip * uint64(len(regions)) * 2
+			if work > maxWork {
+				return nil, fmt.Errorf("%w: raster scan work", ErrLimit)
+			}
+			row = jump - 1
+			continue
+		}
+		lo := float64(bounds.Min.Y + row)
+		hi := float64(bounds.Min.Y + row + 1)
+		divisions = append(divisions[:0], lo, hi)
+		for _, edge := range active {
+			if edge.start.Y > lo && edge.start.Y < hi {
+				divisions = append(divisions, edge.start.Y)
+			}
+			if edge.end.Y > lo && edge.end.Y < hi {
+				divisions = append(divisions, edge.end.Y)
+			}
+		}
+		if len(divisions) > 2 {
+			slices.Sort(divisions)
+			divisions = slices.Compact(divisions)
+		}
+		cost := 3 + bits.Len(uint(len(active)))
+		work += (uint64(len(active))*uint64(cost) + uint64(len(regions))) * uint64(len(divisions))
+		if work > maxWork {
+			return nil, fmt.Errorf("%w: raster scan work", ErrLimit)
+		}
+		for i := 1; i < len(divisions); i++ {
+			if err := rasterBandSpans(active, band, divisions[i-1], divisions[i], regions, required, winding, &work, maxWork, &exact, func(lower, upper rasterBandPosition, left, right rasterBandEdge) error {
+				return rasterAreaSpan(difference, bounds.Min.X, left.lo, left.hi, right.lo, right.hi, upper.distance(lower), &work, maxWork)
+			}); err != nil {
+				return nil, err
+			}
+		}
+		coverage := 0.0
+		rowPix := mask.Pix[row*mask.Stride : row*mask.Stride+width]
+		for x := range width {
+			coverage += difference[x]
+			rowPix[x] = uint8(math.Floor(min(1, max(0, coverage))*255 + 0.5))
+		}
+		clear(difference)
+	}
+	if scratch != nil {
+		scratch.active = active[:0]
+		scratch.band = band[:0]
+		scratch.divisions = divisions[:0]
+		scratch.difference = difference
+		scratch.winding = winding
+	}
+	return mask, nil
+}
+
+// rasterFirstSample 在设备空间查找不小于端点的首个像素中心，避免相对原点换算丢失半像素边界
+// 入参: y 端点纵坐标, origin 输出起始行, rows 输出行数
+// 返回: int 首个符合条件的行下标，没有时为rows
+func rasterFirstSample(y float64, origin, rows int) int {
+	if rows <= 0 || float64(origin)+0.5 >= y {
+		return 0
+	}
+	if float64(origin+rows-1)+0.5 < y {
+		return rows
+	}
+	idx := int(math.Ceil(y - 0.5 - float64(origin)))
+	idx = max(0, min(rows, idx))
+	for idx > 0 && float64(origin+idx-1)+0.5 >= y {
+		idx--
+	}
+	for idx < rows && float64(origin+idx)+0.5 < y {
+		idx++
+	}
+	return idx
+}
+
+// rasterAliasedEdgeCol 求单条非水平边在扫描行上首个满足像素中心归属右侧的列下标，结果与二分搜索等价
+// 入参: edge 纵向递增边, origin 行起点横坐标, width 行宽, y 扫描纵坐标, exact 剩余精确计算次数
+// 返回: int 列下标[0, width], error 精确计算预算不足错误
+func rasterAliasedEdgeCol(edge rasterEdge, origin, width int, y float64, exact *int) (int, error) {
+	if edge.start.X == edge.end.X {
+		return rasterFirstSample(edge.start.X, origin, width), nil
+	}
+	if width <= 0 {
+		return 0, nil
+	}
+	firstCenter := float64(origin) + 0.5
+	if firstCenter >= max(edge.start.X, edge.end.X) {
+		return 0, nil
+	}
+	lastCenter := float64(origin+width-1) + 0.5
+	if lastCenter < min(edge.start.X, edge.end.X) {
+		return width, nil
+	}
+	dx, dy := edge.end.X-edge.start.X, edge.end.Y-edge.start.Y
+	lo, hi := 0, width
+	if dy > 0 && finite2(dx, dy) {
+		xEst := edge.start.X + (y-edge.start.Y)*(dx/dy)
+		if finite1(xEst) {
+			cand := int(math.Ceil(xEst - 0.5 - float64(origin)))
+			if cand >= 0 && cand <= width {
+				atCand := true
+				if cand < width {
+					var err error
+					atCand, err = rasterAtOrRight(edge.start, edge.end, Point{float64(origin+cand) + 0.5, y}, exact)
+					if err != nil {
+						return 0, err
+					}
+				}
+				if atCand {
+					if cand == 0 {
+						return 0, nil
+					}
+					prev, err := rasterAtOrRight(edge.start, edge.end, Point{float64(origin+cand-1) + 0.5, y}, exact)
+					if err != nil {
+						return 0, err
+					}
+					if !prev {
+						return cand, nil
+					}
+					hi = cand - 1
+				} else {
+					if cand+1 == width {
+						return width, nil
+					}
+					next, err := rasterAtOrRight(edge.start, edge.end, Point{float64(origin+cand+1) + 0.5, y}, exact)
+					if err != nil {
+						return 0, err
+					}
+					if next {
+						return cand + 1, nil
+					}
+					lo = cand + 2
+				}
+			}
+		}
+	}
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		right, err := rasterAtOrRight(edge.start, edge.end, Point{float64(origin+mid) + 0.5, y}, exact)
+		if err != nil {
+			return 0, err
+		}
+		if right {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo, nil
+}
+
+// rasterAliasedRow 按像素中心归属直接填充二值覆盖行，避免经由差分数组与浮点量化往返
+// 入参: active 当前扫描行候选边, crossings 可复用整数交点缓冲, rowPix 目标行字节切片, origin 行起点横坐标, width 行宽, y 扫描纵坐标, regions 独立区域, required 所需命中区域数, winding 区域绕数缓冲, exact 剩余精确计算次数
+// 返回: error 资源上限或边集不闭合错误
+func rasterAliasedRow(active []rasterEdge, crossings []rasterAliasedCrossing, rowPix []byte, origin, width int, y float64, regions []rasterRegion, required int, winding []int, exact *int) error {
+	for _, edge := range active {
+		if y < edge.start.Y || y >= edge.end.Y {
+			continue
+		}
+		col, err := rasterAliasedEdgeCol(edge, origin, width, y, exact)
+		if err != nil {
+			return err
+		}
+		crossings = append(crossings, rasterAliasedCrossing{col, edge.direction, edge.region})
+	}
+	n := len(crossings)
+	if n == 0 {
+		return nil
+	}
+	if n == 2 {
+		if crossings[0].col > crossings[1].col {
+			crossings[0], crossings[1] = crossings[1], crossings[0]
+		}
+	} else if n <= 16 {
+		for i := 1; i < n; i++ {
+			item := crossings[i]
+			j := i - 1
+			for j >= 0 && crossings[j].col > item.col {
+				crossings[j+1] = crossings[j]
+				j--
+			}
+			crossings[j+1] = item
+		}
+	} else {
+		slices.SortFunc(crossings, func(a, b rasterAliasedCrossing) int { return cmp.Compare(a.col, b.col) })
+	}
+	if len(regions) == 1 {
+		evenOdd := regions[0].rule == GeometryEvenOdd
+		w, previous := 0, 0
+		for i := 0; i < n; {
+			col := crossings[i].col
+			if w != 0 && previous < col {
+				rasterFillOnes(rowPix[previous:col])
+			}
+			for i < n && crossings[i].col == col {
+				if evenOdd {
+					w ^= 1
+				} else {
+					w += crossings[i].direction
+				}
+				i++
+			}
+			previous = col
+		}
+		if w != 0 {
+			return fmt.Errorf("%w: raster edges are not closed", ErrInvalid)
+		}
+		return nil
+	}
+	clear(winding)
+	covered, previous := 0, 0
+	for i := 0; i < n; {
+		col := crossings[i].col
+		if covered >= required && previous < col {
+			rasterFillOnes(rowPix[previous:col])
+		}
+		for i < n && crossings[i].col == col {
+			crossing := crossings[i]
+			before := winding[crossing.region] != 0
+			if regions[crossing.region].rule == GeometryEvenOdd {
+				winding[crossing.region] ^= 1
+			} else {
+				winding[crossing.region] += crossing.direction
+			}
+			after := winding[crossing.region] != 0
+			if before != after {
+				if after {
+					covered++
+				} else {
+					covered--
+				}
+			}
+			i++
+		}
+		previous = col
+	}
+	if covered != 0 {
+		return fmt.Errorf("%w: raster edges are not closed", ErrInvalid)
+	}
+	return nil
+}
+
+// rasterIntersection 以向外舍入区间求扫描交点横坐标，区间过宽时回退精确有理数
+// 入参: a 下纵坐标端点, b 上纵坐标端点, y 位于半开纵区间的扫描位置, exact 剩余精确计算次数
+// 返回: float64 交点横坐标, error 精确计算预算不足错误
+func rasterIntersection(a, b Point, y float64, exact *int) (float64, error) {
+	if a.X == b.X || y == a.Y {
+		return a.X, nil
+	}
+	negative, positive := math.Inf(-1), math.Inf(1)
+	n, d, dx := y-a.Y, b.Y-a.Y, b.X-a.X
+	dlo, dhi := math.Nextafter(d, negative), math.Nextafter(d, positive)
+	if finite4(n, d, dx, dlo) && finite1(dhi) && dlo > 0 {
+		tlo := max(0, math.Nextafter(max(0, math.Nextafter(n, negative))/dhi, negative))
+		thi := min(1, math.Nextafter(math.Nextafter(n, positive)/dlo, positive))
+		dxlo, dxhi := math.Nextafter(dx, negative), math.Nextafter(dx, positive)
+		p0, p1, p2, p3 := tlo*dxlo, tlo*dxhi, thi*dxlo, thi*dxhi
+		lo := math.Nextafter(a.X+math.Nextafter(min(p0, p1, p2, p3), negative), negative)
+		hi := math.Nextafter(a.X+math.Nextafter(max(p0, p1, p2, p3), positive), positive)
+		spacing := max(math.Abs(math.Nextafter(lo, positive)-lo), math.Abs(math.Nextafter(hi, positive)-hi))
+		if finite3(lo, hi, spacing) && hi-lo <= max(1e-9, 16*spacing) {
+			return lo + (hi-lo)/2, nil
+		}
+	}
+	x, err := rasterExactIntersection(a, b, y, exact)
+	if err != nil {
+		return 0, err
+	}
+	result, _ := x.Float64()
+	return result, nil
+}
+
+// rasterExactIntersection 以精确有理数计算非水平边在给定纵坐标处的横坐标
+// 入参: a 下纵坐标端点, b 上纵坐标端点, y 位于闭区间的纵坐标, exact 剩余精确计算次数
+// 返回: *big.Rat 精确交点横坐标, error 精确计算预算不足错误
+func rasterExactIntersection(a, b Point, y float64, exact *int) (*big.Rat, error) {
+	if err := rasterExactCharge(exact); err != nil {
+		return nil, err
+	}
+	return rasterRationalIntersection(a, b, new(big.Rat).SetFloat64(y)), nil
+}
+
+// rasterRationalIntersection 在调用方已计入预算后计算精确纵坐标处的直线交点
+// 入参: a 下纵坐标端点, b 上纵坐标端点, y 精确纵坐标
+// 返回: *big.Rat 精确交点横坐标
+func rasterRationalIntersection(a, b Point, y *big.Rat) *big.Rat {
+	ax, ay := new(big.Rat).SetFloat64(a.X), new(big.Rat).SetFloat64(a.Y)
+	x := new(big.Rat).Sub(new(big.Rat).SetFloat64(b.X), ax)
+	x.Mul(x, new(big.Rat).Sub(y, ay))
+	x.Quo(x, new(big.Rat).Sub(new(big.Rat).SetFloat64(b.Y), ay))
+	x.Add(x, ax)
+	return x
+}
+
+// rasterAtOrRight 判断像素中心是否位于纵向递增边的右侧或边上，近共线及溢出时使用精确有理数
+// 入参: a 下纵坐标端点, b 上纵坐标端点, p 待测像素中心, exact 剩余精确计算次数
+// 返回: bool 是否位于边上或右侧, error 精确计算预算不足错误
+func rasterAtOrRight(a, b, p Point, exact *int) (bool, error) {
+	if p.X >= max(a.X, b.X) {
+		return true, nil
+	}
+	if p.X < min(a.X, b.X) {
+		return false, nil
+	}
+	left, right := (b.X-a.X)*(p.Y-a.Y), (p.X-a.X)*(b.Y-a.Y)
+	errorBound := (math.Abs(left)+math.Abs(right))*rasterAtOrRightEps + 16*math.SmallestNonzeroFloat64
+	difference := left - right
+	if finite4(left, right, errorBound, difference) && math.Abs(difference) > errorBound {
+		return difference < 0, nil
+	}
+	if err := rasterExactCharge(exact); err != nil {
+		return false, err
+	}
+	ax, ay := new(big.Rat).SetFloat64(a.X), new(big.Rat).SetFloat64(a.Y)
+	bx, by := new(big.Rat).SetFloat64(b.X), new(big.Rat).SetFloat64(b.Y)
+	px, py := new(big.Rat).SetFloat64(p.X), new(big.Rat).SetFloat64(p.Y)
+	l := new(big.Rat).Mul(new(big.Rat).Sub(bx, ax), new(big.Rat).Sub(py, ay))
+	r := new(big.Rat).Mul(new(big.Rat).Sub(px, ax), new(big.Rat).Sub(by, ay))
+	return l.Cmp(r) <= 0, nil
+}
+
+// buildRasterRegionYIndex 为视觉画刷内部填充区域构建按minY升序排列及前缀maxY加速索引
+// 入参: region 待索引填充区域
+// 返回: *rasterRegionYIndex 只读Y轴区间索引，无有效非水平边时返回nil
+func buildRasterRegionYIndex(region rasterRegion) *rasterRegionYIndex {
+	if len(region.edges) == 0 {
+		return nil
+	}
+	edges := make([]rasterRegionYEdge, 0, len(region.edges))
+	minX, minY, maxY := math.Inf(1), math.Inf(1), math.Inf(-1)
+	for _, edge := range region.edges {
+		a, b, dir := edge.start, edge.end, 1
+		if a.Y == b.Y {
+			continue
+		}
+		if a.Y > b.Y {
+			a, b, dir = b, a, -1
+		}
+		loX, hiX := min(a.X, b.X), max(a.X, b.X)
+		edges = append(edges, rasterRegionYEdge{a: a, b: b, minX: loX, maxX: hiX, direction: dir})
+		if loX < minX {
+			minX = loX
+		}
+		if a.Y < minY {
+			minY = a.Y
+		}
+		if b.Y > maxY {
+			maxY = b.Y
+		}
+	}
+	if len(edges) == 0 {
+		return nil
+	}
+	slices.SortFunc(edges, func(u, v rasterRegionYEdge) int {
+		return cmp.Compare(u.a.Y, v.a.Y)
+	})
+	prefixMaxY := make([]float64, len(edges))
+	curMax := edges[0].b.Y
+	for i := range edges {
+		if edges[i].b.Y > curMax {
+			curMax = edges[i].b.Y
+		}
+		prefixMaxY[i] = curMax
+	}
+	return &rasterRegionYIndex{
+		minX:       minX,
+		minY:       minY,
+		maxY:       maxY,
+		edges:      edges,
+		prefixMaxY: prefixMaxY,
+	}
+}
+
+// rasterAtOrRightAtomic 在并发射线判定中执行浮点快速滤网并在临界不确定区间以无锁原子方式扣减精确算术预算
+// 入参: a 下纵坐标端点, b 上纵坐标端点, p 待测像素位置, exact 原子共享精确计算预算
+// 返回: bool 是否位于边上或右侧, error 精确计算预算不足错误
+func rasterAtOrRightAtomic(a, b, p Point, exact *atomic.Int64) (bool, error) {
+	if p.X >= max(a.X, b.X) {
+		return true, nil
+	}
+	if p.X < min(a.X, b.X) {
+		return false, nil
+	}
+	left, right := (b.X-a.X)*(p.Y-a.Y), (p.X-a.X)*(b.Y-a.Y)
+	errorBound := (math.Abs(left)+math.Abs(right))*rasterAtOrRightEps + 16*math.SmallestNonzeroFloat64
+	difference := left - right
+	if finite4(left, right, errorBound, difference) && math.Abs(difference) > errorBound {
+		return difference < 0, nil
+	}
+	for {
+		cur := exact.Load()
+		if cur <= 0 {
+			return false, fmt.Errorf("%w: raster exact arithmetic work", ErrLimit)
+		}
+		if exact.CompareAndSwap(cur, cur-1) {
+			break
+		}
+	}
+	ax, ay := new(big.Rat).SetFloat64(a.X), new(big.Rat).SetFloat64(a.Y)
+	bx, by := new(big.Rat).SetFloat64(b.X), new(big.Rat).SetFloat64(b.Y)
+	px, py := new(big.Rat).SetFloat64(p.X), new(big.Rat).SetFloat64(p.Y)
+	l := new(big.Rat).Mul(new(big.Rat).Sub(bx, ax), new(big.Rat).Sub(py, ay))
+	r := new(big.Rat).Mul(new(big.Rat).Sub(px, ax), new(big.Rat).Sub(by, ay))
+	return l.Cmp(r) <= 0, nil
+}
+
+// rasterExactCharge 在分配高精度数值前扣减共享预算
+// 入参: remaining 剩余精确计算次数
+// 返回: error 预算耗尽错误
+func rasterExactCharge(remaining *int) error {
+	if *remaining <= 0 {
+		return fmt.Errorf("%w: raster exact arithmetic work", ErrLimit)
+	}
+	*remaining--
+	return nil
+}
+
+// rasterAreaSpan 在指定扫描工作上限内将非交叉梯形与单位像素的精确相交面积累加到差分行
+// 入参: difference 带末尾哨兵的差分行, origin 行起点, left0 上端左边界, left1 下端左边界, right0 上端右边界, right1 下端右边界, height 正且不超过1的扫描带高度, work 累计工作量, maxWork 扫描工作预算上限
+// 返回: error 参数、数值表示或工作预算错误
+func rasterAreaSpan(difference []float64, origin int, left0, left1, right0, right1, height float64, work *uint64, maxWork uint64) error {
+	if work == nil {
+		return fmt.Errorf("%w: nil raster area work counter", ErrInvalid)
+	}
+	if err := rasterSweepCharge(work, 16, maxWork); err != nil {
+		return err
+	}
+	if len(difference) == 0 || !(finite4(left0, left1, right0, right1) && finite1(height)) || height <= 0 || height > 1 || left0 > right0 || left1 > right1 {
+		return fmt.Errorf("%w: raster area span parameters", ErrInvalid)
+	}
+	width := len(difference) - 1
+	if width > rasterMaxDimension || origin < -(1<<30) || origin > 1<<30 || int64(origin)+int64(width) > 1<<30 {
+		return fmt.Errorf("%w: raster area row range", ErrLimit)
+	}
+	if width == 0 || left0 == right0 && left1 == right1 {
+		return nil
+	}
+	low, high := float64(origin), float64(origin+width)
+	leftMin, leftMax := min(left0, left1), max(left0, left1)
+	rightMin, rightMax := min(right0, right1), max(right0, right1)
+	if leftMin >= high || rightMax <= low {
+		return nil
+	}
+	leftStart := int(math.Floor(max(low, min(high, leftMin))) - low)
+	leftEnd := int(math.Ceil(max(low, min(high, leftMax))) - low)
+	rightStart := int(math.Floor(max(low, min(high, rightMin))) - low)
+	rightEnd := int(math.Ceil(max(low, min(high, rightMax))) - low)
+	if leftEnd < rightStart {
+		if err := rasterSweepCharge(work, 2, maxWork); err != nil {
+			return err
+		}
+		if err := rasterAreaAdd(difference, leftEnd, rightStart, height); err != nil {
+			return err
+		}
+	}
+	if rightStart <= leftEnd {
+		leftEnd, rightStart = max(leftEnd, rightEnd), rightEnd
+	}
+	var left, right rasterAreaBoundary
+	var bandHeight, a, l, r big.Rat
+	ready := false
+	intervals := [2][2]int{{leftStart, leftEnd}, {rightStart, rightEnd}}
+	for _, interval := range intervals {
+		for i := interval[0]; i < interval[1]; i++ {
+			if err := rasterSweepCharge(work, 8, maxWork); err != nil {
+				return err
+			}
+			x := float64(origin + i)
+			area := 0.0
+			if rasterAreaLinear(leftMin, leftMax, x) && rasterAreaLinear(rightMin, rightMax, x) {
+				w0 := max(x, min(x+1, right0)) - max(x, min(x+1, left0))
+				w1 := max(x, min(x+1, right1)) - max(x, min(x+1, left1))
+				sum := w0 + w1
+				if sum >= 0x1p-500 && height >= 0x1p-500 {
+					area = (sum * height) * 0.5
+				} else if sum != 0 {
+					m, e := math.Frexp(sum)
+					h, he := math.Frexp(height)
+					area = math.Ldexp(m*h, e+he-1)
+				}
+			} else {
+				if err := rasterSweepCharge(work, 32, maxWork); err != nil {
+					return err
+				}
+				var accepted bool
+				area, accepted = rasterAreaFast(leftMin, leftMax, rightMin, rightMax, x, height)
+				if accepted {
+					if err := rasterAreaAdd(difference, i, i+1, area); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := rasterSweepCharge(work, 128, maxWork); err != nil {
+					return err
+				}
+				if !ready {
+					if err := rasterSweepCharge(work, 32, maxWork); err != nil {
+						return err
+					}
+					left.init(leftMin, leftMax)
+					right.init(rightMin, rightMax)
+					bandHeight.SetFloat64(height)
+					ready = true
+				}
+				left.integral(&l, int64(origin+i))
+				right.integral(&r, int64(origin+i))
+				a.Sub(&r, &l)
+				a.Mul(&a, &bandHeight)
+				area, _ = a.Float64()
+			}
+			if !finite1(area) || area < 0 || area > height {
+				return fmt.Errorf("%w: raster area numerical range", ErrLimit)
+			}
+			if err := rasterAreaAdd(difference, i, i+1, area); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// rasterAreaLinear 判断截断到像素范围的边界在整个扫描带内是否为单个线性函数
+// 入参: low 横坐标最小值, high 横坐标最大值, x 像素左边界
+// 返回: bool 是否无需分段积分
+func rasterAreaLinear(low, high, x float64) bool {
+	return high <= x || low >= x+1 || low >= x && high <= x+1
+}
+
+// rasterAreaFast 在严格正面积且绝对与相对误差均满足容差界时执行浮点解析积分
+// 入参: leftMin 左边界最小值, leftMax 左边界最大值, rightMin 右边界最小值, rightMax 右边界最大值, x 像素左边界, height 带高度
+// 返回: float64 面积近似值, bool 是否满足误差界
+func rasterAreaFast(leftMin, leftMax, rightMin, rightMax, x, height float64) (float64, bool) {
+	left := rasterAreaFloatIntegral(leftMin, leftMax, x)
+	right := rasterAreaFloatIntegral(rightMin, rightMax, x)
+	area := right.sub(left).mul(rasterAreaInterval{height, height})
+	if !finite2(area.low, area.high) || area.low <= 0 {
+		return 0, false
+	}
+	area.high = min(area.high, height)
+	if area.high < area.low {
+		return 0, false
+	}
+	width := math.Nextafter(area.high-area.low, math.Inf(1))
+	relative := math.Nextafter(area.low*0x1p-30, math.Inf(-1))
+	if width < 0 || width > 0x1p-46 || width > relative {
+		return 0, false
+	}
+	return area.low + (area.high-area.low)/2, true
+}
+
+// rasterAreaFloatIntegral 用向外舍入区间包围截断线性边界的解析积分
+// 入参: low 边界最小横坐标, high 边界最大横坐标, x 像素左边界
+// 返回: rasterAreaInterval 积分区间，非有限区间由调用者回退精确运算
+func rasterAreaFloatIntegral(low, high, x float64) rasterAreaInterval {
+	if high <= x {
+		return rasterAreaInterval{}
+	}
+	if low >= x+1 {
+		return rasterAreaInterval{1, 1}
+	}
+	start := rasterAreaInterval{x, x}
+	if low == high {
+		return (rasterAreaInterval{low, low}).sub(start)
+	}
+	lo, hi := max(low, x), min(high, x+1)
+	a, b := rasterAreaInterval{lo, lo}, rasterAreaInterval{hi, hi}
+	numerator := b.sub(a).mul(a.sub(start).add(b.sub(start))).mul(rasterAreaInterval{0.5, 0.5})
+	upper, lower := rasterAreaInterval{high, high}, rasterAreaInterval{low, low}
+	if high > x+1 {
+		numerator = numerator.add(upper.sub(rasterAreaInterval{x + 1, x + 1}))
+	}
+	return numerator.quo(upper.sub(lower))
+}
+
+// add 包围两个区间的和
+// 入参: other 加数区间
+// 返回: rasterAreaInterval 向外舍入的结果
+func (v rasterAreaInterval) add(other rasterAreaInterval) rasterAreaInterval {
+	return rasterAreaInterval{math.Nextafter(v.low+other.low, math.Inf(-1)), math.Nextafter(v.high+other.high, math.Inf(1))}
+}
+
+// sub 包围两个区间的差
+// 入参: other 减数区间
+// 返回: rasterAreaInterval 向外舍入的结果
+func (v rasterAreaInterval) sub(other rasterAreaInterval) rasterAreaInterval {
+	return rasterAreaInterval{math.Nextafter(v.low-other.high, math.Inf(-1)), math.Nextafter(v.high-other.low, math.Inf(1))}
+}
+
+// mul 包围已知非负量的乘积，区间与非负域相交不丢失精确结果
+// 入参: other 已知非负乘数的区间
+// 返回: rasterAreaInterval 向外舍入的结果
+func (v rasterAreaInterval) mul(other rasterAreaInterval) rasterAreaInterval {
+	return rasterAreaInterval{max(0, math.Nextafter(max(0, v.low)*max(0, other.low), math.Inf(-1))), math.Nextafter(v.high*other.high, math.Inf(1))}
+}
+
+// quo 包围已知非负分子的商，无法证明除数严格为正时标记为不可用区间
+// 入参: other 正除数的区间
+// 返回: rasterAreaInterval 向外舍入的结果，非法除数区间返回非有限值
+func (v rasterAreaInterval) quo(other rasterAreaInterval) rasterAreaInterval {
+	if other.low <= 0 || !finite2(other.low, other.high) {
+		return rasterAreaInterval{math.NaN(), math.NaN()}
+	}
+	return rasterAreaInterval{max(0, math.Nextafter(max(0, v.low)/other.high, math.Inf(-1))), math.Nextafter(v.high/other.low, math.Inf(1))}
+}
+
+// rasterAreaAdd 更新差分区间两端，仅读取待改元素，不扫描整行
+// 入参: difference 差分行, start 起始索引, end 结束索引, area 单位像素覆盖面积
+// 返回: error 原值非法或累加溢出错误
+func rasterAreaAdd(difference []float64, start, end int, area float64) error {
+	if area == 0 || start == end {
+		return nil
+	}
+	if !finite2(difference[start], difference[end]) {
+		return fmt.Errorf("%w: non-finite raster difference entry", ErrInvalid)
+	}
+	a, b := difference[start]+area, difference[end]-area
+	if !finite2(a, b) {
+		return fmt.Errorf("%w: raster difference accumulation overflow", ErrLimit)
+	}
+	difference[start], difference[end] = a, b
+	return nil
+}
+
+// init 以浮点输入的精确有理数值初始化边界，允许端点差超过浮点上限
+// 入参: low 横坐标最小值, high 横坐标最大值
+func (b *rasterAreaBoundary) init(low, high float64) {
+	b.low.SetFloat64(low)
+	b.high.SetFloat64(high)
+	b.width.Sub(&b.high, &b.low)
+}
+
+// integral 精确计算整个单位参数带内clamp(edge(t)-x,0,1)的积分
+// 入参: result 结果接收值, x 像素左边界
+func (b *rasterAreaBoundary) integral(result *big.Rat, x int64) {
+	var start, end, low, high, value, term big.Rat
+	start.SetInt64(x)
+	end.SetInt64(x + 1)
+	result.SetInt64(0)
+	if b.high.Cmp(&start) <= 0 {
+		return
+	}
+	if b.low.Cmp(&end) >= 0 {
+		result.SetInt64(1)
+		return
+	}
+	if b.width.Sign() == 0 {
+		result.Sub(&b.low, &start)
+		return
+	}
+	low.Set(&b.low)
+	if low.Cmp(&start) < 0 {
+		low.Set(&start)
+	}
+	high.Set(&b.high)
+	if high.Cmp(&end) > 0 {
+		high.Set(&end)
+	}
+	if high.Cmp(&low) > 0 {
+		value.Sub(&high, &low)
+		term.Sub(&low, &start)
+		high.Sub(&high, &start)
+		term.Add(&term, &high)
+		value.Mul(&value, &term)
+		term.SetInt64(2)
+		result.Quo(&value, &term)
+	}
+	if b.high.Cmp(&end) > 0 {
+		value.Sub(&b.high, &end)
+		result.Add(result, &value)
+	}
+	result.Quo(result, &b.width)
+}
+
+// rasterBandSpans 在指定扫描工作上限内按精确交叉事件划分扫描带，输出满足填充规则的非交叉梯形
+// 入参: active 候选边, band 可复用缓冲区, lo 起始纵坐标, hi 结束纵坐标, regions 独立区域, required 所需命中区域数, winding 绕数缓冲区, work 累计工作量, maxWork 扫描工作预算上限, exact 精确计算预算, emit 梯形接收函数
+// 返回: error 边集、数值、预算或接收函数错误
+func rasterBandSpans(active []rasterEdge, band []rasterBandEdge, lo, hi float64, regions []rasterRegion, required int, winding []int, work *uint64, maxWork uint64, exact *int, emit func(rasterBandPosition, rasterBandPosition, rasterBandEdge, rasterBandEdge) error) error {
+	lower, upper := rasterBandPosition{value: lo}, rasterBandPosition{value: hi}
+	for lower.compare(upper) < 0 {
+		cost := uint64(len(active))*uint64(6+bits.Len(uint(len(active)))) + uint64(len(regions))
+		if err := rasterSweepCharge(work, cost, maxWork); err != nil {
+			return err
+		}
+		band = band[:0]
+		for _, edge := range active {
+			if edge.start.Y >= hi || edge.end.Y <= lo {
+				continue
+			}
+			if edge.start.X == edge.end.X {
+				band = append(band, rasterBandEdge{edge, edge.start.X, edge.start.X})
+				continue
+			}
+			x0, err := rasterBandIntersection(edge, lower, exact)
+			if err != nil {
+				return err
+			}
+			x1, err := rasterBandIntersection(edge, upper, exact)
+			if err != nil {
+				return err
+			}
+			band = append(band, rasterBandEdge{edge, x0, x1})
+		}
+		if len(band) == 2 {
+			order, err := rasterBandCompare(band[0], band[1], lower, upper, exact)
+			if err != nil {
+				return err
+			}
+			if order > 0 {
+				band[0], band[1] = band[1], band[0]
+			}
+		} else if len(band) > 2 {
+			var sortErr error
+			slices.SortFunc(band, func(a, b rasterBandEdge) int {
+				if sortErr != nil {
+					return cmp.Compare(a.lo, b.lo)
+				}
+				order, err := rasterBandCompare(a, b, lower, upper, exact)
+				sortErr = err
+				return order
+			})
+			if sortErr != nil {
+				return sortErr
+			}
+		}
+		next := upper
+		for i := 1; i < len(band); i++ {
+			a, b := band[i-1], band[i]
+			order, err := rasterBandCompareAt(a.edge, b.edge, upper, a.hi, b.hi, exact)
+			if err != nil {
+				return err
+			}
+			if order <= 0 {
+				continue
+			}
+			y, err := rasterCrossingY(a.edge, b.edge, exact)
+			if err != nil {
+				return err
+			}
+			if y != nil {
+				position := rasterBandPosition{exact: y}
+				if position.compare(lower) > 0 && position.compare(next) < 0 {
+					next = position
+				}
+			}
+		}
+		if next.exact != nil {
+			for i := range band {
+				x, err := rasterBandIntersection(band[i].edge, next, exact)
+				if err != nil {
+					return err
+				}
+				band[i].hi = x
+			}
+		}
+		height := next.distance(lower)
+		clear(winding)
+		covered := 0
+		for i, edge := range band {
+			if covered >= required && i != 0 && height > 0 {
+				left, right := band[i-1], edge
+				if left.lo > right.lo || left.hi > right.hi {
+					var err error
+					left.lo, err = rasterBandExactFloat(left.edge, lower, exact)
+					if err != nil {
+						return err
+					}
+					right.lo, err = rasterBandExactFloat(right.edge, lower, exact)
+					if err != nil {
+						return err
+					}
+					left.hi, err = rasterBandExactFloat(left.edge, next, exact)
+					if err != nil {
+						return err
+					}
+					right.hi, err = rasterBandExactFloat(right.edge, next, exact)
+					if err != nil {
+						return err
+					}
+				}
+				if err := emit(lower, next, left, right); err != nil {
+					return err
+				}
+			}
+			index := edge.edge.region
+			before := winding[index] != 0
+			if regions[index].rule == GeometryEvenOdd {
+				winding[index] ^= 1
+			} else {
+				winding[index] += edge.edge.direction
+			}
+			after := winding[index] != 0
+			if before != after {
+				if after {
+					covered++
+				} else {
+					covered--
+				}
+			}
+		}
+		if covered != 0 {
+			return fmt.Errorf("%w: raster edges are not closed", ErrInvalid)
+		}
+		lower = next
+	}
+	return nil
+}
+
+// rasterBandIntersection 求扫描带端点与边的交点，保留边端点的原始坐标
+// 入参: edge 纵向递增边, y 扫描带端点, exact 剩余精确计算次数
+// 返回: float64 交点横坐标, error 精确计算预算不足错误
+func rasterBandIntersection(edge rasterEdge, y rasterBandPosition, exact *int) (float64, error) {
+	if edge.start.X == edge.end.X {
+		return edge.start.X, nil
+	}
+	if y.exact != nil {
+		return rasterBandExactFloat(edge, y, exact)
+	}
+	if y.value == edge.end.Y {
+		return edge.end.X, nil
+	}
+	return rasterIntersection(edge.start, edge.end, y.value, exact)
+}
+
+// rational 返回纵坐标的只读精确值，普通顶点按需转换
+// 返回: *big.Rat 不可由调用方修改的纵坐标
+func (p rasterBandPosition) rational() *big.Rat {
+	if p.exact != nil {
+		return p.exact
+	}
+	return new(big.Rat).SetFloat64(p.value)
+}
+
+// compare 精确比较扫描带纵坐标，不把交叉事件舍入到邻近顶点
+// 入参: other 待比较纵坐标
+// 返回: int 比较结果
+func (p rasterBandPosition) compare(other rasterBandPosition) int {
+	if p.exact == nil && other.exact == nil {
+		return cmp.Compare(p.value, other.value)
+	}
+	return p.rational().Cmp(other.rational())
+}
+
+// distance 将两个精确纵坐标的差舍入为面积积分所需的高度
+// 入参: lower 扫描带起点
+// 返回: float64 非负扫描带高度
+func (p rasterBandPosition) distance(lower rasterBandPosition) float64 {
+	if p.exact == nil && lower.exact == nil {
+		return p.value - lower.value
+	}
+	value, _ := new(big.Rat).Sub(p.rational(), lower.rational()).Float64()
+	return value
+}
+
+// rasterBandExactFloat 在精确扫描带纵坐标处计算交点，最后才舍入横坐标
+// 入参: edge 纵向递增边, position 扫描带纵坐标, exact 剩余精确计算次数
+// 返回: float64 交点横坐标, error 精确计算预算不足错误
+func rasterBandExactFloat(edge rasterEdge, position rasterBandPosition, exact *int) (float64, error) {
+	if err := rasterExactCharge(exact); err != nil {
+		return 0, err
+	}
+	x, _ := rasterRationalIntersection(edge.start, edge.end, position.rational()).Float64()
+	return x, nil
+}
+
+// rasterBandCompareAt 比较两条边在指定纵坐标处的横坐标，近重合时改用精确运算
+// 入参: a 第一条边, b 第二条边, position 指定纵坐标, ax 第一条边的近似横坐标, bx 第二条边的近似横坐标, exact 剩余精确计算次数
+// 返回: int 横坐标比较结果, error 精确计算预算不足错误
+func rasterBandCompareAt(a, b rasterEdge, position rasterBandPosition, ax, bx float64, exact *int) (int, error) {
+	if a.start == b.start && a.end == b.end {
+		return 0, nil
+	}
+	av := a.start.X == a.end.X || position.exact == nil && (position.value == a.start.Y || position.value == a.end.Y)
+	bv := b.start.X == b.end.X || position.exact == nil && (position.value == b.start.Y || position.value == b.end.Y)
+	if av && bv {
+		return cmp.Compare(ax, bx), nil
+	}
+	spacing := max(math.Abs(math.Nextafter(ax, math.Inf(1))-ax), math.Abs(math.Nextafter(bx, math.Inf(1))-bx))
+	if math.Abs(ax-bx) > max(2e-9, 64*spacing) {
+		return cmp.Compare(ax, bx), nil
+	}
+	if err := rasterExactCharge(exact); err != nil {
+		return 0, err
+	}
+	x := rasterRationalIntersection(a.start, a.end, position.rational())
+	if err := rasterExactCharge(exact); err != nil {
+		return 0, err
+	}
+	y := rasterRationalIntersection(b.start, b.end, position.rational())
+	return x.Cmp(y), nil
+}
+
+// rasterBandCompare 比较扫描带起点处的边顺序，近重合时用原始端点精确判定并以终点顺序消除歧义
+// 入参: a 第一条扫描带边, b 第二条扫描带边, lo 扫描带起点, hi 扫描带终点, exact 剩余精确计算次数
+// 返回: int 从左到右的比较结果, error 精确计算预算不足错误
+func rasterBandCompare(a, b rasterBandEdge, lo, hi rasterBandPosition, exact *int) (int, error) {
+	if a.edge.start == b.edge.start && a.edge.end == b.edge.end {
+		return 0, nil
+	}
+	order, err := rasterBandCompareAt(a.edge, b.edge, lo, a.lo, b.lo, exact)
+	if err != nil || order != 0 {
+		return order, err
+	}
+	order, err = rasterBandCompareAt(a.edge, b.edge, hi, a.hi, b.hi, exact)
+	if err != nil || order != 0 {
+		return order, err
+	}
+	if order := cmp.Compare(a.edge.start.X, b.edge.start.X); order != 0 {
+		return order, nil
+	}
+	if order := cmp.Compare(a.edge.start.Y, b.edge.start.Y); order != 0 {
+		return order, nil
+	}
+	if order := cmp.Compare(a.edge.end.X, b.edge.end.X); order != 0 {
+		return order, nil
+	}
+	return cmp.Compare(a.edge.end.Y, b.edge.end.Y), nil
+}
+
+// rasterCrossingY 用原始端点精确求两条非水平直线的交叉纵坐标，避免大坐标下斜率相减失真
+// 入参: a 第一条纵向递增边, b 第二条纵向递增边, exact 剩余精确计算次数
+// 返回: *big.Rat 精确交叉纵坐标，平行时为nil, error 精确计算预算不足错误
+func rasterCrossingY(a, b rasterEdge, exact *int) (*big.Rat, error) {
+	if err := rasterExactCharge(exact); err != nil {
+		return nil, err
+	}
+	ax, ay := new(big.Rat).SetFloat64(a.start.X), new(big.Rat).SetFloat64(a.start.Y)
+	bx, by := new(big.Rat).SetFloat64(b.start.X), new(big.Rat).SetFloat64(b.start.Y)
+	ad := new(big.Rat).Sub(new(big.Rat).SetFloat64(a.end.Y), ay)
+	bd := new(big.Rat).Sub(new(big.Rat).SetFloat64(b.end.Y), by)
+	as := new(big.Rat).Quo(new(big.Rat).Sub(new(big.Rat).SetFloat64(a.end.X), ax), ad)
+	bs := new(big.Rat).Quo(new(big.Rat).Sub(new(big.Rat).SetFloat64(b.end.X), bx), bd)
+	denominator := new(big.Rat).Sub(as, bs)
+	if denominator.Sign() == 0 {
+		return nil, nil
+	}
+	numerator := new(big.Rat).Sub(bx, ax)
+	numerator.Add(numerator, new(big.Rat).Mul(as, ay))
+	numerator.Sub(numerator, new(big.Rat).Mul(bs, by))
+	return numerator.Quo(numerator, denominator), nil
+}
+
+// rasterSweepCharge 在执行扫描带或面积积分前按指定上限检查并累计计算量
+// 入参: work 已使用计算量, cost 待执行计算量, maxWork 扫描工作预算上限
+// 返回: error 计算量超过预算上限错误
+func rasterSweepCharge(work *uint64, cost, maxWork uint64) error {
+	if *work > maxWork || cost > maxWork-*work {
+		return fmt.Errorf("%w: raster scan work", ErrLimit)
+	}
+	*work += cost
+	return nil
 }

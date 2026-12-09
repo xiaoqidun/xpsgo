@@ -147,16 +147,6 @@ func (p *Package) MovePage(docIndex, pageIndex, targetDocIndex, targetPageIndex 
 	})
 }
 
-// movePage 更新已校验位置的页面索引，调用方持有写锁且拥有页面切片
-// 入参: document 来源文档序号, index 来源页面序号, target 目标文档序号, position 移动后的页面序号
-func (p *Package) movePage(document, index, target, position int) {
-	page := p.documents[document].Pages[index]
-	p.documents[document].Pages = slices.Delete(p.documents[document].Pages, index, index+1)
-	p.documents[target].Pages = slices.Insert(p.documents[target].Pages, position, page)
-	p.dirty[strings.ToLower(p.documents[document].Part)] = true
-	p.dirty[strings.ToLower(p.documents[target].Part)] = true
-}
-
 // DeletePage 删除页面及其源关系并更新故事页码，不删除共享资源
 // 删除后允许暂时空文档，写出时仍要求每个文档至少有一页
 // 入参: docIndex 文档序号, pageIndex 文档内页面序号
@@ -179,15 +169,6 @@ func (p *Package) DeletePage(docIndex, pageIndex int) error {
 		target.deletePage(docIndex, pageIndex)
 		return nil
 	})
-}
-
-// deletePage 删除已校验的页面及其源关系，调用方持有写锁且拥有页面切片
-// 入参: document 文档序号, index 文档内页面序号
-func (p *Package) deletePage(document, index int) {
-	p.removePart(p.documents[document].Pages[index].Part)
-	p.documents[document].Pages = slices.Delete(p.documents[document].Pages, index, index+1)
-	p.pageCount--
-	p.dirty[strings.ToLower(p.documents[document].Part)] = true
 }
 
 // MoveDocument 调整文档序列中的顺序并同步文档目录引用，不改变文档部件和页面内容
@@ -216,15 +197,6 @@ func (p *Package) MoveDocument(docIndex, position int) error {
 	})
 }
 
-// moveDocument 调整已校验的文档顺序并标记序列变更，调用方须持有写锁
-// 入参: docIndex 来源文档序号, position 目标文档序号
-func (p *Package) moveDocument(docIndex, position int) {
-	document := p.documents[docIndex]
-	p.documents = slices.Delete(p.documents, docIndex, docIndex+1)
-	p.documents = slices.Insert(p.documents, position, document)
-	p.dirty[strings.ToLower(p.sequence)] = true
-}
-
 // DeleteDocument 删除指定文档及其全部页面和源关系并同步保留文档的目录引用，不隐式删除共享资源
 // 入参: docIndex 文档序号
 // 返回: error 序号、结构或限制错误
@@ -251,18 +223,6 @@ func (p *Package) DeleteDocument(docIndex int) error {
 		target.deleteDocument(docIndex)
 		return nil
 	})
-}
-
-// deleteDocument 删除已校验文档及其全部页面和源关系，调用方须持有写锁
-// 入参: docIndex 待删除文档序号
-func (p *Package) deleteDocument(docIndex int) {
-	for _, page := range p.documents[docIndex].Pages {
-		p.removePart(page.Part)
-	}
-	p.pageCount -= len(p.documents[docIndex].Pages)
-	p.removePart(p.documents[docIndex].Part)
-	p.documents = slices.Delete(p.documents, docIndex, docIndex+1)
-	p.dirty[strings.ToLower(p.sequence)] = true
 }
 
 // DeleteCoreProperties 移除包级OPC核心属性关系，并在原属性部件不再被其他关系共享时一并清理
@@ -318,32 +278,6 @@ func (p *Package) DeleteCoreProperties() error {
 	return nil
 }
 
-// mutateWithDiscardSync 在持有写锁时执行结构变更，若包已关联DiscardControl则在候选副本上原子同步并提交
-// 入参: apply 执行目标包状态变更的回调函数
-// 返回: error 变更或释放提示同步错误
-func (p *Package) mutateWithDiscardSync(apply func(*Package) error) error {
-	if !p.hasDiscardControl() {
-		return apply(p)
-	}
-	q := p.storyCopy()
-	if err := apply(q); err != nil {
-		return err
-	}
-	if err := q.syncDiscardControl(); err != nil {
-		return err
-	}
-	p.commitStory(q)
-	return nil
-}
-
-// commitSigning 将候选元数据/部件副本状态原子提交回当前包，调用方须持有写锁
-// 入参: q 已校验的候选副本
-func (p *Package) commitSigning(q *Package) {
-	p.parts, p.relations, p.relationSizes, p.total = q.parts, q.relations, q.relationSizes, q.total
-	p.names, p.parents, p.allocated, p.dirty, p.dirtyRels, p.deleted = q.names, q.parents, q.allocated, q.dirty, q.dirtyRels, q.deleted
-	p.invalidatePartHashIndexLocked()
-}
-
 // DeletePart 删除资源或扩展部件及其源关系，不接受由固定布局模型管理的名称
 // 不改写其他部件引用，遗漏的必需资源会在写出前报告
 // 入参: part 部件URI
@@ -379,45 +313,6 @@ func (p *Package) DeletePart(part string) error {
 		return remove(p)
 	}
 	return p.mutateWithDiscardSync(remove)
-}
-
-// removePart 移除模型部件并释放名称索引，必须持有模型写锁
-// 入参: part 已登记的部件名称
-func (p *Package) removePart(part string) {
-	key := strings.ToLower(part)
-	p.total -= int64(len(p.parts[key].data))
-	delete(p.parts, key)
-	delete(p.layout, key)
-	p.unregisterName(part)
-	delete(p.relations, key)
-	p.total -= p.relationSizes[key]
-	delete(p.relationSizes, key)
-	name := createdRelationshipPart(part)
-	relationKey := strings.ToLower(name)
-	p.total -= int64(len(p.parts[relationKey].data))
-	delete(p.parts, relationKey)
-	p.unregisterName(name)
-	p.dirty[key], p.dirtyRels[key] = true, true
-	p.invalidatePartHashIndexLocked()
-}
-
-// editable 检查导入文档中受字体嵌入许可保护的部件，不把签名变化等同于禁止编辑
-// 入参: parts 将要修改的部件名
-// 返回: error 受限字体引用导致的编辑限制
-func (p *Package) editable(parts ...string) error {
-	for _, part := range parts {
-		if p.protected[strings.ToLower(part)] {
-			return &PartError{Part: part, Err: ErrRestricted}
-		}
-	}
-	return nil
-}
-
-// unregisterName 释放部件及其祖先的占用，不删除仍由其他部件占用的父路径
-// 入参: part 已登记的部件名称
-func (p *Package) unregisterName(part string) {
-	registry := partNameRegistry{names: p.names, parents: p.parents}
-	registry.unregister(part)
 }
 
 // SetPrintTicket 替换固定布局部件的打印票据关联，保留其他关系及已有关系ID，空目标仅移除关联
@@ -545,13 +440,6 @@ func (p *Package) SetPrintTicketSettings(ctx context.Context, targetPart string,
 	}
 	p.commitSigning(q)
 	return part, nil
-}
-
-// printTicketScope 查找当前模型中的票据关联层级，不依赖尚未生成的布局XML
-// 入参: source 已规范化源部件
-// 返回: PrintScope 关联层级，非模型部件返回Unknown
-func (p *Package) printTicketScope(source string) PrintScope {
-	return layoutPartScope(p.sequence, p.documents, source)
 }
 
 // SetSignatureDefinitions 替换固定文档的签名定义关联，保留其他关系及可复用关系ID，空列表仅移除关联
@@ -757,57 +645,6 @@ func (p *Package) SetThumbnailImage(ctx context.Context, targetPart string, data
 	return part, nil
 }
 
-// validateThumbnailPayloadWithWarning 按警告回调校验原始缩略图图像的字节预算与像素解码
-// 入参: ctx 已规范化取消Context, data 原始缩略图图像字节, media 已识别的图像媒体类型, maxPartBytes 单部件字节上限, maxImagePixels 最大解码像素预算, part 所属缩略图部件URI, warning 非标准恢复警告回调
-// 返回: error 预算、解码或取消错误
-func validateThumbnailPayloadWithWarning(ctx context.Context, data []byte, media string, maxPartBytes int64, maxImagePixels uint64, part string, warning func(Diagnostic)) error {
-	if int64(len(data)) > maxPartBytes {
-		return fmt.Errorf("%w: thumbnail byte budget", ErrLimit)
-	}
-	_, err := decodeRasterImageWithWarning(ctx, data, media, maxImagePixels, 0, part, warning)
-	return err
-}
-
-// validatePrintTicketPayload 按方言、作用域与资源预算校验原始打印票据媒体类型及标准PrintTicket结构，供Package与StreamWriter共用
-// 入参: ctx 已规范化取消Context, format 文档方言, scope 目标打印作用域, contentType 声明媒体类型，空值采用标准PrintTicket类型, data 原始票据载荷, limits 资源限制
-// 返回: string 规范化后的媒体类型, error 载荷为空、媒体类型、Framework结构、预算或取消错误
-func validatePrintTicketPayload(ctx context.Context, format Format, scope PrintScope, contentType string, data []byte, limits Limits) (string, error) {
-	if len(data) == 0 {
-		return "", fmt.Errorf("%w: empty print ticket data", ErrInvalid)
-	}
-	if contentType == "" {
-		contentType = printTicketType
-	}
-	if err := validatePackageMediaForFormat(format, contentType); err != nil {
-		return "", err
-	}
-	if format == FormatXPS && !matchStandardContentType(FormatXPS, contentType, printTicketType) {
-		return "", fmt.Errorf("%w: XPS print ticket content type", ErrInvalid)
-	}
-	baseType := opcMediaTypeBase(contentType)
-	known, capabilities := printResourceMedia(baseType)
-	if known && !capabilities {
-		if int64(len(data)) > min(limits.MaxMetadataBytes, limits.MaxPartBytes) {
-			return "", fmt.Errorf("%w: print ticket byte budget", ErrLimit)
-		}
-		cfg, err := printSettingsOptions(ctx, &PrintSettingsOptions{Limits: limits, Scope: scope})
-		if err != nil {
-			return "", err
-		}
-		root, err := decodeXML(data, cfg.Limits)
-		if err != nil {
-			return "", err
-		}
-		if _, err := parsePrintSettings(root, cfg); err != nil {
-			return "", err
-		}
-		if err := xmlNamespaceTreeOutput(root, ctx); err != nil {
-			return "", err
-		}
-	}
-	return contentType, nil
-}
-
 // Validate 对当前待写包执行批量非短路预检，一次性收集结构、内容类型、关系、页面、字体、图像、ICC、导航、票据、缩略图、释放提示及故事结构中的全部问题
 // 仅在接收器非法或ctx取消时返回非nil错误；合法包返回nil诊断切片与nil错误
 // 入参: ctx 取消Context，nil采用Background
@@ -824,29 +661,6 @@ func (p *Package) Validate(ctx context.Context) ([]Diagnostic, error) {
 	p.mu.Unlock()
 	_, diagnostics, err := snap.assembleAndValidate(ctx, true)
 	return diagnostics, err
-}
-
-// appendValidationError 将底层错误拆解并追加至诊断切片，遇取消错误时立即上抛
-// 入参: list 诊断切片指针, part 默认部件URI, element 默认元素名, attr 默认属性名, err 待记录错误
-// 返回: error 若为ctx取消错误则返回该取消错误
-func appendValidationError(list *[]Diagnostic, part, element, attr string, err error) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	var partErr *PartError
-	if errors.As(err, &partErr) {
-		if partErr.Part != "" {
-			part = partErr.Part
-		}
-		if partErr.Element != "" {
-			element = partErr.Element
-		}
-	}
-	*list = append(*list, Diagnostic{Part: part, Element: element, Attribute: attr, Message: err.Error()})
-	return nil
 }
 
 // SetDiscardControl 编码并关联包级释放提示，传入nil时移除包根释放提示关联
@@ -1080,159 +894,6 @@ func (p *Package) SetStoryFragments(docIndex, pageIndex int, fragments *StoryFra
 	return nil
 }
 
-// modelRelationship 判断关系是否由固定布局和资源闭包管理，只匹配当前文档格式
-// 入参: relation 关系
-// 返回: bool 是否为模型管理关系
-func (p *Package) modelRelationship(relation Relationship) bool {
-	namespace := formatNamespace(p.format)
-	return relation.Type == namespace+"/fixedrepresentation" || relation.Type == namespace+"/required-resource" || relation.Type == namespace+"/restricted-font"
-}
-
-// composeRelationships 合成源部件关系标记，未修改时保留原文及模型关系，修改时输出消费分支标准关系
-// 入参: pkg 输出索引, source 源部件或包根, wanted 当前必需的模型关系, ctx 取消Context
-// 返回: error URI、关系或资源错误
-func (p *Package) composeRelationships(pkg *packageReader, source string, wanted []Relationship, ctx context.Context) error {
-	key := strings.ToLower(source)
-	name := createdRelationshipPart(source)
-	relationKey := strings.ToLower(name)
-	previous := p.originalRels[key]
-	original, hasOriginal := p.original[relationKey]
-	if current, present := p.parts[relationKey]; present && p.dirty[relationKey] && !p.dirtyRels[key] {
-		var err error
-		previous, err = parseRelationshipMarkup(source, current.data, p.limits, ctx)
-		if err != nil {
-			return err
-		}
-		original, hasOriginal = current, true
-	}
-	explicit := p.relations[key]
-	byID := make(map[string]Relationship, len(explicit))
-	for _, relation := range explicit {
-		byID[relation.ID] = relation
-	}
-	needed := make(map[string]bool, len(wanted))
-	for _, relation := range wanted {
-		identity, err := relationshipIdentity(source, relation)
-		if err != nil {
-			return err
-		}
-		needed[identity] = true
-	}
-	nextID := createdRelationshipIDs(append(slices.Clone(explicit), previous...))
-	seen := make(map[string]bool)
-	var result []Relationship
-	for _, old := range previous {
-		if !p.modelRelationship(old) {
-			if value, present := byID[old.ID]; present {
-				result = append(result, value)
-				delete(byID, old.ID)
-			}
-			continue
-		}
-		identity, err := relationshipIdentity(source, old)
-		if err != nil {
-			return err
-		}
-		if !needed[identity] {
-			if p.dirty[key] {
-				continue
-			}
-			if old.Type == formatNamespace(p.format)+"/required-resource" {
-				if target, targetErr := resolvePart(source, old.Target); targetErr == nil {
-					targetKey := strings.ToLower(target)
-					if _, exists := pkg.parts[targetKey]; !exists && p.deleted[targetKey] {
-						continue
-					}
-				}
-			}
-		}
-		if _, conflict := byID[old.ID]; conflict {
-			old.ID = nextID()
-		}
-		result = append(result, old)
-		seen[identity] = true
-	}
-	for _, relation := range explicit {
-		if _, present := byID[relation.ID]; present {
-			result = append(result, relation)
-		}
-	}
-	nextID = createdRelationshipIDs(result)
-	for _, relation := range wanted {
-		identity, err := relationshipIdentity(source, relation)
-		if err != nil {
-			return err
-		}
-		if !seen[identity] {
-			relation.ID = nextID()
-			result = append(result, relation)
-			seen[identity] = true
-		}
-	}
-	if !p.dirtyRels[key] && slices.Equal(result, previous) {
-		if hasOriginal {
-			createdPut(pkg, original.name, original.media, original.data)
-			return nil
-		}
-	}
-	if !p.dirtyRels[key] && len(result) > len(previous) && slices.Equal(result[:len(previous)], previous) {
-		if hasOriginal {
-			data, err := appendRelationshipMarkup(source, original.data, result[len(previous):], p.limits, ctx)
-			if err != nil {
-				return err
-			}
-			createdPut(pkg, original.name, original.media, data)
-			actual, err := pkg.relationships(source)
-			if err != nil {
-				return err
-			}
-			if !slices.Equal(actual, result) {
-				return fmt.Errorf("%w: appended relationships changed interpretation", ErrInvalid)
-			}
-			return nil
-		}
-	}
-	if len(result) == 0 {
-		delete(pkg.parts, relationKey)
-		delete(pkg.names, relationKey)
-		delete(pkg.data, relationKey)
-		delete(pkg.overrides, relationKey)
-		return nil
-	}
-	_, err := createdPutRelations(pkg, source, result, p.limits, ctx)
-	return err
-}
-
-// relationshipIdentity 计算模型关系的类型及包内部件身份，不把不同URI拼写误判为不同资源
-// 入参: source 来源部件, relation 包内模型关系
-// 返回: string 类型与目标组成的键, error 关系目标错误
-func relationshipIdentity(source string, relation Relationship) (string, error) {
-	if relation.TargetMode != "" && relation.TargetMode != TargetModeInternal {
-		return "", fmt.Errorf("%w: external model relationship", ErrInvalid)
-	}
-	part, err := resolvePart(source, relation.Target)
-	if err != nil {
-		return "", err
-	}
-	return relation.Type + "\n" + strings.ToLower(part), nil
-}
-
-// originalTypes 检查逻辑部件集合和内容类型未改变时是否可以保留原类型流
-// 入参: pkg 已构造部件索引
-// 返回: []byte 原类型流，无可保留内容时为nil
-func (p *Package) originalTypes(pkg *packageReader) []byte {
-	if len(p.original) != len(pkg.parts)+1 {
-		return nil
-	}
-	for key := range pkg.parts {
-		old, present := p.original[key]
-		if !present || old.media != pkg.overrides[key] {
-			return nil
-		}
-	}
-	return p.original[strings.ToLower(opcTypesName)].data
-}
-
 // Edit 复制已有包为独立编辑模型，不修改源数据，未修改的XML、关系、签名和扩展部件保留原字节
 // 字体编辑限制按受限字体关系单独校验，缺少必需Restricted Font关系时返回错误
 // 入参: ctx 取消Context，nil采用Background, options 模型资源选项，nil沿用读取上限
@@ -1394,6 +1055,485 @@ func (p *Package) Changes(ctx context.Context) ([]PartChange, error) {
 	slices.SortFunc(result, func(a, b PartChange) int { return strings.Compare(a.Part, b.Part) })
 	warnFlush()
 	return result, nil
+}
+
+// SetRelationships 替换源部件的附属关系，空列表删除附属关系，不复制被忽略的兼容性标记
+// 固定表示、必需资源和受限字体关系由模型生成，不能通过此方法覆盖
+// 入参: source 已有源部件或包根/, relations 关系列表，目标资源可在写出前补齐
+// 返回: error 来源、关系结构、名称冲突或预算错误
+func (p *Package) SetRelationships(source string, relations []Relationship) error {
+	if err := p.lock(); err != nil {
+		return err
+	}
+	defer p.mu.Unlock()
+	return p.setRelationships(source, relations)
+}
+
+// Relationships 返回显式保存的附属关系副本，自动生成的关系通过Reader读取
+// 入参: source 已有源部件或包根/
+// 返回: []Relationship 关系副本, error 来源错误
+func (p *Package) Relationships(source string) ([]Relationship, error) {
+	if err := p.lock(); err != nil {
+		return nil, err
+	}
+	defer p.mu.Unlock()
+	if source != "/" {
+		canonical, err := opcPartName(source)
+		if err != nil {
+			return nil, err
+		}
+		if opcRelationshipName(canonical) || !p.names[strings.ToLower(canonical)] {
+			return nil, fmt.Errorf("%w: relationship source", ErrInvalid)
+		}
+		source = canonical
+	}
+	return slices.Clone(p.relations[strings.ToLower(source)]), nil
+}
+
+// ExtractDocument 提取指定固定文档及其引用资源为独立可编辑包，不修改源数据，重编序列页码
+// 新包不继承源签名与释放提示，跨文档引用、未知引用语义及受限字体改写返回错误
+// 入参: ctx 取消Context，nil采用Background, docIndex 零基文档序号, options 输出资源选项，nil沿用读取上限
+// 返回: *Package 独立文档包，失败为nil, error 结构、引用、许可、资源、关闭或取消错误
+func (r *Reader) ExtractDocument(ctx context.Context, docIndex int, options *PackageOptions) (*Package, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if docIndex < 0 || docIndex >= len(r.documents) {
+		return nil, fmt.Errorf("%w: document index", ErrInvalid)
+	}
+	configuration := PackageOptions{Limits: r.limits, Warning: r.warning}
+	if options != nil {
+		configuration.Limits = mergeLimits(configuration.Limits, options.Limits)
+		configuration.MaxImagePixels = options.MaxImagePixels
+		configuration.Compact = options.Compact
+		configuration.Warning = mergeWarning(configuration.Warning, options.Warning)
+	}
+	finalWarning := configuration.Warning
+	collect, flush := newWarningBuffer(finalWarning)
+	configuration.Warning = collect
+	p, err := NewPackage(r.format, &configuration)
+	if err != nil {
+		return nil, err
+	}
+	clear(p.names)
+	clear(p.parents)
+	clear(p.layout)
+	p.sequence = r.sequence
+	p.original = make(map[string]packagePart)
+	p.originalRels = make(map[string][]Relationship)
+	document := r.documents[docIndex]
+	document.Pages = slices.Clone(document.Pages)
+	if len(document.Pages) > p.limits.MaxPageCount {
+		return nil, fmt.Errorf("%w: extracted page count", ErrLimit)
+	}
+	p.documents, p.pageCount = []Document{document}, len(document.Pages)
+	sigDefs, err := r.signatureDefinitionParts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s := documentExtraction{reader: r, output: p, context: ctx, count: len(document.Pages), queued: make(map[extractionPart]bool), scanned: make(map[string]bool), scopes: make(map[string]extractionLinkScope), targets: make(map[string]map[string]int), sigDefs: sigDefs, work: p.limits.MaxXMLNodes}
+	for _, prior := range r.documents[:docIndex] {
+		if err := s.step(1); err != nil {
+			return nil, err
+		}
+		s.first += len(prior.Pages)
+	}
+	s.scopes[strings.ToLower(r.sequence)] = extractionLinkScope{count: len(r.pages)}
+	s.scopes[strings.ToLower(document.Part)] = extractionLinkScope{first: s.first, count: s.count}
+	for page := range document.Pages {
+		if err := s.step(1); err != nil {
+			return nil, err
+		}
+		document.Pages[page].LinkTargets = slices.Clone(document.Pages[page].LinkTargets)
+		s.scopes[strings.ToLower(document.Pages[page].Part)] = extractionLinkScope{first: s.first + page, count: 1}
+	}
+	for part := range s.scopes {
+		p.layout[part] = true
+	}
+	if err := s.relationships("/", ""); err != nil {
+		return nil, err
+	}
+	if err := s.add(r.sequence, ""); err != nil {
+		return nil, err
+	}
+	if err := s.add(document.Part, ""); err != nil {
+		return nil, err
+	}
+	for _, page := range document.Pages {
+		if err := s.add(page.Part, page.Part); err != nil {
+			return nil, err
+		}
+	}
+	for position := 0; position < len(s.queue); position++ {
+		if err := s.part(s.queue[position]); err != nil {
+			return nil, err
+		}
+	}
+	p.dirty[strings.ToLower(p.sequence)] = true
+	view := &Reader{pkg: p.partReader(), format: p.format, limits: p.limits, warning: p.warning, sequence: p.sequence, documents: p.documents, pages: p.documents[0].Pages}
+	if err := p.protectImported(view, ctx); err != nil {
+		return nil, err
+	}
+	for key := range p.dirty {
+		if err := p.editable(p.parts[key].name); err != nil {
+			return nil, err
+		}
+	}
+	validated, err := p.reader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	validated.Close()
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	p.warning = finalWarning
+	flush()
+	return p, nil
+}
+
+// movePage 更新已校验位置的页面索引，调用方持有写锁且拥有页面切片
+// 入参: document 来源文档序号, index 来源页面序号, target 目标文档序号, position 移动后的页面序号
+func (p *Package) movePage(document, index, target, position int) {
+	page := p.documents[document].Pages[index]
+	p.documents[document].Pages = slices.Delete(p.documents[document].Pages, index, index+1)
+	p.documents[target].Pages = slices.Insert(p.documents[target].Pages, position, page)
+	p.dirty[strings.ToLower(p.documents[document].Part)] = true
+	p.dirty[strings.ToLower(p.documents[target].Part)] = true
+}
+
+// deletePage 删除已校验的页面及其源关系，调用方持有写锁且拥有页面切片
+// 入参: document 文档序号, index 文档内页面序号
+func (p *Package) deletePage(document, index int) {
+	p.removePart(p.documents[document].Pages[index].Part)
+	p.documents[document].Pages = slices.Delete(p.documents[document].Pages, index, index+1)
+	p.pageCount--
+	p.dirty[strings.ToLower(p.documents[document].Part)] = true
+}
+
+// moveDocument 调整已校验的文档顺序并标记序列变更，调用方须持有写锁
+// 入参: docIndex 来源文档序号, position 目标文档序号
+func (p *Package) moveDocument(docIndex, position int) {
+	document := p.documents[docIndex]
+	p.documents = slices.Delete(p.documents, docIndex, docIndex+1)
+	p.documents = slices.Insert(p.documents, position, document)
+	p.dirty[strings.ToLower(p.sequence)] = true
+}
+
+// deleteDocument 删除已校验文档及其全部页面和源关系，调用方须持有写锁
+// 入参: docIndex 待删除文档序号
+func (p *Package) deleteDocument(docIndex int) {
+	for _, page := range p.documents[docIndex].Pages {
+		p.removePart(page.Part)
+	}
+	p.pageCount -= len(p.documents[docIndex].Pages)
+	p.removePart(p.documents[docIndex].Part)
+	p.documents = slices.Delete(p.documents, docIndex, docIndex+1)
+	p.dirty[strings.ToLower(p.sequence)] = true
+}
+
+// mutateWithDiscardSync 在持有写锁时执行结构变更，若包已关联DiscardControl则在候选副本上原子同步并提交
+// 入参: apply 执行目标包状态变更的回调函数
+// 返回: error 变更或释放提示同步错误
+func (p *Package) mutateWithDiscardSync(apply func(*Package) error) error {
+	if !p.hasDiscardControl() {
+		return apply(p)
+	}
+	q := p.storyCopy()
+	if err := apply(q); err != nil {
+		return err
+	}
+	if err := q.syncDiscardControl(); err != nil {
+		return err
+	}
+	p.commitStory(q)
+	return nil
+}
+
+// commitSigning 将候选元数据/部件副本状态原子提交回当前包，调用方须持有写锁
+// 入参: q 已校验的候选副本
+func (p *Package) commitSigning(q *Package) {
+	p.parts, p.relations, p.relationSizes, p.total = q.parts, q.relations, q.relationSizes, q.total
+	p.names, p.parents, p.allocated, p.dirty, p.dirtyRels, p.deleted = q.names, q.parents, q.allocated, q.dirty, q.dirtyRels, q.deleted
+	p.invalidatePartHashIndexLocked()
+}
+
+// removePart 移除模型部件并释放名称索引，必须持有模型写锁
+// 入参: part 已登记的部件名称
+func (p *Package) removePart(part string) {
+	key := strings.ToLower(part)
+	p.total -= int64(len(p.parts[key].data))
+	delete(p.parts, key)
+	delete(p.layout, key)
+	p.unregisterName(part)
+	delete(p.relations, key)
+	p.total -= p.relationSizes[key]
+	delete(p.relationSizes, key)
+	name := createdRelationshipPart(part)
+	relationKey := strings.ToLower(name)
+	p.total -= int64(len(p.parts[relationKey].data))
+	delete(p.parts, relationKey)
+	p.unregisterName(name)
+	p.dirty[key], p.dirtyRels[key] = true, true
+	p.invalidatePartHashIndexLocked()
+}
+
+// editable 检查导入文档中受字体嵌入许可保护的部件，不把签名变化等同于禁止编辑
+// 入参: parts 将要修改的部件名
+// 返回: error 受限字体引用导致的编辑限制
+func (p *Package) editable(parts ...string) error {
+	for _, part := range parts {
+		if p.protected[strings.ToLower(part)] {
+			return &PartError{Part: part, Err: ErrRestricted}
+		}
+	}
+	return nil
+}
+
+// unregisterName 释放部件及其祖先的占用，不删除仍由其他部件占用的父路径
+// 入参: part 已登记的部件名称
+func (p *Package) unregisterName(part string) {
+	registry := partNameRegistry{names: p.names, parents: p.parents}
+	registry.unregister(part)
+}
+
+// printTicketScope 查找当前模型中的票据关联层级，不依赖尚未生成的布局XML
+// 入参: source 已规范化源部件
+// 返回: PrintScope 关联层级，非模型部件返回Unknown
+func (p *Package) printTicketScope(source string) PrintScope {
+	return layoutPartScope(p.sequence, p.documents, source)
+}
+
+// validateThumbnailPayloadWithWarning 按警告回调校验原始缩略图图像的字节预算与像素解码
+// 入参: ctx 已规范化取消Context, data 原始缩略图图像字节, media 已识别的图像媒体类型, maxPartBytes 单部件字节上限, maxImagePixels 最大解码像素预算, part 所属缩略图部件URI, warning 非标准恢复警告回调
+// 返回: error 预算、解码或取消错误
+func validateThumbnailPayloadWithWarning(ctx context.Context, data []byte, media string, maxPartBytes int64, maxImagePixels uint64, part string, warning func(Diagnostic)) error {
+	if int64(len(data)) > maxPartBytes {
+		return fmt.Errorf("%w: thumbnail byte budget", ErrLimit)
+	}
+	_, err := decodeRasterImageWithWarning(ctx, data, media, maxImagePixels, 0, part, warning)
+	return err
+}
+
+// validatePrintTicketPayload 按方言、作用域与资源预算校验原始打印票据媒体类型及标准PrintTicket结构，供Package与StreamWriter共用
+// 入参: ctx 已规范化取消Context, format 文档方言, scope 目标打印作用域, contentType 声明媒体类型，空值采用标准PrintTicket类型, data 原始票据载荷, limits 资源限制
+// 返回: string 规范化后的媒体类型, error 载荷为空、媒体类型、Framework结构、预算或取消错误
+func validatePrintTicketPayload(ctx context.Context, format Format, scope PrintScope, contentType string, data []byte, limits Limits) (string, error) {
+	if len(data) == 0 {
+		return "", fmt.Errorf("%w: empty print ticket data", ErrInvalid)
+	}
+	if contentType == "" {
+		contentType = printTicketType
+	}
+	if err := validatePackageMediaForFormat(format, contentType); err != nil {
+		return "", err
+	}
+	if format == FormatXPS && !matchStandardContentType(FormatXPS, contentType, printTicketType) {
+		return "", fmt.Errorf("%w: XPS print ticket content type", ErrInvalid)
+	}
+	baseType := opcMediaTypeBase(contentType)
+	known, capabilities := printResourceMedia(baseType)
+	if known && !capabilities {
+		if int64(len(data)) > min(limits.MaxMetadataBytes, limits.MaxPartBytes) {
+			return "", fmt.Errorf("%w: print ticket byte budget", ErrLimit)
+		}
+		cfg, err := printSettingsOptions(ctx, &PrintSettingsOptions{Limits: limits, Scope: scope})
+		if err != nil {
+			return "", err
+		}
+		root, err := decodeXML(data, cfg.Limits)
+		if err != nil {
+			return "", err
+		}
+		if _, err := parsePrintSettings(root, cfg); err != nil {
+			return "", err
+		}
+		if err := xmlNamespaceTreeOutput(root, ctx); err != nil {
+			return "", err
+		}
+	}
+	return contentType, nil
+}
+
+// appendValidationError 将底层错误拆解并追加至诊断切片，遇取消错误时立即上抛
+// 入参: list 诊断切片指针, part 默认部件URI, element 默认元素名, attr 默认属性名, err 待记录错误
+// 返回: error 若为ctx取消错误则返回该取消错误
+func appendValidationError(list *[]Diagnostic, part, element, attr string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var partErr *PartError
+	if errors.As(err, &partErr) {
+		if partErr.Part != "" {
+			part = partErr.Part
+		}
+		if partErr.Element != "" {
+			element = partErr.Element
+		}
+	}
+	*list = append(*list, Diagnostic{Part: part, Element: element, Attribute: attr, Message: err.Error()})
+	return nil
+}
+
+// modelRelationship 判断关系是否由固定布局和资源闭包管理，只匹配当前文档格式
+// 入参: relation 关系
+// 返回: bool 是否为模型管理关系
+func (p *Package) modelRelationship(relation Relationship) bool {
+	namespace := formatNamespace(p.format)
+	return relation.Type == namespace+"/fixedrepresentation" || relation.Type == namespace+"/required-resource" || relation.Type == namespace+"/restricted-font"
+}
+
+// composeRelationships 合成源部件关系标记，未修改时保留原文及模型关系，修改时输出消费分支标准关系
+// 入参: pkg 输出索引, source 源部件或包根, wanted 当前必需的模型关系, ctx 取消Context
+// 返回: error URI、关系或资源错误
+func (p *Package) composeRelationships(pkg *packageReader, source string, wanted []Relationship, ctx context.Context) error {
+	key := strings.ToLower(source)
+	name := createdRelationshipPart(source)
+	relationKey := strings.ToLower(name)
+	previous := p.originalRels[key]
+	original, hasOriginal := p.original[relationKey]
+	if current, present := p.parts[relationKey]; present && p.dirty[relationKey] && !p.dirtyRels[key] {
+		var err error
+		previous, err = parseRelationshipMarkup(source, current.data, p.limits, ctx)
+		if err != nil {
+			return err
+		}
+		original, hasOriginal = current, true
+	}
+	explicit := p.relations[key]
+	byID := make(map[string]Relationship, len(explicit))
+	for _, relation := range explicit {
+		byID[relation.ID] = relation
+	}
+	needed := make(map[string]bool, len(wanted))
+	for _, relation := range wanted {
+		identity, err := relationshipIdentity(source, relation)
+		if err != nil {
+			return err
+		}
+		needed[identity] = true
+	}
+	nextID := createdRelationshipIDs(append(slices.Clone(explicit), previous...))
+	seen := make(map[string]bool)
+	var result []Relationship
+	for _, old := range previous {
+		if !p.modelRelationship(old) {
+			if value, present := byID[old.ID]; present {
+				result = append(result, value)
+				delete(byID, old.ID)
+			}
+			continue
+		}
+		identity, err := relationshipIdentity(source, old)
+		if err != nil {
+			return err
+		}
+		if !needed[identity] {
+			if p.dirty[key] {
+				continue
+			}
+			if old.Type == formatNamespace(p.format)+"/required-resource" {
+				if target, targetErr := resolvePart(source, old.Target); targetErr == nil {
+					targetKey := strings.ToLower(target)
+					if _, exists := pkg.parts[targetKey]; !exists && p.deleted[targetKey] {
+						continue
+					}
+				}
+			}
+		}
+		if _, conflict := byID[old.ID]; conflict {
+			old.ID = nextID()
+		}
+		result = append(result, old)
+		seen[identity] = true
+	}
+	for _, relation := range explicit {
+		if _, present := byID[relation.ID]; present {
+			result = append(result, relation)
+		}
+	}
+	nextID = createdRelationshipIDs(result)
+	for _, relation := range wanted {
+		identity, err := relationshipIdentity(source, relation)
+		if err != nil {
+			return err
+		}
+		if !seen[identity] {
+			relation.ID = nextID()
+			result = append(result, relation)
+			seen[identity] = true
+		}
+	}
+	if !p.dirtyRels[key] && slices.Equal(result, previous) {
+		if hasOriginal {
+			createdPut(pkg, original.name, original.media, original.data)
+			return nil
+		}
+	}
+	if !p.dirtyRels[key] && len(result) > len(previous) && slices.Equal(result[:len(previous)], previous) {
+		if hasOriginal {
+			data, err := appendRelationshipMarkup(source, original.data, result[len(previous):], p.limits, ctx)
+			if err != nil {
+				return err
+			}
+			createdPut(pkg, original.name, original.media, data)
+			actual, err := pkg.relationships(source)
+			if err != nil {
+				return err
+			}
+			if !slices.Equal(actual, result) {
+				return fmt.Errorf("%w: appended relationships changed interpretation", ErrInvalid)
+			}
+			return nil
+		}
+	}
+	if len(result) == 0 {
+		delete(pkg.parts, relationKey)
+		delete(pkg.names, relationKey)
+		delete(pkg.data, relationKey)
+		delete(pkg.overrides, relationKey)
+		return nil
+	}
+	_, err := createdPutRelations(pkg, source, result, p.limits, ctx)
+	return err
+}
+
+// relationshipIdentity 计算模型关系的类型及包内部件身份，不把不同URI拼写误判为不同资源
+// 入参: source 来源部件, relation 包内模型关系
+// 返回: string 类型与目标组成的键, error 关系目标错误
+func relationshipIdentity(source string, relation Relationship) (string, error) {
+	if relation.TargetMode != "" && relation.TargetMode != TargetModeInternal {
+		return "", fmt.Errorf("%w: external model relationship", ErrInvalid)
+	}
+	part, err := resolvePart(source, relation.Target)
+	if err != nil {
+		return "", err
+	}
+	return relation.Type + "\n" + strings.ToLower(part), nil
+}
+
+// originalTypes 检查逻辑部件集合和内容类型未改变时是否可以保留原类型流
+// 入参: pkg 已构造部件索引
+// 返回: []byte 原类型流，无可保留内容时为nil
+func (p *Package) originalTypes(pkg *packageReader) []byte {
+	if len(p.original) != len(pkg.parts)+1 {
+		return nil
+	}
+	for key := range pkg.parts {
+		old, present := p.original[key]
+		if !present || old.media != pkg.overrides[key] {
+			return nil
+		}
+	}
+	return p.original[strings.ToLower(opcTypesName)].data
 }
 
 // partReader 为当前不可变部件建立独立内存索引，不复制已由模型拥有的字节
@@ -1573,18 +1713,6 @@ func (p *Package) protectImported(r *Reader, ctx context.Context) error {
 	return nil
 }
 
-// SetRelationships 替换源部件的附属关系，空列表删除附属关系，不复制被忽略的兼容性标记
-// 固定表示、必需资源和受限字体关系由模型生成，不能通过此方法覆盖
-// 入参: source 已有源部件或包根/, relations 关系列表，目标资源可在写出前补齐
-// 返回: error 来源、关系结构、名称冲突或预算错误
-func (p *Package) SetRelationships(source string, relations []Relationship) error {
-	if err := p.lock(); err != nil {
-		return err
-	}
-	defer p.mu.Unlock()
-	return p.setRelationships(source, relations)
-}
-
 // setRelationships 在调用方持有写锁时校验并原子替换显式关系
 // 入参: source 源部件或包根, relations 关系列表
 // 返回: error 来源、关系或预算错误，失败时不改变包
@@ -1663,27 +1791,6 @@ func (p *Package) setRelationships(source string, relations []Relationship) erro
 		p.registerName(name)
 	}
 	return nil
-}
-
-// Relationships 返回显式保存的附属关系副本，自动生成的关系通过Reader读取
-// 入参: source 已有源部件或包根/
-// 返回: []Relationship 关系副本, error 来源错误
-func (p *Package) Relationships(source string) ([]Relationship, error) {
-	if err := p.lock(); err != nil {
-		return nil, err
-	}
-	defer p.mu.Unlock()
-	if source != "/" {
-		canonical, err := opcPartName(source)
-		if err != nil {
-			return nil, err
-		}
-		if opcRelationshipName(canonical) || !p.names[strings.ToLower(canonical)] {
-			return nil, fmt.Errorf("%w: relationship source", ErrInvalid)
-		}
-		source = canonical
-	}
-	return slices.Clone(p.relations[strings.ToLower(source)]), nil
 }
 
 // appendRelationshipMarkup 向原关系XML追加消费分支的标准关系，移除忽略内容并保留输入编码
@@ -3301,113 +3408,6 @@ func storyFragmentOwners(r *Reader, part string) (int, error) {
 	return count, nil
 }
 
-// ExtractDocument 提取指定固定文档及其引用资源为独立可编辑包，不修改源数据，重编序列页码
-// 新包不继承源签名与释放提示，跨文档引用、未知引用语义及受限字体改写返回错误
-// 入参: ctx 取消Context，nil采用Background, docIndex 零基文档序号, options 输出资源选项，nil沿用读取上限
-// 返回: *Package 独立文档包，失败为nil, error 结构、引用、许可、资源、关闭或取消错误
-func (r *Reader) ExtractDocument(ctx context.Context, docIndex int, options *PackageOptions) (*Package, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if docIndex < 0 || docIndex >= len(r.documents) {
-		return nil, fmt.Errorf("%w: document index", ErrInvalid)
-	}
-	configuration := PackageOptions{Limits: r.limits, Warning: r.warning}
-	if options != nil {
-		configuration.Limits = mergeLimits(configuration.Limits, options.Limits)
-		configuration.MaxImagePixels = options.MaxImagePixels
-		configuration.Compact = options.Compact
-		configuration.Warning = mergeWarning(configuration.Warning, options.Warning)
-	}
-	finalWarning := configuration.Warning
-	collect, flush := newWarningBuffer(finalWarning)
-	configuration.Warning = collect
-	p, err := NewPackage(r.format, &configuration)
-	if err != nil {
-		return nil, err
-	}
-	clear(p.names)
-	clear(p.parents)
-	clear(p.layout)
-	p.sequence = r.sequence
-	p.original = make(map[string]packagePart)
-	p.originalRels = make(map[string][]Relationship)
-	document := r.documents[docIndex]
-	document.Pages = slices.Clone(document.Pages)
-	if len(document.Pages) > p.limits.MaxPageCount {
-		return nil, fmt.Errorf("%w: extracted page count", ErrLimit)
-	}
-	p.documents, p.pageCount = []Document{document}, len(document.Pages)
-	sigDefs, err := r.signatureDefinitionParts(ctx)
-	if err != nil {
-		return nil, err
-	}
-	s := documentExtraction{reader: r, output: p, context: ctx, count: len(document.Pages), queued: make(map[extractionPart]bool), scanned: make(map[string]bool), scopes: make(map[string]extractionLinkScope), targets: make(map[string]map[string]int), sigDefs: sigDefs, work: p.limits.MaxXMLNodes}
-	for _, prior := range r.documents[:docIndex] {
-		if err := s.step(1); err != nil {
-			return nil, err
-		}
-		s.first += len(prior.Pages)
-	}
-	s.scopes[strings.ToLower(r.sequence)] = extractionLinkScope{count: len(r.pages)}
-	s.scopes[strings.ToLower(document.Part)] = extractionLinkScope{first: s.first, count: s.count}
-	for page := range document.Pages {
-		if err := s.step(1); err != nil {
-			return nil, err
-		}
-		document.Pages[page].LinkTargets = slices.Clone(document.Pages[page].LinkTargets)
-		s.scopes[strings.ToLower(document.Pages[page].Part)] = extractionLinkScope{first: s.first + page, count: 1}
-	}
-	for part := range s.scopes {
-		p.layout[part] = true
-	}
-	if err := s.relationships("/", ""); err != nil {
-		return nil, err
-	}
-	if err := s.add(r.sequence, ""); err != nil {
-		return nil, err
-	}
-	if err := s.add(document.Part, ""); err != nil {
-		return nil, err
-	}
-	for _, page := range document.Pages {
-		if err := s.add(page.Part, page.Part); err != nil {
-			return nil, err
-		}
-	}
-	for position := 0; position < len(s.queue); position++ {
-		if err := s.part(s.queue[position]); err != nil {
-			return nil, err
-		}
-	}
-	p.dirty[strings.ToLower(p.sequence)] = true
-	view := &Reader{pkg: p.partReader(), format: p.format, limits: p.limits, warning: p.warning, sequence: p.sequence, documents: p.documents, pages: p.documents[0].Pages}
-	if err := p.protectImported(view, ctx); err != nil {
-		return nil, err
-	}
-	for key := range p.dirty {
-		if err := p.editable(p.parts[key].name); err != nil {
-			return nil, err
-		}
-	}
-	validated, err := p.reader(ctx)
-	if err != nil {
-		return nil, err
-	}
-	validated.Close()
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	p.warning = finalWarning
-	flush()
-	return p, nil
-}
-
 // step 在扩展引用或解析属性前扣除工作量，并检查取消状态
 // 入参: count 本次工作单元数
 // 返回: error 预算或取消错误
@@ -3772,7 +3772,7 @@ func rewriteExtractMarkup(data []byte, limits Limits, ctx context.Context, filte
 				return "", false, fmt.Errorf("%w: extraction markup namespace copy budget", ErrLimit)
 			}
 			bindings += len(node.Namespaces)
-			snapshot = &xmlElement{Name: node.Name, rawName: node.rawName, Attr: slices.Clone(node.Attr), Namespaces: maps.Clone(node.Namespaces)}
+			snapshot = &xmlElement{Name: node.Name, Attr: slices.Clone(node.Attr), Namespaces: maps.Clone(node.Namespaces)}
 			snapshot.namespaceOwner = snapshot
 			source = node
 		}

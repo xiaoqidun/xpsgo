@@ -21,10 +21,13 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"mime"
+	"net/netip"
+	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -42,10 +45,21 @@ const (
 
 // opcTypesNS 等常量定义OPC包命名空间、内容类型与核心部件名
 const (
-	opcTypesNS   = "http://schemas.openxmlformats.org/package/2006/content-types"
-	opcRelsNS    = "http://schemas.openxmlformats.org/package/2006/relationships"
-	opcRelsType  = "application/vnd.openxmlformats-package.relationships+xml"
-	opcTypesName = "/[Content_Types].xml"
+	opcTypesNS            = "http://schemas.openxmlformats.org/package/2006/content-types"
+	opcRelsNS             = "http://schemas.openxmlformats.org/package/2006/relationships"
+	opcRelsType           = "application/vnd.openxmlformats-package.relationships+xml"
+	opcTypesName          = "/[Content_Types].xml"
+	opcTypesKey           = "/[content_types].xml"
+	packageZIPMaxPrealloc = 8 << 20
+)
+
+// opcCharUnreserved 等位掩码定义RFC 3986与OPC合法路径字节分类
+const (
+	opcCharUnreserved uint8 = 1 << iota
+	opcCharSubDelim
+	opcCharColon
+	opcCharAt
+	opcCharSlash
 )
 
 // packageZIPMetadataLimit 等常量定义ZIP元数据上限与结构头签名
@@ -60,11 +74,29 @@ const (
 	packageZIPDigitalSignature    = 0x05054b50
 )
 
+// uriSubDelimiters 定义RFC 3986 URI子分隔符集合
+const uriSubDelimiters = "!$&'()*+,;="
+
+// requiredFont 等常量表示固定页面所需的嵌入资源类别
+const (
+	requiredFont requiredResourceKind = iota + 1
+	requiredImage
+	requiredProfile
+	requiredDictionary
+	requiredModel
+)
+
 // xpsgoFlateReaderPool 池化ZIP与流式解压缩复用的flate.Reader，消除逐部件分配解压字典开销
 var xpsgoFlateReaderPool sync.Pool
 
 // emptyFlateSource 提供只读空输入源，在flate.Reader归还对象池前解除对底层大缓冲区的引用
 var emptyFlateSource = bytes.NewReader(nil)
+
+// opcPathByteTable 缓存ASCII字节在OPC路径中的合法类别位掩码
+var opcPathByteTable = buildOPCPathByteTable()
+
+// zipReadBufPool 池化单条目ZIP短生命周期XML读取字节缓冲
+var zipReadBufPool sync.Pool
 
 // pooledFlateReadCloser 封装从对象池借用的flate解压流，防止重复Close引发并发池污染
 type pooledFlateReadCloser struct {
@@ -89,6 +121,7 @@ type packageReader struct {
 	comment     string
 	parts       map[string][]*zip.File
 	names       map[string]string
+	exactKeys   map[string]string
 	data        map[string][]byte
 	original    map[string]packagePart
 	zipLayout   packageZIPLayout
@@ -169,6 +202,40 @@ type packageZIPCentralReader struct {
 	valid int
 }
 
+// PartReadOptions 设置逻辑部件流的解压字节上限，零值沿用阅读器上限
+type PartReadOptions struct {
+	MaxBytes int64
+}
+
+// partStream 顺序读取内存或ZIP分片，逐片校验尺寸及CRC，不分配完整逻辑部件
+type partStream struct {
+	mu        sync.Mutex
+	owner     *Reader
+	pkg       *packageReader
+	key       string
+	context   context.Context
+	memory    *bytes.Reader
+	input     io.ReadCloser
+	logical   bool
+	index     int
+	partBytes uint64
+	pieceRead uint64
+	closed    bool
+	terminal  error
+}
+
+// requiredResourceKind 标识包内渲染依赖的类型
+type requiredResourceKind uint8
+
+// requiredResource 保存依赖目标及首次声明它的部件和属性位置
+type requiredResource struct {
+	Part       string
+	Kind       requiredResourceKind
+	SourcePart string
+	Element    string
+	Attribute  string
+}
+
 // Read 从底层池化flate解压流读取解压后的字节
 // 入参: dst 目标字节切片
 // 返回: int 实际读取字节数, error 读取或EOF错误
@@ -238,6 +305,168 @@ func (r *Reader) Parts() ([]PartInfo, error) {
 	return result, nil
 }
 
+// OpenPart 打开独立逻辑部件读取流并按序拼接分片，使用后须关闭流，读取至EOF后完成全部CRC与尺寸校验
+// 关闭流不影响阅读器，阅读器关闭后流不可读；同一流的Read和Close可并发调用
+// 入参: ctx 取消Context，nil采用Background, name 部件URI, options 读取参数，nil采用默认值
+// 返回: io.ReadCloser 部件流，失败为nil, error 部件、预算、关闭或取消错误
+func (r *Reader) OpenPart(ctx context.Context, name string, options *PartReadOptions) (io.ReadCloser, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	part, err := opcPartName(name)
+	if err != nil {
+		return nil, err
+	}
+	if r.pkg.warning != nil {
+		if _, err := r.pkg.contentType(part); err != nil {
+			return nil, err
+		}
+	}
+	configuration := PartReadOptions{MaxBytes: r.limits.MaxPartBytes}
+	if options != nil && options.MaxBytes != 0 {
+		configuration.MaxBytes = options.MaxBytes
+	}
+	stream, err := r.pkg.openPartStream(ctx, strings.ToLower(part), configuration)
+	if err != nil {
+		return nil, err
+	}
+	stream.owner = r
+	return stream, nil
+}
+
+// Read 顺序读取当前分片，空分片不产生无进展读取，错误及EOF在后续读取中保持不变
+// 入参: output 读取缓冲
+// 返回: int 已读字节数, error 封装、尺寸、CRC、关闭或取消错误
+func (s *partStream) Read(output []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, ErrClosed
+	}
+	if s.owner != nil {
+		s.owner.mu.RLock()
+		defer s.owner.mu.RUnlock()
+		if s.owner.closed {
+			return 0, s.finish(ErrClosed)
+		}
+	}
+	if s.terminal != nil {
+		return 0, s.terminal
+	}
+	if err := checkContext(s.context); err != nil {
+		return 0, s.finish(err)
+	}
+	if len(output) == 0 {
+		return 0, nil
+	}
+	if s.memory != nil {
+		n, err := s.memory.Read(output)
+		if err != nil {
+			s.terminal = err
+		}
+		return n, err
+	}
+	if s.logical {
+		return s.readLogical(output)
+	}
+	for {
+		if err := checkContext(s.context); err != nil {
+			return 0, s.finish(err)
+		}
+		if s.input == nil {
+			if s.index == len(s.pkg.parts[s.key]) {
+				if s.partBytes != 0 {
+					return 0, s.finish(s.streamError(errors.New("part stream size")))
+				}
+				return 0, s.finish(io.EOF)
+			}
+			var err error
+			s.input, err = s.pkg.parts[s.key][s.index].Open()
+			if err != nil {
+				return 0, s.finish(s.streamError(&packageReadError{err: err}))
+			}
+			s.pieceRead = 0
+		}
+		file := s.pkg.parts[s.key][s.index]
+		remaining := min(s.partBytes, file.UncompressedSize64-s.pieceRead)
+		target := output
+		var probe [1]byte
+		if remaining == 0 {
+			target = probe[:]
+		} else if uint64(len(target)) > remaining {
+			target = target[:int(remaining)]
+		}
+		n, err := s.input.Read(target)
+		if uint64(n) > s.partBytes || uint64(n) > file.UncompressedSize64-s.pieceRead {
+			return 0, s.finish(s.streamError(errors.New("part stream declared size")))
+		}
+		s.partBytes -= uint64(n)
+		s.pieceRead += uint64(n)
+		if err != nil {
+			if err != io.EOF {
+				return n, s.finish(s.streamError(&packageReadError{err: err}))
+			}
+			closeErr := s.input.Close()
+			s.input = nil
+			if closeErr != nil {
+				return n, s.finish(s.streamError(&packageReadError{err: closeErr}))
+			}
+			if s.pieceRead != file.UncompressedSize64 {
+				return n, s.finish(s.streamError(errors.New("part stream piece size or close")))
+			}
+			s.index++
+			if n != 0 {
+				return n, nil
+			}
+			continue
+		}
+		if n == 0 {
+			return 0, s.finish(s.streamError(&packageReadError{err: io.ErrNoProgress}))
+		}
+		return n, nil
+	}
+}
+
+// Close 释放当前解压器，不接管包输入或阅读器的关闭责任，重复关闭无副作用
+// 返回: error 当前分片关闭错误
+func (s *partStream) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	s.memory, s.pkg, s.owner, s.context = nil, nil, nil, nil
+	if s.input != nil {
+		err := s.input.Close()
+		s.input = nil
+		return err
+	}
+	return nil
+}
+
+// CanonicalResourceKey 生成部件与可选片段的规范化去重键，部件路径统一规范为小写OPC名称
+// 入参: part 部件URI, fragment 可选片段标识
+// 返回: string 用于跨页资源复用的规范化去重键
+func CanonicalResourceKey(part string, fragment string) string {
+	trimmed := strings.TrimSpace(part)
+	if trimmed != "" {
+		if canonical, err := opcPartName(trimmed); err == nil {
+			trimmed = canonical
+		} else if canonical, err := resolvePart("/", trimmed); err == nil {
+			trimmed = canonical
+		}
+	}
+	key := strings.ToLower(trimmed)
+	frag := strings.TrimPrefix(strings.TrimSpace(fragment), "#")
+	if frag != "" {
+		return key + "#" + frag
+	}
+	return key
+}
+
 // openPooledFlateReader 从对象池借用并重置flate.Reader供ZIP与顺序流解压复用
 // 入参: r 底层压缩输入流
 // 返回: io.ReadCloser 池化解压流
@@ -285,7 +514,7 @@ func newPackageReaderWithWarning(ctx context.Context, r io.ReaderAt, size int64,
 	if len(z.File) > limits.MaxPartCount {
 		return nil, fmt.Errorf("%w: ZIP has more than %d entries", ErrLimit, limits.MaxPartCount)
 	}
-	p := &packageReader{files: z.File, comment: z.Comment, parts: make(map[string][]*zip.File), names: make(map[string]string), defaults: make(map[string]string), overrides: make(map[string]string), limits: limits, warning: warning}
+	p := &packageReader{files: z.File, comment: z.Comment, parts: make(map[string][]*zip.File, len(z.File)), names: make(map[string]string, len(z.File)), exactKeys: make(map[string]string, len(z.File)), defaults: make(map[string]string), overrides: make(map[string]string), limits: limits, warning: warning}
 	pieces := make(map[string][]opcPiece)
 	seen := make(map[string]bool)
 	var total uint64
@@ -335,6 +564,10 @@ func newPackageReaderWithWarning(ctx context.Context, r io.ReaderAt, size int64,
 		key = strings.ToLower(name)
 		if p.names[key] == "" {
 			p.names[key] = name
+			if name != opcTypesName {
+				p.exactKeys[name] = key
+				p.exactKeys[key] = key
+			}
 		}
 		if index >= 0 {
 			pieces[key] = append(pieces[key], opcPiece{file: file, index: index, last: last})
@@ -380,7 +613,7 @@ func newPackageReaderWithWarning(ctx context.Context, r io.ReaderAt, size int64,
 		return nil, err
 	}
 	p.zipLayout, p.zipRecords = layout, records
-	data, err := p.readItemsContext(ctx, strings.ToLower(opcTypesName), min(limit, limits.MaxMetadataBytes))
+	data, err := p.readItemsContext(ctx, opcTypesKey, min(limit, limits.MaxMetadataBytes))
 	if err != nil {
 		return nil, fmt.Errorf("content types: %w", err)
 	}
@@ -389,7 +622,7 @@ func newPackageReaderWithWarning(ctx context.Context, r io.ReaderAt, size int64,
 	}
 	partNames := make([]string, 0, len(p.parts))
 	for name := range p.parts {
-		if name != strings.ToLower(opcTypesName) {
+		if name != opcTypesKey {
 			partNames = append(partNames, name)
 		}
 	}
@@ -456,6 +689,20 @@ func (p *packageReader) readPart(name string) ([]byte, error) {
 	return p.readPartContext(nil, name)
 }
 
+// resolveCanonicalKey 优先命中包内只读规范键表免除规范化与小写分配，未命中时回退完整OPC校验
+// 入参: name 部件URI
+// 返回: string 规范包根URI, string 小写部件键, error 部件名称错误
+func (p *packageReader) resolveCanonicalKey(name string) (string, string, error) {
+	if key, ok := p.exactKeys[name]; ok {
+		return name, key, nil
+	}
+	canonical, err := opcPartName(name)
+	if err != nil {
+		return "", "", err
+	}
+	return canonical, strings.ToLower(canonical), nil
+}
+
 // readPartContext 在取消检查下读取完整逻辑部件，逐片校验ZIP校验和并限制实际解压量
 // 入参: ctx 取消Context, name 部件的包根URI
 // 返回: []byte 独立的部件数据, error 错误信息
@@ -463,7 +710,7 @@ func (p *packageReader) readPartContext(ctx context.Context, name string) ([]byt
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	canonical, err := opcPartName(name)
+	canonical, key, err := p.resolveCanonicalKey(name)
 	if err != nil {
 		return nil, err
 	}
@@ -476,7 +723,7 @@ func (p *packageReader) readPartContext(ctx context.Context, name string) ([]byt
 	if opcRelationshipName(canonical) {
 		limit = min(limit, p.limits.MaxMetadataBytes)
 	}
-	return p.readItemsContext(ctx, strings.ToLower(canonical), limit)
+	return p.readItemsContext(ctx, key, limit)
 }
 
 // readItems 按顺序读取底层条目，不信任中央目录中的解压尺寸
@@ -561,8 +808,7 @@ func (p *packageReader) readItemsContext(ctx context.Context, key string, limit 
 		}
 		totalDeclared += file.UncompressedSize64
 	}
-	const maxPrealloc = 4 << 20
-	result := make([]byte, 0, int(min(totalDeclared, maxPrealloc)))
+	result := make([]byte, 0, int(min(totalDeclared, packageZIPMaxPrealloc)))
 	for i, file := range files {
 		if i > 0 {
 			if err := checkContext(ctx); err != nil {
@@ -589,8 +835,7 @@ func (p *packageReader) readItemsContext(ctx context.Context, key string, limit 
 // 入参: ctx 取消Context, key 部件小写键, file ZIP条目, limit 最大允许字节数
 // 返回: []byte 完整条目载荷, error 限额、读取或关闭错误
 func readPackageZIPFileBounded(ctx context.Context, key string, file *zip.File, limit int64) ([]byte, error) {
-	const maxPrealloc = 4 << 20
-	hint := int(min(file.UncompressedSize64, uint64(limit), maxPrealloc))
+	hint := int(min(file.UncompressedSize64, uint64(limit), packageZIPMaxPrealloc))
 	buf := make([]byte, 0, hint)
 	data, err := appendPackageZIPFileBounded(key, file, limit, buf)
 	if err != nil {
@@ -602,6 +847,53 @@ func readPackageZIPFileBounded(ctx context.Context, key string, file *zip.File, 
 	return data, nil
 }
 
+// readPackageZIPFilePooled 借用可回收字节缓冲读取单个ZIP条目供短生命周期XML解析，调用方须在解析后归还缓冲句柄
+// 入参: ctx 取消Context, key 部件小写键, file ZIP条目, limit 最大允许字节数
+// 返回: []byte 条目载荷视图, *[]byte 归还池句柄, error 限额、读取或关闭错误
+func readPackageZIPFilePooled(ctx context.Context, key string, file *zip.File, limit int64) ([]byte, *[]byte, error) {
+	hint := int(min(file.UncompressedSize64, uint64(limit), packageZIPMaxPrealloc))
+	var holder *[]byte
+	if pooled := zipReadBufPool.Get(); pooled != nil {
+		holder = pooled.(*[]byte)
+	} else {
+		holder = new([]byte)
+	}
+	buf := (*holder)[:0]
+	if cap(buf) < hint {
+		buf = make([]byte, 0, hint)
+	}
+	data, err := appendPackageZIPFileBounded(key, file, limit, buf)
+	if err != nil {
+		if cap(buf) <= packageZIPMaxPrealloc {
+			*holder = buf[:0]
+			zipReadBufPool.Put(holder)
+		}
+		return nil, nil, err
+	}
+	if err := checkContext(ctx); err != nil {
+		if cap(data) <= packageZIPMaxPrealloc {
+			*holder = data[:0]
+			zipReadBufPool.Put(holder)
+		}
+		return nil, nil, err
+	}
+	if cap(data) <= packageZIPMaxPrealloc {
+		*holder = data[:0]
+		return data, holder, nil
+	}
+	return data, nil, nil
+}
+
+// releasePackageZIPReadBuf 将短生命周期ZIP读取缓冲安全归还复用池
+// 入参: holder 缓冲池句柄，nil时忽略
+func releasePackageZIPReadBuf(holder *[]byte) {
+	if holder == nil || cap(*holder) > packageZIPMaxPrealloc {
+		return
+	}
+	*holder = (*holder)[:0]
+	zipReadBufPool.Put(holder)
+}
+
 // appendPackageZIPFileBounded 读取单个ZIP条目并追加到目标切片，严格校验实际读取字节不超过remaining
 // 入参: key 部件小写键, file ZIP条目, remaining 当前剩余允许字节数, dst 目标切片
 // 返回: []byte 追加后的切片, error 限额、读取或关闭错误
@@ -610,10 +902,9 @@ func appendPackageZIPFileBounded(key string, file *zip.File, remaining int64, ds
 	if err != nil {
 		return nil, &packageReadError{err: fmt.Errorf("%w: open %q: %w", ErrInvalid, file.Name, err)}
 	}
-	const maxPrealloc = 4 << 20
 	startLen := len(dst)
-	target := int(min(file.UncompressedSize64, uint64(remaining), maxPrealloc))
-	if target > 0 && file.UncompressedSize64 <= maxPrealloc {
+	target := int(min(file.UncompressedSize64, uint64(remaining), packageZIPMaxPrealloc))
+	if target > 0 && file.UncompressedSize64 <= packageZIPMaxPrealloc {
 		if cap(dst)-startLen < target {
 			grown := make([]byte, startLen, startLen+target)
 			copy(grown, dst)
@@ -734,18 +1025,17 @@ func (p *packageReader) partSize(key string) (uint64, error) {
 // 入参: name 部件的包根URI
 // 返回: string 内容类型, error 错误信息
 func (p *packageReader) contentType(name string) (string, error) {
-	canonical, err := opcPartName(name)
+	_, key, err := p.resolveCanonicalKey(name)
 	if err != nil {
 		return "", err
 	}
-	key := strings.ToLower(canonical)
 	if _, ok := p.parts[key]; !ok {
 		if p.missing != nil {
 			p.missing(key)
 		}
 		return "", fmt.Errorf("%w: part %q: %w", ErrNotFound, key, fs.ErrNotExist)
 	}
-	value := p.declaredContentType(canonical)
+	value := p.declaredContentTypeKey(key)
 	if value == "" {
 		return "", fmt.Errorf("%w: no content type for %q", ErrInvalid, name)
 	}
@@ -762,7 +1052,17 @@ func (p *packageReader) contentType(name string) (string, error) {
 // 入参: name 规范部件URI
 // 返回: string 声明媒体类型，无声明时为空
 func (p *packageReader) declaredContentType(name string) string {
-	key := strings.ToLower(name)
+	key, ok := p.exactKeys[name]
+	if !ok {
+		key = strings.ToLower(name)
+	}
+	return p.declaredContentTypeKey(key)
+}
+
+// declaredContentTypeKey 按已规范化小写部件键查询Override或Default媒体类型声明
+// 入参: key 小写部件键
+// 返回: string 声明媒体类型，无声明时为空
+func (p *packageReader) declaredContentTypeKey(key string) string {
 	value := p.overrides[key]
 	if value == "" {
 		base := key[strings.LastIndexByte(key, '/')+1:]
@@ -1154,11 +1454,10 @@ func opcAttributes(attrs map[string]string, allowed ...string) error {
 // 入参: name 部件URI, ctx 取消Context
 // 返回: *xmlElement 完整根元素，失败为nil, error 部件、XML、CRC、预算或取消错误
 func (p *packageReader) readXMLPart(name string, ctx context.Context) (*xmlElement, error) {
-	canonical, err := opcPartName(name)
+	canonical, key, err := p.resolveCanonicalKey(name)
 	if err != nil {
 		return nil, err
 	}
-	key := strings.ToLower(canonical)
 	if p.cache != nil {
 		media, err := p.contentType(canonical)
 		if err != nil {
@@ -1183,14 +1482,13 @@ func (p *packageReader) readXMLPart(name string, ctx context.Context) (*xmlEleme
 // 入参: name 部件URI, ctx 取消Context, limits 本次解析上限, visit 可选词元访问器
 // 返回: *xmlElement 完整根元素，失败为nil, error 部件、XML、CRC、预算或取消错误
 func (p *packageReader) readXMLPartLimits(name string, ctx context.Context, limits Limits, visit xmlTokenSpanVisitor) (*xmlElement, error) {
-	canonical, err := opcPartName(name)
+	_, key, err := p.resolveCanonicalKey(name)
 	if err != nil {
 		return nil, err
 	}
-	key := strings.ToLower(canonical)
 	if visit == nil && p.beforeRead == nil && limits.MaxPartBytes > 0 && limits.MaxPackageBytes > 0 && limits.MaxXMLDepth > 0 && limits.MaxXMLNodes > 0 {
 		limit := min(limits.MaxPartBytes, p.limits.MaxPartBytes, limits.MaxPackageBytes, p.limits.MaxPackageBytes)
-		if opcRelationshipName(p.names[key]) || key == strings.ToLower(opcTypesName) {
+		if opcRelationshipName(p.names[key]) || key == opcTypesKey {
 			limit = min(limit, p.limits.MaxMetadataBytes)
 		}
 		if data, present := p.data[key]; present {
@@ -1207,13 +1505,14 @@ func (p *packageReader) readXMLPartLimits(name string, ctx context.Context, limi
 				return decodeXMLContext(data, limits, ctx)
 			}
 		} else if p.open == nil {
-			if size, sizeErr := p.partSize(key); sizeErr == nil && size <= 8<<20 && size <= uint64(limit) {
+			if size, sizeErr := p.partSize(key); sizeErr == nil && size <= packageZIPMaxPrealloc && size <= uint64(limit) {
 				items := p.parts[key]
 				if len(items) == 1 && items[0] != nil {
-					data, readErr := readPackageZIPFileBounded(ctx, key, items[0], limit)
+					data, holder, readErr := readPackageZIPFilePooled(ctx, key, items[0], limit)
 					if readErr != nil {
 						return nil, readErr
 					}
+					defer releasePackageZIPReadBuf(holder)
 					return decodeXMLContext(data, limits, ctx)
 				}
 			}
@@ -1987,4 +2286,936 @@ func readPackageZIP64End(input io.ReaderAt, boundary, offset int64, limits Limit
 		return 0, 0, 0, fmt.Errorf("%w: multiple ZIP64 disks", ErrUnsupported)
 	}
 	return binary.LittleEndian.Uint64(record[32:]), binary.LittleEndian.Uint64(record[40:]), binary.LittleEndian.Uint64(record[48:]), nil
+}
+
+// buildOPCPathByteTable 构造RFC 3986与OPC合法路径ASCII字节分类查找表
+// 返回: [256]uint8 字节分类位掩码表
+func buildOPCPathByteTable() [256]uint8 {
+	var table [256]uint8
+	for c := 'a'; c <= 'z'; c++ {
+		table[c] = opcCharUnreserved
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		table[c] = opcCharUnreserved
+	}
+	for c := '0'; c <= '9'; c++ {
+		table[c] = opcCharUnreserved
+	}
+	table['-'], table['.'], table['_'], table['~'] = opcCharUnreserved, opcCharUnreserved, opcCharUnreserved, opcCharUnreserved
+	for i := range len(uriSubDelimiters) {
+		table[uriSubDelimiters[i]] = opcCharSubDelim
+	}
+	table[':'] = opcCharColon
+	table['@'] = opcCharAt
+	table['/'] = opcCharSlash
+	return table
+}
+
+// opcSplitSegments 使用栈上初始切片按斜杠拆分路径，避免常规深度触发strings.Split堆分配
+// 入参: path 不含前导斜杠的路径文本, scratch 栈上初始缓冲
+// 返回: []string 路径段切片
+func opcSplitSegments(path string, scratch []string) []string {
+	segments := scratch[:0]
+	start := 0
+	for i := range len(path) {
+		if path[i] == '/' {
+			segments = append(segments, path[start:i])
+			start = i + 1
+		}
+	}
+	return append(segments, path[start:])
+}
+
+// opcFastTargetKind 检查目标引用是否为无百分号转义、无查询片段、无首段冒号的纯ASCII内部路径
+// 入参: target 原始目标引用
+// 返回: bool 是否为可直接返回的规范包根绝对路径, bool 是否为可免url.Parse折叠的纯ASCII内部路径
+func opcFastTargetKind(target string) (bool, bool) {
+	n := len(target)
+	if n == 0 || n >= 2 && target[0] == '/' && target[1] == '/' {
+		return false, false
+	}
+	if target[0] == '/' {
+		if n == 1 {
+			return false, false
+		}
+		segStart := 1
+		hasDotOrEmpty := false
+		for i := 1; i < n; i++ {
+			c := target[i]
+			if opcPathByteTable[c] == 0 {
+				return false, false
+			}
+			if c == '/' {
+				if segStart == i || target[i-1] == '.' {
+					hasDotOrEmpty = true
+				}
+				segStart = i + 1
+			}
+		}
+		if segStart == n || target[n-1] == '.' {
+			hasDotOrEmpty = true
+		}
+		return !hasDotOrEmpty, true
+	}
+	firstSegment := true
+	for i := range n {
+		c := target[i]
+		mask := opcPathByteTable[c]
+		if mask == 0 {
+			return false, false
+		}
+		if c == '/' {
+			firstSegment = false
+		} else if c == ':' && firstSegment {
+			return false, false
+		}
+	}
+	return false, true
+}
+
+// opcFoldPartPath 按源部件与已校验规范路径执行零strings.Split的段折叠与最终OPC部件校验
+// 入参: source 已校验源部件URI, escaped 已完成字符与转义规范化的目标路径, target 原始目标引用用于报错
+// 返回: string 规范化包根URI, error 越界、目录或空段错误
+func opcFoldPartPath(source, escaped, target string) (string, error) {
+	var segBuf [32]string
+	segments := segBuf[:0]
+	if !strings.HasPrefix(escaped, "/") && source != "/" {
+		segments = opcSplitSegments(source[1:], segments)
+		segments = segments[:len(segments)-1]
+	}
+	trimmed := strings.TrimPrefix(escaped, "/")
+	start := 0
+	for i := 0; i <= len(trimmed); i++ {
+		if i < len(trimmed) && trimmed[i] != '/' {
+			continue
+		}
+		segment := trimmed[start:i]
+		start = i + 1
+		switch segment {
+		case ".":
+		case "..":
+			if len(segments) == 0 {
+				return "", fmt.Errorf("%w: part reference escapes package root: %q", ErrInvalid, target)
+			}
+			segments = segments[:len(segments)-1]
+		case "":
+			return "", fmt.Errorf("%w: empty path segment in %q", ErrInvalid, target)
+		default:
+			segments = append(segments, segment)
+		}
+	}
+	if strings.HasSuffix(escaped, "/.") || strings.HasSuffix(escaped, "/..") || escaped == "." || escaped == ".." {
+		return "", fmt.Errorf("%w: part reference identifies a directory: %q", ErrInvalid, target)
+	}
+	if len(segments) == 0 {
+		return "", fmt.Errorf("%w: invalid part name %q", ErrInvalid, "/")
+	}
+	totalLen := 0
+	for _, segment := range segments {
+		if segment == "" || segment[len(segment)-1] == '.' {
+			return "", fmt.Errorf("%w: invalid part name segment in %q", ErrInvalid, target)
+		}
+		totalLen += 1 + len(segment)
+	}
+	var b strings.Builder
+	b.Grow(totalLen)
+	for _, segment := range segments {
+		b.WriteByte('/')
+		b.WriteString(segment)
+	}
+	return b.String(), nil
+}
+
+// resolvePart 按源部件URI解析包内引用并规范化转义，拒绝外部URI、查询、片段及越界路径
+// 入参: source 源部件的包根URI，包本身使用/, target 相对或包根URI
+// 返回: string 规范化的包根URI, error 错误信息
+func resolvePart(source, target string) (string, error) {
+	if source != "/" {
+		var err error
+		source, err = opcPartName(source)
+		if err != nil {
+			return "", fmt.Errorf("invalid source: %w", err)
+		}
+	}
+	if directAbs, fastASCII := opcFastTargetKind(target); directAbs {
+		return target, nil
+	} else if fastASCII {
+		return opcFoldPartPath(source, target, target)
+	}
+	u, err := opcURI(target)
+	if err != nil {
+		return "", err
+	}
+	if target == "" || u.Scheme != "" || u.Host != "" || u.User != nil || u.Opaque != "" || strings.HasPrefix(target, "//") {
+		return "", fmt.Errorf("%w: target is not an internal part reference: %q", ErrInvalid, target)
+	}
+	if strings.ContainsAny(target, "?#") {
+		return "", fmt.Errorf("%w: query or fragment in part reference: %q", ErrUnsupported, target)
+	}
+	escaped, err := opcNormalizePath(target, true)
+	if err != nil {
+		return "", err
+	}
+	return opcFoldPartPath(source, escaped, target)
+}
+
+// relativePart 将规范部件地址转换为相对于源部件的路径，保留转义及目标文件名
+// 入参: source 源部件地址，包根使用/, target 目标部件地址
+// 返回: string 不含方案、包根前缀或片段的相对引用, error 部件地址错误
+func relativePart(source, target string) (string, error) {
+	var err error
+	if source != "/" {
+		source, err = opcPartName(source)
+		if err != nil {
+			return "", err
+		}
+	}
+	target, err = opcPartName(target)
+	if err != nil {
+		return "", err
+	}
+	var baseBuf, partBuf [32]string
+	var base []string
+	if source != "/" {
+		base = opcSplitSegments(source[1:], baseBuf[:0])
+		base = base[:len(base)-1]
+	}
+	parts := opcSplitSegments(target[1:], partBuf[:0])
+	common := 0
+	for common < len(base) && common < len(parts)-1 && base[common] == parts[common] {
+		common++
+	}
+	ups := len(base) - common
+	tail := parts[common:]
+	needPrefix := ups == 0 && len(tail) > 0 && strings.IndexByte(tail[0], ':') >= 0
+	totalLen := ups * 3
+	if needPrefix {
+		totalLen += 2
+	}
+	for i, part := range tail {
+		if i > 0 {
+			totalLen++
+		}
+		totalLen += len(part)
+	}
+	var b strings.Builder
+	b.Grow(totalLen)
+	if needPrefix {
+		b.WriteString("./")
+	}
+	for range ups {
+		b.WriteString("../")
+	}
+	for i, part := range tail {
+		if i > 0 {
+			b.WriteByte('/')
+		}
+		b.WriteString(part)
+	}
+	return b.String(), nil
+}
+
+// opcPartName 校验严格的OPC部件URI，不执行可能掩盖非法名称的路径清理
+// 入参: name 包根URI，非ASCII字符须使用UTF-8百分号编码
+// 返回: string 转义十六进制大写的URI, error 错误信息
+func opcPartName(name string) (string, error) {
+	n := len(name)
+	if n < 2 || name[0] != '/' || name[1] == '/' {
+		return "", fmt.Errorf("%w: invalid part name %q", ErrInvalid, name)
+	}
+	segStart := 1
+	for i := 1; i < n; i++ {
+		c := name[i]
+		if c == '%' {
+			return opcPartNameSlow(name)
+		}
+		if opcPathByteTable[c] == 0 {
+			if c == '?' || c == '#' {
+				return "", fmt.Errorf("%w: invalid part name %q", ErrInvalid, name)
+			}
+			return "", fmt.Errorf("%w: invalid URI path character in %q", ErrInvalid, name)
+		}
+		if c == '/' {
+			if segStart == i || name[i-1] == '.' {
+				return "", fmt.Errorf("%w: invalid part name segment in %q", ErrInvalid, name)
+			}
+			segStart = i + 1
+		}
+	}
+	if segStart == n || name[n-1] == '.' {
+		return "", fmt.Errorf("%w: invalid part name segment in %q", ErrInvalid, name)
+	}
+	return name, nil
+}
+
+// opcPartNameSlow 处理含百分号转义的严格OPC部件名规范化与段校验
+// 入参: name 含百分号转义的包根URI
+// 返回: string 转义十六进制大写的URI, error 错误信息
+func opcPartNameSlow(name string) (string, error) {
+	if strings.ContainsAny(name, "?#") {
+		return "", fmt.Errorf("%w: invalid part name %q", ErrInvalid, name)
+	}
+	canonical, err := opcNormalizePath(name, false)
+	if err != nil {
+		return "", err
+	}
+	segStart := 1
+	for i := 1; i < len(canonical); i++ {
+		if canonical[i] == '/' {
+			if segStart == i || canonical[i-1] == '.' {
+				return "", fmt.Errorf("%w: invalid part name segment in %q", ErrInvalid, name)
+			}
+			segStart = i + 1
+		}
+	}
+	if segStart == len(canonical) || canonical[len(canonical)-1] == '.' {
+		return "", fmt.Errorf("%w: invalid part name segment in %q", ErrInvalid, name)
+	}
+	return canonical, nil
+}
+
+// parseInternalURI 零分配解析常规无转义、无查询、无协议头的内部导航URI，复杂情况回退标准net/url.Parse
+// 入参: raw 原始非外部URI引用
+// 返回: string 保留转义的路径部分, string 片段部分, bool 是否含查询串, error 非法URI语法错误
+func parseInternalURI(raw string) (string, string, bool, error) {
+	n := len(raw)
+	if n == 0 {
+		return "", "", false, nil
+	}
+	if n >= 2 && raw[0] == '/' && raw[1] == '/' {
+		return parseInternalURISlow(raw)
+	}
+	hash := -1
+	firstSegment := true
+	for i := range n {
+		c := raw[i]
+		if c == '#' {
+			if hash >= 0 {
+				return parseInternalURISlow(raw)
+			}
+			hash = i
+			firstSegment = false
+			continue
+		}
+		mask := opcPathByteTable[c]
+		if mask == 0 {
+			return parseInternalURISlow(raw)
+		}
+		if c == '/' {
+			firstSegment = false
+		} else if c == ':' && firstSegment {
+			return parseInternalURISlow(raw)
+		}
+	}
+	if hash < 0 {
+		return raw, "", false, nil
+	}
+	return raw[:hash], raw[hash+1:], false, nil
+}
+
+// parseInternalURISlow 回退标准net/url.Parse解析含转义、查询或复杂分量的导航URI
+// 入参: raw 原始URI引用
+// 返回: string 保留转义的路径部分, string 解码后片段部分, bool 是否含查询串, error 非法URI语法错误
+func parseInternalURISlow(raw string) (string, string, bool, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", "", false, err
+	}
+	return u.EscapedPath(), u.Fragment, u.RawQuery != "" || u.ForceQuery, nil
+}
+
+// opcNormalizePath 共用OPC路径字符校验与百分号编码规范化，decodeUnreserved控制是否解码未保留字符
+// 入参: value 原始路径, decodeUnreserved 是否按相对URI等价规则解码未保留ASCII字符
+// 返回: string 规范化路径, error 错误信息
+func opcNormalizePath(value string, decodeUnreserved bool) (string, error) {
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(value))
+	var pctBuf [16]byte
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c == '%' {
+			pct := pctBuf[:0]
+			for i < len(value) && value[i] == '%' {
+				if i+2 >= len(value) {
+					return "", fmt.Errorf("%w: invalid percent escape in %q", ErrInvalid, value)
+				}
+				hi, lo := opcHex(value[i+1]), opcHex(value[i+2])
+				if hi < 0 || lo < 0 {
+					return "", fmt.Errorf("%w: invalid percent escape in %q", ErrInvalid, value)
+				}
+				decoded := byte(hi*16 + lo)
+				if decoded == '/' || decoded == '\\' {
+					return "", fmt.Errorf("%w: forbidden percent escape in %q", ErrInvalid, value)
+				}
+				pct = append(pct, decoded)
+				if opcUnreserved(decoded) {
+					if !decodeUnreserved {
+						return "", fmt.Errorf("%w: forbidden percent escape in %q", ErrInvalid, value)
+					}
+					b.WriteByte(decoded)
+				} else {
+					b.WriteByte('%')
+					b.WriteByte(hex[hi])
+					b.WriteByte(hex[lo])
+				}
+				i += 3
+			}
+			if !utf8.Valid(pct) {
+				return "", fmt.Errorf("%w: invalid UTF-8 percent escape in %q", ErrInvalid, value)
+			}
+			i--
+		} else if opcPathByteTable[c] != 0 {
+			b.WriteByte(c)
+		} else {
+			return "", fmt.Errorf("%w: invalid URI path character in %q", ErrInvalid, value)
+		}
+	}
+	return b.String(), nil
+}
+
+// opcURI 校验URI引用的通用语法并解析分量，禁止隐式修复文件系统路径
+// 入参: value URI引用
+// 返回: *url.URL 已解析引用, error 错误信息
+func opcURI(value string) (*url.URL, error) {
+	if !uriReference(value) {
+		return nil, fmt.Errorf("%w: invalid URI %q", ErrInvalid, value)
+	}
+	u, err := url.Parse(value)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid URI %q: %w", ErrInvalid, value, err)
+	}
+	return u, nil
+}
+
+// opcUnreserved 判断字符是否属于RFC 3986的未保留ASCII字符
+// 入参: c 待检查字节
+// 返回: bool 是否属于未保留字符
+func opcUnreserved(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~'
+}
+
+// opcHex 将十六进制字符转换为数值
+// 入参: c 待转换字节
+// 返回: int 数值，非法字符返回 -1
+func opcHex(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	default:
+		return -1
+	}
+}
+
+// opcRelationshipName 判断部件名称是否符合OPC关系部件的保留命名规则
+// 入参: name 已校验的包根URI
+// 返回: bool 是否为关系部件
+func opcRelationshipName(name string) bool {
+	lastSlash := strings.LastIndexByte(name, '/')
+	if lastSlash < 0 {
+		return false
+	}
+	last := name[lastSlash+1:]
+	if len(last) < len(".rels") || !strings.EqualFold(last[len(last)-len(".rels"):], ".rels") {
+		return false
+	}
+	prevSlash := strings.LastIndexByte(name[:lastSlash], '/')
+	if prevSlash < 0 || !strings.EqualFold(name[prevSlash+1:lastSlash], "_rels") {
+		return false
+	}
+	return len(last) > len(".rels") || prevSlash == 0
+}
+
+// opcMetadataPart 判断部件是否属于受MaxMetadataBytes约束的OPC元数据部件
+// 入参: name 部件包根URI, media 部件内容类型
+// 返回: bool 是否为关系部件、内容类型流或核心属性部件
+func opcMetadataPart(name, media string) bool {
+	return opcRelationshipName(name) || strings.EqualFold(name, opcTypesName) || strings.EqualFold(media, opcCoreType)
+}
+
+// opcMediaTypeBase 按RFC 2045截取媒体类型分号前的主子类型并去除首尾空白
+// 入参: media 原始媒体类型字符串
+// 返回: string 无参数媒体类型
+func opcMediaTypeBase(media string) string {
+	base, _, _ := strings.Cut(media, ";")
+	return strings.TrimSpace(base)
+}
+
+// openPartStream 校验声明尺寸及读取预算后建立惰性流，调用方须保证包索引不可变
+// 入参: ctx 取消Context, key 规范化部件键, options 字节上限参数
+// 返回: *partStream 独立流, error 部件、预算或取消错误
+func (p *packageReader) openPartStream(ctx context.Context, key string, options PartReadOptions) (*partStream, error) {
+	if options.MaxBytes < 1 {
+		return nil, fmt.Errorf("%w: part stream byte limit", ErrInvalid)
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	size, err := p.partSize(key)
+	if err != nil {
+		return nil, err
+	}
+	limit := min(options.MaxBytes, p.limits.MaxPartBytes, p.limits.MaxPackageBytes)
+	if opcRelationshipName(p.names[key]) || key == opcTypesKey {
+		limit = min(limit, p.limits.MaxMetadataBytes)
+	}
+	if p.beforeRead != nil {
+		allowed, err := p.beforeRead(key, size, limit)
+		if err != nil {
+			return nil, err
+		}
+		if allowed < 0 {
+			return nil, fmt.Errorf("%w: part stream read allowance", ErrLimit)
+		}
+		limit = min(limit, allowed)
+	}
+	if size > uint64(limit) {
+		return nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
+	}
+	stream := &partStream{pkg: p, key: key, context: ctx, partBytes: size}
+	if data, present := p.data[key]; present {
+		stream.memory = bytes.NewReader(data)
+	} else if p.cache != nil {
+		if data, present := p.cache.get(key); present {
+			stream.memory = bytes.NewReader(data)
+		}
+	}
+	if stream.memory == nil && p.open != nil {
+		stream.input, err = p.open(key)
+		if err != nil {
+			return nil, &packageReadError{err: err}
+		}
+		stream.logical = true
+	}
+	return stream, nil
+}
+
+// finish 保留终止状态并释放当前解压器，调用方须持有流锁
+// 入参: err EOF、读取或取消错误
+// 返回: error 原终止状态
+func (s *partStream) finish(err error) error {
+	if s.input != nil {
+		_ = s.input.Close()
+		s.input = nil
+	}
+	s.terminal = err
+	return err
+}
+
+// readLogical 校验前向存储后端返回的逻辑部件尺寸，保持与ZIP分片读取相同的预算及终止语义
+// 入参: output 读取缓冲
+// 返回: int 已读字节数, error 后端、尺寸或结束信息
+func (s *partStream) readLogical(output []byte) (int, error) {
+	var probe [1]byte
+	target := output
+	if s.partBytes == 0 {
+		target = probe[:]
+	} else if uint64(len(target)) > s.partBytes {
+		target = target[:int(s.partBytes)]
+	}
+	n, err := s.input.Read(target)
+	if uint64(n) > s.partBytes {
+		return 0, s.finish(s.streamError(errors.New("logical stream declared size")))
+	}
+	s.partBytes -= uint64(n)
+	if err != nil {
+		if err != io.EOF {
+			return n, s.finish(s.logicalError(err))
+		}
+		if s.partBytes != 0 {
+			return n, s.finish(s.streamError(errors.New("logical stream truncated")))
+		}
+		closeErr := s.input.Close()
+		s.input = nil
+		if closeErr != nil {
+			return n, s.finish(s.logicalError(closeErr))
+		}
+		return n, s.finish(io.EOF)
+	}
+	if n == 0 {
+		return 0, s.finish(s.streamError(&packageReadError{err: io.ErrNoProgress}))
+	}
+	return n, nil
+}
+
+// logicalError 透传取消、限额及关闭错误，其余底层读取或关闭故障归类为部件流错误
+// 入参: err 底层读取或关闭错误
+// 返回: error 保留原分类或带部件信息的错误
+func (s *partStream) logicalError(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) {
+		return err
+	}
+	return s.streamError(&packageReadError{err: err})
+}
+
+// streamError 保留逻辑部件来源及原始ZIP错误分类
+// 入参: err 原始错误
+// 返回: error 带部件信息的错误
+func (s *partStream) streamError(err error) error {
+	return &PartError{Part: s.pkg.names[s.key], Err: fmt.Errorf("%w: part stream: %w", ErrInvalid, err)}
+}
+
+// uriReference 校验RFC3986通用引用语法，不规范化字符或执行协议专属校验和网络访问
+// 入参: value URI引用，允许空值及相对引用
+// 返回: bool 是否符合通用语法
+func uriReference(value string) bool {
+	body, fragment, present := strings.Cut(value, "#")
+	if present && !uriCharacters(fragment, ":@/?", true) {
+		return false
+	}
+	body, query, present := strings.Cut(body, "?")
+	if present && !uriCharacters(query, ":@/?", true) {
+		return false
+	}
+	colon, slash := strings.IndexByte(body, ':'), strings.IndexByte(body, '/')
+	if colon >= 0 && (slash < 0 || colon < slash) {
+		if !uriScheme(body[:colon]) {
+			return false
+		}
+		body = body[colon+1:]
+	}
+	if strings.HasPrefix(body, "//") {
+		authority := body[2:]
+		body = ""
+		if end := strings.IndexByte(authority, '/'); end >= 0 {
+			body, authority = authority[end:], authority[:end]
+		}
+		if !uriAuthority(authority) {
+			return false
+		}
+	}
+	return uriCharacters(body, ":@/", true)
+}
+
+// uriScheme 校验由字母起始的协议名称，不限定可用协议集合
+// 入参: value 协议名称
+// 返回: bool 是否符合协议名称语法
+func uriScheme(value string) bool {
+	if value == "" || !(value[0] >= 'A' && value[0] <= 'Z' || value[0] >= 'a' && value[0] <= 'z') {
+		return false
+	}
+	for index := 1; index < len(value); index++ {
+		c := value[index]
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// uriAuthority 校验用户信息、主机及端口，不查询主机或限制协议允许的端口范围
+// 入参: value URI权威部分
+// 返回: bool 是否符合权威部分语法
+func uriAuthority(value string) bool {
+	if before, after, present := strings.Cut(value, "@"); present {
+		if !uriCharacters(before, ":", true) {
+			return false
+		}
+		value = after
+	}
+	port := ""
+	if strings.HasPrefix(value, "[") {
+		end := strings.IndexByte(value, ']')
+		if end < 0 || !uriIPLiteral(value[1:end]) {
+			return false
+		}
+		tail := value[end+1:]
+		if tail != "" {
+			if tail[0] != ':' {
+				return false
+			}
+			port = tail[1:]
+		}
+	} else {
+		host := value
+		if before, after, present := strings.Cut(value, ":"); present {
+			host, port = before, after
+		}
+		if !uriCharacters(host, "", true) {
+			return false
+		}
+	}
+	for index := range len(port) {
+		if port[index] < '0' || port[index] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// uriIPLiteral 校验IPv6及IPvFuture字面量，不将作用域标识扩展混入RFC3986语法
+// 入参: value 不含方括号的地址字面量
+// 返回: bool 是否符合地址字面量语法
+func uriIPLiteral(value string) bool {
+	if value != "" && (value[0] == 'v' || value[0] == 'V') {
+		version, address, present := strings.Cut(value[1:], ".")
+		if !present || version == "" || address == "" {
+			return false
+		}
+		for index := range len(version) {
+			if opcHex(version[index]) < 0 {
+				return false
+			}
+		}
+		return uriCharacters(address, ":", false)
+	}
+	address, err := netip.ParseAddr(value)
+	return err == nil && address.Is6() && address.Zone() == ""
+}
+
+// uriCharacters 校验未保留字符、子分隔符、指定分隔符及可选百分号编码，不解码标识内容
+// 入参: value 待检查内容, extra 当前分量允许的额外分隔符, escapes 是否允许百分号编码
+// 返回: bool 是否仅包含允许的字符
+func uriCharacters(value, extra string, escapes bool) bool {
+	for index := 0; index < len(value); index++ {
+		c := value[index]
+		if escapes && c == '%' {
+			if index+2 >= len(value) || opcHex(value[index+1]) < 0 || opcHex(value[index+2]) < 0 {
+				return false
+			}
+			index += 2
+		} else if !opcUnreserved(c) && !strings.ContainsRune(uriSubDelimiters, rune(c)) && !strings.ContainsRune(extra, rune(c)) {
+			return false
+		}
+	}
+	return true
+}
+
+// validateRequiredResources 校验单页直接与间接资源的关系覆盖、存在性及媒体类型，调用方须持有阅读器读锁
+// 入参: ctx 取消Context, part 页面部件URI, graph 已完成MCE和资源绑定的完整单页资源图
+// 返回: []requiredResource 按首次出现顺序去重的资源依赖, error 依赖、取消或关系错误
+func (r *Reader) validateRequiredResources(ctx context.Context, part string, graph *resourceGraph) ([]requiredResource, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	canonical, err := opcPartName(part)
+	if err != nil {
+		return nil, err
+	}
+	if graph == nil || !strings.EqualFold(canonical, graph.PagePart) || formatNamespace(r.format) == "" {
+		return nil, fmt.Errorf("%w: required resources need the matching page resource graph", ErrInvalid)
+	}
+	resources, err := collectRequiredResources(graph, r.format)
+	if err != nil {
+		return nil, err
+	}
+	relations, err := r.pkg.relationshipsContext(ctx, canonical)
+	if err != nil {
+		return nil, &PartError{Part: canonical, Err: err}
+	}
+	typeURI := formatNamespace(r.format) + "/required-resource"
+	targets := make(map[string]string)
+	for _, relation := range relations {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		if relation.Type != typeURI {
+			continue
+		}
+		if relation.TargetMode != TargetModeInternal {
+			return nil, &PartError{Part: canonical, Err: fmt.Errorf("%w: external Required Resource relationship %q", ErrInvalid, relation.ID)}
+		}
+		target, err := resolvePart(canonical, relation.Target)
+		if err != nil {
+			return nil, &PartError{Part: canonical, Err: err}
+		}
+		media, err := r.pkg.contentType(target)
+		if err != nil {
+			return nil, &PartError{Part: canonical, Err: fmt.Errorf("Required Resource relationship %q target %s: %w", relation.ID, target, err)}
+		}
+		targets[strings.ToLower(target)] = media
+	}
+	for _, dependency := range resources {
+		media, ok := targets[strings.ToLower(dependency.Part)]
+		if !ok {
+			return nil, requiredResourceError(dependency, fmt.Errorf("%w: missing Required Resource relationship from page %s to %s", ErrInvalid, canonical, dependency.Part))
+		}
+		if !requiredResourceMedia(dependency.Kind, media) {
+			return nil, requiredResourceError(dependency, fmt.Errorf("%w: unexpected resource content type %q for %s", ErrInvalid, media, dependency.Part))
+		}
+	}
+	checked := make(map[string]bool)
+	for _, dependency := range resources {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		key := strings.ToLower(dependency.Part)
+		if checked[key] {
+			continue
+		}
+		checked[key] = true
+		relations, err := r.pkg.relationshipsContext(ctx, dependency.Part)
+		if err != nil {
+			return nil, &PartError{Part: dependency.Part, Err: err}
+		}
+		for _, relation := range relations {
+			if relation.Type == typeURI {
+				return nil, &PartError{Part: dependency.Part, Err: fmt.Errorf("%w: Required Resource relationship %q must originate from FixedPage, not a resource part", ErrInvalid, relation.ID)}
+			}
+		}
+	}
+	return resources, checkContext(ctx)
+}
+
+// collectRequiredResources 枚举预处理后页面及远程字典的全部包内部件引用，含字典中未使用的定义
+// 入参: graph 完整资源图, format 文档格式
+// 返回: []requiredResource 按类型及OPC等价部件名去重的依赖, error URI或引用语法错误
+func collectRequiredResources(graph *resourceGraph, format Format) ([]requiredResource, error) {
+	if graph == nil || len(graph.Nodes) == 0 || formatNamespace(format) == "" {
+		return nil, fmt.Errorf("%w: incomplete required resource graph", ErrInvalid)
+	}
+	var result []requiredResource
+	seen := make(map[string]bool)
+	for _, node := range graph.Nodes {
+		nodePart := graph.partOf(node)
+		if node == nil || node.Name.Space != formatNamespace(format) || nodePart == "" {
+			return nil, fmt.Errorf("%w: missing resource definition provenance", ErrInvalid)
+		}
+		add := func(uri string, kind requiredResourceKind, attribute string) error {
+			dependency := requiredResource{Kind: kind, SourcePart: nodePart, Element: node.Name.Local, Attribute: attribute}
+			part, err := resolvePart(dependency.SourcePart, uri)
+			if err != nil {
+				return requiredResourceError(dependency, err)
+			}
+			dependency.Part = part
+			key := fmt.Sprintf("%d:%s", kind, strings.ToLower(part))
+			if !seen[key] {
+				seen[key] = true
+				result = append(result, dependency)
+			}
+			return nil
+		}
+		mandatory := ""
+		switch node.Name.Local {
+		case "Glyphs":
+			mandatory = "FontUri"
+		case "ImageBrush":
+			mandatory = "ImageSource"
+		}
+		if mandatory != "" {
+			if _, present := node.attribute(mandatory); !present {
+				return nil, resourceError(nodePart, node, "missing "+mandatory)
+			}
+		}
+		for _, attr := range node.Attr {
+			if graph.Bindings[node][attr.Name.Local] != nil {
+				continue
+			}
+			references, err := resourceAttributeReferences(node, attr)
+			if err != nil {
+				return nil, &PartError{Part: nodePart, Element: node.Name.Local, Err: fmt.Errorf("%s: %w", attr.Name.Local, err)}
+			}
+			for _, reference := range references {
+				if err := add(reference.uri, reference.kind, attr.Name.Local); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return result, nil
+}
+
+// requiredColorAttribute 判断属性是否直接承载颜色或画刷字面值
+// 入参: element 元素本地名称, attribute 属性本地名称
+// 返回: bool 是否需要从颜色中提取ICC引用
+func requiredColorAttribute(element, attribute string) bool {
+	return (element == "SolidColorBrush" || element == "GradientStop") && attribute == "Color" || (element == "Path" || element == "Glyphs") && attribute == "Fill" || element == "Path" && attribute == "Stroke"
+}
+
+// standardXPSContentType 按ECMA-388表D-3/D-4与XPS 1.0表I-3/I-4判断媒体类型是否禁止携带MIME参数
+// 入参: format 文档格式, baseMedia 不含参数的主子媒体类型
+// 返回: bool 是否属于标准表内禁参媒体类型
+func standardXPSContentType(format Format, baseMedia string) bool {
+	base := strings.ToLower(strings.TrimSpace(baseMedia))
+	switch base {
+	case opcCoreType,
+		opcCertificateType,
+		opcSignatureOriginType,
+		opcSignatureType,
+		opcRelsType,
+		fixedContentType("signaturedefinitions"),
+		fixedContentType("fixeddocumentsequence"),
+		fixedContentType("fixeddocument"),
+		fixedContentType("fixedpage"),
+		fixedContentType("discard-control"),
+		fixedContentType("documentstructure"),
+		fixedContentType("storyfragments"),
+		resourceDictionaryContentType,
+		"application/vnd.ms-opentype",
+		"application/vnd.ms-package.obfuscated-opentype",
+		"application/vnd.ms-color.iccprofile",
+		"image/jpeg",
+		"image/png",
+		"image/tiff",
+		"image/vnd.ms-photo":
+		return true
+	case "model/x3d+xml", "model/x3d+binary":
+		return format != FormatXPS
+	case printTicketType:
+		return format == FormatXPS
+	}
+	return false
+}
+
+// matchStandardContentType 依据方言标准表校验媒体类型匹配，表内类型禁止任何MIME参数，非表内类型按OPC允许合法参数
+// 入参: format 文档格式, media 实际媒体类型字符串, expected 期望的无参数主子媒体类型
+// 返回: bool 是否匹配期望的媒体类型
+func matchStandardContentType(format Format, media, expected string) bool {
+	if expected == "" {
+		return false
+	}
+	if standardXPSContentType(format, expected) {
+		return !strings.Contains(media, ";") && strings.EqualFold(media, expected)
+	}
+	if !strings.Contains(media, ";") {
+		return strings.EqualFold(media, expected)
+	}
+	parsed, _, err := mime.ParseMediaType(media)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed, expected)
+}
+
+// requiredResourceMedia 按双格式最终规范严格核对被访问资源的媒体类型，表内标准类型禁止MIME参数
+// 入参: kind 资源种类, media 内容类型
+// 返回: bool 类型是否符合用途
+func requiredResourceMedia(kind requiredResourceKind, media string) bool {
+	switch kind {
+	case requiredFont:
+		return matchStandardContentType(FormatOpenXPS, media, "application/vnd.ms-opentype") || matchStandardContentType(FormatOpenXPS, media, "application/vnd.ms-package.obfuscated-opentype")
+	case requiredImage:
+		return matchStandardContentType(FormatOpenXPS, media, "image/jpeg") || matchStandardContentType(FormatOpenXPS, media, "image/png") || matchStandardContentType(FormatOpenXPS, media, "image/tiff") || matchStandardContentType(FormatOpenXPS, media, "image/vnd.ms-photo")
+	case requiredProfile:
+		return matchStandardContentType(FormatOpenXPS, media, "application/vnd.ms-color.iccprofile")
+	case requiredDictionary:
+		return matchStandardContentType(FormatOpenXPS, media, resourceDictionaryContentType)
+	case requiredModel:
+		model, err := resourceModelMedia(media)
+		return model && err == nil
+	}
+	return false
+}
+
+// graphicResourceMedia 判断媒体类型是否属于字体、图像、色彩配置或远程资源字典等图形资源
+// 入参: media 无参数内容类型
+// 返回: bool 是否为图形资源类型
+func graphicResourceMedia(media string) bool {
+	for _, kind := range [...]requiredResourceKind{requiredFont, requiredImage, requiredProfile, requiredDictionary} {
+		if requiredResourceMedia(kind, media) {
+			return true
+		}
+	}
+	return false
+}
+
+// requiredResourceError 包装依赖声明位置及属性名
+// 入参: resource 资源依赖, err 原始错误
+// 返回: error 含部件与属性来源的错误
+func requiredResourceError(resource requiredResource, err error) error {
+	return &PartError{Part: resource.SourcePart, Element: resource.Element, Err: fmt.Errorf("%s: %w", resource.Attribute, err)}
 }

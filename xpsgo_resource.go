@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"maps"
 	"mime"
-	"net/url"
 	"slices"
 	"strings"
 )
@@ -187,6 +186,304 @@ type ResourceRemoval struct {
 func DefaultOptimizationOptions() OptimizationOptions {
 	limits := DefaultLimits()
 	return OptimizationOptions{MaxBytes: limits.MaxPackageBytes, MaxWork: limits.MaxXMLNodes}
+}
+
+// ResourceDictionary 独立读取并按ECMA-388校验指定包内远程资源字典部件，返回按声明顺序排列的类型化资源条目
+// 严格校验远程字典媒体类型、格式命名空间、MCE预处理、名称唯一性及字典内嵌套引用合法性，拒绝声明Source属性的远程字典
+// 入参: ctx 取消Context，nil采用Background, part 远程资源字典部件的包根URI
+// 返回: *ResourceDictionary 独立解析后的远程资源字典, error 状态、URI、媒体类型、结构、引用、预算或取消错误
+func (r *Reader) ResourceDictionary(ctx context.Context, part string) (*ResourceDictionary, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	canonical, err := opcPartName(part)
+	if err != nil {
+		return nil, err
+	}
+	root, err := r.readResourceDictionaryLoader(canonical, nil, ctx)
+	if err != nil {
+		return nil, err
+	}
+	load := func(target string) (*xmlElement, error) {
+		return r.readResourceDictionaryLoader(target, nil, ctx)
+	}
+	ns := formatNamespace(r.format)
+	keyNS := ns + "/resourcedictionary-key"
+	parser := &resourceParser{
+		format: r.format, ns: ns, keyNS: keyNS, limits: r.limits, load: load, context: ctx,
+		graph: &resourceGraph{PagePart: canonical},
+	}
+	if _, err := parser.dictionary(root, canonical, nil, true, 1); err != nil {
+		return nil, err
+	}
+	scene := newSceneParser(r.format, parser.graph)
+	if err := scene.parseDefinitions(ctx); err != nil {
+		return nil, err
+	}
+	entries := make([]ResourceEntry, 0, len(root.Children))
+	for _, child := range root.Children {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		key, _ := child.attributeNS(keyNS, "Key")
+		var val any
+		switch resourceKind(child.Name.Local) {
+		case "geometry":
+			val = scene.geometries[child]
+		case "matrix":
+			m := scene.matrices[child]
+			val = &m
+		case "brush":
+			val = scene.brushes[child]
+		case "visual":
+			val = scene.elements[child]
+		}
+		entries = append(entries, ResourceEntry{Key: key, Value: val})
+	}
+	return &ResourceDictionary{Entries: entries}, checkContext(ctx)
+}
+
+// DeduplicateResources 合并内容等价的标准字体、图像、ICC及远程字典并原子更新引用，失败不修改包
+// 混淆字体按解混淆内容比较，保留导航、释放提示、附属关系及含X3D模型包的原身份，不自动重签
+// 入参: ctx 取消Context，nil采用Background, options 扫描及工作参数，nil采用默认值
+// 返回: []ResourceMerge 按原部件名排列的合并记录，失败为nil, error 结构、许可、资源或取消错误
+func (p *Package) DeduplicateResources(ctx context.Context, options *OptimizationOptions) ([]ResourceMerge, error) {
+	ctx = normalizeContext(ctx)
+	if err := p.lock(); err != nil {
+		return nil, err
+	}
+	defer p.mu.Unlock()
+	budget, err := p.resourceOptimizationBudget(ctx, options, "resource merge limits")
+	if err != nil {
+		return nil, err
+	}
+	collect, flush := newWarningBuffer(p.warning)
+	snap := p.snapshot()
+	snap.warning = collect
+	r, err := snap.reader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	models, err := r.hasResourceModels(&budget)
+	if err != nil {
+		return nil, err
+	}
+	if models {
+		if _, err := r.resourceReferenceGraph(&budget); err != nil {
+			return nil, err
+		}
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		flush()
+		return nil, nil
+	}
+	if _, err := r.FontUsage(ctx, nil); err != nil {
+		return nil, err
+	}
+	reserved, err := r.resourceIdentityReferences(&budget)
+	if err != nil {
+		return nil, err
+	}
+	aliases, result, err := p.resourceAliases(r, &budget, reserved)
+	if err != nil {
+		return nil, err
+	}
+	if len(aliases) == 0 {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		flush()
+		return result, nil
+	}
+	sigDefs, err := r.signatureDefinitionParts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	q := p.signingCopy()
+	q.warning = collect
+	q.layout = maps.Clone(p.layout)
+	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
+		if err := budget.charge(1); err != nil {
+			return nil, err
+		}
+		if aliases[key] != "" || sigDefs[key] {
+			continue
+		}
+		name := r.pkg.names[key]
+		if key == strings.ToLower(opcTypesName) {
+			continue
+		}
+		media, err := r.pkg.contentType(name)
+		if err != nil {
+			return nil, err
+		}
+		markup := false
+		if !opcRelationshipName(name) {
+			markup, err = fontUsageMarkup(media)
+			if err != nil {
+				return nil, &PartError{Part: name, Err: err}
+			}
+		}
+		if !markup && !opcRelationshipName(name) {
+			continue
+		}
+		data, err := budget.readPart(r.pkg, key)
+		if err != nil {
+			return nil, err
+		}
+		var updated []byte
+		var changed bool
+		if opcRelationshipName(name) {
+			updated, changed, err = resourceRelationshipTargets(relationshipSource(name), data, aliases, p.limits, &budget)
+		} else {
+			rewriteTracker := newResourceMarkupScopeTracker(p.format, p.format == FormatOpenXPS, ctx).withRelaxStructure(p.warning != nil)
+			updated, changed, err = rewriteXMLAttributes(data, p.limits, ctx, nil, func(token xml.Token, node *xmlElement) (bool, error) {
+				skip, _, err := rewriteTracker.visit(token, node)
+				return skip, err
+			}, func(node *xmlElement, attribute xml.Attr) (string, bool, error) {
+				if err := budget.charge(1); err != nil {
+					return "", false, err
+				}
+				return rewriteResourceAttribute(name, node, attribute, aliases)
+			})
+		}
+		if err != nil {
+			return nil, &PartError{Part: name, Err: err}
+		}
+		if !changed {
+			continue
+		}
+		if opcRelationshipName(name) {
+			if err := q.setRelationshipMarkup(relationshipSource(name), updated, ctx); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := q.editable(name); err != nil {
+				return nil, err
+			}
+			wasDirty := q.dirty[key]
+			if err := q.store(name, media, updated); err != nil {
+				return nil, err
+			}
+			q.dirty[key] = wasDirty
+		}
+	}
+	for _, merge := range result {
+		if err := budget.charge(1); err != nil {
+			return nil, err
+		}
+		if err := q.editable(merge.Part); err != nil {
+			return nil, err
+		}
+		q.removePart(merge.Part)
+	}
+	verified, err := q.reader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	verified.Close()
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	p.parts, p.relations, p.relationSizes, p.total = q.parts, q.relations, q.relationSizes, q.total
+	p.names, p.parents, p.allocated, p.layout = q.names, q.parents, q.allocated, q.layout
+	p.dirty, p.dirtyRels = q.dirty, q.dirtyRels
+	p.invalidatePartHashIndexLocked()
+	flush()
+	return result, nil
+}
+
+// PruneResources 清理从保留根不可达的标准字体、图像、ICC与远程字典，失败不修改包
+// 保留全部非资源部件、兼容分支、导航、释放提示、签名清单及含X3D模型包的潜在依赖，不自动重签
+// 入参: ctx 取消Context，nil采用Background, options 累计扫描及遍历参数，nil采用包上限
+// 返回: []ResourceRemoval 按部件名排列的清理记录，失败为nil, error 标记、引用、许可或资源错误
+func (p *Package) PruneResources(ctx context.Context, options *OptimizationOptions) ([]ResourceRemoval, error) {
+	ctx = normalizeContext(ctx)
+	if err := p.lock(); err != nil {
+		return nil, err
+	}
+	defer p.mu.Unlock()
+	budget, err := p.resourceOptimizationBudget(ctx, options, "resource pruning limits")
+	if err != nil {
+		return nil, err
+	}
+	collect, flush := newWarningBuffer(p.warning)
+	snap := p.snapshot()
+	snap.warning = collect
+	r, err := snap.reader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	reachable, err := r.resourceReachability(&budget)
+	if err != nil {
+		return nil, err
+	}
+	var result []ResourceRemoval
+	for _, key := range slices.Sorted(maps.Keys(p.parts)) {
+		if err := budget.charge(1); err != nil {
+			return nil, err
+		}
+		if reachable[key] {
+			continue
+		}
+		part := p.parts[key]
+		if standardResourceMedia(part.media) == 0 {
+			continue
+		}
+		if err := p.editable(part.name); err != nil {
+			return nil, err
+		}
+		if err := budget.part(key, len(part.data)); err != nil {
+			return nil, err
+		}
+		size := int64(len(part.data))
+		if name := strings.ToLower(createdRelationshipPart(part.name)); r.pkg.data[name] != nil {
+			if _, err := budget.readPart(r.pkg, name); err != nil {
+				return nil, err
+			}
+			size += int64(len(r.pkg.data[name]))
+		}
+		result = append(result, ResourceRemoval{Part: part.name, Bytes: size})
+	}
+	if len(result) == 0 {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		flush()
+		return nil, nil
+	}
+	q := p.signingCopy()
+	q.warning = collect
+	q.layout = maps.Clone(p.layout)
+	for _, removal := range result {
+		if err := budget.charge(1); err != nil {
+			return nil, err
+		}
+		q.removePart(removal.Part)
+	}
+	verified, err := q.reader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	verified.Close()
+	slices.SortFunc(result, func(a, b ResourceRemoval) int { return strings.Compare(a.Part, b.Part) })
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	p.parts, p.relations, p.relationSizes, p.total = q.parts, q.relations, q.relationSizes, q.total
+	p.names, p.parents, p.allocated, p.layout = q.names, q.parents, q.allocated, q.layout
+	p.dirty, p.dirtyRels = q.dirty, q.dirtyRels
+	p.invalidatePartHashIndexLocked()
+	flush()
+	return result, nil
 }
 
 // parseResourceGraphContext 共用资源图绑定，在每个节点及字典读取前检查取消
@@ -492,66 +789,6 @@ func (p *resourceParser) loadRemote(part string, depth int) (*resourceScope, err
 	}
 	p.remote[key] = scope
 	return scope, nil
-}
-
-// ResourceDictionary 独立读取并按ECMA-388校验指定包内远程资源字典部件，返回按声明顺序排列的类型化资源条目
-// 严格校验远程字典媒体类型、格式命名空间、MCE预处理、名称唯一性及字典内嵌套引用合法性，拒绝声明Source属性的远程字典
-// 入参: ctx 取消Context，nil采用Background, part 远程资源字典部件的包根URI
-// 返回: *ResourceDictionary 独立解析后的远程资源字典, error 状态、URI、媒体类型、结构、引用、预算或取消错误
-func (r *Reader) ResourceDictionary(ctx context.Context, part string) (*ResourceDictionary, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	canonical, err := opcPartName(part)
-	if err != nil {
-		return nil, err
-	}
-	root, err := r.readResourceDictionaryLoader(canonical, nil, ctx)
-	if err != nil {
-		return nil, err
-	}
-	load := func(target string) (*xmlElement, error) {
-		return r.readResourceDictionaryLoader(target, nil, ctx)
-	}
-	ns := formatNamespace(r.format)
-	keyNS := ns + "/resourcedictionary-key"
-	parser := &resourceParser{
-		format: r.format, ns: ns, keyNS: keyNS, limits: r.limits, load: load, context: ctx,
-		graph: &resourceGraph{PagePart: canonical},
-	}
-	if _, err := parser.dictionary(root, canonical, nil, true, 1); err != nil {
-		return nil, err
-	}
-	scene := newSceneParser(r.format, parser.graph)
-	if err := scene.parseDefinitions(ctx); err != nil {
-		return nil, err
-	}
-	entries := make([]ResourceEntry, 0, len(root.Children))
-	for _, child := range root.Children {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
-		}
-		key, _ := child.attributeNS(keyNS, "Key")
-		var val any
-		switch resourceKind(child.Name.Local) {
-		case "geometry":
-			val = scene.geometries[child]
-		case "matrix":
-			m := scene.matrices[child]
-			val = &m
-		case "brush":
-			val = scene.brushes[child]
-		case "visual":
-			val = scene.elements[child]
-		}
-		entries = append(entries, ResourceEntry{Key: key, Value: val})
-	}
-	return &ResourceDictionary{Entries: entries}, checkContext(ctx)
 }
 
 // readResourceDictionaryLoader 共用字典媒体类型、MCE及名称校验，支持调用私有读取策略
@@ -1209,18 +1446,18 @@ func resolveDictionaryNavigations(dictPart string, values, pageHosts []string, a
 		if linkExternal(normalized) {
 			continue
 		}
-		uri, err := url.Parse(normalized)
+		escapedPath, _, hasQuery, err := parseInternalURI(normalized)
 		if err != nil {
 			return &PartError{Part: dictPart, Err: fmt.Errorf("%w: resource navigation URI", ErrInvalid)}
 		}
-		if uri.RawQuery != "" || uri.ForceQuery {
+		if hasQuery {
 			return &PartError{Part: dictPart, Err: fmt.Errorf("%w: query in resource navigation", ErrUnsupported)}
 		}
-		if uri.Path == "" {
+		if escapedPath == "" {
 			continue
 		}
-		if strings.HasPrefix(uri.EscapedPath(), "/") {
-			target, err := resolvePart("/", uri.EscapedPath())
+		if strings.HasPrefix(escapedPath, "/") {
+			target, err := resolvePart("/", escapedPath)
 			if err != nil {
 				return &PartError{Part: dictPart, Err: err}
 			}
@@ -1244,7 +1481,7 @@ func resolveDictionaryNavigations(dictPart string, values, pageHosts []string, a
 			return &PartError{Part: dictPart, Err: fmt.Errorf("%w: dictionary navigation lacks page context", ErrUnsupported)}
 		}
 		for _, host := range pageHosts {
-			target, err := resolvePart(host, uri.EscapedPath())
+			target, err := resolvePart(host, escapedPath)
 			if err != nil {
 				return &PartError{Part: dictPart, Err: err}
 			}
@@ -1694,17 +1931,17 @@ func resourceNavigationPart(source, value string) (string, error) {
 	if linkExternal(value) {
 		return "", nil
 	}
-	uri, err := url.Parse(value)
+	escapedPath, _, hasQuery, err := parseInternalURI(value)
 	if err != nil {
 		return "", fmt.Errorf("%w: resource navigation URI", ErrInvalid)
 	}
-	if uri.RawQuery != "" || uri.ForceQuery {
+	if hasQuery {
 		return "", fmt.Errorf("%w: query in resource navigation", ErrUnsupported)
 	}
-	if uri.Path == "" {
+	if escapedPath == "" {
 		return source, nil
 	}
-	return resolvePart(source, uri.EscapedPath())
+	return resolvePart(source, escapedPath)
 }
 
 // resourceDiscardIdentities 校验释放提示并保留目标与哨兵部件身份，放行合法可忽略扩展并拒绝未声明未知语义
@@ -2344,158 +2581,6 @@ func (p *Package) resourceOptimizationBudget(ctx context.Context, options *Optim
 	return resourceMergeBudget{bytes: configuration.MaxBytes, work: configuration.MaxWork, seen: make(map[string]bool), context: ctx}, nil
 }
 
-// DeduplicateResources 合并内容等价的标准字体、图像、ICC及远程字典并原子更新引用，失败不修改包
-// 混淆字体按解混淆内容比较，保留导航、释放提示、附属关系及含X3D模型包的原身份，不自动重签
-// 入参: ctx 取消Context，nil采用Background, options 扫描及工作参数，nil采用默认值
-// 返回: []ResourceMerge 按原部件名排列的合并记录，失败为nil, error 结构、许可、资源或取消错误
-func (p *Package) DeduplicateResources(ctx context.Context, options *OptimizationOptions) ([]ResourceMerge, error) {
-	ctx = normalizeContext(ctx)
-	if err := p.lock(); err != nil {
-		return nil, err
-	}
-	defer p.mu.Unlock()
-	budget, err := p.resourceOptimizationBudget(ctx, options, "resource merge limits")
-	if err != nil {
-		return nil, err
-	}
-	collect, flush := newWarningBuffer(p.warning)
-	snap := p.snapshot()
-	snap.warning = collect
-	r, err := snap.reader(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer r.Close()
-	models, err := r.hasResourceModels(&budget)
-	if err != nil {
-		return nil, err
-	}
-	if models {
-		if _, err := r.resourceReferenceGraph(&budget); err != nil {
-			return nil, err
-		}
-		if err := checkContext(ctx); err != nil {
-			return nil, err
-		}
-		flush()
-		return nil, nil
-	}
-	if _, err := r.FontUsage(ctx, nil); err != nil {
-		return nil, err
-	}
-	reserved, err := r.resourceIdentityReferences(&budget)
-	if err != nil {
-		return nil, err
-	}
-	aliases, result, err := p.resourceAliases(r, &budget, reserved)
-	if err != nil {
-		return nil, err
-	}
-	if len(aliases) == 0 {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
-		}
-		flush()
-		return result, nil
-	}
-	sigDefs, err := r.signatureDefinitionParts(ctx)
-	if err != nil {
-		return nil, err
-	}
-	q := p.signingCopy()
-	q.warning = collect
-	q.layout = maps.Clone(p.layout)
-	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
-		if err := budget.charge(1); err != nil {
-			return nil, err
-		}
-		if aliases[key] != "" || sigDefs[key] {
-			continue
-		}
-		name := r.pkg.names[key]
-		if key == strings.ToLower(opcTypesName) {
-			continue
-		}
-		media, err := r.pkg.contentType(name)
-		if err != nil {
-			return nil, err
-		}
-		markup := false
-		if !opcRelationshipName(name) {
-			markup, err = fontUsageMarkup(media)
-			if err != nil {
-				return nil, &PartError{Part: name, Err: err}
-			}
-		}
-		if !markup && !opcRelationshipName(name) {
-			continue
-		}
-		data, err := budget.readPart(r.pkg, key)
-		if err != nil {
-			return nil, err
-		}
-		var updated []byte
-		var changed bool
-		if opcRelationshipName(name) {
-			updated, changed, err = resourceRelationshipTargets(relationshipSource(name), data, aliases, p.limits, &budget)
-		} else {
-			rewriteTracker := newResourceMarkupScopeTracker(p.format, p.format == FormatOpenXPS, ctx).withRelaxStructure(p.warning != nil)
-			updated, changed, err = rewriteXMLAttributes(data, p.limits, ctx, nil, func(token xml.Token, node *xmlElement) (bool, error) {
-				skip, _, err := rewriteTracker.visit(token, node)
-				return skip, err
-			}, func(node *xmlElement, attribute xml.Attr) (string, bool, error) {
-				if err := budget.charge(1); err != nil {
-					return "", false, err
-				}
-				return rewriteResourceAttribute(name, node, attribute, aliases)
-			})
-		}
-		if err != nil {
-			return nil, &PartError{Part: name, Err: err}
-		}
-		if !changed {
-			continue
-		}
-		if opcRelationshipName(name) {
-			if err := q.setRelationshipMarkup(relationshipSource(name), updated, ctx); err != nil {
-				return nil, err
-			}
-		} else {
-			if err := q.editable(name); err != nil {
-				return nil, err
-			}
-			wasDirty := q.dirty[key]
-			if err := q.store(name, media, updated); err != nil {
-				return nil, err
-			}
-			q.dirty[key] = wasDirty
-		}
-	}
-	for _, merge := range result {
-		if err := budget.charge(1); err != nil {
-			return nil, err
-		}
-		if err := q.editable(merge.Part); err != nil {
-			return nil, err
-		}
-		q.removePart(merge.Part)
-	}
-	verified, err := q.reader(ctx)
-	if err != nil {
-		return nil, err
-	}
-	verified.Close()
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	p.parts, p.relations, p.relationSizes, p.total = q.parts, q.relations, q.relationSizes, q.total
-	p.names, p.parents, p.allocated, p.layout = q.names, q.parents, q.allocated, q.layout
-	p.dirty, p.dirtyRels = q.dirty, q.dirtyRels
-	p.invalidatePartHashIndexLocked()
-	flush()
-	return result, nil
-}
-
 // resourceAliases 选择无附属关系的相同资源，按部件名确定稳定目标，不把摘要相等当作字节相等
 // 入参: r 已校验当前快照, budget 累计预算, reserved 需要保持原身份的资源
 // 返回: map[string]string 合并别名, []ResourceMerge 记录, error 数据、许可或预算错误
@@ -2708,90 +2793,4 @@ func (b *resourceMergeBudget) readPart(pkg *packageReader, key string) ([]byte, 
 		return nil, err
 	}
 	return data, nil
-}
-
-// PruneResources 清理从保留根不可达的标准字体、图像、ICC与远程字典，失败不修改包
-// 保留全部非资源部件、兼容分支、导航、释放提示、签名清单及含X3D模型包的潜在依赖，不自动重签
-// 入参: ctx 取消Context，nil采用Background, options 累计扫描及遍历参数，nil采用包上限
-// 返回: []ResourceRemoval 按部件名排列的清理记录，失败为nil, error 标记、引用、许可或资源错误
-func (p *Package) PruneResources(ctx context.Context, options *OptimizationOptions) ([]ResourceRemoval, error) {
-	ctx = normalizeContext(ctx)
-	if err := p.lock(); err != nil {
-		return nil, err
-	}
-	defer p.mu.Unlock()
-	budget, err := p.resourceOptimizationBudget(ctx, options, "resource pruning limits")
-	if err != nil {
-		return nil, err
-	}
-	collect, flush := newWarningBuffer(p.warning)
-	snap := p.snapshot()
-	snap.warning = collect
-	r, err := snap.reader(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer r.Close()
-	reachable, err := r.resourceReachability(&budget)
-	if err != nil {
-		return nil, err
-	}
-	var result []ResourceRemoval
-	for _, key := range slices.Sorted(maps.Keys(p.parts)) {
-		if err := budget.charge(1); err != nil {
-			return nil, err
-		}
-		if reachable[key] {
-			continue
-		}
-		part := p.parts[key]
-		if standardResourceMedia(part.media) == 0 {
-			continue
-		}
-		if err := p.editable(part.name); err != nil {
-			return nil, err
-		}
-		if err := budget.part(key, len(part.data)); err != nil {
-			return nil, err
-		}
-		size := int64(len(part.data))
-		if name := strings.ToLower(createdRelationshipPart(part.name)); r.pkg.data[name] != nil {
-			if _, err := budget.readPart(r.pkg, name); err != nil {
-				return nil, err
-			}
-			size += int64(len(r.pkg.data[name]))
-		}
-		result = append(result, ResourceRemoval{Part: part.name, Bytes: size})
-	}
-	if len(result) == 0 {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
-		}
-		flush()
-		return nil, nil
-	}
-	q := p.signingCopy()
-	q.warning = collect
-	q.layout = maps.Clone(p.layout)
-	for _, removal := range result {
-		if err := budget.charge(1); err != nil {
-			return nil, err
-		}
-		q.removePart(removal.Part)
-	}
-	verified, err := q.reader(ctx)
-	if err != nil {
-		return nil, err
-	}
-	verified.Close()
-	slices.SortFunc(result, func(a, b ResourceRemoval) int { return strings.Compare(a.Part, b.Part) })
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	p.parts, p.relations, p.relationSizes, p.total = q.parts, q.relations, q.relationSizes, q.total
-	p.names, p.parents, p.allocated, p.layout = q.names, q.parents, q.allocated, q.layout
-	p.dirty, p.dirtyRels = q.dirty, q.dirtyRels
-	p.invalidatePartHashIndexLocked()
-	flush()
-	return result, nil
 }

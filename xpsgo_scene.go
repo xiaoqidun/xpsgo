@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"io"
 	"math"
 	"math/bits"
 	"slices"
@@ -45,6 +46,13 @@ var sceneWorkerPool sync.Pool
 // renderStandardSRGBProfile 缓存用于打印色彩计划预览输出的标准sRGB ICC配置字节
 var renderStandardSRGBProfile = buildRenderStandardSRGBICCProfile()
 
+// 确保Reader、StreamPrintSheet与streamPageSceneSource实现SceneSource Interface
+var (
+	_ SceneSource = (*Reader)(nil)
+	_ SceneSource = (*StreamPrintSheet)(nil)
+	_ SceneSource = (*streamPageSceneSource)(nil)
+)
+
 // RenderedElement 保存单元素隔离光栅化输出的原点归零图像、页面包围盒、像素到页面精确仿射矩阵及设备像素边界
 type RenderedElement struct {
 	Image       *image.NRGBA
@@ -59,19 +67,50 @@ type sceneBrushRefKey struct {
 	key     string
 }
 
+// scenePartURIKey 按源部件与原始URI缓存规范化解析结果
+type scenePartURIKey struct {
+	source string
+	target string
+}
+
+// sceneParsedFontURI 保存同页内已解析并规范化的字体部件与集合索引
+type sceneParsedFontURI struct {
+	fontPart           string
+	collectionIndex    uint32
+	hasCollectionIndex bool
+}
+
+// sceneSolidBrushKey 按所属部件与颜色文本缓存只读纯色画刷
+type sceneSolidBrushKey struct {
+	part string
+	text string
+}
+
 // sceneParser 将资源图中的已绑定定义解析为页面绘制数据
 type sceneParser struct {
-	format          Format
-	resources       *resourceGraph
-	context         context.Context
-	pageResources   *ResourceDictionary
-	geometries      map[*xmlElement]*Geometry
-	matrices        map[*xmlElement]Matrix
-	brushes         map[*xmlElement]*Brush
-	brushRefs       map[sceneBrushRefKey]*Brush
-	elements        map[*xmlElement]Element
-	budget          *printSideGeometryBudget
-	allowUnresolved bool
+	format               Format
+	ns                   string
+	keySpace             string
+	resources            *resourceGraph
+	context              context.Context
+	pageResources        *ResourceDictionary
+	geometries           map[*xmlElement]*Geometry
+	matrices             map[*xmlElement]Matrix
+	brushes              map[*xmlElement]*Brush
+	brushRefs            map[sceneBrushRefKey]*Brush
+	elements             map[*xmlElement]Element
+	fontURIs             map[scenePartURIKey]sceneParsedFontURI
+	solidBrushes         map[sceneSolidBrushKey]*Brush
+	glyphsArena          []Glyphs
+	pathArena            []Path
+	brushArena           []Brush
+	colorArena           [][3]float64
+	arenaHint            int
+	budget               *printSideGeometryBudget
+	allowUnresolved      bool
+	shareSolid           bool
+	skipPageElementCache bool
+	inDefinition         bool
 }
 
 // sceneRenderOptions 保存内部场景绘制器的采样精度、合成空间与资源预算
@@ -211,19 +250,331 @@ type sceneRenderer struct {
 	cleanups         []func()
 }
 
+// SceneSource 统一抽象随机阅读器、流式页面视图与流式拼版纸张视图的场景资源访问与局部回退渲染能力
+type SceneSource interface {
+	Format() Format
+	ReadPart(ctx context.Context, name string) ([]byte, error)
+	Font(ctx context.Context, fontURI string) (*FontResource, error)
+	ResolveGlyphsOutlines(ctx context.Context, event WalkGlyphsEvent) ([]*Geometry, error)
+	Image(ctx context.Context, part string, options *ImageOptions) (*ImageResource, error)
+	ImageInfo(ctx context.Context, part string) (*ImageInfo, error)
+	DecodeImageRows(ctx context.Context, part string, options *ImageOptions, convert *ImageConvertOptions, fn func(y int, nrgba []byte) error) error
+	ColorProfile(ctx context.Context, uri string) ([]byte, error)
+	ColorProfileFrom(ctx context.Context, basePart, profileURI string) ([]byte, error)
+	ResolveColor(ctx context.Context, basePart string, value Color, options *ColorResolveOptions) (ResolvedColor, error)
+	ResolveGradientStops(ctx context.Context, brush *Brush, basePart string, state WalkState, options *GradientResolveOptions) (*ResolvedGradient, error)
+	NewColorResolver() *ColorResolver
+	RenderElement(ctx context.Context, basePart string, elem Element, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error)
+	RenderElementMapped(ctx context.Context, elem Element, state WalkState, options *RenderOptions) (*RenderedElement, error)
+	RenderBrushTileWithState(ctx context.Context, brush *Brush, basePart string, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error)
+}
+
+// streamPageSceneSource 将单页流式视图适配为统一的SceneSource Interface
+type streamPageSceneSource struct {
+	*StreamPage
+}
+
+// RenderElement 仅隔离光栅化单个元素到透明背景的最小外包整数像素画布，不混入页面其他背景元素
+// state指定顶层元素在页面或纸面坐标系下的完整图形状态（Matrix、Clip、Opacity、OpacityMask、EdgeMode、Negative、PrintColor与PrintColorPlan）
+// 顶层element自身的RenderTransform、Clip、Opacity与OpacityMask由state接管而不重复叠加，子元素局部属性正常生效
+// 入参: ctx 取消Context，nil采用Background, part 相对资源解析基准部件URI，空值回退state.PagePart, element 单个Canvas/Path/Glyphs元素, state 有效图形状态, options 绘制参数，nil采用96DPI透明默认配置
+// 返回: *image.NRGBA 原点归零的透明背景隔离图像, Rect 图像在页面或纸面坐标系中的精确包围盒, error 参数、资源、预算或取消错误
+func (r *Reader) RenderElement(ctx context.Context, part string, element Element, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error) {
+	mapped, err := r.renderElementMapped(ctx, part, element, state, options)
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	return mapped.Image, mapped.PageRect, nil
+}
+
+// RenderElementMapped 隔离光栅化单个元素到透明背景画布，并同步返回像素坐标到页面96DPI坐标的精确仿射矩阵
+// 支持透传state中的PrintColor、PrintColorPlan、Negative以及每层祖先Clip独立的锯齿边缘模式
+// 入参: ctx 取消Context，nil采用Background, elem 单个Canvas/Path/Glyphs元素, state 有效图形与打印色彩状态, options 绘制参数，nil采用96DPI透明默认配置
+// 返回: *RenderedElement 含图像、页面包围盒、PixelToPage矩阵与设备像素范围的结果, error 参数、资源、预算或取消错误
+func (r *Reader) RenderElementMapped(ctx context.Context, elem Element, state WalkState, options *RenderOptions) (*RenderedElement, error) {
+	return r.renderElementMapped(ctx, "", elem, state, options)
+}
+
+// DetectFormat 仅通过OPC包目录、内容类型表与包根关系轻量识别XPS 1.0或OpenXPS方言，不解压文档内容部件
+// 入参: ctx 取消Context，nil采用Background, input 随机读取输入, size 输入总字节数
+// 返回: Format 识别到的文档方言, error 封装、格式、上限或取消错误
+func DetectFormat(ctx context.Context, input io.ReaderAt, size int64) (Format, error) {
+	ctx = normalizeContext(ctx)
+	if input == nil || size < 0 {
+		return FormatUnknown, fmt.Errorf("%w: invalid input", ErrInvalid)
+	}
+	if err := checkContext(ctx); err != nil {
+		return FormatUnknown, err
+	}
+	pkg, err := newPackageReaderWithWarning(ctx, input, size, DefaultLimits(), func(Diagnostic) {})
+	if err != nil {
+		return FormatUnknown, err
+	}
+	rels, err := pkg.relationshipsContext(ctx, "/")
+	if err != nil {
+		return FormatUnknown, err
+	}
+	sequence := ""
+	var selected Format
+	for _, rel := range rels {
+		var format Format
+		switch rel.Type {
+		case xpsNamespace + "/fixedrepresentation":
+			format = FormatXPS
+		case openXPSNamespace + "/fixedrepresentation":
+			format = FormatOpenXPS
+		default:
+			continue
+		}
+		if sequence != "" {
+			return FormatUnknown, fmt.Errorf("%w: multiple fixed representations", ErrInvalid)
+		}
+		if rel.TargetMode == TargetModeExternal {
+			return FormatUnknown, fmt.Errorf("%w: external fixed representation", ErrInvalid)
+		}
+		sequence, err = resolvePart("/", rel.Target)
+		if err != nil {
+			return FormatUnknown, err
+		}
+		selected = format
+	}
+	if sequence == "" {
+		return FormatUnknown, fmt.Errorf("%w: missing fixed representation relationship", ErrInvalid)
+	}
+	if _, exists := pkg.parts[strings.ToLower(sequence)]; !exists {
+		return FormatUnknown, fmt.Errorf("%w: missing fixed document sequence %q", ErrInvalid, sequence)
+	}
+	media, err := pkg.contentType(sequence)
+	if err != nil {
+		return FormatUnknown, err
+	}
+	if !matchStandardContentType(selected, media, fixedContentType("fixeddocumentsequence")) {
+		return FormatUnknown, fmt.Errorf("%w: fixed document sequence content type %q", ErrInvalid, media)
+	}
+	return selected, nil
+}
+
+// ColorProfile 以包根为基准解析URI并读取ICC颜色配置部件原始字节
+// 入参: ctx 取消Context，nil采用Background, uri 包根或相对包根ICC配置URI
+// 返回: []byte 独立ICC配置字节, error URI、类型、不存在、预算、取消或关闭错误
+func (r *Reader) ColorProfile(ctx context.Context, uri string) ([]byte, error) {
+	return r.ColorProfileFrom(ctx, "/", uri)
+}
+
+// ColorProfileFrom 以指定基准部件解析URI并读取ICC颜色配置部件原始字节
+// 入参: ctx 取消Context，nil沿用Background, basePart 基准部件URI，空值回退为包根, profileURI 相对或包根ICC配置URI
+// 返回: []byte 独立ICC配置字节, error URI、类型、不存在、预算、取消或关闭错误
+func (r *Reader) ColorProfileFrom(ctx context.Context, basePart, profileURI string) ([]byte, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if basePart == "" {
+		basePart = "/"
+	}
+	part, err := resolvePart(basePart, profileURI)
+	if err != nil {
+		return nil, err
+	}
+	media, err := r.pkg.contentType(part)
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	if !requiredResourceMedia(requiredProfile, media) {
+		return nil, &PartError{Part: part, Err: fmt.Errorf("%w: unexpected color profile content type %q", ErrInvalid, media)}
+	}
+	data, err := r.pkg.readPartContext(ctx, part)
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	return data, nil
+}
+
+// ResolveGradientStops 以指定基准部件规范化解算渐变停靠点与椭圆分解几何
+// 入参: ctx 取消Context，nil采用Background, brush 线性或径向渐变画刷, basePart 相对资源解析基准部件URI, state 当前图形状态, options 可选解算参数
+// 返回: *ResolvedGradient 规范化渐变模型, error 参数、色彩、几何、数值、关闭或取消错误
+func (r *Reader) ResolveGradientStops(ctx context.Context, brush *Brush, basePart string, state WalkState, options *GradientResolveOptions) (*ResolvedGradient, error) {
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	r.mu.RUnlock()
+	return ResolveGradientStops(ctx, r, brush, basePart, state, options)
+}
+
+// SceneSource 返回当前流式页面视图的统一SceneSource适配器，仅在OnPage回调期间可用
+// 返回: SceneSource 统一场景资源访问Interface
+func (p *StreamPage) SceneSource() SceneSource {
+	return &streamPageSceneSource{StreamPage: p}
+}
+
+// ColorProfile 以包根为基准读取ICC配置字节
+// 入参: ctx 取消Context, uri ICC配置URI
+// 返回: []byte 配置字节, error 读取错误
+func (s *streamPageSceneSource) ColorProfile(ctx context.Context, uri string) ([]byte, error) {
+	return s.ColorProfileFrom(ctx, "/", uri)
+}
+
+// ResolveColor 以指定基准部件解析颜色
+// 入参: ctx 取消Context, basePart 基准部件URI, value 待解析颜色, options 色彩解析选项
+// 返回: ResolvedColor 解析结果, error 解析错误
+func (s *streamPageSceneSource) ResolveColor(ctx context.Context, basePart string, value Color, options *ColorResolveOptions) (ResolvedColor, error) {
+	return s.ResolveColorFrom(ctx, basePart, value, options)
+}
+
+// ResolveGradientStops 以指定基准部件解算渐变停靠点与几何
+// 入参: ctx 取消Context, brush 渐变画刷, basePart 基准部件URI, state 图形状态, options 解算选项
+// 返回: *ResolvedGradient 规范化渐变模型, error 解算错误
+func (s *streamPageSceneSource) ResolveGradientStops(ctx context.Context, brush *Brush, basePart string, state WalkState, options *GradientResolveOptions) (*ResolvedGradient, error) {
+	r, gradCtx, cleanup, err := s.prepareCall(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	if basePart == "" {
+		basePart = s.Reference.Part
+	}
+	return ResolveGradientStops(gradCtx, r, brush, basePart, state, options)
+}
+
+// RenderElement 按指定基准部件隔离光栅化单个元素
+// 入参: ctx 取消Context, basePart 基准部件URI, elem 视觉元素, state 图形状态, options 渲染选项
+// 返回: *image.NRGBA 隔离图像, Rect 包围盒, error 渲染错误
+func (s *streamPageSceneSource) RenderElement(ctx context.Context, basePart string, elem Element, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error) {
+	r, renderCtx, cleanup, err := s.prepareCall(ctx)
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	defer cleanup()
+	if basePart == "" {
+		basePart = s.Reference.Part
+	}
+	return r.RenderElement(renderCtx, basePart, elem, state, options)
+}
+
+// RenderBrushTileWithState 按指定基准部件与状态光栅化单个画刷瓦片
+// 入参: ctx 取消Context, brush 画刷, basePart 基准部件URI, state 图形状态, options 渲染选项
+// 返回: *image.NRGBA 瓦片图像, Rect 瓦片矩形, error 渲染错误
+func (s *streamPageSceneSource) RenderBrushTileWithState(ctx context.Context, brush *Brush, basePart string, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error) {
+	r, renderCtx, cleanup, err := s.prepareCall(ctx)
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	defer cleanup()
+	if basePart == "" {
+		basePart = s.Reference.Part
+	}
+	return r.RenderBrushTileWithState(renderCtx, brush, basePart, state, options)
+}
+
 // newSceneParser 创建独立页面的绘制数据解析器
 // 入参: format 文档格式, resources 已完成引用绑定的资源图
 // 返回: *sceneParser 页面解析器
 func newSceneParser(format Format, resources *resourceGraph) *sceneParser {
 	return &sceneParser{
-		format:     format,
-		resources:  resources,
-		geometries: make(map[*xmlElement]*Geometry),
-		matrices:   make(map[*xmlElement]Matrix),
-		brushes:    make(map[*xmlElement]*Brush),
-		brushRefs:  make(map[sceneBrushRefKey]*Brush),
-		elements:   make(map[*xmlElement]Element),
+		format:    format,
+		ns:        formatNamespace(format),
+		keySpace:  formatKeyNamespace(format),
+		resources: resources,
 	}
+}
+
+// allocGlyphs 从页内分块Arena分配默认初始化的Glyphs结构体，减少大量独立堆对象开销
+// 返回: *Glyphs 带默认不透明度与样式模拟的字形元素
+func (p *sceneParser) allocGlyphs() *Glyphs {
+	if len(p.glyphsArena) == 0 {
+		capHint := 32
+		if p.arenaHint > 0 && p.arenaHint < capHint {
+			capHint = p.arenaHint
+		}
+		p.glyphsArena = make([]Glyphs, capHint)
+	}
+	v := &p.glyphsArena[0]
+	p.glyphsArena = p.glyphsArena[1:]
+	v.Opacity = 1
+	v.StyleSimulations = StyleSimulationNone
+	return v
+}
+
+// allocPath 从页内分块Arena分配默认初始化的Path结构体，减少大量独立堆对象开销
+// 返回: *Path 带默认描边参数的路径元素
+func (p *sceneParser) allocPath() *Path {
+	if len(p.pathArena) == 0 {
+		capHint := 32
+		if p.arenaHint > 0 && p.arenaHint < capHint {
+			capHint = p.arenaHint
+		}
+		p.pathArena = make([]Path, capHint)
+	}
+	v := &p.pathArena[0]
+	p.pathArena = p.pathArena[1:]
+	v.Opacity = 1
+	v.StrokeThickness = 1
+	v.StrokeMiterLimit = 10
+	v.StrokeDashCap = LineCapFlat
+	v.StrokeStartLineCap = LineCapFlat
+	v.StrokeEndLineCap = LineCapFlat
+	v.StrokeLineJoin = LineJoinMiter
+	return v
+}
+
+// allocSolidBrush 从页内分块Arena分配纯色画刷结构体，减少独立小对象分配
+// 返回: *Brush 不透明纯色画刷
+func (p *sceneParser) allocSolidBrush() *Brush {
+	if len(p.brushArena) == 0 {
+		capHint := 32
+		if p.arenaHint > 0 && p.arenaHint < capHint {
+			capHint = p.arenaHint
+		}
+		p.brushArena = make([]Brush, capHint)
+	}
+	v := &p.brushArena[0]
+	p.brushArena = p.brushArena[1:]
+	v.Kind = BrushSolidColor
+	v.Opacity = 1
+	return v
+}
+
+// allocRGBComponents 从页内分块Arena分配三通道浮点数组切片，避免纯色sRGB逐个逃逸分配
+// 返回: []float64 长度与容量均为3的切片
+func (p *sceneParser) allocRGBComponents() []float64 {
+	if len(p.colorArena) == 0 {
+		capHint := 32
+		if p.arenaHint > 0 && p.arenaHint < capHint {
+			capHint = p.arenaHint
+		}
+		p.colorArena = make([][3]float64, capHint)
+	}
+	slot := &p.colorArena[0]
+	p.colorArena = p.colorArena[1:]
+	return slot[:3:3]
+}
+
+// resolveFontURICached 解析并缓存同页高频复用的FontUri与包内目标部件，消除重复URI解析与路径规范化
+// 入参: part 所属源部件URI, raw 原始FontUri属性值
+// 返回: sceneParsedFontURI 已解析的字体部件与集合索引, error URI或部件解析错误
+func (p *sceneParser) resolveFontURICached(part, raw string) (sceneParsedFontURI, error) {
+	key := scenePartURIKey{source: part, target: raw}
+	if cached, ok := p.fontURIs[key]; ok {
+		return cached, nil
+	}
+	font, index, hasIndex, err := ParseFontURI(strings.Trim(raw, " \t\r\n"))
+	if err != nil {
+		return sceneParsedFontURI{}, fmt.Errorf("FontUri: %w", err)
+	}
+	fontPart, err := resolvePart(part, font)
+	if err != nil {
+		return sceneParsedFontURI{}, err
+	}
+	parsed := sceneParsedFontURI{fontPart: fontPart, collectionIndex: index, hasCollectionIndex: hasIndex}
+	if p.fontURIs == nil {
+		p.fontURIs = make(map[scenePartURIKey]sceneParsedFontURI, 8)
+	}
+	p.fontURIs[key] = parsed
+	return parsed, nil
 }
 
 // parseDefinitions 按依赖顺序解析资源图中的全部几何、变换、画刷与视觉定义
@@ -231,8 +582,13 @@ func newSceneParser(format Format, resources *resourceGraph) *sceneParser {
 // 返回: error 取消或资源解析错误
 func (p *sceneParser) parseDefinitions(ctx context.Context) error {
 	prev := p.context
+	prevDef := p.inDefinition
 	p.context = ctx
-	defer func() { p.context = prev }()
+	p.inDefinition = true
+	defer func() {
+		p.context = prev
+		p.inDefinition = prevDef
+	}()
 	for _, definition := range p.resources.Definitions {
 		if err := checkContext(ctx); err != nil {
 			return err
@@ -273,10 +629,13 @@ func (p *sceneParser) parseContext(ctx context.Context, root *xmlElement) ([]Ele
 	prev := p.context
 	p.context = ctx
 	defer func() { p.context = prev }()
+	if len(root.Children) > p.arenaHint {
+		p.arenaHint = len(root.Children)
+	}
 	if err := p.parseDefinitions(ctx); err != nil {
 		return nil, err
 	}
-	var elements []Element
+	elements := make([]Element, 0, len(root.Children))
 	for _, child := range root.Children {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -294,6 +653,9 @@ func (p *sceneParser) parseContext(ctx context.Context, root *xmlElement) ([]Ele
 			return nil, err
 		}
 		elements = append(elements, value)
+	}
+	if len(elements) == 0 {
+		elements = nil
 	}
 	return elements, checkContext(ctx)
 }
@@ -371,7 +733,7 @@ func (p *sceneParser) parseDictionary(ctx context.Context, container *xmlElement
 		}
 		return &ResourceDictionary{Source: target}, nil
 	}
-	keyNS := formatNamespace(p.format) + "/resourcedictionary-key"
+	keyNS := p.keySpace
 	entries := make([]ResourceEntry, 0, len(dictNode.Children))
 	for _, child := range dictNode.Children {
 		if err := checkContext(ctx); err != nil {
@@ -440,7 +802,12 @@ func (p *sceneParser) elementValue(node *xmlElement) (Element, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.elements[node] = result
+	if !p.skipPageElementCache || p.inDefinition {
+		if p.elements == nil {
+			p.elements = make(map[*xmlElement]Element)
+		}
+		p.elements[node] = result
+	}
 	return result, nil
 }
 
@@ -469,8 +836,8 @@ func parseVisualBool(name, text string) (bool, error) {
 // 入参: node Canvas元素节点
 // 返回: *Canvas 画布元素, error 校验或子元素解析错误
 func (p *sceneParser) parseCanvasElement(node *xmlElement) (*Canvas, error) {
-	ns := formatNamespace(p.format)
-	keySpace := ns + "/resourcedictionary-key"
+	ns := p.ns
+	keySpace := p.keySpace
 	value := NewCanvas()
 	value.ElementProperties = ElementProperties{Part: p.resources.partOf(node), Opacity: 1, source: node}
 	var renderTransformText, clipText, opacityMaskText string
@@ -609,10 +976,11 @@ func (p *sceneParser) parseCanvasElement(node *xmlElement) (*Canvas, error) {
 // 入参: node Path元素节点
 // 返回: *Path 路径元素, error 校验或属性解析错误
 func (p *sceneParser) parsePathElement(node *xmlElement) (*Path, error) {
-	ns := formatNamespace(p.format)
-	keySpace := ns + "/resourcedictionary-key"
-	value := NewPath(nil)
-	value.ElementProperties = ElementProperties{Part: p.resources.partOf(node), Opacity: 1, source: node}
+	ns := p.ns
+	keySpace := p.keySpace
+	value := p.allocPath()
+	value.Part = p.resources.partOf(node)
+	value.source = node
 	var renderTransformText, clipText, opacityMaskText, fillText, strokeText, dataText string
 	var hasRenderTransform, hasClip, hasOpacityMask, hasFill, hasStroke, hasData bool
 	for _, attr := range node.Attr {
@@ -810,15 +1178,15 @@ func (p *sceneParser) parsePathElement(node *xmlElement) (*Path, error) {
 // 入参: node Glyphs元素节点
 // 返回: *Glyphs 字形序列元素, error 校验或属性解析错误
 func (p *sceneParser) parseGlyphElement(node *xmlElement) (*Glyphs, error) {
-	ns := formatNamespace(p.format)
-	keySpace := ns + "/resourcedictionary-key"
-	value := NewGlyphs("", 0, "")
-	value.ElementProperties = ElementProperties{Part: p.resources.partOf(node), Opacity: 1, source: node}
+	ns := p.ns
+	keySpace := p.keySpace
+	value := p.allocGlyphs()
+	value.Part = p.resources.partOf(node)
+	value.source = node
 	var renderTransformText, clipText, opacityMaskText, fillText string
 	var rawUnicode, rawIndices, rawCaretStops string
 	var hasRenderTransform, hasClip, hasOpacityMask, hasFill bool
 	var hasFontURI, hasEmSize, hasOriginX, hasOriginY, hasCaretStops bool
-	var fontPartURI string
 	for _, attr := range node.Attr {
 		if visualIgnoreAttr(attr, keySpace) {
 			continue
@@ -854,12 +1222,12 @@ func (p *sceneParser) parseGlyphElement(node *xmlElement) (*Glyphs, error) {
 			value.NavigateURI = &nav
 		case "FontUri":
 			value.FontURI = attr.Value
-			font, index, hasIndex, err := ParseFontURI(strings.Trim(attr.Value, " \t\r\n"))
+			parsedFont, err := p.resolveFontURICached(value.Part, attr.Value)
 			if err != nil {
-				return nil, p.elementError(node, fmt.Errorf("FontUri: %w", err))
+				return nil, p.elementError(node, err)
 			}
-			fontPartURI = font
-			value.CollectionIndex, value.HasCollectionIndex = index, hasIndex
+			value.FontPart = parsedFont.fontPart
+			value.CollectionIndex, value.HasCollectionIndex = parsedFont.collectionIndex, parsedFont.hasCollectionIndex
 			hasFontURI = true
 		case "FontRenderingEmSize":
 			n, err := xmlNumber(attr.Value)
@@ -1002,10 +1370,6 @@ func (p *sceneParser) parseGlyphElement(node *xmlElement) (*Glyphs, error) {
 		}
 		value.CaretStops = strings.Trim(rawCaretStops, " \t\r\n")
 	}
-	value.FontPart, err = resolvePart(value.Part, fontPartURI)
-	if err != nil {
-		return nil, p.elementError(node, err)
-	}
 	value.RenderTransform, value.RenderTransformResource, err = p.matrixPropertyKeyValue(node, renderTransformChild, "RenderTransform", renderTransformText, hasRenderTransform)
 	if err != nil {
 		return nil, err
@@ -1029,18 +1393,15 @@ func (p *sceneParser) parseGlyphElement(node *xmlElement) (*Glyphs, error) {
 // 入参: node 字形节点, properties 公共局部属性
 // 返回: *Glyphs 字形序列, error 错误信息
 func (p *sceneParser) glyphValue(node *xmlElement, properties ElementProperties) (*Glyphs, error) {
-	value := NewGlyphs("", 0, "")
+	value := p.allocGlyphs()
 	value.ElementProperties = properties
 	value.FontURI, _ = node.attribute("FontUri")
-	font, index, hasIndex, err := ParseFontURI(strings.Trim(value.FontURI, " \t\r\n"))
+	parsedFont, err := p.resolveFontURICached(value.Part, value.FontURI)
 	if err != nil {
 		return nil, p.elementError(node, err)
 	}
-	value.FontPart, err = resolvePart(value.Part, font)
-	if err != nil {
-		return nil, p.elementError(node, err)
-	}
-	value.CollectionIndex, value.HasCollectionIndex = index, hasIndex
+	value.FontPart = parsedFont.fontPart
+	value.CollectionIndex, value.HasCollectionIndex = parsedFont.collectionIndex, parsedFont.hasCollectionIndex
 	if text, ok := node.attribute("FontRenderingEmSize"); ok {
 		value.FontRenderingEmSize, _ = xmlNumber(text)
 	}
@@ -1114,6 +1475,39 @@ func (p *sceneParser) brushPropertyValue(node, child *xmlElement, name, text str
 	if !present {
 		return nil, nil
 	}
+	if name != "OpacityMask" && len(text) > 0 && text[0] == '#' {
+		part := p.resources.partOf(node)
+		if p.shareSolid {
+			if cached := p.solidBrushes[sceneSolidBrushKey{part: part, text: text}]; cached != nil {
+				return cached, nil
+			}
+		}
+		if len(text) == 7 || len(text) == 9 {
+			if v, ok := parseColorHexUint32(text[1:]); ok {
+				if p.ns != xpsNamespace && p.ns != openXPSNamespace {
+					return nil, p.elementError(node, fmt.Errorf("%w: invalid color namespace", ErrInvalid))
+				}
+				comps := p.allocRGBComponents()
+				comps[0] = float64(v>>16&255) / 255
+				comps[1] = float64(v>>8&255) / 255
+				comps[2] = float64(v&255) / 255
+				alpha := 1.0
+				if len(text) == 9 {
+					alpha = float64(v>>24) / 255
+				}
+				brush := p.allocSolidBrush()
+				brush.Part = part
+				brush.Color = Color{Space: ColorSRGB, Alpha: alpha, Components: comps, Raw: text}
+				if p.shareSolid {
+					if p.solidBrushes == nil {
+						p.solidBrushes = make(map[sceneSolidBrushKey]*Brush, 8)
+					}
+					p.solidBrushes[sceneSolidBrushKey{part: part, text: text}] = brush
+				}
+				return brush, nil
+			}
+		}
+	}
 	key, reference, err := parseResourceReference(text)
 	if err != nil {
 		return nil, p.elementError(node, err)
@@ -1143,17 +1537,35 @@ func (p *sceneParser) brushPropertyValue(node, child *xmlElement, name, text str
 		}
 		cloned := cloneSceneBrush(resolved)
 		cloned.ResourceKey = key
+		if p.brushRefs == nil {
+			p.brushRefs = make(map[sceneBrushRefKey]*Brush, 4)
+		}
 		p.brushRefs[refKey] = cloned
 		return cloned, nil
 	}
 	if name == "OpacityMask" {
 		return nil, p.elementError(node, fmt.Errorf("%w: OpacityMask requires a brush", ErrInvalid))
 	}
-	color, err := parseBrushColor(text, formatNamespace(p.format))
+	part := p.resources.partOf(node)
+	if p.shareSolid {
+		if cached := p.solidBrushes[sceneSolidBrushKey{part: part, text: text}]; cached != nil {
+			return cached, nil
+		}
+	}
+	color, err := parseBrushColor(text, p.ns)
 	if err != nil {
 		return nil, p.elementError(node, err)
 	}
-	return &Brush{Kind: BrushSolidColor, Part: p.resources.partOf(node), Opacity: 1, Color: color}, nil
+	brush := p.allocSolidBrush()
+	brush.Part = part
+	brush.Color = color
+	if p.shareSolid {
+		if p.solidBrushes == nil {
+			p.solidBrushes = make(map[sceneSolidBrushKey]*Brush, 8)
+		}
+		p.solidBrushes[sceneSolidBrushKey{part: part, text: text}] = brush
+	}
+	return brush, nil
 }
 
 // geometryPropertyValue 按已定位的属性元素或属性值解析几何，避免重复扫描属性与子元素列表
@@ -1282,7 +1694,12 @@ func (p *sceneParser) brush(node *xmlElement, resource bool) (*Brush, error) {
 	if err != nil {
 		return nil, err
 	}
-	p.brushes[node] = value
+	if resource {
+		if p.brushes == nil {
+			p.brushes = make(map[*xmlElement]*Brush, 8)
+		}
+		p.brushes[node] = value
+	}
 	return value, nil
 }
 
@@ -1309,7 +1726,12 @@ func (p *sceneParser) geometry(node *xmlElement, resource bool) (*Geometry, erro
 	if err != nil {
 		return nil, p.elementError(node, err)
 	}
-	p.geometries[node] = value
+	if resource {
+		if p.geometries == nil {
+			p.geometries = make(map[*xmlElement]*Geometry, 8)
+		}
+		p.geometries[node] = value
+	}
 	p.budget.remember(node, value)
 	return value, nil
 }
@@ -1324,7 +1746,7 @@ func (p *sceneParser) matrix(node *xmlElement, resource bool) (Matrix, error) {
 	if err := p.budget.charge(1, 0); err != nil {
 		return Matrix{}, p.elementError(node, err)
 	}
-	attrs, err := geometryXMLAttributes(node, formatNamespace(p.format), "MatrixTransform", resource, "Matrix")
+	attrs, err := geometryXMLAttributes(node, p.ns, "MatrixTransform", resource, "Matrix")
 	if err != nil {
 		return Matrix{}, p.elementError(node, err)
 	}
@@ -1339,7 +1761,12 @@ func (p *sceneParser) matrix(node *xmlElement, resource bool) (Matrix, error) {
 	if err != nil {
 		return Matrix{}, p.elementError(node, err)
 	}
-	p.matrices[node] = value
+	if resource {
+		if p.matrices == nil {
+			p.matrices = make(map[*xmlElement]Matrix, 8)
+		}
+		p.matrices[node] = value
+	}
 	return value, nil
 }
 
@@ -1566,17 +1993,41 @@ func validatePathAttributes(attrs map[string]string) error {
 // 入参: text XML属性值
 // 返回: []float64 虚线长度数组, error 错误信息
 func parseStrokeDashArray(text string) ([]float64, error) {
-	items := compatibilityWords(text)
-	if len(items) < 2 || len(items)%2 != 0 {
+	n := len(text)
+	count := 0
+	for i := 0; i < n; {
+		for i < n && xmlSpace(text[i]) {
+			i++
+		}
+		if i == n {
+			break
+		}
+		count++
+		for i < n && !xmlSpace(text[i]) {
+			i++
+		}
+	}
+	if count < 2 || count%2 != 0 {
 		return nil, fmt.Errorf("%w: StrokeDashArray requires a nonempty even number of values", ErrInvalid)
 	}
-	values := make([]float64, len(items))
-	for i, item := range items {
+	values := make([]float64, 0, count)
+	for i := 0; i < n; {
+		for i < n && xmlSpace(text[i]) {
+			i++
+		}
+		if i == n {
+			break
+		}
+		start := i
+		for i < n && !xmlSpace(text[i]) {
+			i++
+		}
+		item := text[start:i]
 		value, err := xmlNumber(item)
-		if err != nil || value < 0 || strings.HasPrefix(item, "-") {
+		if err != nil || value < 0 || item[0] == '-' {
 			return nil, fmt.Errorf("%w: invalid dash length %q", ErrInvalid, item)
 		}
-		values[i] = value
+		values = append(values, value)
 	}
 	return values, nil
 }
@@ -1923,27 +2374,6 @@ func (r *Reader) attachSceneCaches(options *sceneRenderOptions, fonts *fontCache
 	images.deferColor = len(options.printPlan) != 0
 	options.image = images.load
 	options.printProfiles = &colors
-}
-
-// RenderElement 仅隔离光栅化单个元素到透明背景的最小外包整数像素画布，不混入页面其他背景元素
-// state指定顶层元素在页面或纸面坐标系下的完整图形状态（Matrix、Clip、Opacity、OpacityMask、EdgeMode、Negative、PrintColor与PrintColorPlan）
-// 顶层element自身的RenderTransform、Clip、Opacity与OpacityMask由state接管而不重复叠加，子元素局部属性正常生效
-// 入参: ctx 取消Context，nil采用Background, part 相对资源解析基准部件URI，空值回退state.PagePart, element 单个Canvas/Path/Glyphs元素, state 有效图形状态, options 绘制参数，nil采用96DPI透明默认配置
-// 返回: *image.NRGBA 原点归零的透明背景隔离图像, Rect 图像在页面或纸面坐标系中的精确包围盒, error 参数、资源、预算或取消错误
-func (r *Reader) RenderElement(ctx context.Context, part string, element Element, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error) {
-	mapped, err := r.renderElementMapped(ctx, part, element, state, options)
-	if err != nil {
-		return nil, Rect{}, err
-	}
-	return mapped.Image, mapped.PageRect, nil
-}
-
-// RenderElementMapped 隔离光栅化单个元素到透明背景画布，并同步返回像素坐标到页面96DPI坐标的精确仿射矩阵
-// 支持透传state中的PrintColor、PrintColorPlan、Negative以及每层祖先Clip独立的锯齿边缘模式
-// 入参: ctx 取消Context，nil采用Background, elem 单个Canvas/Path/Glyphs元素, state 有效图形与打印色彩状态, options 绘制参数，nil采用96DPI透明默认配置
-// 返回: *RenderedElement 含图像、页面包围盒、PixelToPage矩阵与设备像素范围的结果, error 参数、资源、预算或取消错误
-func (r *Reader) RenderElementMapped(ctx context.Context, elem Element, state WalkState, options *RenderOptions) (*RenderedElement, error) {
-	return r.renderElementMapped(ctx, "", elem, state, options)
 }
 
 // renderElementMapped 统一执行单元素隔离光栅化，精确隔离祖先Clip边缘模式、接入PrintColorPlan并计算PixelToPage矩阵

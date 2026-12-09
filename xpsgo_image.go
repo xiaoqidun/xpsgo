@@ -295,193 +295,6 @@ type losslessBits struct {
 	left uint
 }
 
-// load 根据画刷定义位置解析图像资源，不以文件扩展名选择解码器
-// 入参: brush 图像画刷
-// 返回: *rasterImage 已解码图像, error 部件、解码、颜色或资源错误
-func (c *sceneImageCache) load(brush *Brush) (*rasterImage, error) {
-	part, err := resolvePart(brush.Part, brush.ImageSource)
-	if err != nil {
-		return nil, err
-	}
-	key := strings.ToLower(part)
-	if value := c.images[key]; value != nil {
-		return c.colorImage(brush, part, value)
-	}
-	if len(c.images) >= c.maxImages {
-		return nil, fmt.Errorf("%w: render image count", ErrLimit)
-	}
-	size, err := c.pkg.partSize(key)
-	if err != nil {
-		return nil, &PartError{Part: part, Err: err}
-	}
-	if c.bytes < 0 || size > uint64(c.bytes) {
-		return nil, &PartError{Part: part, Err: fmt.Errorf("%w: render image byte budget", ErrLimit)}
-	}
-	media, err := c.pkg.contentType(part)
-	if err != nil {
-		return nil, &PartError{Part: part, Err: err}
-	}
-	data, err := c.pkg.readPart(part)
-	if err != nil {
-		return nil, &PartError{Part: part, Err: err}
-	}
-	decoded, err := decodeRasterImageWithWarning(normalizeContext(c.context), data, media, c.pixels, uint64(c.bytes), part, c.pkg.warning)
-	if err != nil {
-		return nil, &PartError{Part: part, Err: err}
-	}
-	c.bytes -= int64(len(data))
-	c.pixels -= decoded.pixelUnits()
-	c.images[key] = decoded
-	return c.colorImage(brush, part, decoded)
-}
-
-// decodeRasterImageWithWarning 按警告回调检查取消状态并按内容类型解码，忽略JPEG EXIF和TIFF方向标签
-// 入参: ctx 取消Context, data 图像字节, media 声明内容类型, maxPixels 剩余RGBA64容量, maxBytes 图像字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
-// 返回: *rasterImage 原生图像, error 数据、能力、资源或取消错误
-func decodeRasterImageWithWarning(ctx context.Context, data []byte, media string, maxPixels, maxBytes uint64, part string, warning func(Diagnostic)) (*rasterImage, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	var config image.Config
-	var metadata rasterMetadata
-	var err error
-	collect, flush := newWarningBuffer(warning)
-	switch strings.ToLower(media) {
-	case "image/png":
-		metadata, err = pngImageMetadataWithWarning(data, part, collect)
-		if err == nil {
-			config, err = png.DecodeConfig(bytes.NewReader(data))
-		}
-	case "image/jpeg":
-		metadata, err = jpegImageMetadataWithWarning(data, 64<<20, part, collect)
-		if err == nil && metadata.jpegProcess == 0xc3 {
-			res, err := decodeLosslessJPEGImage(data, metadata, maxPixels)
-			if err != nil {
-				return nil, err
-			}
-			flush()
-			return res, nil
-		}
-		if err == nil {
-			config, err = jpeg.DecodeConfig(bytes.NewReader(data))
-		}
-	case "image/tiff":
-		return decodeTIFFImageWithWarning(data, maxPixels, part, warning)
-	case "image/vnd.ms-photo":
-		return decodeJXRImageWithWarning(ctx, data, maxPixels, maxBytes, part, warning)
-	default:
-		return nil, fmt.Errorf("%w: unexpected image content type %q", ErrInvalid, media)
-	}
-	if err != nil {
-		return nil, rasterImageDecodeError(err)
-	}
-	if config.Width <= 0 || config.Height <= 0 {
-		return nil, fmt.Errorf("%w: empty image", ErrInvalid)
-	}
-	count := uint64(config.Width) * uint64(config.Height)
-	if config.Width > rasterMaxDimension || config.Height > rasterMaxDimension || count > maxPixels || count > uint64(^uint(0)>>1)/8 {
-		return nil, fmt.Errorf("%w: decoded image pixels", ErrLimit)
-	}
-	var decoded image.Image
-	if strings.EqualFold(media, "image/png") {
-		decoded, err = png.Decode(bytes.NewReader(data))
-	} else {
-		decoded, err = jpeg.Decode(bytes.NewReader(data))
-	}
-	if err != nil {
-		return nil, rasterImageDecodeError(err)
-	}
-	if decoded.Bounds() != image.Rect(0, 0, config.Width, config.Height) {
-		return nil, fmt.Errorf("%w: inconsistent decoded image dimensions", ErrInvalid)
-	}
-	flush()
-	out := &rasterImage{
-		pixels:            decoded,
-		dpi:               metadata.dpi,
-		channels:          metadata.channels,
-		profile:           metadata.profile,
-		profileCompressed: metadata.profileCompressed,
-		cicp:              metadata.cicp,
-		srgb:              metadata.srgb,
-		hdrPeakNits:       metadata.hdrPeakNits,
-		colorSpace:        metadata.colorSpace,
-		hasAlpha:          metadata.hasAlpha,
-		bitDepth:          metadata.bitDepth,
-		orientation:       1,
-	}
-	return out, nil
-}
-
-// rasterImageDecodeError 保留资源和能力错误，不将标准解码器的能力缺失误判为无效图像
-// 入参: err 图像读取错误
-// 返回: error 带数据、能力或资源分类的错误
-func rasterImageDecodeError(err error) error {
-	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrLimit) {
-		return err
-	}
-	var unsupported jpeg.UnsupportedError
-	if errors.As(err, &unsupported) {
-		return fmt.Errorf("%w: image decode: %w", ErrUnsupported, err)
-	}
-	return fmt.Errorf("%w: image decode: %w", ErrInvalid, err)
-}
-
-// newImageComponents 检查设备通道和存储预算后分配连续样本，预算按RGBA64容量折算
-// 入参: bounds 图像范围, channels 颜色通道数, alpha 是否包含透明度, maxPixels 剩余RGBA64像素容量
-// 返回: *imageComponents 原生分量图像, error 结构或资源错误
-func newImageComponents(bounds image.Rectangle, channels int, alpha bool, maxPixels uint64) (*imageComponents, error) {
-	if bounds.Empty() || bounds.Min.X != 0 || bounds.Min.Y != 0 || channels < 1 || channels > 8 {
-		return nil, fmt.Errorf("%w: image component layout", ErrInvalid)
-	}
-	stride := channels
-	if alpha {
-		stride++
-	}
-	count := uint64(bounds.Dx()) * uint64(bounds.Dy())
-	units := uint64((stride + 3) / 4)
-	if bounds.Dx() > rasterMaxDimension || bounds.Dy() > rasterMaxDimension || count > maxPixels/units || count > uint64(^uint(0)>>1)/uint64(2*stride) {
-		return nil, fmt.Errorf("%w: image component storage", ErrLimit)
-	}
-	return &imageComponents{bounds: bounds, channels: channels, alpha: alpha, values: make([]uint16, int(count)*stride)}, nil
-}
-
-// bounds 取得标准图像或设备分量图像的范围，不构造虚假的RGB像素
-// 返回: image.Rectangle 源图像范围，缺少图像时为空
-func (source *rasterImage) bounds() image.Rectangle {
-	if source.jxr != nil {
-		return source.jxr.bounds
-	}
-	if source.native != nil {
-		return source.native.bounds
-	}
-	if source.pixels != nil {
-		return source.pixels.Bounds()
-	}
-	return image.Rectangle{}
-}
-
-// pixelUnits 计算图像占用的RGBA64容量，向上折算多通道及透明度存储
-// 返回: uint64 本次绘制的解码容量计费
-func (source *rasterImage) pixelUnits() uint64 {
-	bounds := source.bounds()
-	units := uint64(bounds.Dx()) * uint64(bounds.Dy())
-	if source.jxr != nil {
-		return units * source.jxr.units
-	}
-	if source.native != nil {
-		stride := source.native.channels
-		if source.native.alpha {
-			stride++
-		}
-		if source.native.floating != nil {
-			units *= uint64(stride)
-		} else {
-			units *= uint64((stride + 3) / 4)
-		}
-	}
-	return units
-}
-
 // DefaultImageOptions 返回图像读取的默认字节上限及解码容量
 // 返回: ImageOptions 默认参数
 func DefaultImageOptions() ImageOptions {
@@ -644,30 +457,6 @@ func (r *partPrefixReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return copied, nil
 }
 
-// readImageInfoStream 使用按需前缀流探测支持随机读取的图像容器头元数据，流尺寸未知时回退整部件读取
-// 入参: ctx 已规范化取消Context, key 规范化小写部件键, canonical 包根URI, readAt 按需随机读取探测回调, readData 整部件字节回退探测回调
-// 返回: *ImageInfo 轻量图像头元数据, error 预算、流读取或图像头错误
-func (r *Reader) readImageInfoStream(ctx context.Context, key, canonical string, readAt func(io.ReaderAt, int64) (*ImageInfo, error), readData func([]byte) (*ImageInfo, error)) (*ImageInfo, error) {
-	size, sizeErr := r.pkg.partSize(key)
-	if sizeErr == nil && size > uint64(r.limits.MaxPartBytes) {
-		return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, canonical)
-	}
-	if sizeErr == nil && size > 0 && size <= uint64(math.MaxInt64) {
-		stream, err := r.pkg.openPartStream(ctx, key, PartReadOptions{MaxBytes: r.limits.MaxPartBytes})
-		if err != nil {
-			return nil, err
-		}
-		defer stream.Close()
-		ra := &partPrefixReaderAt{rc: stream, limit: r.limits.MaxPartBytes}
-		return readAt(ra, int64(size))
-	}
-	data, err := r.pkg.readItemsContext(ctx, key, r.limits.MaxPartBytes)
-	if err != nil {
-		return nil, err
-	}
-	return readData(data)
-}
-
 // DecodeImageRows 按行流式解码并色彩管理导出包内图像为八位非预乘sRGB行字节
 // 非隔行PNG、非JPEG非转置条带与分块TIFF及JPEG XR优先走真流式逐行转换，隔行PNG、JPEG及需转置TIFF平滑回退整帧后逐行输出
 // 回调按y从0到Height-1递增接收Width*4字节行切片，缓冲在行间复用，调用方不得跨回调长期持有切片
@@ -808,71 +597,6 @@ func (r *Reader) Image(ctx context.Context, part string, options *ImageOptions) 
 	}
 	defer r.mu.RUnlock()
 	return r.readImage(ctx, part, options)
-}
-
-// readImage 在调用方持有读锁时加载独立图像，供图像与缩略图读取共用预算及解码路径
-// 入参: ctx 已规范化取消Context, part 图像部件名, options 字节及像素参数
-// 返回: *ImageResource 独立图像, error 引用、解码或资源错误
-func (r *Reader) readImage(ctx context.Context, part string, options *ImageOptions) (*ImageResource, error) {
-	configuration := DefaultImageOptions()
-	if r.limits.MaxPartBytes > 0 {
-		configuration.MaxBytes = r.limits.MaxPartBytes
-	}
-	if options != nil {
-		if options.MaxBytes != 0 {
-			configuration.MaxBytes = options.MaxBytes
-		}
-		if options.MaxPixels != 0 {
-			configuration.MaxPixels = options.MaxPixels
-		}
-	}
-	if configuration.MaxBytes < 1 {
-		return nil, fmt.Errorf("%w: image byte limit", ErrInvalid)
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	part, err := opcPartName(part)
-	if err != nil {
-		return nil, err
-	}
-	media, err := r.pkg.contentType(part)
-	if err != nil {
-		return nil, &PartError{Part: part, Err: err}
-	}
-	if !requiredResourceMedia(requiredImage, media) {
-		return nil, &PartError{Part: part, Err: fmt.Errorf("%w: unexpected image content type %q", ErrInvalid, media)}
-	}
-	data, err := r.pkg.readItemsContext(ctx, strings.ToLower(part), min(configuration.MaxBytes, r.limits.MaxPartBytes))
-	if err != nil {
-		return nil, &PartError{Part: part, Err: err}
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	collect, flush := newWarningBuffer(r.warning)
-	source, err := decodeRasterImageWithWarning(ctx, data, media, configuration.MaxPixels, uint64(configuration.MaxBytes), part, collect)
-	if err != nil {
-		return nil, &PartError{Part: part, Err: err}
-	}
-	profile := source.profile
-	if source.profileCompressed {
-		profileLimit := configuration.MaxBytes
-		if r.limits.MaxMetadataBytes > 0 {
-			profileLimit = min(profileLimit, r.limits.MaxMetadataBytes)
-		}
-		profile, err = inflatePNGProfile(profile, profileLimit)
-		if err != nil {
-			return nil, &PartError{Part: part, Err: err}
-		}
-	} else {
-		profile = bytes.Clone(profile)
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	flush()
-	return &ImageResource{Part: part, ContentType: media, Resolution: source.dpi, Data: data, Profile: profile, source: source, maxBytes: uint64(configuration.MaxBytes)}, nil
 }
 
 // Bounds 返回解码图像的像素范围，空资源返回空范围
@@ -1391,6 +1115,511 @@ func (r *ImageResource) AlphaMask(ctx context.Context) (*image.Gray, error) {
 		}
 	}
 	return mask, checkContext(ctx)
+}
+
+// Pixels 返回已有标准图像表示，不转换原生多通道或浮点样本，也不应用ICC
+// 返回图像归属当前资源独占，修改其可变像素会影响后续Sample结果
+// 返回: image.Image 解码图像, error 需经Sample读取原生分量时返回ErrUnsupported
+func (r *ImageResource) Pixels() (image.Image, error) {
+	if r == nil || r.source == nil {
+		return nil, fmt.Errorf("%w: empty image resource", ErrInvalid)
+	}
+	if r.source.pixels == nil {
+		return nil, fmt.Errorf("%w: image requires native component access", ErrUnsupported)
+	}
+	return r.source.pixels, nil
+}
+
+// Sample 将解码后的非预乘源颜色分量写入调用方缓冲区，不进行ICC或RGB显示转换
+// 整数分量归一到0至1，浮点分量保留扩展范围；多出的缓冲区位置保持不变
+// 入参: x 像素横坐标, y 像素纵坐标, components 至少容纳Channels个分量的缓冲区
+// 返回: float64 透明度，未含透明度时为1, error 空资源、越界或缓冲区错误
+func (r *ImageResource) Sample(x, y int, components []float64) (float64, error) {
+	if r == nil || r.source == nil || !image.Pt(x, y).In(r.Bounds()) || len(components) < r.Channels() {
+		return 0, fmt.Errorf("%w: image sample coordinates or buffer", ErrInvalid)
+	}
+	source := r.source
+	if source.jxr != nil {
+		return source.jxr.sample(x, y, components)
+	}
+	if native := source.native; native != nil {
+		stride := native.channels
+		if native.alpha {
+			stride++
+		}
+		start := ((y-native.bounds.Min.Y)*native.bounds.Dx() + x - native.bounds.Min.X) * stride
+		alpha := 1.0
+		if native.floating != nil {
+			copy(components, native.floating[start:start+native.channels])
+			if native.alpha {
+				alpha = native.floating[start+native.channels]
+			}
+		} else {
+			for channel, value := range native.values[start : start+native.channels] {
+				components[channel] = float64(value) / 65535
+			}
+			if native.alpha {
+				alpha = float64(native.values[start+native.channels]) / 65535
+			}
+		}
+		return alpha, nil
+	}
+	if pixels, ok := source.pixels.(*image.CMYK); ok {
+		value := pixels.CMYKAt(x, y)
+		components[0], components[1], components[2], components[3] = float64(value.C)/255, float64(value.M)/255, float64(value.Y)/255, float64(value.K)/255
+		return 1, nil
+	}
+	value := imagePixel(source.pixels, x, y)
+	components[0] = float64(value.R) / 65535
+	if r.Channels() == 3 {
+		components[1], components[2] = float64(value.G)/65535, float64(value.B)/65535
+	}
+	return float64(value.A) / 65535, nil
+}
+
+// RecompressImages 重压缩包内PNG、JPEG、TIFF与JPEG XR标准图像资源并仅提交体积更小的候选，不改变部件URI和页面引用
+// 无损模式执行同格式最佳无损重压缩并保留像素、物理分辨率与安全元数据；有损模式按Quality与MaxDPI降采样并按透明通道编码为JPEG或紧凑PNG，媒体类型变更时同步更新内容类型覆盖声明
+// 未支持的特殊特性或受保护资源原样保留并记入结果，保留原包签名且不自动重签
+// 入参: ctx 取消Context，nil采用Background, options 优化参数，nil采用包上限与无损模式
+// 返回: []ResourceOptimization 按部件名排列的图像结果，失败为nil, error 结构、扫描、许可或取消错误
+func (p *Package) RecompressImages(ctx context.Context, options *OptimizationOptions) ([]ResourceOptimization, error) {
+	ctx = normalizeContext(ctx)
+	if err := p.lock(); err != nil {
+		return nil, err
+	}
+	defer p.mu.Unlock()
+	configuration := OptimizationOptions{MaxBytes: p.limits.MaxPackageBytes, MaxWork: p.limits.MaxXMLNodes}
+	if options != nil {
+		if options.MaxBytes != 0 {
+			configuration.MaxBytes = options.MaxBytes
+		}
+		if options.MaxWork != 0 {
+			configuration.MaxWork = options.MaxWork
+		}
+		configuration.Lossy = options.Lossy
+		configuration.Quality = options.Quality
+		configuration.MaxDPI = options.MaxDPI
+	}
+	if configuration.MaxBytes < 1 || configuration.MaxWork < 1 || configuration.Quality < 0 || configuration.Quality > 100 || !finite1(configuration.MaxDPI) || configuration.MaxDPI < 0 {
+		return nil, fmt.Errorf("%w: image recompression limits", ErrInvalid)
+	}
+	quality := configuration.Quality
+	if quality == 0 {
+		quality = defaultLossyImageQuality
+	}
+	collect, flush := newWarningBuffer(p.warning)
+	snap := p.snapshot()
+	snap.warning = collect
+	r, err := snap.reader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	budget := resourceMergeBudget{bytes: configuration.MaxBytes, work: configuration.MaxWork, seen: make(map[string]bool), context: ctx}
+	var displayReqs map[string]*imageDisplayRequirement
+	if configuration.Lossy {
+		displayReqs, err = collectImageDisplayRequirements(ctx, r, p, &budget)
+		if err != nil {
+			return nil, err
+		}
+	}
+	compressor, err := zlib.NewWriterLevel(io.Discard, zlib.BestCompression)
+	if err != nil {
+		return nil, err
+	}
+	defer compressor.Close()
+	buffer := make([]byte, 32<<10)
+	var candidate pngCompressionSink
+	var result []ResourceOptimization
+	pending := make(map[string]packagePart)
+	for _, key := range slices.Sorted(maps.Keys(p.parts)) {
+		if err := budget.charge(1); err != nil {
+			return nil, err
+		}
+		part := p.parts[key]
+		if !requiredResourceMedia(requiredImage, part.media) {
+			continue
+		}
+		entry := ResourceOptimization{Part: part.name, OriginalBytes: int64(len(part.data)), Bytes: int64(len(part.data))}
+		if err := p.editable(part.name); err != nil {
+			entry.Err = err
+			result = append(result, entry)
+			continue
+		}
+		if err := budget.part(key, len(part.data)); err != nil {
+			return nil, err
+		}
+		var encoded []byte
+		targetMedia := part.media
+		if configuration.Lossy {
+			encoded, targetMedia, err = recompressImageLossy(ctx, part.media, part.data, p.maxImagePixels, part.name, collect, displayReqs[key], quality, configuration.MaxDPI, &budget)
+		} else {
+			switch strings.ToLower(part.media) {
+			case "image/png":
+				encoded, err = recompressPNGWithWarning(part.data, p.maxImagePixels, part.name, collect, &budget, compressor, &candidate, buffer)
+			case "image/jpeg":
+				encoded, err = recompressJPEGLossless(part.data, part.name, collect, &budget)
+			case "image/tiff":
+				encoded, err = recompressTIFFLossless(ctx, part.data, p.maxImagePixels, part.name, collect, &budget)
+			case "image/vnd.ms-photo":
+				encoded, err = recompressJXRLossless(ctx, part.data, p.maxImagePixels, part.name, collect, &budget)
+			}
+		}
+		if err != nil {
+			if !errors.Is(err, ErrUnsupported) {
+				return nil, &PartError{Part: part.name, Err: err}
+			}
+			entry.Err = &PartError{Part: part.name, Err: err}
+		} else if len(encoded) != 0 && len(encoded) < len(part.data) {
+			entry.Bytes, entry.Changed = int64(len(encoded)), true
+			pending[key] = packagePart{name: part.name, media: targetMedia, data: encoded}
+		}
+		result = append(result, entry)
+	}
+	if len(pending) == 0 {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		flush()
+		return result, nil
+	}
+	q := p.signingCopy()
+	q.warning = collect
+	for key, part := range pending {
+		if err := budget.charge(1); err != nil {
+			return nil, err
+		}
+		q.total -= int64(len(q.parts[key].data) - len(part.data))
+		q.parts[key], q.dirty[key] = part, true
+	}
+	verified, err := q.reader(ctx)
+	if err != nil {
+		return nil, err
+	}
+	verified.Close()
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	p.parts, p.dirty, p.total = q.parts, q.dirty, q.total
+	p.invalidatePartHashIndexLocked()
+	flush()
+	return result, nil
+}
+
+// Write 接收压缩输出，容量耗尽时放弃候选而不终止输入校验
+// 入参: data 压缩字节
+// 返回: int 已接收字节数, error 缓冲错误
+func (s *pngCompressionSink) Write(data []byte) (int, error) {
+	if !s.full {
+		if _, err := s.buffer.Write(data); err != nil {
+			s.full = true
+		}
+	}
+	return len(data), nil
+}
+
+// Read 读取当前压缩载荷片段并跳过块封装，允许空IDAT块
+// 入参: output 读取缓冲区
+// 返回: int 已读字节数, error 流结束信息
+func (r *pngCompressedReader) Read(output []byte) (int, error) {
+	if len(output) == 0 {
+		return 0, nil
+	}
+	for r.start == r.end {
+		if r.next == r.limit {
+			return 0, io.EOF
+		}
+		size := int(binary.BigEndian.Uint32(r.data[r.next:]))
+		r.start, r.end = r.next+8, r.next+8+size
+		r.next = r.end + 4
+	}
+	count := copy(output, r.data[r.start:r.end])
+	r.start += count
+	return count, nil
+}
+
+// ReadByte 为zlib提供精确逐字节读取，避免额外缓冲隐藏末尾未消费的数据
+// 返回: byte 压缩字节, error 流结束信息
+func (r *pngCompressedReader) ReadByte() (byte, error) {
+	var value [1]byte
+	_, err := r.Read(value[:])
+	return value[0], err
+}
+
+// load 根据画刷定义位置解析图像资源，不以文件扩展名选择解码器
+// 入参: brush 图像画刷
+// 返回: *rasterImage 已解码图像, error 部件、解码、颜色或资源错误
+func (c *sceneImageCache) load(brush *Brush) (*rasterImage, error) {
+	part, err := resolvePart(brush.Part, brush.ImageSource)
+	if err != nil {
+		return nil, err
+	}
+	key := strings.ToLower(part)
+	if value := c.images[key]; value != nil {
+		return c.colorImage(brush, part, value)
+	}
+	if len(c.images) >= c.maxImages {
+		return nil, fmt.Errorf("%w: render image count", ErrLimit)
+	}
+	size, err := c.pkg.partSize(key)
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	if c.bytes < 0 || size > uint64(c.bytes) {
+		return nil, &PartError{Part: part, Err: fmt.Errorf("%w: render image byte budget", ErrLimit)}
+	}
+	media, err := c.pkg.contentType(part)
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	data, err := c.pkg.readPart(part)
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	decoded, err := decodeRasterImageWithWarning(normalizeContext(c.context), data, media, c.pixels, uint64(c.bytes), part, c.pkg.warning)
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	c.bytes -= int64(len(data))
+	c.pixels -= decoded.pixelUnits()
+	c.images[key] = decoded
+	return c.colorImage(brush, part, decoded)
+}
+
+// decodeRasterImageWithWarning 按警告回调检查取消状态并按内容类型解码，忽略JPEG EXIF和TIFF方向标签
+// 入参: ctx 取消Context, data 图像字节, media 声明内容类型, maxPixels 剩余RGBA64容量, maxBytes 图像字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
+// 返回: *rasterImage 原生图像, error 数据、能力、资源或取消错误
+func decodeRasterImageWithWarning(ctx context.Context, data []byte, media string, maxPixels, maxBytes uint64, part string, warning func(Diagnostic)) (*rasterImage, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	var config image.Config
+	var metadata rasterMetadata
+	var err error
+	collect, flush := newWarningBuffer(warning)
+	switch strings.ToLower(media) {
+	case "image/png":
+		metadata, err = pngImageMetadataWithWarning(data, part, collect)
+		if err == nil {
+			config, err = png.DecodeConfig(bytes.NewReader(data))
+		}
+	case "image/jpeg":
+		metadata, err = jpegImageMetadataWithWarning(data, 64<<20, part, collect)
+		if err == nil && metadata.jpegProcess == 0xc3 {
+			res, err := decodeLosslessJPEGImage(data, metadata, maxPixels)
+			if err != nil {
+				return nil, err
+			}
+			flush()
+			return res, nil
+		}
+		if err == nil {
+			config, err = jpeg.DecodeConfig(bytes.NewReader(data))
+		}
+	case "image/tiff":
+		return decodeTIFFImageWithWarning(data, maxPixels, part, warning)
+	case "image/vnd.ms-photo":
+		return decodeJXRImageWithWarning(ctx, data, maxPixels, maxBytes, part, warning)
+	default:
+		return nil, fmt.Errorf("%w: unexpected image content type %q", ErrInvalid, media)
+	}
+	if err != nil {
+		return nil, rasterImageDecodeError(err)
+	}
+	if config.Width <= 0 || config.Height <= 0 {
+		return nil, fmt.Errorf("%w: empty image", ErrInvalid)
+	}
+	count := uint64(config.Width) * uint64(config.Height)
+	if config.Width > rasterMaxDimension || config.Height > rasterMaxDimension || count > maxPixels || count > uint64(^uint(0)>>1)/8 {
+		return nil, fmt.Errorf("%w: decoded image pixels", ErrLimit)
+	}
+	var decoded image.Image
+	if strings.EqualFold(media, "image/png") {
+		decoded, err = png.Decode(bytes.NewReader(data))
+	} else {
+		decoded, err = jpeg.Decode(bytes.NewReader(data))
+	}
+	if err != nil {
+		return nil, rasterImageDecodeError(err)
+	}
+	if decoded.Bounds() != image.Rect(0, 0, config.Width, config.Height) {
+		return nil, fmt.Errorf("%w: inconsistent decoded image dimensions", ErrInvalid)
+	}
+	flush()
+	out := &rasterImage{
+		pixels:            decoded,
+		dpi:               metadata.dpi,
+		channels:          metadata.channels,
+		profile:           metadata.profile,
+		profileCompressed: metadata.profileCompressed,
+		cicp:              metadata.cicp,
+		srgb:              metadata.srgb,
+		hdrPeakNits:       metadata.hdrPeakNits,
+		colorSpace:        metadata.colorSpace,
+		hasAlpha:          metadata.hasAlpha,
+		bitDepth:          metadata.bitDepth,
+		orientation:       1,
+	}
+	return out, nil
+}
+
+// rasterImageDecodeError 保留资源和能力错误，不将标准解码器的能力缺失误判为无效图像
+// 入参: err 图像读取错误
+// 返回: error 带数据、能力或资源分类的错误
+func rasterImageDecodeError(err error) error {
+	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrLimit) {
+		return err
+	}
+	var unsupported jpeg.UnsupportedError
+	if errors.As(err, &unsupported) {
+		return fmt.Errorf("%w: image decode: %w", ErrUnsupported, err)
+	}
+	return fmt.Errorf("%w: image decode: %w", ErrInvalid, err)
+}
+
+// newImageComponents 检查设备通道和存储预算后分配连续样本，预算按RGBA64容量折算
+// 入参: bounds 图像范围, channels 颜色通道数, alpha 是否包含透明度, maxPixels 剩余RGBA64像素容量
+// 返回: *imageComponents 原生分量图像, error 结构或资源错误
+func newImageComponents(bounds image.Rectangle, channels int, alpha bool, maxPixels uint64) (*imageComponents, error) {
+	if bounds.Empty() || bounds.Min.X != 0 || bounds.Min.Y != 0 || channels < 1 || channels > 8 {
+		return nil, fmt.Errorf("%w: image component layout", ErrInvalid)
+	}
+	stride := channels
+	if alpha {
+		stride++
+	}
+	count := uint64(bounds.Dx()) * uint64(bounds.Dy())
+	units := uint64((stride + 3) / 4)
+	if bounds.Dx() > rasterMaxDimension || bounds.Dy() > rasterMaxDimension || count > maxPixels/units || count > uint64(^uint(0)>>1)/uint64(2*stride) {
+		return nil, fmt.Errorf("%w: image component storage", ErrLimit)
+	}
+	return &imageComponents{bounds: bounds, channels: channels, alpha: alpha, values: make([]uint16, int(count)*stride)}, nil
+}
+
+// bounds 取得标准图像或设备分量图像的范围，不构造虚假的RGB像素
+// 返回: image.Rectangle 源图像范围，缺少图像时为空
+func (source *rasterImage) bounds() image.Rectangle {
+	if source.jxr != nil {
+		return source.jxr.bounds
+	}
+	if source.native != nil {
+		return source.native.bounds
+	}
+	if source.pixels != nil {
+		return source.pixels.Bounds()
+	}
+	return image.Rectangle{}
+}
+
+// pixelUnits 计算图像占用的RGBA64容量，向上折算多通道及透明度存储
+// 返回: uint64 本次绘制的解码容量计费
+func (source *rasterImage) pixelUnits() uint64 {
+	bounds := source.bounds()
+	units := uint64(bounds.Dx()) * uint64(bounds.Dy())
+	if source.jxr != nil {
+		return units * source.jxr.units
+	}
+	if source.native != nil {
+		stride := source.native.channels
+		if source.native.alpha {
+			stride++
+		}
+		if source.native.floating != nil {
+			units *= uint64(stride)
+		} else {
+			units *= uint64((stride + 3) / 4)
+		}
+	}
+	return units
+}
+
+// readImageInfoStream 使用按需前缀流探测支持随机读取的图像容器头元数据，流尺寸未知时回退整部件读取
+// 入参: ctx 已规范化取消Context, key 规范化小写部件键, canonical 包根URI, readAt 按需随机读取探测回调, readData 整部件字节回退探测回调
+// 返回: *ImageInfo 轻量图像头元数据, error 预算、流读取或图像头错误
+func (r *Reader) readImageInfoStream(ctx context.Context, key, canonical string, readAt func(io.ReaderAt, int64) (*ImageInfo, error), readData func([]byte) (*ImageInfo, error)) (*ImageInfo, error) {
+	size, sizeErr := r.pkg.partSize(key)
+	if sizeErr == nil && size > uint64(r.limits.MaxPartBytes) {
+		return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, canonical)
+	}
+	if sizeErr == nil && size > 0 && size <= uint64(math.MaxInt64) {
+		stream, err := r.pkg.openPartStream(ctx, key, PartReadOptions{MaxBytes: r.limits.MaxPartBytes})
+		if err != nil {
+			return nil, err
+		}
+		defer stream.Close()
+		ra := &partPrefixReaderAt{rc: stream, limit: r.limits.MaxPartBytes}
+		return readAt(ra, int64(size))
+	}
+	data, err := r.pkg.readItemsContext(ctx, key, r.limits.MaxPartBytes)
+	if err != nil {
+		return nil, err
+	}
+	return readData(data)
+}
+
+// readImage 在调用方持有读锁时加载独立图像，供图像与缩略图读取共用预算及解码路径
+// 入参: ctx 已规范化取消Context, part 图像部件名, options 字节及像素参数
+// 返回: *ImageResource 独立图像, error 引用、解码或资源错误
+func (r *Reader) readImage(ctx context.Context, part string, options *ImageOptions) (*ImageResource, error) {
+	configuration := DefaultImageOptions()
+	if r.limits.MaxPartBytes > 0 {
+		configuration.MaxBytes = r.limits.MaxPartBytes
+	}
+	if options != nil {
+		if options.MaxBytes != 0 {
+			configuration.MaxBytes = options.MaxBytes
+		}
+		if options.MaxPixels != 0 {
+			configuration.MaxPixels = options.MaxPixels
+		}
+	}
+	if configuration.MaxBytes < 1 {
+		return nil, fmt.Errorf("%w: image byte limit", ErrInvalid)
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	part, err := opcPartName(part)
+	if err != nil {
+		return nil, err
+	}
+	media, err := r.pkg.contentType(part)
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	if !requiredResourceMedia(requiredImage, media) {
+		return nil, &PartError{Part: part, Err: fmt.Errorf("%w: unexpected image content type %q", ErrInvalid, media)}
+	}
+	data, err := r.pkg.readItemsContext(ctx, strings.ToLower(part), min(configuration.MaxBytes, r.limits.MaxPartBytes))
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	collect, flush := newWarningBuffer(r.warning)
+	source, err := decodeRasterImageWithWarning(ctx, data, media, configuration.MaxPixels, uint64(configuration.MaxBytes), part, collect)
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	profile := source.profile
+	if source.profileCompressed {
+		profileLimit := configuration.MaxBytes
+		if r.limits.MaxMetadataBytes > 0 {
+			profileLimit = min(profileLimit, r.limits.MaxMetadataBytes)
+		}
+		profile, err = inflatePNGProfile(profile, profileLimit)
+		if err != nil {
+			return nil, &PartError{Part: part, Err: err}
+		}
+	} else {
+		profile = bytes.Clone(profile)
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	flush()
+	return &ImageResource{Part: part, ContentType: media, Resolution: source.dpi, Data: data, Profile: profile, source: source, maxBytes: uint64(configuration.MaxBytes)}, nil
 }
 
 // validateImageConvertOptionsWithDefault 规范化并校验色彩转换选项，未显式设置Limits时继承调用方生效字节上限
@@ -2885,66 +3114,6 @@ func exportDirectCMYK(ctx context.Context, source *rasterImage, bounds image.Rec
 	return nil, fmt.Errorf("%w: unavailable CMYK source pixels", ErrUnsupported)
 }
 
-// Pixels 返回已有标准图像表示，不转换原生多通道或浮点样本，也不应用ICC
-// 返回图像归属当前资源独占，修改其可变像素会影响后续Sample结果
-// 返回: image.Image 解码图像, error 需经Sample读取原生分量时返回ErrUnsupported
-func (r *ImageResource) Pixels() (image.Image, error) {
-	if r == nil || r.source == nil {
-		return nil, fmt.Errorf("%w: empty image resource", ErrInvalid)
-	}
-	if r.source.pixels == nil {
-		return nil, fmt.Errorf("%w: image requires native component access", ErrUnsupported)
-	}
-	return r.source.pixels, nil
-}
-
-// Sample 将解码后的非预乘源颜色分量写入调用方缓冲区，不进行ICC或RGB显示转换
-// 整数分量归一到0至1，浮点分量保留扩展范围；多出的缓冲区位置保持不变
-// 入参: x 像素横坐标, y 像素纵坐标, components 至少容纳Channels个分量的缓冲区
-// 返回: float64 透明度，未含透明度时为1, error 空资源、越界或缓冲区错误
-func (r *ImageResource) Sample(x, y int, components []float64) (float64, error) {
-	if r == nil || r.source == nil || !image.Pt(x, y).In(r.Bounds()) || len(components) < r.Channels() {
-		return 0, fmt.Errorf("%w: image sample coordinates or buffer", ErrInvalid)
-	}
-	source := r.source
-	if source.jxr != nil {
-		return source.jxr.sample(x, y, components)
-	}
-	if native := source.native; native != nil {
-		stride := native.channels
-		if native.alpha {
-			stride++
-		}
-		start := ((y-native.bounds.Min.Y)*native.bounds.Dx() + x - native.bounds.Min.X) * stride
-		alpha := 1.0
-		if native.floating != nil {
-			copy(components, native.floating[start:start+native.channels])
-			if native.alpha {
-				alpha = native.floating[start+native.channels]
-			}
-		} else {
-			for channel, value := range native.values[start : start+native.channels] {
-				components[channel] = float64(value) / 65535
-			}
-			if native.alpha {
-				alpha = float64(native.values[start+native.channels]) / 65535
-			}
-		}
-		return alpha, nil
-	}
-	if pixels, ok := source.pixels.(*image.CMYK); ok {
-		value := pixels.CMYKAt(x, y)
-		components[0], components[1], components[2], components[3] = float64(value.C)/255, float64(value.M)/255, float64(value.Y)/255, float64(value.K)/255
-		return 1, nil
-	}
-	value := imagePixel(source.pixels, x, y)
-	components[0] = float64(value.R) / 65535
-	if r.Channels() == 3 {
-		components[1], components[2] = float64(value.G)/65535, float64(value.B)/65535
-	}
-	return float64(value.A) / 65535, nil
-}
-
 // pngImageMetadataWithWarning 按警告回调读取PNG头元数据并校验块顺序与CRC
 // 入参: data 完整PNG数据, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: rasterMetadata 图像元数据, error 数据或资源错误
@@ -3133,7 +3302,7 @@ func inspectImageMetadata(ctx context.Context, data []byte, media string, maxPix
 		}
 		memoryLimit := jxrDecodeMemoryLimit(uint64(len(data)), maxPixels, maxBytes)
 		limits := jxrgo.Limits{MaxInputBytes: uint64(max(1, len(data))), MaxPixels: maxPixels, MaxMemoryBytes: memoryLimit}
-		decoder, err := jxrgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), jxrDecodeOptions(1, limits, part, collect))
+		decoder, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(1, limits, part, collect))
 		if err != nil {
 			return inspectedImageMetadata{}, jxrImageError(err)
 		}
@@ -3626,147 +3795,6 @@ func standaloneImageColor(source *rasterImage) (*rasterImage, error) {
 	return &value, nil
 }
 
-// RecompressImages 重压缩包内PNG、JPEG、TIFF与JPEG XR标准图像资源并仅提交体积更小的候选，不改变部件URI和页面引用
-// 无损模式执行同格式最佳无损重压缩并保留像素、物理分辨率与安全元数据；有损模式按Quality与MaxDPI降采样并按透明通道编码为JPEG或紧凑PNG，媒体类型变更时同步更新内容类型覆盖声明
-// 未支持的特殊特性或受保护资源原样保留并记入结果，保留原包签名且不自动重签
-// 入参: ctx 取消Context，nil采用Background, options 优化参数，nil采用包上限与无损模式
-// 返回: []ResourceOptimization 按部件名排列的图像结果，失败为nil, error 结构、扫描、许可或取消错误
-func (p *Package) RecompressImages(ctx context.Context, options *OptimizationOptions) ([]ResourceOptimization, error) {
-	ctx = normalizeContext(ctx)
-	if err := p.lock(); err != nil {
-		return nil, err
-	}
-	defer p.mu.Unlock()
-	configuration := OptimizationOptions{MaxBytes: p.limits.MaxPackageBytes, MaxWork: p.limits.MaxXMLNodes}
-	if options != nil {
-		if options.MaxBytes != 0 {
-			configuration.MaxBytes = options.MaxBytes
-		}
-		if options.MaxWork != 0 {
-			configuration.MaxWork = options.MaxWork
-		}
-		configuration.Lossy = options.Lossy
-		configuration.Quality = options.Quality
-		configuration.MaxDPI = options.MaxDPI
-	}
-	if configuration.MaxBytes < 1 || configuration.MaxWork < 1 || configuration.Quality < 0 || configuration.Quality > 100 || !finite1(configuration.MaxDPI) || configuration.MaxDPI < 0 {
-		return nil, fmt.Errorf("%w: image recompression limits", ErrInvalid)
-	}
-	quality := configuration.Quality
-	if quality == 0 {
-		quality = defaultLossyImageQuality
-	}
-	collect, flush := newWarningBuffer(p.warning)
-	snap := p.snapshot()
-	snap.warning = collect
-	r, err := snap.reader(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer r.Close()
-	budget := resourceMergeBudget{bytes: configuration.MaxBytes, work: configuration.MaxWork, seen: make(map[string]bool), context: ctx}
-	var displayReqs map[string]*imageDisplayRequirement
-	if configuration.Lossy {
-		displayReqs, err = collectImageDisplayRequirements(ctx, r, p, &budget)
-		if err != nil {
-			return nil, err
-		}
-	}
-	compressor, err := zlib.NewWriterLevel(io.Discard, zlib.BestCompression)
-	if err != nil {
-		return nil, err
-	}
-	defer compressor.Close()
-	buffer := make([]byte, 32<<10)
-	var candidate pngCompressionSink
-	var result []ResourceOptimization
-	pending := make(map[string]packagePart)
-	for _, key := range slices.Sorted(maps.Keys(p.parts)) {
-		if err := budget.charge(1); err != nil {
-			return nil, err
-		}
-		part := p.parts[key]
-		if !requiredResourceMedia(requiredImage, part.media) {
-			continue
-		}
-		entry := ResourceOptimization{Part: part.name, OriginalBytes: int64(len(part.data)), Bytes: int64(len(part.data))}
-		if err := p.editable(part.name); err != nil {
-			entry.Err = err
-			result = append(result, entry)
-			continue
-		}
-		if err := budget.part(key, len(part.data)); err != nil {
-			return nil, err
-		}
-		var encoded []byte
-		targetMedia := part.media
-		if configuration.Lossy {
-			encoded, targetMedia, err = recompressImageLossy(ctx, part.media, part.data, p.maxImagePixels, part.name, collect, displayReqs[key], quality, configuration.MaxDPI, &budget)
-		} else {
-			switch strings.ToLower(part.media) {
-			case "image/png":
-				encoded, err = recompressPNGWithWarning(part.data, p.maxImagePixels, part.name, collect, &budget, compressor, &candidate, buffer)
-			case "image/jpeg":
-				encoded, err = recompressJPEGLossless(part.data, part.name, collect, &budget)
-			case "image/tiff":
-				encoded, err = recompressTIFFLossless(ctx, part.data, p.maxImagePixels, part.name, collect, &budget)
-			case "image/vnd.ms-photo":
-				encoded, err = recompressJXRLossless(ctx, part.data, p.maxImagePixels, part.name, collect, &budget)
-			}
-		}
-		if err != nil {
-			if !errors.Is(err, ErrUnsupported) {
-				return nil, &PartError{Part: part.name, Err: err}
-			}
-			entry.Err = &PartError{Part: part.name, Err: err}
-		} else if len(encoded) != 0 && len(encoded) < len(part.data) {
-			entry.Bytes, entry.Changed = int64(len(encoded)), true
-			pending[key] = packagePart{name: part.name, media: targetMedia, data: encoded}
-		}
-		result = append(result, entry)
-	}
-	if len(pending) == 0 {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
-		}
-		flush()
-		return result, nil
-	}
-	q := p.signingCopy()
-	q.warning = collect
-	for key, part := range pending {
-		if err := budget.charge(1); err != nil {
-			return nil, err
-		}
-		q.total -= int64(len(q.parts[key].data) - len(part.data))
-		q.parts[key], q.dirty[key] = part, true
-	}
-	verified, err := q.reader(ctx)
-	if err != nil {
-		return nil, err
-	}
-	verified.Close()
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	p.parts, p.dirty, p.total = q.parts, q.dirty, q.total
-	p.invalidatePartHashIndexLocked()
-	flush()
-	return result, nil
-}
-
-// Write 接收压缩输出，容量耗尽时放弃候选而不终止输入校验
-// 入参: data 压缩字节
-// 返回: int 已接收字节数, error 缓冲错误
-func (s *pngCompressionSink) Write(data []byte) (int, error) {
-	if !s.full {
-		if _, err := s.buffer.Write(data); err != nil {
-			s.full = true
-		}
-	}
-	return len(data), nil
-}
-
 // recompressPNGWithWarning 按警告回调重压缩原过滤行并合并连续IDAT，其他块逐字节保留
 // 入参: data 原PNG, maxPixels 图像像素上限, part 所属图像部件URI, warning 非标准恢复警告回调, budget 扫描预算, compressor 复用压缩器, candidate 复用候选, buffer 复用扫描缓冲
 // 返回: []byte 更小的独立候选，无收益时为nil, error 数据、能力、预算或取消错误
@@ -3933,34 +3961,6 @@ func recompressPNGScanlines(input io.Reader, output io.Writer, header []byte, wi
 		}
 	}
 	return nil
-}
-
-// Read 读取当前压缩载荷片段并跳过块封装，允许空IDAT块
-// 入参: output 读取缓冲区
-// 返回: int 已读字节数, error 流结束信息
-func (r *pngCompressedReader) Read(output []byte) (int, error) {
-	if len(output) == 0 {
-		return 0, nil
-	}
-	for r.start == r.end {
-		if r.next == r.limit {
-			return 0, io.EOF
-		}
-		size := int(binary.BigEndian.Uint32(r.data[r.next:]))
-		r.start, r.end = r.next+8, r.next+8+size
-		r.next = r.end + 4
-	}
-	count := copy(output, r.data[r.start:r.end])
-	r.start += count
-	return count, nil
-}
-
-// ReadByte 为zlib提供精确逐字节读取，避免额外缓冲隐藏末尾未消费的数据
-// 返回: byte 压缩字节, error 流结束信息
-func (r *pngCompressedReader) ReadByte() (byte, error) {
-	var value [1]byte
-	_, err := r.Read(value[:])
-	return value[0], err
 }
 
 // resolveLosslessJPEGColor 按APP14、APP0及帧分量标识确定无损JPEG色彩空间

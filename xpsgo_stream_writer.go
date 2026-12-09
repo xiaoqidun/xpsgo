@@ -28,7 +28,6 @@ import (
 	"io"
 	"maps"
 	"math"
-	"net/url"
 	"runtime"
 	"slices"
 	"strconv"
@@ -58,12 +57,6 @@ const (
 
 // streamEarlyAutoPieceBytes 定义EarlyContentTypes且未显式分片的Deflate流式图像自动分片字节数以消除尾条挂起
 const streamEarlyAutoPieceBytes = 64 << 10
-
-// 无锁并发页面预压缩Deflate写入器池
-var (
-	xpsgoPrecompDeflatePool sync.Pool
-	xpsgoPrecompBestPool    sync.Pool
-)
 
 // StreamImageColorModel 表示逐行流式图像写入时的像素色彩模型
 type StreamImageColorModel uint8
@@ -299,6 +292,7 @@ type StreamWriter struct {
 	deflater           *flate.Writer
 	candidate          compressionBuffer
 	copyBuf            []byte
+	copyBufHolder      *[]byte
 }
 
 // PreparedPage 保存已完成模型校验、单遍XML直写、元数据收集与可选预压缩的流式页面预备结果，可并发预备后按序写入StreamWriter
@@ -433,11 +427,13 @@ func NewStreamWriter(ctx context.Context, w io.Writer, format Format, options *S
 		openPageRels:       make(map[string]string),
 		deferredFonts:      make(map[string]*streamDeferredFont),
 		signatureSpotIDs:   make(map[string]bool),
-		copyBuf:            make([]byte, 32<<10),
 	}
+	sw.copyBufHolder = acquireWriteCopyBuf()
+	sw.copyBuf = *sw.copyBufHolder
 	if cfg.Compression == CompressionOptimize {
-		opt, err := flate.NewWriter(io.Discard, flate.BestCompression)
+		opt, err := acquireFlateWriter(flate.BestCompression)
 		if err != nil {
+			sw.releasePoolsLocked()
 			return nil, err
 		}
 		sw.optimizer = opt
@@ -449,12 +445,7 @@ func NewStreamWriter(ctx context.Context, w io.Writer, format Format, options *S
 	sw.registry.register(opcTypesName)
 	if cfg.EarlyContentTypes {
 		if err := sw.initEarlyStreamLocked(ctx); err != nil {
-			if sw.optimizer != nil {
-				_ = sw.optimizer.Close()
-			}
-			if sw.deflater != nil {
-				_ = sw.deflater.Close()
-			}
+			sw.releasePoolsLocked()
 			return nil, err
 		}
 	}
@@ -511,85 +502,6 @@ func (w *StreamWriter) BeginDocument(ctx context.Context) (int, error) {
 	}
 	defer w.mu.Unlock()
 	return w.beginDocumentLocked(ctx)
-}
-
-// beginDocumentLocked 在持有互斥锁时分配并开启新固定文档，EarlyContentTypes模式下预检预算并同步推进分片流
-// 入参: ctx 已规范化取消Context
-// 返回: int 新固定文档序号, error 名称、类型、预算、取消或写出错误
-func (w *StreamWriter) beginDocumentLocked(ctx context.Context) (int, error) {
-	if w.currentDoc >= 0 && len(w.documents[w.currentDoc].Pages) == 0 {
-		return 0, fmt.Errorf("%w: stream document %s requires at least one page", ErrInvalid, w.documents[w.currentDoc].Part)
-	}
-	const pattern = "/Documents/%d/FixedDoc.fdoc"
-	part, err := w.newNameLocked(pattern, ctx)
-	if err != nil {
-		return 0, err
-	}
-	if w.registry.count() >= w.limits.MaxPartCount {
-		return 0, fmt.Errorf("%w: stream package part count", ErrLimit)
-	}
-	if w.earlyContentTypes {
-		if err := w.validateEarlyContentTypeLocked(part, fixedContentType("fixeddocument")); err != nil {
-			return 0, err
-		}
-		ns := formatNamespace(w.format)
-		docSrc, err := relativePart(w.sequence, part)
-		if err != nil {
-			return 0, err
-		}
-		refNode := createdNode(ns, "DocumentReference")
-		refNode.Attr = []xml.Attr{{Name: xml.Name{Local: "Source"}, Value: docSrc}}
-		refXML, err := encodeStreamChildXML(ctx, refNode, w.limits.MaxPartBytes)
-		if err != nil {
-			return 0, err
-		}
-		opening := `<FixedDocument xmlns="` + ns + `">`
-		if err := w.checkAppendStreamBudgetLocked(w.sequence, int64(len(refXML))); err != nil {
-			return 0, err
-		}
-		if int64(len(opening)) > w.limits.MaxPartBytes {
-			return 0, fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-		}
-		extraBytes := int64(len(refXML)) + int64(len(opening)) + w.pendingReadyPageRelClosingBytesLocked()
-		if w.currentDoc >= 0 {
-			prevPart := w.documents[w.currentDoc].Part
-			extraBytes += w.streamClosingBytesLocked(prevPart)
-			if !w.lateDictSources[strings.ToLower(prevPart)] {
-				extraBytes += w.streamClosingBytesLocked(createdRelationshipPart(prevPart))
-			}
-		}
-		if extraBytes > w.limits.MaxPackageBytes-w.partBytes {
-			return 0, fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
-		}
-		if err := w.flushResolvedLateSourcesLocked(ctx); err != nil {
-			return 0, w.failLocked(err)
-		}
-		if err := w.closeReadyPageRelsLocked(ctx); err != nil {
-			return 0, w.failLocked(err)
-		}
-		if w.currentDoc >= 0 {
-			prevPart := w.documents[w.currentDoc].Part
-			if err := w.closePieceStreamLocked(ctx, prevPart); err != nil {
-				return 0, w.failLocked(err)
-			}
-			if !w.lateDictSources[strings.ToLower(prevPart)] {
-				if err := w.closePieceStreamLocked(ctx, createdRelationshipPart(prevPart)); err != nil {
-					return 0, w.failLocked(err)
-				}
-			}
-		}
-		if err := w.appendPieceStreamLocked(ctx, w.sequence, refXML); err != nil {
-			return 0, w.failLocked(err)
-		}
-		if err := w.openPieceStreamLocked(ctx, part, fixedContentType("fixeddocument"), opening, `</FixedDocument>`); err != nil {
-			return 0, w.failLocked(err)
-		}
-	}
-	w.documents = append(w.documents, Document{Part: part})
-	w.currentDoc = len(w.documents) - 1
-	w.registry.register(part)
-	w.commitNameLocked(pattern, part)
-	return w.currentDoc, nil
 }
 
 // EndPage 在EarlyContentTypes模式下显式闭合当前及先前无待定远程字典的页面.fpage.rels分片流并刷新底层缓冲，推动下游零延迟交付与回收
@@ -770,6 +682,1681 @@ func (w *StreamWriter) RegisterDeferredFont(ctx context.Context, data []byte, op
 	w.deferredFonts[depKey] = df
 	flush()
 	return prep.uri, nil
+}
+
+// AddImage 按魔数识别图像并立即落盘至底层流
+// 入参: ctx 取消Context，nil采用Background, data 原始图像字节
+// 返回: string 图像部件URI, error 格式、预算、取消或写出错误
+func (w *StreamWriter) AddImage(ctx context.Context, data []byte) (string, error) {
+	return w.AddImageWithOptions(ctx, data, nil)
+}
+
+// AddImageWithOptions 按魔数与轻量容器头校验图像，锁外并行完成摘要、头探测、ICC校验与可选CRC计算，短持锁查重落盘
+// 入参: ctx 取消Context，nil采用Background, data 原始图像字节, options 嵌入选项，nil禁用去重
+// 返回: string 图像部件URI, error 格式、预算、取消或写出错误
+func (w *StreamWriter) AddImageWithOptions(ctx context.Context, data []byte, options *AddImageOptions) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if w == nil || w.archive == nil {
+		return "", fmt.Errorf("%w: nil stream writer", ErrInvalid)
+	}
+	w.mu.Lock()
+	if err := w.stateErrorLocked(); err != nil {
+		w.mu.Unlock()
+		return "", err
+	}
+	w.mu.Unlock()
+	if len(data) == 0 {
+		return "", fmt.Errorf("%w: empty image data", ErrInvalid)
+	}
+	media, ext, err := detectImageFormat(data)
+	if err != nil {
+		return "", err
+	}
+	if int64(len(data)) > w.limits.MaxPartBytes {
+		return "", fmt.Errorf("%w: image byte budget", ErrLimit)
+	}
+	digest := sha256.Sum256(data)
+	dedup := options != nil && options.Deduplicate
+	if dedup {
+		w.mu.Lock()
+		if err := w.stateErrorLocked(); err != nil {
+			w.mu.Unlock()
+			return "", err
+		}
+		if existing, found := w.findHashLocked(digest, media, len(data)); found {
+			w.mu.Unlock()
+			return existing, nil
+		}
+		w.mu.Unlock()
+	}
+	var pendingWarnings []Diagnostic
+	var collect func(Diagnostic)
+	if w.warning != nil {
+		collect = func(diag Diagnostic) {
+			pendingWarnings = append(pendingWarnings, diag)
+		}
+	}
+	maxProfileBytes := max(int64(64<<20), w.limits.MaxPartBytes)
+	meta, err := inspectImageMetadata(ctx, data, media, w.maxImagePixels, uint64(w.limits.MaxPartBytes), maxProfileBytes, "", collect)
+	if err != nil {
+		return "", err
+	}
+	if len(meta.profile) != 0 {
+		profile := meta.profile
+		if meta.profileCompressed {
+			profile, err = inflatePNGProfile(profile, w.limits.MaxMetadataBytes)
+			if err != nil {
+				return "", err
+			}
+		}
+		parsed, err := validateCreatedICCProfile(profile, ctx)
+		if err != nil {
+			return "", err
+		}
+		if parsed.class == "link" || parsed.class == "abst" {
+			return "", fmt.Errorf("%w: ICC profile class cannot be embedded in an image", ErrInvalid)
+		}
+	}
+	useDirectStore := w.interleaveBytes == 0 && (w.compression == CompressionStore || (w.compression == CompressionDeflate || w.compression == CompressionOptimize) && isPrecompressedMediaExt(ext))
+	var preCRC uint32
+	if useDirectStore {
+		preCRC, err = zipChunkedCRC32(ctx, data, 32<<10)
+		if err != nil {
+			return "", err
+		}
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	if dedup {
+		if existing, found := w.findHashLocked(digest, media, len(data)); found {
+			w.mu.Unlock()
+			return existing, nil
+		}
+	}
+	pattern := "/Resources/Images/%d." + ext
+	part, err := w.newNameLocked(pattern, ctx)
+	if err != nil {
+		w.mu.Unlock()
+		return "", err
+	}
+	if useDirectStore {
+		err = w.writePartStorePreCRCLocked(ctx, part, media, data, preCRC)
+	} else {
+		err = w.writePartLocked(ctx, part, media, data, true)
+	}
+	if err != nil {
+		w.mu.Unlock()
+		return "", err
+	}
+	w.commitNameLocked(pattern, part)
+	w.recordHashLocked(digest, part, media, len(data))
+	w.mu.Unlock()
+	for _, diag := range pendingWarnings {
+		diag.Part = part
+		emitWarning(w.warning, diag)
+	}
+	return part, nil
+}
+
+// AddGoImage 编码Go标准图像并立即落盘至底层流，支持内容去重与MaxImagePixels像素上限控制
+// 入参: ctx 取消Context，nil采用Background, img 标准Go图像, options 编码与去重选项，nil自动选择格式
+// 返回: string 图像部件URI, error 编码、预算、取消或写出错误
+func (w *StreamWriter) AddGoImage(ctx context.Context, img image.Image, options *ImageEncodeOptions) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	defer w.mu.Unlock()
+	data, media, ext, err := encodeGoImageWithLimits(ctx, img, options, w.limits.MaxPartBytes, w.maxImagePixels)
+	if err != nil {
+		return "", err
+	}
+	return w.writeDeduplicatedResourceLocked(ctx, "/Resources/Images/%d."+ext, media, data, options != nil && options.Deduplicate)
+}
+
+// AddImageFromRows 通过逐行流式回调对接jxrgo.EncodeRows直接流式写入底层ZIP，前置参数校验失败不毒死写出器
+// 入参: ctx 取消Context，nil采用Background, info JPEG XR图像头信息, read 逐行像素回调, options JPEG XR编码选项，nil采用默认值
+// 返回: string 图像部件URI, error 编码、预算、取消或写出错误
+func (w *StreamWriter) AddImageFromRows(ctx context.Context, info jxrgo.Info, read jxrgo.RasterRowReader, options *jxrgo.EncodeOptions) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if read == nil {
+		return "", fmt.Errorf("%w: missing row reader", ErrInvalid)
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	defer w.mu.Unlock()
+	if err := validateImageRowsInfoLimits(info, w.maxImagePixels); err != nil {
+		return "", err
+	}
+	const pattern = "/Resources/Images/%d.jxr"
+	const media = "image/vnd.ms-photo"
+	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
+	if err != nil {
+		return "", err
+	}
+	var cfg jxrgo.EncodeOptions
+	if options != nil {
+		cfg = *options
+	}
+	if cfg.MaxOutputBytes == 0 || cfg.MaxOutputBytes > uint64(maxPart) {
+		cfg.MaxOutputBytes = uint64(maxPart)
+	}
+	if cfg.Limits.MaxPixels == 0 || cfg.Limits.MaxPixels > w.maxImagePixels {
+		cfg.Limits.MaxPixels = w.maxImagePixels
+	}
+	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
+	if err := jxrgo.EncodeRows(ctx, sink, info, read, &cfg); err != nil {
+		if sink.touched {
+			w.failed = err
+		}
+		return "", err
+	}
+	if err := sink.finish(); err != nil {
+		if sink.touched {
+			w.failed = err
+		}
+		return "", err
+	}
+	w.registerPartMetaLocked(part, media, sink.written)
+	w.commitNameLocked(pattern, part)
+	return part, nil
+}
+
+// AddPNGFromRows 通过逐行扫描回调将图像直接流式编码为标准PNG并写入底层ZIP流，仅占用单扫描行与zlib窗口内存
+// 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、分辨率与ICC配置, readRow 按零基行号填充单行原始像素的回调，16位样本按大端字节序
+// 返回: string 图像部件URI, error 参数、回调、编码、预算、取消或写出错误
+func (w *StreamWriter) AddPNGFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if readRow == nil {
+		return "", fmt.Errorf("%w: missing PNG row reader", ErrInvalid)
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	defer w.mu.Unlock()
+	dpix, dpiy, bitDepth, colorType, rowBytes, err := validateStreamPNGRowOptions(ctx, options, w.maxImagePixels)
+	if err != nil {
+		return "", err
+	}
+	const pattern = "/Resources/Images/%d.png"
+	const media = "image/png"
+	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
+	if err != nil {
+		return "", err
+	}
+	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
+	if err := encodePNGFromValidatedRowsTo(ctx, sink, options, dpix, dpiy, bitDepth, colorType, rowBytes, readRow); err != nil {
+		if sink.touched {
+			w.failed = err
+		}
+		return "", err
+	}
+	if err := sink.finish(); err != nil {
+		if sink.touched {
+			w.failed = err
+		}
+		return "", err
+	}
+	w.registerPartMetaLocked(part, media, sink.written)
+	w.commitNameLocked(pattern, part)
+	return part, nil
+}
+
+// AddTIFFFromRows 通过逐行扫描回调将图像按多Strip编码为Little-Endian Baseline TIFF并写入底层ZIP流
+// 无压缩模式采用恒定单条带内存直接前向流式落盘，压缩模式逐条带压缩并直写流式通道，落盘前失败不毒化写出器
+// 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、压缩方式、分辨率与ICC配置, readRow 按零基行号填充单行原始像素的回调，16位样本按大端字节序
+// 返回: string 图像部件URI, error 参数、回调、编码、预算、取消或写出错误
+func (w *StreamWriter) AddTIFFFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if readRow == nil {
+		return "", fmt.Errorf("%w: missing TIFF row reader", ErrInvalid)
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	defer w.mu.Unlock()
+	spec, rowBytes, err := validateStreamTIFFRowOptions(ctx, options, w.maxImagePixels)
+	if err != nil {
+		return "", err
+	}
+	const pattern = "/Resources/Images/%d.tif"
+	const media = "image/tiff"
+	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
+	if err != nil {
+		return "", err
+	}
+	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
+	if err := encodeTIFFFromValidatedRowsTo(ctx, sink, spec, rowBytes, maxPart, readRow); err != nil {
+		if sink.touched {
+			w.failed = err
+		}
+		return "", err
+	}
+	if err := sink.finish(); err != nil {
+		if sink.touched {
+			w.failed = err
+		}
+		return "", err
+	}
+	w.registerPartMetaLocked(part, media, sink.written)
+	w.commitNameLocked(pattern, part)
+	return part, nil
+}
+
+// BeginJXRImage 打开一个推式JPEG XR逐行图像写入句柄并直接对接jxrgo.NewRowEncoder写入底层ZIP流
+// 句柄打开期间不得交错调用宿主StreamWriter的其他写方法，全部像素行写入后须调用Close提交部件元数据
+// 入参: ctx 取消Context，nil采用Background, info JPEG XR图像头信息, options JPEG XR编码选项，nil采用默认值
+// 返回: *StreamJXRImageWriter 推式行流图像写入句柄, error 参数、预算、取消或初始化错误
+func (w *StreamWriter) BeginJXRImage(ctx context.Context, info jxrgo.Info, options *jxrgo.EncodeOptions) (*StreamJXRImageWriter, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := w.lock(ctx); err != nil {
+		return nil, err
+	}
+	defer w.mu.Unlock()
+	if err := validateImageRowsInfoLimits(info, w.maxImagePixels); err != nil {
+		return nil, err
+	}
+	const pattern = "/Resources/Images/%d.jxr"
+	const media = "image/vnd.ms-photo"
+	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
+	if err != nil {
+		return nil, err
+	}
+	var cfg jxrgo.EncodeOptions
+	if options != nil {
+		cfg = *options
+	}
+	if cfg.MaxOutputBytes == 0 || cfg.MaxOutputBytes > uint64(maxPart) {
+		cfg.MaxOutputBytes = uint64(maxPart)
+	}
+	if cfg.Limits.MaxPixels == 0 || cfg.Limits.MaxPixels > w.maxImagePixels {
+		cfg.Limits.MaxPixels = w.maxImagePixels
+	}
+	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
+	enc, err := jxrgo.NewRowEncoder(ctx, sink, info, &cfg)
+	if err != nil {
+		if sink.touched {
+			w.failed = err
+		}
+		return nil, err
+	}
+	sink.ctx = nil
+	w.activeStreamPart = part
+	return &StreamJXRImageWriter{writer: w, part: part, pattern: pattern, media: media, info: enc.Info(), rowStep: enc.RowStep(), sink: sink, enc: enc}, nil
+}
+
+// Part 返回推式JPEG XR图像写入句柄对应的规范部件URI
+// 返回: string 图像部件URI
+func (h *StreamJXRImageWriter) Part() string {
+	if h == nil {
+		return ""
+	}
+	return h.part
+}
+
+// Info 返回底层JPEG XR行编码器的目标图像头信息
+// 返回: jxrgo.Info 图像头信息
+func (h *StreamJXRImageWriter) Info() jxrgo.Info {
+	if h == nil {
+		return jxrgo.Info{}
+	}
+	return h.info
+}
+
+// RowStep 返回每次行写入推进的像素行数
+// 返回: int 单步推进像素行数
+func (h *StreamJXRImageWriter) RowStep() int {
+	if h == nil {
+		return 0
+	}
+	return h.rowStep
+}
+
+// WrittenRows 返回已提交给底层JPEG XR编码器的累计像素行数
+// 返回: int 已写入像素行数
+func (h *StreamJXRImageWriter) WrittenRows() int {
+	if h == nil || h.writer == nil {
+		return 0
+	}
+	h.writer.mu.Lock()
+	defer h.writer.mu.Unlock()
+	return h.rows
+}
+
+// WriteRow 向推式JPEG XR图像句柄写入一行或一个步长的通用栅格像素
+// 入参: ctx 取消Context，nil采用Background, src 源栅格行缓冲
+// 返回: error 编码、预算、取消或写出错误
+func (h *StreamJXRImageWriter) WriteRow(ctx context.Context, src *jxrgo.Raster) error {
+	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRow(c, src) })
+}
+
+// WriteRowNRGBA 向推式JPEG XR图像句柄写入一行8位非预乘RGBA像素
+// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
+// 返回: error 编码、预算、取消或写出错误
+func (h *StreamJXRImageWriter) WriteRowNRGBA(ctx context.Context, src []byte) error {
+	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowNRGBA(c, src) })
+}
+
+// WriteRowNRGBA64 向推式JPEG XR图像句柄写入一行16位大端非预乘RGBA像素
+// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
+// 返回: error 编码、预算、取消或写出错误
+func (h *StreamJXRImageWriter) WriteRowNRGBA64(ctx context.Context, src []byte) error {
+	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowNRGBA64(c, src) })
+}
+
+// WriteRowGray 向推式JPEG XR图像句柄写入一行8位灰度像素
+// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
+// 返回: error 编码、预算、取消或写出错误
+func (h *StreamJXRImageWriter) WriteRowGray(ctx context.Context, src []byte) error {
+	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowGray(c, src) })
+}
+
+// WriteRowGray16 向推式JPEG XR图像句柄写入一行16位大端灰度像素
+// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
+// 返回: error 编码、预算、取消或写出错误
+func (h *StreamJXRImageWriter) WriteRowGray16(ctx context.Context, src []byte) error {
+	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowGray16(c, src) })
+}
+
+// WriteRowCMYK 向推式JPEG XR图像句柄写入一行8位CMYK像素
+// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
+// 返回: error 编码、预算、取消或写出错误
+func (h *StreamJXRImageWriter) WriteRowCMYK(ctx context.Context, src []byte) error {
+	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowCMYK(c, src) })
+}
+
+// WriteRowCMYKAlpha 向推式JPEG XR图像句柄写入一行8位CMYK加分离Alpha像素
+// 入参: ctx 取消Context，nil采用Background, cmyk 行CMYK字节切片, alpha 行Alpha字节切片
+// 返回: error 编码、预算、取消或写出错误
+func (h *StreamJXRImageWriter) WriteRowCMYKAlpha(ctx context.Context, cmyk, alpha []byte) error {
+	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowCMYKAlpha(c, cmyk, alpha) })
+}
+
+// WriteRowRGB 向推式JPEG XR图像句柄写入一行24位紧凑RGB像素
+// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
+// 返回: error 编码、预算、取消或写出错误
+func (h *StreamJXRImageWriter) WriteRowRGB(ctx context.Context, src []byte) error {
+	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowRGB(c, src) })
+}
+
+// WriteRowRGBA 向推式JPEG XR图像句柄写入一行8位预乘RGBA像素
+// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
+// 返回: error 编码、预算、取消或写出错误
+func (h *StreamJXRImageWriter) WriteRowRGBA(ctx context.Context, src []byte) error {
+	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowRGBA(c, src) })
+}
+
+// WriteRowRGBA64 向推式JPEG XR图像句柄写入一行16位大端预乘RGBA像素
+// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
+// 返回: error 编码、预算、取消或写出错误
+func (h *StreamJXRImageWriter) WriteRowRGBA64(ctx context.Context, src []byte) error {
+	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowRGBA64(c, src) })
+}
+
+// WriteRowBlackWhite 向推式JPEG XR图像句柄写入一行1位MSB优先黑白像素
+// 入参: ctx 取消Context，nil采用Background, src 打包位图行字节切片
+// 返回: error 编码、预算、取消或写出错误
+func (h *StreamJXRImageWriter) WriteRowBlackWhite(ctx context.Context, src []byte) error {
+	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowBlackWhite(c, src) })
+}
+
+// WriteRowCMYK16 向推式JPEG XR图像句柄写入一行16位大端CMYK像素
+// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
+// 返回: error 编码、预算、取消或写出错误
+func (h *StreamJXRImageWriter) WriteRowCMYK16(ctx context.Context, src []byte) error {
+	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowCMYK16(c, src) })
+}
+
+// WriteRowCMYK16Alpha 向推式JPEG XR图像句柄写入一行16位大端CMYK加分离16位Alpha像素
+// 入参: ctx 取消Context，nil采用Background, cmyk 行CMYK字节切片, alpha 行Alpha字节切片
+// 返回: error 编码、预算、取消或写出错误
+func (h *StreamJXRImageWriter) WriteRowCMYK16Alpha(ctx context.Context, cmyk, alpha []byte) error {
+	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowCMYK16Alpha(c, cmyk, alpha) })
+}
+
+// Close 幂等完成JPEG XR推式编码器刷写、闭合ZIP分片通道并向宿主StreamWriter提交部件元数据
+// 入参: ctx 取消Context，nil采用Background
+// 返回: error 编码、预算、取消或写出错误
+func (h *StreamJXRImageWriter) Close(ctx context.Context) error {
+	ctx = normalizeContext(ctx)
+	if h == nil || h.writer == nil {
+		return fmt.Errorf("%w: nil stream JXR image writer", ErrInvalid)
+	}
+	h.writer.mu.Lock()
+	defer h.writer.mu.Unlock()
+	if h.closed {
+		return h.closeErr
+	}
+	h.closed = true
+	if h.writer.activeStreamPart == h.part {
+		h.writer.activeStreamPart = ""
+	}
+	if h.writer.closed {
+		h.enc = nil
+		h.closeErr = ErrClosed
+		return h.closeErr
+	}
+	if h.writer.failed != nil {
+		h.enc = nil
+		h.closeErr = h.writer.failed
+		return h.closeErr
+	}
+	h.sink.ctx = ctx
+	h.writer.counted.context = ctx
+	h.writer.archive.context = ctx
+	defer func() {
+		h.sink.ctx = nil
+	}()
+	if err := h.enc.CloseContext(ctx); err != nil {
+		h.rows = h.enc.WrittenRows()
+		h.enc = nil
+		if h.sink.touched {
+			h.writer.failed = err
+		}
+		h.closeErr = err
+		return h.closeErr
+	}
+	h.rows = h.enc.WrittenRows()
+	h.enc = nil
+	if err := h.sink.finish(); err != nil {
+		if h.sink.touched {
+			h.writer.failed = err
+		}
+		h.closeErr = err
+		return h.closeErr
+	}
+	h.writer.registerPartMetaLocked(h.part, h.media, h.sink.written)
+	h.writer.commitNameLocked(h.pattern, h.part)
+	return nil
+}
+
+// Abort 幂等中止推式JPEG XR图像写入句柄并释放活跃锁；未触碰底层ZIP流时不毒化宿主StreamWriter，已落盘部分数据时标记宿主失败
+// 返回: error 恒返回nil
+func (h *StreamJXRImageWriter) Abort() error {
+	if h == nil || h.writer == nil {
+		return nil
+	}
+	h.writer.mu.Lock()
+	defer h.writer.mu.Unlock()
+	if h.closed {
+		return nil
+	}
+	h.closed = true
+	h.closeErr = ErrClosed
+	if h.writer.activeStreamPart == h.part {
+		h.writer.activeStreamPart = ""
+	}
+	h.enc = nil
+	h.sink.buf.Reset()
+	if h.sink.touched {
+		h.writer.failLocked(fmt.Errorf("%w: streaming JXR image %s aborted after partial write", ErrInvalid, h.part))
+	}
+	return nil
+}
+
+// BeginPNGImage 打开一个推式PNG逐行图像写入句柄并直接流式写入底层ZIP流
+// 句柄打开期间不得交错调用宿主StreamWriter的其他写方法，全部像素行写入后须调用Close提交部件元数据
+// 入参: ctx 取消Context，nil采用Background, options PNG尺寸、位深、色彩模型、分辨率与ICC配置
+// 返回: *StreamPNGImageWriter 推式PNG图像写入句柄, error 参数、预算、取消或初始化错误
+func (w *StreamWriter) BeginPNGImage(ctx context.Context, options StreamImageRowOptions) (*StreamPNGImageWriter, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := w.lock(ctx); err != nil {
+		return nil, err
+	}
+	defer w.mu.Unlock()
+	dpix, dpiy, bitDepth, colorType, rowBytes, err := validateStreamPNGRowOptions(ctx, options, w.maxImagePixels)
+	if err != nil {
+		return nil, err
+	}
+	const pattern = "/Resources/Images/%d.png"
+	const media = "image/png"
+	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
+	if err != nil {
+		return nil, err
+	}
+	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
+	enc, err := newPNGRowEncoder(ctx, sink, options.Width, options.Height, uint8(bitDepth), colorType, dpix, dpiy, options.ICCProfile)
+	if err != nil {
+		if sink.touched {
+			w.failed = err
+		}
+		return nil, err
+	}
+	sink.ctx = nil
+	w.activeStreamPart = part
+	return &StreamPNGImageWriter{writer: w, part: part, pattern: pattern, media: media, rowBytes: rowBytes, sink: sink, enc: enc}, nil
+}
+
+// Part 返回推式PNG图像写入句柄对应的规范部件URI
+// 返回: string 图像部件URI
+func (h *StreamPNGImageWriter) Part() string {
+	if h == nil {
+		return ""
+	}
+	return h.part
+}
+
+// RowBytes 返回单扫描行期望的原始像素字节长度
+// 返回: int 单行字节长度
+func (h *StreamPNGImageWriter) RowBytes() int {
+	if h == nil {
+		return 0
+	}
+	return h.rowBytes
+}
+
+// WrittenRows 返回已写入的累计像素行数
+// 返回: int 已写入像素行数
+func (h *StreamPNGImageWriter) WrittenRows() int {
+	if h == nil || h.writer == nil {
+		return 0
+	}
+	h.writer.mu.Lock()
+	defer h.writer.mu.Unlock()
+	return h.rows
+}
+
+// WriteRow 向推式PNG图像句柄写入单行原始像素数据，16位样本须按大端字节序排列
+// 入参: ctx 取消Context，nil采用Background, row 单行原始像素字节切片
+// 返回: error 行长、状态、预算、取消或写出错误
+func (h *StreamPNGImageWriter) WriteRow(ctx context.Context, row []byte) error {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if h == nil || h.writer == nil {
+		return fmt.Errorf("%w: nil stream PNG image writer", ErrInvalid)
+	}
+	h.writer.mu.Lock()
+	defer h.writer.mu.Unlock()
+	if h.closed || h.writer.closed {
+		return ErrClosed
+	}
+	if h.writer.failed != nil {
+		return h.writer.failed
+	}
+	h.sink.ctx = ctx
+	h.writer.counted.context = ctx
+	h.writer.archive.context = ctx
+	defer func() {
+		h.sink.ctx = nil
+	}()
+	if err := h.enc.writeRow(ctx, row); err != nil {
+		h.rows = h.enc.rows
+		if h.sink.touched {
+			h.writer.failed = err
+		}
+		return err
+	}
+	h.rows = h.enc.rows
+	return nil
+}
+
+// Close 幂等完成PNG推式编码器刷写、闭合ZIP分片通道并向宿主StreamWriter提交部件元数据
+// 入参: ctx 取消Context，nil采用Background
+// 返回: error 行数不足、预算、取消或写出错误
+func (h *StreamPNGImageWriter) Close(ctx context.Context) error {
+	ctx = normalizeContext(ctx)
+	if h == nil || h.writer == nil {
+		return fmt.Errorf("%w: nil stream PNG image writer", ErrInvalid)
+	}
+	h.writer.mu.Lock()
+	defer h.writer.mu.Unlock()
+	if h.closed {
+		return h.closeErr
+	}
+	h.closed = true
+	if h.writer.activeStreamPart == h.part {
+		h.writer.activeStreamPart = ""
+	}
+	if h.writer.closed {
+		h.enc.closed = true
+		h.enc = nil
+		h.closeErr = ErrClosed
+		return h.closeErr
+	}
+	if h.writer.failed != nil {
+		h.enc.closed = true
+		h.enc = nil
+		h.closeErr = h.writer.failed
+		return h.closeErr
+	}
+	h.sink.ctx = ctx
+	h.writer.counted.context = ctx
+	h.writer.archive.context = ctx
+	defer func() {
+		h.sink.ctx = nil
+	}()
+	if err := h.enc.close(ctx); err != nil {
+		h.rows = h.enc.rows
+		h.enc = nil
+		if h.sink.touched {
+			h.writer.failed = err
+		}
+		h.closeErr = err
+		return h.closeErr
+	}
+	h.rows = h.enc.rows
+	h.enc = nil
+	if err := h.sink.finish(); err != nil {
+		if h.sink.touched {
+			h.writer.failed = err
+		}
+		h.closeErr = err
+		return h.closeErr
+	}
+	h.writer.registerPartMetaLocked(h.part, h.media, h.sink.written)
+	h.writer.commitNameLocked(h.pattern, h.part)
+	return nil
+}
+
+// Abort 幂等中止推式PNG图像写入句柄并释放活跃锁；未触碰底层ZIP流时不毒化宿主StreamWriter，已落盘部分数据时标记宿主失败
+// 返回: error 恒返回nil
+func (h *StreamPNGImageWriter) Abort() error {
+	if h == nil || h.writer == nil {
+		return nil
+	}
+	h.writer.mu.Lock()
+	defer h.writer.mu.Unlock()
+	if h.closed {
+		return nil
+	}
+	h.closed = true
+	h.closeErr = ErrClosed
+	if h.writer.activeStreamPart == h.part {
+		h.writer.activeStreamPart = ""
+	}
+	h.enc.closed = true
+	h.enc = nil
+	h.sink.buf.Reset()
+	if h.sink.touched {
+		h.writer.failLocked(fmt.Errorf("%w: streaming PNG image %s aborted after partial write", ErrInvalid, h.part))
+	}
+	return nil
+}
+
+// AddImageFromReader 读取头部魔数识别图像格式后以恒定内存直通流式拷贝至底层ZIP，不整图缓存
+// 入参: ctx 取消Context，nil采用Background, r 原始图像字节流
+// 返回: string 图像部件URI, error 格式、读取、预算、取消或写出错误
+func (w *StreamWriter) AddImageFromReader(ctx context.Context, r io.Reader) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if r == nil {
+		return "", fmt.Errorf("%w: nil image reader", ErrInvalid)
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	defer w.mu.Unlock()
+	var head [8]byte
+	n, err := io.ReadFull(r, head[:])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return "", err
+	}
+	if n == 0 {
+		return "", fmt.Errorf("%w: empty image data", ErrInvalid)
+	}
+	media, ext, err := detectImageFormat(head[:n])
+	if err != nil {
+		return "", err
+	}
+	pattern := "/Resources/Images/%d." + ext
+	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
+	if err != nil {
+		return "", err
+	}
+	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
+	if err := w.copyStreamToSinkLocked(ctx, sink, head[:n], r); err != nil {
+		if sink.touched {
+			w.failed = err
+		}
+		return "", err
+	}
+	if err := sink.finish(); err != nil {
+		if sink.touched {
+			w.failed = err
+		}
+		return "", err
+	}
+	w.registerPartMetaLocked(part, media, sink.written)
+	w.commitNameLocked(pattern, part)
+	return part, nil
+}
+
+// AddColorProfile 校验ICC颜色配置文件并立即落盘至底层流
+// 入参: ctx 取消Context，nil采用Background, data 原始ICC字节
+// 返回: string 配置文件部件URI, error 格式、预算、取消或写出错误
+func (w *StreamWriter) AddColorProfile(ctx context.Context, data []byte) (string, error) {
+	return w.AddColorProfileWithOptions(ctx, data, false)
+}
+
+// AddColorProfileWithOptions 校验ICC颜色配置文件并支持去重后立即落盘至底层流
+// 入参: ctx 取消Context，nil采用Background, data 原始ICC字节, deduplicate 是否按摘要去重
+// 返回: string 配置文件部件URI, error 格式、预算、取消或写出错误
+func (w *StreamWriter) AddColorProfileWithOptions(ctx context.Context, data []byte, deduplicate bool) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	defer w.mu.Unlock()
+	if len(data) == 0 {
+		return "", fmt.Errorf("%w: empty color profile data", ErrInvalid)
+	}
+	if int64(len(data)) > w.limits.MaxPartBytes {
+		return "", fmt.Errorf("%w: color profile byte budget", ErrLimit)
+	}
+	if _, err := validateCreatedICCProfile(data, ctx); err != nil {
+		return "", err
+	}
+	return w.writeDeduplicatedResourceLocked(ctx, "/Resources/Profiles/%d.icc", "application/vnd.ms-color.iccprofile", data, deduplicate)
+}
+
+// AddResourceDictionary 编码共享远程资源字典并立即落盘，复用编码树记录其直接资源依赖与导航引用供页面关系与释放提示追踪
+// 入参: ctx 取消Context，nil采用Background, dict 资源字典模型，Source必须为空
+// 返回: string 资源字典部件URI, error 模型、编码、预算、取消或写出错误
+func (w *StreamWriter) AddResourceDictionary(ctx context.Context, dict *ResourceDictionary) (string, error) {
+	return w.AddResourceDictionaryWithOptions(ctx, dict, false)
+}
+
+// AddResourceDictionaryWithOptions 编码共享远程资源字典并支持按内容摘要去重，复用编码树记录依赖、导航引用与延迟字体用字
+// 入参: ctx 取消Context，nil采用Background, dict 资源字典模型，Source必须为空, deduplicate 是否按内容摘要复用已落盘的相同字典
+// 返回: string 资源字典部件URI, error 模型、编码、预算、取消或写出错误
+func (w *StreamWriter) AddResourceDictionaryWithOptions(ctx context.Context, dict *ResourceDictionary, deduplicate bool) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if dict == nil {
+		return "", fmt.Errorf("%w: nil resource dictionary", ErrInvalid)
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	defer w.mu.Unlock()
+	const pattern = "/Resources/Dictionaries/%d.dict"
+	const probePart = "/Resources/Dictionaries/0.dict"
+	root, data, err := encodeResourceDictionaryTree(ctx, dict, &EncodeOptions{Format: w.format, Limits: w.limits, Part: probePart, Compact: w.compact})
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(data)
+	if deduplicate {
+		if existing, found := w.findHashLocked(digest, resourceDictionaryContentType, len(data)); found {
+			return existing, nil
+		}
+	}
+	part, err := w.newNameLocked(pattern, ctx)
+	if err != nil {
+		return "", err
+	}
+	deps, err := collectStreamNodeDependencies(part, root)
+	if err != nil {
+		return "", err
+	}
+	for _, dep := range w.expandDependenciesRecursiveLocked(deps) {
+		if df := w.deferredFonts[strings.ToLower(dep.part)]; df != nil && df.flushed {
+			return "", fmt.Errorf("%w: deferred font %s was already flushed after ReleaseResource", ErrInvalid, dep.part)
+		}
+	}
+	navRefs := collectStreamNodeNavigateURIs(root)
+	if err := w.writePartLocked(ctx, part, resourceDictionaryContentType, data, true); err != nil {
+		return "", err
+	}
+	w.commitNameLocked(pattern, part)
+	w.recordHashLocked(digest, part, resourceDictionaryContentType, len(data))
+	w.recordDeferredFontGlyphsLocked(part, root)
+	dictKey := strings.ToLower(part)
+	w.dictDeps[dictKey] = deps
+	if len(navRefs) != 0 {
+		w.dictNavRefs[dictKey] = navRefs
+	}
+	w.onLateDictWrittenLocked(dictKey)
+	return part, nil
+}
+
+// AddPart 按OPC规则与[M12.8]标准媒体类型校验并立即落盘自定义或扩展部件，严格校验远程资源字典与嵌入字体后同步登记依赖与受限面表
+// 入参: ctx 取消Context，nil采用Background, part 部件URI, media 内容类型, data 部件内容
+// 返回: error 名称冲突、媒体类型、字典结构、字体许可、预算、取消或写出错误
+func (w *StreamWriter) AddPart(ctx context.Context, part, media string, data []byte) error {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if err := w.lock(ctx); err != nil {
+		return err
+	}
+	defer w.mu.Unlock()
+	canonical, err := w.validateAddPartHeaderLocked(part, media)
+	if err != nil {
+		return err
+	}
+	return w.addPartLocked(ctx, canonical, media, data)
+}
+
+// AddPartFromReader 按OPC规则与媒体类型校验后将自定义或扩展部件流式写入底层ZIP，普通二进制载荷采用恒定内存直通拷贝
+// 远程资源字典与字体部件受限于MaxPartBytes有界读入以执行完整结构与嵌入许可校验，不绕过安全约束
+// 入参: ctx 取消Context，nil采用Background, part 部件URI, media 内容类型, r 部件数据流
+// 返回: error 名称冲突、媒体类型、字典结构、字体许可、读取、预算、取消或写出错误
+func (w *StreamWriter) AddPartFromReader(ctx context.Context, part, media string, r io.Reader) error {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if r == nil {
+		return fmt.Errorf("%w: nil part reader", ErrInvalid)
+	}
+	if err := w.lock(ctx); err != nil {
+		return err
+	}
+	defer w.mu.Unlock()
+	canonical, err := w.validateAddPartHeaderLocked(part, media)
+	if err != nil {
+		return err
+	}
+	if requiredResourceMedia(requiredDictionary, media) || requiredResourceMedia(requiredFont, media) {
+		maxBytes := min(w.limits.MaxPartBytes, w.limits.MaxPackageBytes-w.partBytes)
+		if maxBytes < 0 {
+			return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
+		}
+		var buf bytes.Buffer
+		var total int64
+		for {
+			if err := checkContext(ctx); err != nil {
+				return err
+			}
+			n, readErr := r.Read(w.copyBuf)
+			if n > 0 {
+				if int64(n) > maxBytes-total {
+					return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
+				}
+				buf.Write(w.copyBuf[:n])
+				total += int64(n)
+			}
+			if readErr == io.EOF {
+				break
+			}
+			if readErr != nil {
+				return readErr
+			}
+		}
+		return w.addPartLocked(ctx, canonical, media, buf.Bytes())
+	}
+	if !w.registry.has(canonical) && w.registry.count() >= w.limits.MaxPartCount {
+		return fmt.Errorf("%w: stream package part count", ErrLimit)
+	}
+	maxPart := min(w.limits.MaxPartBytes, w.limits.MaxPackageBytes-w.partBytes)
+	if maxPart < 0 {
+		return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
+	}
+	sink := &streamPieceSink{writer: w, ctx: ctx, part: canonical, maxBytes: maxPart}
+	if err := w.copyStreamToSinkLocked(ctx, sink, nil, r); err != nil {
+		if sink.touched {
+			w.failed = err
+		}
+		return err
+	}
+	if err := sink.finish(); err != nil {
+		if sink.touched {
+			w.failed = err
+		}
+		return err
+	}
+	w.registerPartMetaLocked(canonical, media, sink.written)
+	return nil
+}
+
+// PreparePage 无锁单遍执行页面模型校验、标准XML直写及依赖/字形元数据收集，可在多Goroutine中并发预备后由AddPreparedPage按序落盘
+// 页面Part预先指定时直接按目标部件计算资源相对路径，未指定时AddPreparedPage会在分配最终部件名后按需重编码
+// 入参: ctx 取消Context，nil采用Background, page 页面模型
+// 返回: *PreparedPage 预备页面结果, error 模型、预算或取消错误
+func (w *StreamWriter) PreparePage(ctx context.Context, page *Page) (*PreparedPage, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if w == nil || w.archive == nil {
+		return nil, fmt.Errorf("%w: nil stream writer", ErrInvalid)
+	}
+	if page == nil {
+		return nil, fmt.Errorf("%w: nil stream page", ErrInvalid)
+	}
+	value := *page
+	encodedPart := ""
+	if value.Part != "" {
+		part, err := opcPartName(value.Part)
+		if err != nil {
+			return nil, err
+		}
+		value.Part = part
+		encodedPart = part
+	}
+	encoded, err := encodePageDirect(ctx, &value, &EncodeOptions{Format: w.format, Limits: w.limits, Compact: w.compact})
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(encoded.data)) > w.limits.MaxPartBytes {
+		return nil, fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
+	}
+	var precompressed []byte
+	var precompCRC uint32
+	var precompMethod uint16
+	hasPrecomp := false
+	if encodedPart != "" && w.interleaveBytes == 0 && (w.compression == CompressionDeflate || w.compression == CompressionOptimize) {
+		var preErr error
+		precompressed, precompCRC, precompMethod, hasPrecomp, preErr = precompressPagePayload(ctx, encoded.data, w.compression)
+		if preErr != nil {
+			return nil, preErr
+		}
+	}
+	return &PreparedPage{
+		page:            value,
+		encodedPart:     encodedPart,
+		data:            encoded.data,
+		precompressed:   precompressed,
+		precompCRC:      precompCRC,
+		precompMethod:   precompMethod,
+		hasPrecomp:      hasPrecomp,
+		pageTargetNames: encoded.pageTargetNames,
+		pageNavs:        encoded.pageNavs,
+		deps:            encoded.deps,
+		glyphUsages:     encoded.glyphUsages,
+		ready:           true,
+	}, nil
+}
+
+// AddPreparedPage 将PreparePage生成的预备页面按序落盘至底层流，避免锁内重复执行XML序列化
+// 入参: ctx 取消Context，nil采用Background, prepared 预备页面结果
+// 返回: string 写入的固定页面部件URI, error 模型、链接目标、编码、预算、取消或写出错误
+func (w *StreamWriter) AddPreparedPage(ctx context.Context, prepared *PreparedPage) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if prepared == nil || !prepared.ready {
+		return "", fmt.Errorf("%w: nil prepared stream page", ErrInvalid)
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	defer w.mu.Unlock()
+	return w.addPageCoreLocked(ctx, prepared.page, prepared)
+}
+
+// AddPage 编码单页模型并立即落盘至底层流，写前完成全部可预判预算校验，复用编码树记录依赖、名称与导航引用并推进交错索引
+// 入参: ctx 取消Context，nil采用Background, page 页面模型，Part为空时自动分配
+// 返回: string 写入的固定页面部件URI, error 模型、链接目标、编码、预算、取消或写出错误
+func (w *StreamWriter) AddPage(ctx context.Context, page *Page) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if page == nil {
+		return "", fmt.Errorf("%w: nil stream page", ErrInvalid)
+	}
+	if page.Part != "" {
+		if err := w.lock(ctx); err != nil {
+			return "", err
+		}
+		if len(w.allPages) >= w.limits.MaxPageCount {
+			w.mu.Unlock()
+			return "", fmt.Errorf("%w: stream page count", ErrLimit)
+		}
+		w.mu.Unlock()
+		prepared, err := w.PreparePage(ctx, page)
+		if err != nil {
+			return "", err
+		}
+		return w.AddPreparedPage(ctx, prepared)
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	defer w.mu.Unlock()
+	return w.addPageCoreLocked(ctx, *page, nil)
+}
+
+// ReleaseResource 标记指定资源在当前已提交页面之后不再被引用，EarlyContentTypes下于后续页面提交时即时落盘，其余模式在Close时生成合规DiscardControl提示
+// 入参: part 已写入的资源部件URI
+// 返回: error 部件名错误或流式写出器已关闭错误
+func (w *StreamWriter) ReleaseResource(part string) error {
+	if err := w.lock(context.Background()); err != nil {
+		return err
+	}
+	defer w.mu.Unlock()
+	canonical, err := opcPartName(part)
+	if err != nil {
+		return err
+	}
+	key := strings.ToLower(canonical)
+	if _, exists := w.parts[key]; !exists {
+		if _, deferred := w.deferredFonts[key]; !deferred {
+			return fmt.Errorf("%w: released resource %s does not exist", ErrInvalid, canonical)
+		}
+	}
+	w.releasedAfter[key] = len(w.allPages) - 1
+	return nil
+}
+
+// SetCoreProperties 编码OPC核心属性并立即落盘，同时记录包根核心属性关系，重复设置返回ErrInvalid
+// 入参: ctx 取消Context，nil采用Background, props 核心属性数据
+// 返回: error 编码、重复设置、预算、取消或写出错误
+func (w *StreamWriter) SetCoreProperties(ctx context.Context, props CoreProperties) error {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if err := w.lock(ctx); err != nil {
+		return err
+	}
+	defer w.mu.Unlock()
+	if w.hasRelationLocked("/", opcCoreRel) {
+		return fmt.Errorf("%w: stream core properties already set", ErrInvalid)
+	}
+	if err := w.canReserveRelationPartLocked("/"); err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	encoder := xml.NewEncoder(&buf)
+	if err := props.MarshalXML(encoder, xml.StartElement{}); err != nil {
+		return err
+	}
+	if err := encoder.Flush(); err != nil {
+		return err
+	}
+	data := buf.Bytes()
+	if int64(len(data)) > min(w.limits.MaxPartBytes, w.limits.MaxMetadataBytes) {
+		return fmt.Errorf("%w: core properties byte budget", ErrLimit)
+	}
+	part := "/docProps/core.xml"
+	fallback := "/docProps/core%d.xml"
+	if w.earlyContentTypes {
+		part = "/docProps/core.psmdcp"
+		fallback = "/docProps/core%d.psmdcp"
+	}
+	pattern := ""
+	if w.availableLocked(part) != nil {
+		pattern = fallback
+		var err error
+		part, err = w.newNameLocked(pattern, ctx)
+		if err != nil {
+			return err
+		}
+	}
+	if err := w.canWritePartWithRelLocked(part, "/", opcCoreType, int64(len(data))); err != nil {
+		return err
+	}
+	if err := w.writePartLocked(ctx, part, opcCoreType, data, true); err != nil {
+		return err
+	}
+	w.commitNameLocked(pattern, part)
+	if err := w.appendRelationLocked("/", opcCoreRel, part, false); err != nil {
+		return w.failLocked(err)
+	}
+	if w.earlyContentTypes {
+		return w.failLocked(w.flushStreamRelationsLocked(ctx, "/"))
+	}
+	return nil
+}
+
+// SetPrintTicket 编码Framework打印票据、立即落盘并绑定至文档序列、固定文档或固定页面，同一目标重复设置返回ErrInvalid
+// 入参: ctx 取消Context，nil采用Background, targetPart 目标来源部件，空字符串表示文档序列, settings 打印设置模型
+// 返回: string 写入的打印票据部件URI, error 来源、重复设置、编码、预算、取消或写出错误
+func (w *StreamWriter) SetPrintTicket(ctx context.Context, targetPart string, settings *PrintSettings) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if settings == nil {
+		return "", fmt.Errorf("%w: nil print settings", ErrInvalid)
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	defer w.mu.Unlock()
+	canonical, _, err := w.validatePrintTicketTargetLocked(targetPart)
+	if err != nil {
+		return "", err
+	}
+	var buf bytes.Buffer
+	if _, err := EncodePrintSettings(ctx, &buf, settings, &PrintSettingsOptions{Limits: w.limits}); err != nil {
+		return "", err
+	}
+	return w.writeBoundPrintTicketLocked(ctx, canonical, printTicketType, buf.Bytes())
+}
+
+// SetRawPrintTicket 校验原始打印票据载荷、立即落盘并绑定至文档序列、固定文档或固定页面，OpenXPS支持自定义媒体类型与非XML票据字节
+// 入参: ctx 取消Context，nil采用Background, targetPart 目标来源部件，空字符串表示文档序列, contentType 票据内容类型，空字符串默认标准PrintTicket媒体类型, data 原始票据字节
+// 返回: string 写入的打印票据部件URI, error 来源、重复设置、媒体类型、XML结构、预算、取消或写出错误
+func (w *StreamWriter) SetRawPrintTicket(ctx context.Context, targetPart, contentType string, data []byte) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	defer w.mu.Unlock()
+	canonical, scope, err := w.validatePrintTicketTargetLocked(targetPart)
+	if err != nil {
+		return "", err
+	}
+	resolvedType, err := validatePrintTicketPayload(ctx, w.format, scope, contentType, data, w.limits)
+	if err != nil {
+		return "", err
+	}
+	return w.writeBoundPrintTicketLocked(ctx, canonical, resolvedType, data)
+}
+
+// SetThumbnail 校验JPEG或PNG缩略图图像、立即落盘并绑定至包根或固定页面，同一目标重复设置返回ErrInvalid
+// 入参: ctx 取消Context，nil采用Background, targetPart 目标来源部件，空字符串或/表示包根, data JPEG或PNG图像字节
+// 返回: string 写入的缩略图部件URI, error 来源、重复设置、图像格式、解码、预算、取消或写出错误
+func (w *StreamWriter) SetThumbnail(ctx context.Context, targetPart string, data []byte) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	defer w.mu.Unlock()
+	source := targetPart
+	if source == "" {
+		source = "/"
+	}
+	if source != "/" {
+		canonical, err := opcPartName(source)
+		if err != nil {
+			return "", err
+		}
+		source = canonical
+		scope := w.partScopeLocked(source)
+		if scope != PrintScopePage {
+			return "", fmt.Errorf("%w: invalid stream thumbnail source", ErrInvalid)
+		}
+	}
+	if w.hasRelationLocked(source, thumbnailRelationship) {
+		return "", fmt.Errorf("%w: stream thumbnail already set for %s", ErrInvalid, source)
+	}
+	if err := w.canReserveRelationPartLocked(source); err != nil {
+		return "", err
+	}
+	if len(data) == 0 {
+		return "", fmt.Errorf("%w: empty thumbnail image data", ErrInvalid)
+	}
+	media, ext, err := detectImageFormat(data)
+	if err != nil || !thumbnailMedia(media) {
+		return "", fmt.Errorf("%w: thumbnail requires JPEG or PNG image", ErrInvalid)
+	}
+	pattern := "/Metadata/Thumbnail%d." + ext
+	part, err := w.newNameLocked(pattern, ctx)
+	if err != nil {
+		return "", err
+	}
+	collect, flush := newWarningBuffer(w.warning)
+	if err := validateThumbnailPayloadWithWarning(ctx, data, media, w.limits.MaxPartBytes, w.maxImagePixels, part, collect); err != nil {
+		return "", err
+	}
+	if err := w.canWritePartWithRelLocked(part, source, media, int64(len(data))); err != nil {
+		return "", err
+	}
+	if err := w.writePartLocked(ctx, part, media, data, true); err != nil {
+		return "", err
+	}
+	w.commitNameLocked(pattern, part)
+	if err := w.appendRelationLocked(source, thumbnailRelationship, part, false); err != nil {
+		return "", w.failLocked(err)
+	}
+	if w.earlyContentTypes {
+		if err := w.flushStreamRelationsLocked(ctx, source); err != nil {
+			return "", w.failLocked(err)
+		}
+		w.trackOpenPageRelLocked(source)
+	}
+	flush()
+	return part, nil
+}
+
+// SetDocumentStructure 编码指定固定文档的目录与故事结构、立即落盘并绑定documentstructure关系，关闭时终检大纲目标与故事交叉对应，同一文档重复设置返回ErrInvalid
+// 入参: ctx 取消Context，nil采用Background, docIndex 固定文档序号, structure 文档结构模型
+// 返回: error 序号、重复设置、编码、预算、取消或写出错误
+func (w *StreamWriter) SetDocumentStructure(ctx context.Context, docIndex int, structure *DocumentStructure) error {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if structure == nil {
+		return fmt.Errorf("%w: nil document structure", ErrInvalid)
+	}
+	if err := w.lock(ctx); err != nil {
+		return err
+	}
+	defer w.mu.Unlock()
+	if docIndex < 0 || docIndex >= len(w.documents) {
+		return fmt.Errorf("%w: stream document index", ErrInvalid)
+	}
+	source := w.documents[docIndex].Part
+	relType := formatNamespace(w.format) + "/documentstructure"
+	if w.hasRelationLocked(source, relType) {
+		return fmt.Errorf("%w: stream document structure already set for %s", ErrInvalid, source)
+	}
+	if err := w.canReserveRelationPartLocked(source); err != nil {
+		return err
+	}
+	info := &streamDocStructInfo{storyNames: make(map[string]bool, len(structure.Stories))}
+	for _, story := range structure.Stories {
+		info.storyNames[story.Name] = true
+		for _, ref := range story.Fragments {
+			if ref.PageNumber < 1 {
+				return fmt.Errorf("%w: invalid story fragment page number %d", ErrInvalid, ref.PageNumber)
+			}
+			info.storyRefs = append(info.storyRefs, streamStoryFragmentRef{
+				storyName:    story.Name,
+				pageNumber:   ref.PageNumber,
+				fragmentName: cloneOptionalString(ref.FragmentName),
+			})
+		}
+	}
+	if structure.Outline != nil {
+		for _, entry := range structure.Outline.Entries {
+			if entry.Target != "" {
+				info.outlineTargets = append(info.outlineTargets, entry.Target)
+			}
+		}
+	}
+	data, err := createdDocumentStructure(structure, w.format, w.limits, ctx)
+	if err != nil {
+		return err
+	}
+	pattern := source[:strings.LastIndexByte(source, '/')+1] + "Structure%d.struct"
+	part := structure.Part
+	usedPattern := ""
+	if part == "" {
+		usedPattern = pattern
+		part, err = w.newNameLocked(pattern, ctx)
+		if err != nil {
+			return err
+		}
+	} else {
+		part, err = opcPartName(part)
+		if err != nil {
+			return err
+		}
+		if err := w.availableLocked(part); err != nil {
+			return err
+		}
+	}
+	if err := w.canWritePartWithRelLocked(part, source, fixedContentType("documentstructure"), int64(len(data))); err != nil {
+		return err
+	}
+	if err := w.writePartLocked(ctx, part, fixedContentType("documentstructure"), data, true); err != nil {
+		return err
+	}
+	w.commitNameLocked(usedPattern, part)
+	info.part = part
+	w.docStructures[docIndex] = info
+	if err := w.appendRelationLocked(source, relType, part, false); err != nil {
+		return w.failLocked(err)
+	}
+	if w.earlyContentTypes {
+		return w.failLocked(w.flushStreamRelationsLocked(ctx, source))
+	}
+	return nil
+}
+
+// SetStoryFragments 编码指定页面的故事片段、立即落盘并绑定storyfragments关系，关闭时终检故事归属与命名元素存在性，同一页面重复设置返回ErrInvalid
+// 入参: ctx 取消Context，nil采用Background, docIndex 文档序号, pageIndex 文档内页面序号, fragments 故事片段模型
+// 返回: error 序号、重复设置、编码、预算、取消或写出错误
+func (w *StreamWriter) SetStoryFragments(ctx context.Context, docIndex, pageIndex int, fragments *StoryFragments) error {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if fragments == nil {
+		return fmt.Errorf("%w: nil story fragments", ErrInvalid)
+	}
+	if err := w.lock(ctx); err != nil {
+		return err
+	}
+	defer w.mu.Unlock()
+	if docIndex < 0 || docIndex >= len(w.documents) || pageIndex < 0 || pageIndex >= len(w.documents[docIndex].Pages) {
+		return fmt.Errorf("%w: stream document or page index", ErrInvalid)
+	}
+	source := w.documents[docIndex].Pages[pageIndex].Part
+	relType := formatNamespace(w.format) + "/storyfragments"
+	if w.hasRelationLocked(source, relType) {
+		return fmt.Errorf("%w: stream story fragments already set for %s", ErrInvalid, source)
+	}
+	if err := w.canReserveRelationPartLocked(source); err != nil {
+		return err
+	}
+	storyInfo := &streamPageStoryInfo{fragments: make([]streamPageStoryFragment, 0, len(fragments.Fragments))}
+	for _, frag := range fragments.Fragments {
+		storyInfo.fragments = append(storyInfo.fragments, streamPageStoryFragment{
+			storyName:    cloneOptionalString(frag.StoryName),
+			fragmentName: cloneOptionalString(frag.FragmentName),
+		})
+		refs, err := collectStreamStoryNamedRefs(frag.Content, w.limits.MaxXMLDepth)
+		if err != nil {
+			return err
+		}
+		storyInfo.namedRefs = append(storyInfo.namedRefs, refs...)
+	}
+	data, err := createdStoryFragments(fragments, w.format, w.limits, ctx)
+	if err != nil {
+		return err
+	}
+	pattern := source[:strings.LastIndexByte(source, '/')+1] + "Structure/%d.frag"
+	part := fragments.Part
+	usedPattern := ""
+	if part == "" {
+		usedPattern = pattern
+		part, err = w.newNameLocked(pattern, ctx)
+		if err != nil {
+			return err
+		}
+	} else {
+		part, err = opcPartName(part)
+		if err != nil {
+			return err
+		}
+		if err := w.availableLocked(part); err != nil {
+			return err
+		}
+	}
+	if err := w.canWritePartWithRelLocked(part, source, fixedContentType("storyfragments"), int64(len(data))); err != nil {
+		return err
+	}
+	if err := w.writePartLocked(ctx, part, fixedContentType("storyfragments"), data, true); err != nil {
+		return err
+	}
+	w.commitNameLocked(usedPattern, part)
+	storyInfo.part = part
+	w.pageStories[strings.ToLower(source)] = storyInfo
+	if err := w.appendRelationLocked(source, relType, part, false); err != nil {
+		return w.failLocked(err)
+	}
+	if w.earlyContentTypes {
+		if err := w.flushStreamRelationsLocked(ctx, source); err != nil {
+			return w.failLocked(err)
+		}
+		w.trackOpenPageRelLocked(source)
+	}
+	return nil
+}
+
+// SetSignatureDefinitions 编码指定固定文档的签署请求定义、校验全局SpotID唯一、立即落盘并绑定signature-definitions关系
+// 入参: ctx 取消Context，nil采用Background, docIndex 零基固定文档序号, definitions 非空签署请求列表
+// 返回: string 写入的签名定义部件URI, error 序号、重复SpotID、编码、预算、取消或写出错误
+func (w *StreamWriter) SetSignatureDefinitions(ctx context.Context, docIndex int, definitions []SignatureDefinition) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if err := w.lock(ctx); err != nil {
+		return "", err
+	}
+	defer w.mu.Unlock()
+	if docIndex < 0 || docIndex >= len(w.documents) || len(definitions) == 0 {
+		return "", fmt.Errorf("%w: signature definition document index or empty requests", ErrInvalid)
+	}
+	source := w.documents[docIndex].Part
+	if err := w.canReserveRelationPartLocked(source); err != nil {
+		return "", err
+	}
+	var encoded bytes.Buffer
+	if _, err := EncodeSignatureDefinitions(ctx, &encoded, definitions, &EncodeOptions{Format: w.format, Limits: w.limits}); err != nil {
+		return "", err
+	}
+	batchIDs := make(map[string]bool, len(definitions))
+	for _, def := range definitions {
+		id := strings.Trim(def.ID, " \t\r\n")
+		if id == "" || w.signatureSpotIDs[id] || batchIDs[id] {
+			return "", fmt.Errorf("%w: duplicate or empty global signature spot ID %q", ErrInvalid, id)
+		}
+		batchIDs[id] = true
+	}
+	data := encoded.Bytes()
+	if int64(len(data)) > min(w.limits.MaxPartBytes, w.limits.MaxMetadataBytes) {
+		return "", fmt.Errorf("%w: signature definitions byte budget", ErrLimit)
+	}
+	media := signatureDefinitionsContentType(w.format)
+	ext := "xml"
+	if w.earlyContentTypes {
+		ext = "psigdef"
+		if expected, ok := w.earlyDefaults[ext]; !ok || !matchEarlyDefaultContentType(w.format, media, expected) {
+			for _, candidateExt := range slices.Sorted(maps.Keys(w.earlyDefaults)) {
+				if matchEarlyDefaultContentType(w.format, media, w.earlyDefaults[candidateExt]) {
+					ext = candidateExt
+					break
+				}
+			}
+		}
+	}
+	pattern := "/Metadata/SignatureDefinitions%d." + ext
+	part, err := w.newNameLocked(pattern, ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := w.canWritePartWithRelLocked(part, source, media, int64(len(data))); err != nil {
+		return "", err
+	}
+	if err := w.writePartLocked(ctx, part, media, data, true); err != nil {
+		return "", err
+	}
+	w.commitNameLocked(pattern, part)
+	for id := range batchIDs {
+		w.signatureSpotIDs[id] = true
+	}
+	if err := w.appendRelationLocked(source, formatNamespace(w.format)+"/signature-definitions", part, false); err != nil {
+		return "", w.failLocked(err)
+	}
+	if w.earlyContentTypes {
+		if err := w.flushStreamRelationsLocked(ctx, source); err != nil {
+			return "", w.failLocked(err)
+		}
+	}
+	return part, nil
+}
+
+// Close 幂等完成流式包收尾：终检依赖、导航目标与故事结构，补齐或闭合固定布局、释放提示、全部.rels与[Content_Types].xml并关闭ZIP容器
+// 入参: ctx 取消Context，nil采用Background
+// 返回: error 结构、依赖、导航、故事、编码、预算、取消或ZIP关闭错误
+func (w *StreamWriter) Close(ctx context.Context) error {
+	ctx = normalizeContext(ctx)
+	if w == nil || w.archive == nil {
+		return fmt.Errorf("%w: nil stream writer", ErrInvalid)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return w.closeErr
+	}
+	w.closed = true
+	defer w.releasePoolsLocked()
+	if w.failed != nil {
+		w.closeErr = w.failed
+		return w.closeErr
+	}
+	if w.activeStreamPart != "" {
+		w.closeErr = fmt.Errorf("%w: unclosed streaming image writer %s", ErrInvalid, w.activeStreamPart)
+		return w.closeErr
+	}
+	if err := checkContext(ctx); err != nil {
+		w.closeErr = err
+		return err
+	}
+	w.counted.context = ctx
+	w.archive.context = ctx
+	w.closeErr = w.finalizeLocked(ctx)
+	return w.closeErr
+}
+
+// Write 接收流式编码器输出的字节块，无分片Deflate直写、无分片Store/Optimize受控缓冲走CreateRaw、分片模式滞后冲刷上一满片消除0字节尾片
+// 入参: p 待写字节切片
+// 返回: int 已接收字节数, error 预算、取消或ZIP写出错误
+func (s *streamPieceSink) Write(p []byte) (int, error) {
+	if err := checkContext(s.ctx); err != nil {
+		return 0, err
+	}
+	if int64(len(p)) > s.maxBytes-s.written {
+		return 0, fmt.Errorf("%w: streaming image exceeds byte budget", ErrLimit)
+	}
+	pieceLimit := s.pieceSize()
+	if pieceLimit == 0 && s.writer.compression == CompressionDeflate {
+		if s.direct == nil {
+			if s.writer.entryCount >= streamMaxPhysicalEntries(s.writer.limits.MaxPartCount) {
+				return 0, fmt.Errorf("%w: stream ZIP entry count", ErrLimit)
+			}
+			s.writer.entryCount++
+			method := zip.Deflate
+			if isPrecompressedMediaEntry(s.part) {
+				method = zip.Store
+			}
+			header := zip.FileHeader{Name: strings.TrimPrefix(s.part, "/"), Method: method, Modified: s.writer.fixedTime}
+			s.touched = true
+			out, err := s.writer.archive.CreateHeader(&header)
+			if err != nil {
+				return 0, err
+			}
+			s.direct = out
+		}
+		n, err := s.direct.Write(p)
+		s.written += int64(n)
+		return n, err
+	}
+	if pieceLimit == 0 {
+		n, err := s.buf.Write(p)
+		s.written += int64(n)
+		return n, err
+	}
+	limit := int(pieceLimit)
+	total := 0
+	for len(p) > 0 {
+		space := limit - s.buf.Len()
+		if space == 0 {
+			name := strings.TrimPrefix(s.part, "/") + "/[" + strconv.Itoa(s.pieceIdx) + "].piece"
+			s.touched = true
+			if err := s.writer.writeZIPPayloadLocked(s.ctx, name, s.buf.Bytes()); err != nil {
+				return total, err
+			}
+			s.buf.Reset()
+			s.pieceIdx++
+			space = limit
+		}
+		take := min(len(p), space)
+		s.buf.Write(p[:take])
+		p = p[take:]
+		total += take
+		s.written += int64(take)
+	}
+	return total, nil
+}
+
+// beginDocumentLocked 在持有互斥锁时分配并开启新固定文档，EarlyContentTypes模式下预检预算并同步推进分片流
+// 入参: ctx 已规范化取消Context
+// 返回: int 新固定文档序号, error 名称、类型、预算、取消或写出错误
+func (w *StreamWriter) beginDocumentLocked(ctx context.Context) (int, error) {
+	if w.currentDoc >= 0 && len(w.documents[w.currentDoc].Pages) == 0 {
+		return 0, fmt.Errorf("%w: stream document %s requires at least one page", ErrInvalid, w.documents[w.currentDoc].Part)
+	}
+	const pattern = "/Documents/%d/FixedDoc.fdoc"
+	part, err := w.newNameLocked(pattern, ctx)
+	if err != nil {
+		return 0, err
+	}
+	if w.registry.count() >= w.limits.MaxPartCount {
+		return 0, fmt.Errorf("%w: stream package part count", ErrLimit)
+	}
+	if w.earlyContentTypes {
+		if err := w.validateEarlyContentTypeLocked(part, fixedContentType("fixeddocument")); err != nil {
+			return 0, err
+		}
+		ns := formatNamespace(w.format)
+		docSrc, err := relativePart(w.sequence, part)
+		if err != nil {
+			return 0, err
+		}
+		refNode := createdNode(ns, "DocumentReference")
+		refNode.Attr = []xml.Attr{{Name: xml.Name{Local: "Source"}, Value: docSrc}}
+		refXML, err := encodeStreamChildXML(ctx, refNode, w.limits.MaxPartBytes)
+		if err != nil {
+			return 0, err
+		}
+		opening := `<FixedDocument xmlns="` + ns + `">`
+		if err := w.checkAppendStreamBudgetLocked(w.sequence, int64(len(refXML))); err != nil {
+			return 0, err
+		}
+		if int64(len(opening)) > w.limits.MaxPartBytes {
+			return 0, fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
+		}
+		extraBytes := int64(len(refXML)) + int64(len(opening)) + w.pendingReadyPageRelClosingBytesLocked()
+		if w.currentDoc >= 0 {
+			prevPart := w.documents[w.currentDoc].Part
+			extraBytes += w.streamClosingBytesLocked(prevPart)
+			if !w.lateDictSources[strings.ToLower(prevPart)] {
+				extraBytes += w.streamClosingBytesLocked(createdRelationshipPart(prevPart))
+			}
+		}
+		if extraBytes > w.limits.MaxPackageBytes-w.partBytes {
+			return 0, fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
+		}
+		if err := w.flushResolvedLateSourcesLocked(ctx); err != nil {
+			return 0, w.failLocked(err)
+		}
+		if err := w.closeReadyPageRelsLocked(ctx); err != nil {
+			return 0, w.failLocked(err)
+		}
+		if w.currentDoc >= 0 {
+			prevPart := w.documents[w.currentDoc].Part
+			if err := w.closePieceStreamLocked(ctx, prevPart); err != nil {
+				return 0, w.failLocked(err)
+			}
+			if !w.lateDictSources[strings.ToLower(prevPart)] {
+				if err := w.closePieceStreamLocked(ctx, createdRelationshipPart(prevPart)); err != nil {
+					return 0, w.failLocked(err)
+				}
+			}
+		}
+		if err := w.appendPieceStreamLocked(ctx, w.sequence, refXML); err != nil {
+			return 0, w.failLocked(err)
+		}
+		if err := w.openPieceStreamLocked(ctx, part, fixedContentType("fixeddocument"), opening, `</FixedDocument>`); err != nil {
+			return 0, w.failLocked(err)
+		}
+	}
+	w.documents = append(w.documents, Document{Part: part})
+	w.currentDoc = len(w.documents) - 1
+	w.registry.register(part)
+	w.commitNameLocked(pattern, part)
+	return w.currentDoc, nil
 }
 
 // prepareEmbeddedFontLocked 在持有互斥锁时完成字体选项解析、许可校验、可选单面提取、可选哈希去重与部件URI分配
@@ -1289,365 +2876,6 @@ func collectRestrictedFontFaces(data []byte) ([]uint32, error) {
 	return restricted, nil
 }
 
-// AddImage 按魔数识别图像并立即落盘至底层流
-// 入参: ctx 取消Context，nil采用Background, data 原始图像字节
-// 返回: string 图像部件URI, error 格式、预算、取消或写出错误
-func (w *StreamWriter) AddImage(ctx context.Context, data []byte) (string, error) {
-	return w.AddImageWithOptions(ctx, data, nil)
-}
-
-// AddImageWithOptions 按魔数与轻量容器头校验图像，锁外并行完成摘要、头探测、ICC校验与可选CRC计算，短持锁查重落盘
-// 入参: ctx 取消Context，nil采用Background, data 原始图像字节, options 嵌入选项，nil禁用去重
-// 返回: string 图像部件URI, error 格式、预算、取消或写出错误
-func (w *StreamWriter) AddImageWithOptions(ctx context.Context, data []byte, options *AddImageOptions) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if w == nil || w.archive == nil {
-		return "", fmt.Errorf("%w: nil stream writer", ErrInvalid)
-	}
-	w.mu.Lock()
-	if err := w.stateErrorLocked(); err != nil {
-		w.mu.Unlock()
-		return "", err
-	}
-	w.mu.Unlock()
-	if len(data) == 0 {
-		return "", fmt.Errorf("%w: empty image data", ErrInvalid)
-	}
-	media, ext, err := detectImageFormat(data)
-	if err != nil {
-		return "", err
-	}
-	if int64(len(data)) > w.limits.MaxPartBytes {
-		return "", fmt.Errorf("%w: image byte budget", ErrLimit)
-	}
-	digest := sha256.Sum256(data)
-	dedup := options != nil && options.Deduplicate
-	if dedup {
-		w.mu.Lock()
-		if err := w.stateErrorLocked(); err != nil {
-			w.mu.Unlock()
-			return "", err
-		}
-		if existing, found := w.findHashLocked(digest, media, len(data)); found {
-			w.mu.Unlock()
-			return existing, nil
-		}
-		w.mu.Unlock()
-	}
-	var pendingWarnings []Diagnostic
-	var collect func(Diagnostic)
-	if w.warning != nil {
-		collect = func(diag Diagnostic) {
-			pendingWarnings = append(pendingWarnings, diag)
-		}
-	}
-	maxProfileBytes := max(int64(64<<20), w.limits.MaxPartBytes)
-	meta, err := inspectImageMetadata(ctx, data, media, w.maxImagePixels, uint64(w.limits.MaxPartBytes), maxProfileBytes, "", collect)
-	if err != nil {
-		return "", err
-	}
-	if len(meta.profile) != 0 {
-		profile := meta.profile
-		if meta.profileCompressed {
-			profile, err = inflatePNGProfile(profile, w.limits.MaxMetadataBytes)
-			if err != nil {
-				return "", err
-			}
-		}
-		parsed, err := validateCreatedICCProfile(profile, ctx)
-		if err != nil {
-			return "", err
-		}
-		if parsed.class == "link" || parsed.class == "abst" {
-			return "", fmt.Errorf("%w: ICC profile class cannot be embedded in an image", ErrInvalid)
-		}
-	}
-	useDirectStore := w.interleaveBytes == 0 && (w.compression == CompressionStore || (w.compression == CompressionDeflate || w.compression == CompressionOptimize) && isPrecompressedMediaExt(ext))
-	var preCRC uint32
-	if useDirectStore {
-		preCRC, err = zipChunkedCRC32(ctx, data, 32<<10)
-		if err != nil {
-			return "", err
-		}
-	}
-	if err := w.lock(ctx); err != nil {
-		return "", err
-	}
-	if dedup {
-		if existing, found := w.findHashLocked(digest, media, len(data)); found {
-			w.mu.Unlock()
-			return existing, nil
-		}
-	}
-	pattern := "/Resources/Images/%d." + ext
-	part, err := w.newNameLocked(pattern, ctx)
-	if err != nil {
-		w.mu.Unlock()
-		return "", err
-	}
-	if useDirectStore {
-		err = w.writePartStorePreCRCLocked(ctx, part, media, data, preCRC)
-	} else {
-		err = w.writePartLocked(ctx, part, media, data, true)
-	}
-	if err != nil {
-		w.mu.Unlock()
-		return "", err
-	}
-	w.commitNameLocked(pattern, part)
-	w.recordHashLocked(digest, part, media, len(data))
-	w.mu.Unlock()
-	for _, diag := range pendingWarnings {
-		diag.Part = part
-		emitWarning(w.warning, diag)
-	}
-	return part, nil
-}
-
-// AddGoImage 编码Go标准图像并立即落盘至底层流，支持内容去重与MaxImagePixels像素上限控制
-// 入参: ctx 取消Context，nil采用Background, img 标准Go图像, options 编码与去重选项，nil自动选择格式
-// 返回: string 图像部件URI, error 编码、预算、取消或写出错误
-func (w *StreamWriter) AddGoImage(ctx context.Context, img image.Image, options *ImageEncodeOptions) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if err := w.lock(ctx); err != nil {
-		return "", err
-	}
-	defer w.mu.Unlock()
-	data, media, ext, err := encodeGoImageWithLimits(ctx, img, options, w.limits.MaxPartBytes, w.maxImagePixels)
-	if err != nil {
-		return "", err
-	}
-	return w.writeDeduplicatedResourceLocked(ctx, "/Resources/Images/%d."+ext, media, data, options != nil && options.Deduplicate)
-}
-
-// AddImageFromRows 通过逐行流式回调对接jxrgo.EncodeRows直接流式写入底层ZIP，前置参数校验失败不毒死写出器
-// 入参: ctx 取消Context，nil采用Background, info JPEG XR图像头信息, read 逐行像素回调, options JPEG XR编码选项，nil采用默认值
-// 返回: string 图像部件URI, error 编码、预算、取消或写出错误
-func (w *StreamWriter) AddImageFromRows(ctx context.Context, info jxrgo.Info, read jxrgo.RasterRowReader, options *jxrgo.EncodeOptions) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if read == nil {
-		return "", fmt.Errorf("%w: missing row reader", ErrInvalid)
-	}
-	if err := w.lock(ctx); err != nil {
-		return "", err
-	}
-	defer w.mu.Unlock()
-	if err := validateImageRowsInfoLimits(info, w.maxImagePixels); err != nil {
-		return "", err
-	}
-	const pattern = "/Resources/Images/%d.jxr"
-	const media = "image/vnd.ms-photo"
-	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
-	if err != nil {
-		return "", err
-	}
-	var cfg jxrgo.EncodeOptions
-	if options != nil {
-		cfg = *options
-	}
-	if cfg.MaxOutputBytes == 0 || cfg.MaxOutputBytes > uint64(maxPart) {
-		cfg.MaxOutputBytes = uint64(maxPart)
-	}
-	if cfg.Limits.MaxPixels == 0 || cfg.Limits.MaxPixels > w.maxImagePixels {
-		cfg.Limits.MaxPixels = w.maxImagePixels
-	}
-	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
-	if err := jxrgo.EncodeRows(ctx, sink, info, read, &cfg); err != nil {
-		if sink.touched {
-			w.failed = err
-		}
-		return "", err
-	}
-	if err := sink.finish(); err != nil {
-		if sink.touched {
-			w.failed = err
-		}
-		return "", err
-	}
-	w.registerPartMetaLocked(part, media, sink.written)
-	w.commitNameLocked(pattern, part)
-	return part, nil
-}
-
-// AddPNGFromRows 通过逐行扫描回调将图像直接流式编码为标准PNG并写入底层ZIP流，仅占用单扫描行与zlib窗口内存
-// 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、分辨率与ICC配置, readRow 按零基行号填充单行原始像素的回调，16位样本按大端字节序
-// 返回: string 图像部件URI, error 参数、回调、编码、预算、取消或写出错误
-func (w *StreamWriter) AddPNGFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if readRow == nil {
-		return "", fmt.Errorf("%w: missing PNG row reader", ErrInvalid)
-	}
-	if err := w.lock(ctx); err != nil {
-		return "", err
-	}
-	defer w.mu.Unlock()
-	dpix, dpiy, bitDepth, colorType, rowBytes, err := validateStreamPNGRowOptions(ctx, options, w.maxImagePixels)
-	if err != nil {
-		return "", err
-	}
-	const pattern = "/Resources/Images/%d.png"
-	const media = "image/png"
-	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
-	if err != nil {
-		return "", err
-	}
-	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
-	if err := encodePNGFromValidatedRowsTo(ctx, sink, options, dpix, dpiy, bitDepth, colorType, rowBytes, readRow); err != nil {
-		if sink.touched {
-			w.failed = err
-		}
-		return "", err
-	}
-	if err := sink.finish(); err != nil {
-		if sink.touched {
-			w.failed = err
-		}
-		return "", err
-	}
-	w.registerPartMetaLocked(part, media, sink.written)
-	w.commitNameLocked(pattern, part)
-	return part, nil
-}
-
-// AddTIFFFromRows 通过逐行扫描回调将图像按多Strip编码为Little-Endian Baseline TIFF并写入底层ZIP流
-// 无压缩模式采用恒定单条带内存直接前向流式落盘，压缩模式逐条带压缩并直写流式通道，落盘前失败不毒化写出器
-// 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、压缩方式、分辨率与ICC配置, readRow 按零基行号填充单行原始像素的回调，16位样本按大端字节序
-// 返回: string 图像部件URI, error 参数、回调、编码、预算、取消或写出错误
-func (w *StreamWriter) AddTIFFFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if readRow == nil {
-		return "", fmt.Errorf("%w: missing TIFF row reader", ErrInvalid)
-	}
-	if err := w.lock(ctx); err != nil {
-		return "", err
-	}
-	defer w.mu.Unlock()
-	spec, rowBytes, err := validateStreamTIFFRowOptions(ctx, options, w.maxImagePixels)
-	if err != nil {
-		return "", err
-	}
-	const pattern = "/Resources/Images/%d.tif"
-	const media = "image/tiff"
-	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
-	if err != nil {
-		return "", err
-	}
-	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
-	if err := encodeTIFFFromValidatedRowsTo(ctx, sink, spec, rowBytes, maxPart, readRow); err != nil {
-		if sink.touched {
-			w.failed = err
-		}
-		return "", err
-	}
-	if err := sink.finish(); err != nil {
-		if sink.touched {
-			w.failed = err
-		}
-		return "", err
-	}
-	w.registerPartMetaLocked(part, media, sink.written)
-	w.commitNameLocked(pattern, part)
-	return part, nil
-}
-
-// BeginJXRImage 打开一个推式JPEG XR逐行图像写入句柄并直接对接jxrgo.NewRowEncoder写入底层ZIP流
-// 句柄打开期间不得交错调用宿主StreamWriter的其他写方法，全部像素行写入后须调用Close提交部件元数据
-// 入参: ctx 取消Context，nil采用Background, info JPEG XR图像头信息, options JPEG XR编码选项，nil采用默认值
-// 返回: *StreamJXRImageWriter 推式行流图像写入句柄, error 参数、预算、取消或初始化错误
-func (w *StreamWriter) BeginJXRImage(ctx context.Context, info jxrgo.Info, options *jxrgo.EncodeOptions) (*StreamJXRImageWriter, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if err := w.lock(ctx); err != nil {
-		return nil, err
-	}
-	defer w.mu.Unlock()
-	if err := validateImageRowsInfoLimits(info, w.maxImagePixels); err != nil {
-		return nil, err
-	}
-	const pattern = "/Resources/Images/%d.jxr"
-	const media = "image/vnd.ms-photo"
-	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
-	if err != nil {
-		return nil, err
-	}
-	var cfg jxrgo.EncodeOptions
-	if options != nil {
-		cfg = *options
-	}
-	if cfg.MaxOutputBytes == 0 || cfg.MaxOutputBytes > uint64(maxPart) {
-		cfg.MaxOutputBytes = uint64(maxPart)
-	}
-	if cfg.Limits.MaxPixels == 0 || cfg.Limits.MaxPixels > w.maxImagePixels {
-		cfg.Limits.MaxPixels = w.maxImagePixels
-	}
-	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
-	enc, err := jxrgo.NewRowEncoder(ctx, sink, info, &cfg)
-	if err != nil {
-		if sink.touched {
-			w.failed = err
-		}
-		return nil, err
-	}
-	sink.ctx = nil
-	w.activeStreamPart = part
-	return &StreamJXRImageWriter{writer: w, part: part, pattern: pattern, media: media, info: enc.Info(), rowStep: enc.RowStep(), sink: sink, enc: enc}, nil
-}
-
-// Part 返回推式JPEG XR图像写入句柄对应的规范部件URI
-// 返回: string 图像部件URI
-func (h *StreamJXRImageWriter) Part() string {
-	if h == nil {
-		return ""
-	}
-	return h.part
-}
-
-// Info 返回底层JPEG XR行编码器的目标图像头信息
-// 返回: jxrgo.Info 图像头信息
-func (h *StreamJXRImageWriter) Info() jxrgo.Info {
-	if h == nil {
-		return jxrgo.Info{}
-	}
-	return h.info
-}
-
-// RowStep 返回每次行写入推进的像素行数
-// 返回: int 单步推进像素行数
-func (h *StreamJXRImageWriter) RowStep() int {
-	if h == nil {
-		return 0
-	}
-	return h.rowStep
-}
-
-// WrittenRows 返回已提交给底层JPEG XR编码器的累计像素行数
-// 返回: int 已写入像素行数
-func (h *StreamJXRImageWriter) WrittenRows() int {
-	if h == nil || h.writer == nil {
-		return 0
-	}
-	h.writer.mu.Lock()
-	defer h.writer.mu.Unlock()
-	return h.rows
-}
-
 // runWrite 在互斥锁保护下为推式JPEG XR句柄绑定本次调用Context并执行编码写入操作
 // 入参: ctx 取消Context，nil采用Background, fn 实际调用RowEncoder的闭包
 // 返回: error 状态、编码、预算、取消或写出错误
@@ -1682,411 +2910,6 @@ func (h *StreamJXRImageWriter) runWrite(ctx context.Context, fn func(context.Con
 	}
 	h.rows = h.enc.WrittenRows()
 	return nil
-}
-
-// WriteRow 向推式JPEG XR图像句柄写入一行或一个步长的通用栅格像素
-// 入参: ctx 取消Context，nil采用Background, src 源栅格行缓冲
-// 返回: error 编码、预算、取消或写出错误
-func (h *StreamJXRImageWriter) WriteRow(ctx context.Context, src *jxrgo.Raster) error {
-	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRow(c, src) })
-}
-
-// WriteRowNRGBA 向推式JPEG XR图像句柄写入一行8位非预乘RGBA像素
-// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
-// 返回: error 编码、预算、取消或写出错误
-func (h *StreamJXRImageWriter) WriteRowNRGBA(ctx context.Context, src []byte) error {
-	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowNRGBA(c, src) })
-}
-
-// WriteRowNRGBA64 向推式JPEG XR图像句柄写入一行16位大端非预乘RGBA像素
-// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
-// 返回: error 编码、预算、取消或写出错误
-func (h *StreamJXRImageWriter) WriteRowNRGBA64(ctx context.Context, src []byte) error {
-	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowNRGBA64(c, src) })
-}
-
-// WriteRowGray 向推式JPEG XR图像句柄写入一行8位灰度像素
-// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
-// 返回: error 编码、预算、取消或写出错误
-func (h *StreamJXRImageWriter) WriteRowGray(ctx context.Context, src []byte) error {
-	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowGray(c, src) })
-}
-
-// WriteRowGray16 向推式JPEG XR图像句柄写入一行16位大端灰度像素
-// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
-// 返回: error 编码、预算、取消或写出错误
-func (h *StreamJXRImageWriter) WriteRowGray16(ctx context.Context, src []byte) error {
-	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowGray16(c, src) })
-}
-
-// WriteRowCMYK 向推式JPEG XR图像句柄写入一行8位CMYK像素
-// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
-// 返回: error 编码、预算、取消或写出错误
-func (h *StreamJXRImageWriter) WriteRowCMYK(ctx context.Context, src []byte) error {
-	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowCMYK(c, src) })
-}
-
-// WriteRowCMYKAlpha 向推式JPEG XR图像句柄写入一行8位CMYK加分离Alpha像素
-// 入参: ctx 取消Context，nil采用Background, cmyk 行CMYK字节切片, alpha 行Alpha字节切片
-// 返回: error 编码、预算、取消或写出错误
-func (h *StreamJXRImageWriter) WriteRowCMYKAlpha(ctx context.Context, cmyk, alpha []byte) error {
-	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowCMYKAlpha(c, cmyk, alpha) })
-}
-
-// WriteRowRGB 向推式JPEG XR图像句柄写入一行24位紧凑RGB像素
-// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
-// 返回: error 编码、预算、取消或写出错误
-func (h *StreamJXRImageWriter) WriteRowRGB(ctx context.Context, src []byte) error {
-	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowRGB(c, src) })
-}
-
-// WriteRowRGBA 向推式JPEG XR图像句柄写入一行8位预乘RGBA像素
-// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
-// 返回: error 编码、预算、取消或写出错误
-func (h *StreamJXRImageWriter) WriteRowRGBA(ctx context.Context, src []byte) error {
-	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowRGBA(c, src) })
-}
-
-// WriteRowRGBA64 向推式JPEG XR图像句柄写入一行16位大端预乘RGBA像素
-// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
-// 返回: error 编码、预算、取消或写出错误
-func (h *StreamJXRImageWriter) WriteRowRGBA64(ctx context.Context, src []byte) error {
-	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowRGBA64(c, src) })
-}
-
-// WriteRowBlackWhite 向推式JPEG XR图像句柄写入一行1位MSB优先黑白像素
-// 入参: ctx 取消Context，nil采用Background, src 打包位图行字节切片
-// 返回: error 编码、预算、取消或写出错误
-func (h *StreamJXRImageWriter) WriteRowBlackWhite(ctx context.Context, src []byte) error {
-	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowBlackWhite(c, src) })
-}
-
-// WriteRowCMYK16 向推式JPEG XR图像句柄写入一行16位大端CMYK像素
-// 入参: ctx 取消Context，nil采用Background, src 行像素字节切片
-// 返回: error 编码、预算、取消或写出错误
-func (h *StreamJXRImageWriter) WriteRowCMYK16(ctx context.Context, src []byte) error {
-	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowCMYK16(c, src) })
-}
-
-// WriteRowCMYK16Alpha 向推式JPEG XR图像句柄写入一行16位大端CMYK加分离16位Alpha像素
-// 入参: ctx 取消Context，nil采用Background, cmyk 行CMYK字节切片, alpha 行Alpha字节切片
-// 返回: error 编码、预算、取消或写出错误
-func (h *StreamJXRImageWriter) WriteRowCMYK16Alpha(ctx context.Context, cmyk, alpha []byte) error {
-	return h.runWrite(ctx, func(c context.Context) error { return h.enc.WriteRowCMYK16Alpha(c, cmyk, alpha) })
-}
-
-// Close 幂等完成JPEG XR推式编码器刷写、闭合ZIP分片通道并向宿主StreamWriter提交部件元数据
-// 入参: ctx 取消Context，nil采用Background
-// 返回: error 编码、预算、取消或写出错误
-func (h *StreamJXRImageWriter) Close(ctx context.Context) error {
-	ctx = normalizeContext(ctx)
-	if h == nil || h.writer == nil {
-		return fmt.Errorf("%w: nil stream JXR image writer", ErrInvalid)
-	}
-	h.writer.mu.Lock()
-	defer h.writer.mu.Unlock()
-	if h.closed {
-		return h.closeErr
-	}
-	h.closed = true
-	if h.writer.activeStreamPart == h.part {
-		h.writer.activeStreamPart = ""
-	}
-	if h.writer.closed {
-		h.enc = nil
-		h.closeErr = ErrClosed
-		return h.closeErr
-	}
-	if h.writer.failed != nil {
-		h.enc = nil
-		h.closeErr = h.writer.failed
-		return h.closeErr
-	}
-	h.sink.ctx = ctx
-	h.writer.counted.context = ctx
-	h.writer.archive.context = ctx
-	defer func() {
-		h.sink.ctx = nil
-	}()
-	if err := h.enc.CloseContext(ctx); err != nil {
-		h.rows = h.enc.WrittenRows()
-		h.enc = nil
-		if h.sink.touched {
-			h.writer.failed = err
-		}
-		h.closeErr = err
-		return h.closeErr
-	}
-	h.rows = h.enc.WrittenRows()
-	h.enc = nil
-	if err := h.sink.finish(); err != nil {
-		if h.sink.touched {
-			h.writer.failed = err
-		}
-		h.closeErr = err
-		return h.closeErr
-	}
-	h.writer.registerPartMetaLocked(h.part, h.media, h.sink.written)
-	h.writer.commitNameLocked(h.pattern, h.part)
-	return nil
-}
-
-// Abort 幂等中止推式JPEG XR图像写入句柄并释放活跃锁；未触碰底层ZIP流时不毒化宿主StreamWriter，已落盘部分数据时标记宿主失败
-// 返回: error 恒返回nil
-func (h *StreamJXRImageWriter) Abort() error {
-	if h == nil || h.writer == nil {
-		return nil
-	}
-	h.writer.mu.Lock()
-	defer h.writer.mu.Unlock()
-	if h.closed {
-		return nil
-	}
-	h.closed = true
-	h.closeErr = ErrClosed
-	if h.writer.activeStreamPart == h.part {
-		h.writer.activeStreamPart = ""
-	}
-	h.enc = nil
-	h.sink.buf.Reset()
-	if h.sink.touched {
-		h.writer.failLocked(fmt.Errorf("%w: streaming JXR image %s aborted after partial write", ErrInvalid, h.part))
-	}
-	return nil
-}
-
-// BeginPNGImage 打开一个推式PNG逐行图像写入句柄并直接流式写入底层ZIP流
-// 句柄打开期间不得交错调用宿主StreamWriter的其他写方法，全部像素行写入后须调用Close提交部件元数据
-// 入参: ctx 取消Context，nil采用Background, options PNG尺寸、位深、色彩模型、分辨率与ICC配置
-// 返回: *StreamPNGImageWriter 推式PNG图像写入句柄, error 参数、预算、取消或初始化错误
-func (w *StreamWriter) BeginPNGImage(ctx context.Context, options StreamImageRowOptions) (*StreamPNGImageWriter, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if err := w.lock(ctx); err != nil {
-		return nil, err
-	}
-	defer w.mu.Unlock()
-	dpix, dpiy, bitDepth, colorType, rowBytes, err := validateStreamPNGRowOptions(ctx, options, w.maxImagePixels)
-	if err != nil {
-		return nil, err
-	}
-	const pattern = "/Resources/Images/%d.png"
-	const media = "image/png"
-	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
-	if err != nil {
-		return nil, err
-	}
-	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
-	enc, err := newPNGRowEncoder(ctx, sink, options.Width, options.Height, uint8(bitDepth), colorType, dpix, dpiy, options.ICCProfile)
-	if err != nil {
-		if sink.touched {
-			w.failed = err
-		}
-		return nil, err
-	}
-	sink.ctx = nil
-	w.activeStreamPart = part
-	return &StreamPNGImageWriter{writer: w, part: part, pattern: pattern, media: media, rowBytes: rowBytes, sink: sink, enc: enc}, nil
-}
-
-// Part 返回推式PNG图像写入句柄对应的规范部件URI
-// 返回: string 图像部件URI
-func (h *StreamPNGImageWriter) Part() string {
-	if h == nil {
-		return ""
-	}
-	return h.part
-}
-
-// RowBytes 返回单扫描行期望的原始像素字节长度
-// 返回: int 单行字节长度
-func (h *StreamPNGImageWriter) RowBytes() int {
-	if h == nil {
-		return 0
-	}
-	return h.rowBytes
-}
-
-// WrittenRows 返回已写入的累计像素行数
-// 返回: int 已写入像素行数
-func (h *StreamPNGImageWriter) WrittenRows() int {
-	if h == nil || h.writer == nil {
-		return 0
-	}
-	h.writer.mu.Lock()
-	defer h.writer.mu.Unlock()
-	return h.rows
-}
-
-// WriteRow 向推式PNG图像句柄写入单行原始像素数据，16位样本须按大端字节序排列
-// 入参: ctx 取消Context，nil采用Background, row 单行原始像素字节切片
-// 返回: error 行长、状态、预算、取消或写出错误
-func (h *StreamPNGImageWriter) WriteRow(ctx context.Context, row []byte) error {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	if h == nil || h.writer == nil {
-		return fmt.Errorf("%w: nil stream PNG image writer", ErrInvalid)
-	}
-	h.writer.mu.Lock()
-	defer h.writer.mu.Unlock()
-	if h.closed || h.writer.closed {
-		return ErrClosed
-	}
-	if h.writer.failed != nil {
-		return h.writer.failed
-	}
-	h.sink.ctx = ctx
-	h.writer.counted.context = ctx
-	h.writer.archive.context = ctx
-	defer func() {
-		h.sink.ctx = nil
-	}()
-	if err := h.enc.writeRow(ctx, row); err != nil {
-		h.rows = h.enc.rows
-		if h.sink.touched {
-			h.writer.failed = err
-		}
-		return err
-	}
-	h.rows = h.enc.rows
-	return nil
-}
-
-// Close 幂等完成PNG推式编码器刷写、闭合ZIP分片通道并向宿主StreamWriter提交部件元数据
-// 入参: ctx 取消Context，nil采用Background
-// 返回: error 行数不足、预算、取消或写出错误
-func (h *StreamPNGImageWriter) Close(ctx context.Context) error {
-	ctx = normalizeContext(ctx)
-	if h == nil || h.writer == nil {
-		return fmt.Errorf("%w: nil stream PNG image writer", ErrInvalid)
-	}
-	h.writer.mu.Lock()
-	defer h.writer.mu.Unlock()
-	if h.closed {
-		return h.closeErr
-	}
-	h.closed = true
-	if h.writer.activeStreamPart == h.part {
-		h.writer.activeStreamPart = ""
-	}
-	if h.writer.closed {
-		h.enc.closed = true
-		h.enc = nil
-		h.closeErr = ErrClosed
-		return h.closeErr
-	}
-	if h.writer.failed != nil {
-		h.enc.closed = true
-		h.enc = nil
-		h.closeErr = h.writer.failed
-		return h.closeErr
-	}
-	h.sink.ctx = ctx
-	h.writer.counted.context = ctx
-	h.writer.archive.context = ctx
-	defer func() {
-		h.sink.ctx = nil
-	}()
-	if err := h.enc.close(ctx); err != nil {
-		h.rows = h.enc.rows
-		h.enc = nil
-		if h.sink.touched {
-			h.writer.failed = err
-		}
-		h.closeErr = err
-		return h.closeErr
-	}
-	h.rows = h.enc.rows
-	h.enc = nil
-	if err := h.sink.finish(); err != nil {
-		if h.sink.touched {
-			h.writer.failed = err
-		}
-		h.closeErr = err
-		return h.closeErr
-	}
-	h.writer.registerPartMetaLocked(h.part, h.media, h.sink.written)
-	h.writer.commitNameLocked(h.pattern, h.part)
-	return nil
-}
-
-// Abort 幂等中止推式PNG图像写入句柄并释放活跃锁；未触碰底层ZIP流时不毒化宿主StreamWriter，已落盘部分数据时标记宿主失败
-// 返回: error 恒返回nil
-func (h *StreamPNGImageWriter) Abort() error {
-	if h == nil || h.writer == nil {
-		return nil
-	}
-	h.writer.mu.Lock()
-	defer h.writer.mu.Unlock()
-	if h.closed {
-		return nil
-	}
-	h.closed = true
-	h.closeErr = ErrClosed
-	if h.writer.activeStreamPart == h.part {
-		h.writer.activeStreamPart = ""
-	}
-	h.enc.closed = true
-	h.enc = nil
-	h.sink.buf.Reset()
-	if h.sink.touched {
-		h.writer.failLocked(fmt.Errorf("%w: streaming PNG image %s aborted after partial write", ErrInvalid, h.part))
-	}
-	return nil
-}
-
-// AddImageFromReader 读取头部魔数识别图像格式后以恒定内存直通流式拷贝至底层ZIP，不整图缓存
-// 入参: ctx 取消Context，nil采用Background, r 原始图像字节流
-// 返回: string 图像部件URI, error 格式、读取、预算、取消或写出错误
-func (w *StreamWriter) AddImageFromReader(ctx context.Context, r io.Reader) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if r == nil {
-		return "", fmt.Errorf("%w: nil image reader", ErrInvalid)
-	}
-	if err := w.lock(ctx); err != nil {
-		return "", err
-	}
-	defer w.mu.Unlock()
-	var head [8]byte
-	n, err := io.ReadFull(r, head[:])
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return "", err
-	}
-	if n == 0 {
-		return "", fmt.Errorf("%w: empty image data", ErrInvalid)
-	}
-	media, ext, err := detectImageFormat(head[:n])
-	if err != nil {
-		return "", err
-	}
-	pattern := "/Resources/Images/%d." + ext
-	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
-	if err != nil {
-		return "", err
-	}
-	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
-	if err := w.copyStreamToSinkLocked(ctx, sink, head[:n], r); err != nil {
-		if sink.touched {
-			w.failed = err
-		}
-		return "", err
-	}
-	if err := sink.finish(); err != nil {
-		if sink.touched {
-			w.failed = err
-		}
-		return "", err
-	}
-	w.registerPartMetaLocked(part, media, sink.written)
-	w.commitNameLocked(pattern, part)
-	return part, nil
 }
 
 // copyStreamToSinkLocked 以固定缓冲先写前缀再循环读取输入流拷贝至streamPieceSink，严格执行取消与预算检查
@@ -2300,37 +3123,6 @@ func swapUint16Bytes(data []byte) {
 	}
 }
 
-// AddColorProfile 校验ICC颜色配置文件并立即落盘至底层流
-// 入参: ctx 取消Context，nil采用Background, data 原始ICC字节
-// 返回: string 配置文件部件URI, error 格式、预算、取消或写出错误
-func (w *StreamWriter) AddColorProfile(ctx context.Context, data []byte) (string, error) {
-	return w.AddColorProfileWithOptions(ctx, data, false)
-}
-
-// AddColorProfileWithOptions 校验ICC颜色配置文件并支持去重后立即落盘至底层流
-// 入参: ctx 取消Context，nil采用Background, data 原始ICC字节, deduplicate 是否按摘要去重
-// 返回: string 配置文件部件URI, error 格式、预算、取消或写出错误
-func (w *StreamWriter) AddColorProfileWithOptions(ctx context.Context, data []byte, deduplicate bool) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if err := w.lock(ctx); err != nil {
-		return "", err
-	}
-	defer w.mu.Unlock()
-	if len(data) == 0 {
-		return "", fmt.Errorf("%w: empty color profile data", ErrInvalid)
-	}
-	if int64(len(data)) > w.limits.MaxPartBytes {
-		return "", fmt.Errorf("%w: color profile byte budget", ErrLimit)
-	}
-	if _, err := validateCreatedICCProfile(data, ctx); err != nil {
-		return "", err
-	}
-	return w.writeDeduplicatedResourceLocked(ctx, "/Resources/Profiles/%d.icc", "application/vnd.ms-color.iccprofile", data, deduplicate)
-}
-
 // writeDeduplicatedResourceLocked 在持有互斥锁时按可选SHA-256摘要去重并分配路径写入资源部件
 // 入参: ctx 已规范化取消Context, pattern 路径模板, media 内容类型, data 资源字节, deduplicate 是否启用摘要去重
 // 返回: string 部件URI, error 名称、预算、取消或写出错误
@@ -2351,160 +3143,6 @@ func (w *StreamWriter) writeDeduplicatedResourceLocked(ctx context.Context, patt
 	w.commitNameLocked(pattern, part)
 	w.recordHashLocked(digest, part, media, len(data))
 	return part, nil
-}
-
-// AddResourceDictionary 编码共享远程资源字典并立即落盘，复用编码树记录其直接资源依赖与导航引用供页面关系与释放提示追踪
-// 入参: ctx 取消Context，nil采用Background, dict 资源字典模型，Source必须为空
-// 返回: string 资源字典部件URI, error 模型、编码、预算、取消或写出错误
-func (w *StreamWriter) AddResourceDictionary(ctx context.Context, dict *ResourceDictionary) (string, error) {
-	return w.AddResourceDictionaryWithOptions(ctx, dict, false)
-}
-
-// AddResourceDictionaryWithOptions 编码共享远程资源字典并支持按内容摘要去重，复用编码树记录依赖、导航引用与延迟字体用字
-// 入参: ctx 取消Context，nil采用Background, dict 资源字典模型，Source必须为空, deduplicate 是否按内容摘要复用已落盘的相同字典
-// 返回: string 资源字典部件URI, error 模型、编码、预算、取消或写出错误
-func (w *StreamWriter) AddResourceDictionaryWithOptions(ctx context.Context, dict *ResourceDictionary, deduplicate bool) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if dict == nil {
-		return "", fmt.Errorf("%w: nil resource dictionary", ErrInvalid)
-	}
-	if err := w.lock(ctx); err != nil {
-		return "", err
-	}
-	defer w.mu.Unlock()
-	const pattern = "/Resources/Dictionaries/%d.dict"
-	const probePart = "/Resources/Dictionaries/0.dict"
-	root, data, err := encodeResourceDictionaryTree(ctx, dict, &EncodeOptions{Format: w.format, Limits: w.limits, Part: probePart, Compact: w.compact})
-	if err != nil {
-		return "", err
-	}
-	digest := sha256.Sum256(data)
-	if deduplicate {
-		if existing, found := w.findHashLocked(digest, resourceDictionaryContentType, len(data)); found {
-			return existing, nil
-		}
-	}
-	part, err := w.newNameLocked(pattern, ctx)
-	if err != nil {
-		return "", err
-	}
-	deps, err := collectStreamNodeDependencies(part, root)
-	if err != nil {
-		return "", err
-	}
-	for _, dep := range w.expandDependenciesRecursiveLocked(deps) {
-		if df := w.deferredFonts[strings.ToLower(dep.part)]; df != nil && df.flushed {
-			return "", fmt.Errorf("%w: deferred font %s was already flushed after ReleaseResource", ErrInvalid, dep.part)
-		}
-	}
-	navRefs := collectStreamNodeNavigateURIs(root)
-	if err := w.writePartLocked(ctx, part, resourceDictionaryContentType, data, true); err != nil {
-		return "", err
-	}
-	w.commitNameLocked(pattern, part)
-	w.recordHashLocked(digest, part, resourceDictionaryContentType, len(data))
-	w.recordDeferredFontGlyphsLocked(part, root)
-	dictKey := strings.ToLower(part)
-	w.dictDeps[dictKey] = deps
-	if len(navRefs) != 0 {
-		w.dictNavRefs[dictKey] = navRefs
-	}
-	w.onLateDictWrittenLocked(dictKey)
-	return part, nil
-}
-
-// AddPart 按OPC规则与[M12.8]标准媒体类型校验并立即落盘自定义或扩展部件，严格校验远程资源字典与嵌入字体后同步登记依赖与受限面表
-// 入参: ctx 取消Context，nil采用Background, part 部件URI, media 内容类型, data 部件内容
-// 返回: error 名称冲突、媒体类型、字典结构、字体许可、预算、取消或写出错误
-func (w *StreamWriter) AddPart(ctx context.Context, part, media string, data []byte) error {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	if err := w.lock(ctx); err != nil {
-		return err
-	}
-	defer w.mu.Unlock()
-	canonical, err := w.validateAddPartHeaderLocked(part, media)
-	if err != nil {
-		return err
-	}
-	return w.addPartLocked(ctx, canonical, media, data)
-}
-
-// AddPartFromReader 按OPC规则与媒体类型校验后将自定义或扩展部件流式写入底层ZIP，普通二进制载荷采用恒定内存直通拷贝
-// 远程资源字典与字体部件受限于MaxPartBytes有界读入以执行完整结构与嵌入许可校验，不绕过安全约束
-// 入参: ctx 取消Context，nil采用Background, part 部件URI, media 内容类型, r 部件数据流
-// 返回: error 名称冲突、媒体类型、字典结构、字体许可、读取、预算、取消或写出错误
-func (w *StreamWriter) AddPartFromReader(ctx context.Context, part, media string, r io.Reader) error {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	if r == nil {
-		return fmt.Errorf("%w: nil part reader", ErrInvalid)
-	}
-	if err := w.lock(ctx); err != nil {
-		return err
-	}
-	defer w.mu.Unlock()
-	canonical, err := w.validateAddPartHeaderLocked(part, media)
-	if err != nil {
-		return err
-	}
-	if requiredResourceMedia(requiredDictionary, media) || requiredResourceMedia(requiredFont, media) {
-		maxBytes := min(w.limits.MaxPartBytes, w.limits.MaxPackageBytes-w.partBytes)
-		if maxBytes < 0 {
-			return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
-		}
-		var buf bytes.Buffer
-		var total int64
-		for {
-			if err := checkContext(ctx); err != nil {
-				return err
-			}
-			n, readErr := r.Read(w.copyBuf)
-			if n > 0 {
-				if int64(n) > maxBytes-total {
-					return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-				}
-				buf.Write(w.copyBuf[:n])
-				total += int64(n)
-			}
-			if readErr == io.EOF {
-				break
-			}
-			if readErr != nil {
-				return readErr
-			}
-		}
-		return w.addPartLocked(ctx, canonical, media, buf.Bytes())
-	}
-	if !w.registry.has(canonical) && w.registry.count() >= w.limits.MaxPartCount {
-		return fmt.Errorf("%w: stream package part count", ErrLimit)
-	}
-	maxPart := min(w.limits.MaxPartBytes, w.limits.MaxPackageBytes-w.partBytes)
-	if maxPart < 0 {
-		return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
-	}
-	sink := &streamPieceSink{writer: w, ctx: ctx, part: canonical, maxBytes: maxPart}
-	if err := w.copyStreamToSinkLocked(ctx, sink, nil, r); err != nil {
-		if sink.touched {
-			w.failed = err
-		}
-		return err
-	}
-	if err := sink.finish(); err != nil {
-		if sink.touched {
-			w.failed = err
-		}
-		return err
-	}
-	w.registerPartMetaLocked(canonical, media, sink.written)
-	return nil
 }
 
 // validateAddPartHeaderLocked 在持有互斥锁时校验自定义部件名称规范、保留路径冲突、重复占用、格式媒体类型及前置内容类型
@@ -2614,116 +3252,6 @@ func (w *StreamWriter) addPartLocked(ctx context.Context, canonical, media strin
 		w.recordFontFaceGuardsLocked(canonical, needObfFaces, prohibitedFaces)
 	}
 	return nil
-}
-
-// PreparePage 无锁单遍执行页面模型校验、标准XML直写及依赖/字形元数据收集，可在多Goroutine中并发预备后由AddPreparedPage按序落盘
-// 页面Part预先指定时直接按目标部件计算资源相对路径，未指定时AddPreparedPage会在分配最终部件名后按需重编码
-// 入参: ctx 取消Context，nil采用Background, page 页面模型
-// 返回: *PreparedPage 预备页面结果, error 模型、预算或取消错误
-func (w *StreamWriter) PreparePage(ctx context.Context, page *Page) (*PreparedPage, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if w == nil || w.archive == nil {
-		return nil, fmt.Errorf("%w: nil stream writer", ErrInvalid)
-	}
-	if page == nil {
-		return nil, fmt.Errorf("%w: nil stream page", ErrInvalid)
-	}
-	value := *page
-	encodedPart := ""
-	if value.Part != "" {
-		part, err := opcPartName(value.Part)
-		if err != nil {
-			return nil, err
-		}
-		value.Part = part
-		encodedPart = part
-	}
-	encoded, err := encodePageDirect(ctx, &value, &EncodeOptions{Format: w.format, Limits: w.limits, Compact: w.compact})
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(encoded.data)) > w.limits.MaxPartBytes {
-		return nil, fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-	}
-	var precompressed []byte
-	var precompCRC uint32
-	var precompMethod uint16
-	hasPrecomp := false
-	if encodedPart != "" && w.interleaveBytes == 0 && (w.compression == CompressionDeflate || w.compression == CompressionOptimize) {
-		var preErr error
-		precompressed, precompCRC, precompMethod, hasPrecomp, preErr = precompressPagePayload(ctx, encoded.data, w.compression)
-		if preErr != nil {
-			return nil, preErr
-		}
-	}
-	return &PreparedPage{
-		page:            value,
-		encodedPart:     encodedPart,
-		data:            encoded.data,
-		precompressed:   precompressed,
-		precompCRC:      precompCRC,
-		precompMethod:   precompMethod,
-		hasPrecomp:      hasPrecomp,
-		pageTargetNames: encoded.pageTargetNames,
-		pageNavs:        encoded.pageNavs,
-		deps:            encoded.deps,
-		glyphUsages:     encoded.glyphUsages,
-		ready:           true,
-	}, nil
-}
-
-// AddPreparedPage 将PreparePage生成的预备页面按序落盘至底层流，避免锁内重复执行XML序列化
-// 入参: ctx 取消Context，nil采用Background, prepared 预备页面结果
-// 返回: string 写入的固定页面部件URI, error 模型、链接目标、编码、预算、取消或写出错误
-func (w *StreamWriter) AddPreparedPage(ctx context.Context, prepared *PreparedPage) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if prepared == nil || !prepared.ready {
-		return "", fmt.Errorf("%w: nil prepared stream page", ErrInvalid)
-	}
-	if err := w.lock(ctx); err != nil {
-		return "", err
-	}
-	defer w.mu.Unlock()
-	return w.addPageCoreLocked(ctx, prepared.page, prepared)
-}
-
-// AddPage 编码单页模型并立即落盘至底层流，写前完成全部可预判预算校验，复用编码树记录依赖、名称与导航引用并推进交错索引
-// 入参: ctx 取消Context，nil采用Background, page 页面模型，Part为空时自动分配
-// 返回: string 写入的固定页面部件URI, error 模型、链接目标、编码、预算、取消或写出错误
-func (w *StreamWriter) AddPage(ctx context.Context, page *Page) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if page == nil {
-		return "", fmt.Errorf("%w: nil stream page", ErrInvalid)
-	}
-	if page.Part != "" {
-		if err := w.lock(ctx); err != nil {
-			return "", err
-		}
-		if len(w.allPages) >= w.limits.MaxPageCount {
-			w.mu.Unlock()
-			return "", fmt.Errorf("%w: stream page count", ErrLimit)
-		}
-		w.mu.Unlock()
-		prepared, err := w.PreparePage(ctx, page)
-		if err != nil {
-			return "", err
-		}
-		return w.AddPreparedPage(ctx, prepared)
-	}
-	if err := w.lock(ctx); err != nil {
-		return "", err
-	}
-	defer w.mu.Unlock()
-	return w.addPageCoreLocked(ctx, *page, nil)
 }
 
 // addPageCoreLocked 在持有互斥锁时完成页面部件分配、预算校验、依赖记录与流式写盘，预备编码匹配目标部件时直接复用
@@ -3003,138 +3531,6 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 	return part, nil
 }
 
-// ReleaseResource 标记指定资源在当前已提交页面之后不再被引用，EarlyContentTypes下于后续页面提交时即时落盘，其余模式在Close时生成合规DiscardControl提示
-// 入参: part 已写入的资源部件URI
-// 返回: error 部件名错误或流式写出器已关闭错误
-func (w *StreamWriter) ReleaseResource(part string) error {
-	if err := w.lock(context.Background()); err != nil {
-		return err
-	}
-	defer w.mu.Unlock()
-	canonical, err := opcPartName(part)
-	if err != nil {
-		return err
-	}
-	key := strings.ToLower(canonical)
-	if _, exists := w.parts[key]; !exists {
-		if _, deferred := w.deferredFonts[key]; !deferred {
-			return fmt.Errorf("%w: released resource %s does not exist", ErrInvalid, canonical)
-		}
-	}
-	w.releasedAfter[key] = len(w.allPages) - 1
-	return nil
-}
-
-// SetCoreProperties 编码OPC核心属性并立即落盘，同时记录包根核心属性关系，重复设置返回ErrInvalid
-// 入参: ctx 取消Context，nil采用Background, props 核心属性数据
-// 返回: error 编码、重复设置、预算、取消或写出错误
-func (w *StreamWriter) SetCoreProperties(ctx context.Context, props CoreProperties) error {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	if err := w.lock(ctx); err != nil {
-		return err
-	}
-	defer w.mu.Unlock()
-	if w.hasRelationLocked("/", opcCoreRel) {
-		return fmt.Errorf("%w: stream core properties already set", ErrInvalid)
-	}
-	if err := w.canReserveRelationPartLocked("/"); err != nil {
-		return err
-	}
-	var buf bytes.Buffer
-	encoder := xml.NewEncoder(&buf)
-	if err := props.MarshalXML(encoder, xml.StartElement{}); err != nil {
-		return err
-	}
-	if err := encoder.Flush(); err != nil {
-		return err
-	}
-	data := buf.Bytes()
-	if int64(len(data)) > min(w.limits.MaxPartBytes, w.limits.MaxMetadataBytes) {
-		return fmt.Errorf("%w: core properties byte budget", ErrLimit)
-	}
-	part := "/docProps/core.xml"
-	fallback := "/docProps/core%d.xml"
-	if w.earlyContentTypes {
-		part = "/docProps/core.psmdcp"
-		fallback = "/docProps/core%d.psmdcp"
-	}
-	pattern := ""
-	if w.availableLocked(part) != nil {
-		pattern = fallback
-		var err error
-		part, err = w.newNameLocked(pattern, ctx)
-		if err != nil {
-			return err
-		}
-	}
-	if err := w.canWritePartWithRelLocked(part, "/", opcCoreType, int64(len(data))); err != nil {
-		return err
-	}
-	if err := w.writePartLocked(ctx, part, opcCoreType, data, true); err != nil {
-		return err
-	}
-	w.commitNameLocked(pattern, part)
-	if err := w.appendRelationLocked("/", opcCoreRel, part, false); err != nil {
-		return w.failLocked(err)
-	}
-	if w.earlyContentTypes {
-		return w.failLocked(w.flushStreamRelationsLocked(ctx, "/"))
-	}
-	return nil
-}
-
-// SetPrintTicket 编码Framework打印票据、立即落盘并绑定至文档序列、固定文档或固定页面，同一目标重复设置返回ErrInvalid
-// 入参: ctx 取消Context，nil采用Background, targetPart 目标来源部件，空字符串表示文档序列, settings 打印设置模型
-// 返回: string 写入的打印票据部件URI, error 来源、重复设置、编码、预算、取消或写出错误
-func (w *StreamWriter) SetPrintTicket(ctx context.Context, targetPart string, settings *PrintSettings) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if settings == nil {
-		return "", fmt.Errorf("%w: nil print settings", ErrInvalid)
-	}
-	if err := w.lock(ctx); err != nil {
-		return "", err
-	}
-	defer w.mu.Unlock()
-	canonical, _, err := w.validatePrintTicketTargetLocked(targetPart)
-	if err != nil {
-		return "", err
-	}
-	var buf bytes.Buffer
-	if _, err := EncodePrintSettings(ctx, &buf, settings, &PrintSettingsOptions{Limits: w.limits}); err != nil {
-		return "", err
-	}
-	return w.writeBoundPrintTicketLocked(ctx, canonical, printTicketType, buf.Bytes())
-}
-
-// SetRawPrintTicket 校验原始打印票据载荷、立即落盘并绑定至文档序列、固定文档或固定页面，OpenXPS支持自定义媒体类型与非XML票据字节
-// 入参: ctx 取消Context，nil采用Background, targetPart 目标来源部件，空字符串表示文档序列, contentType 票据内容类型，空字符串默认标准PrintTicket媒体类型, data 原始票据字节
-// 返回: string 写入的打印票据部件URI, error 来源、重复设置、媒体类型、XML结构、预算、取消或写出错误
-func (w *StreamWriter) SetRawPrintTicket(ctx context.Context, targetPart, contentType string, data []byte) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if err := w.lock(ctx); err != nil {
-		return "", err
-	}
-	defer w.mu.Unlock()
-	canonical, scope, err := w.validatePrintTicketTargetLocked(targetPart)
-	if err != nil {
-		return "", err
-	}
-	resolvedType, err := validatePrintTicketPayload(ctx, w.format, scope, contentType, data, w.limits)
-	if err != nil {
-		return "", err
-	}
-	return w.writeBoundPrintTicketLocked(ctx, canonical, resolvedType, data)
-}
-
 // validatePrintTicketTargetLocked 校验流式打印票据目标归属、单值不重复及伴生关系部件无派生冲突
 // 入参: targetPart 调用方传入的目标部件，空串表示文档序列
 // 返回: string 规范化目标部件URI, PrintScope 所属打印作用域, error 目标非法、重复设置或关系冲突错误
@@ -3208,355 +3604,6 @@ func (w *StreamWriter) writeBoundPrintTicketLocked(ctx context.Context, canonica
 		}
 	}
 	return part, nil
-}
-
-// SetThumbnail 校验JPEG或PNG缩略图图像、立即落盘并绑定至包根或固定页面，同一目标重复设置返回ErrInvalid
-// 入参: ctx 取消Context，nil采用Background, targetPart 目标来源部件，空字符串或/表示包根, data JPEG或PNG图像字节
-// 返回: string 写入的缩略图部件URI, error 来源、重复设置、图像格式、解码、预算、取消或写出错误
-func (w *StreamWriter) SetThumbnail(ctx context.Context, targetPart string, data []byte) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if err := w.lock(ctx); err != nil {
-		return "", err
-	}
-	defer w.mu.Unlock()
-	source := targetPart
-	if source == "" {
-		source = "/"
-	}
-	if source != "/" {
-		canonical, err := opcPartName(source)
-		if err != nil {
-			return "", err
-		}
-		source = canonical
-		scope := w.partScopeLocked(source)
-		if scope != PrintScopePage {
-			return "", fmt.Errorf("%w: invalid stream thumbnail source", ErrInvalid)
-		}
-	}
-	if w.hasRelationLocked(source, thumbnailRelationship) {
-		return "", fmt.Errorf("%w: stream thumbnail already set for %s", ErrInvalid, source)
-	}
-	if err := w.canReserveRelationPartLocked(source); err != nil {
-		return "", err
-	}
-	if len(data) == 0 {
-		return "", fmt.Errorf("%w: empty thumbnail image data", ErrInvalid)
-	}
-	media, ext, err := detectImageFormat(data)
-	if err != nil || !thumbnailMedia(media) {
-		return "", fmt.Errorf("%w: thumbnail requires JPEG or PNG image", ErrInvalid)
-	}
-	pattern := "/Metadata/Thumbnail%d." + ext
-	part, err := w.newNameLocked(pattern, ctx)
-	if err != nil {
-		return "", err
-	}
-	collect, flush := newWarningBuffer(w.warning)
-	if err := validateThumbnailPayloadWithWarning(ctx, data, media, w.limits.MaxPartBytes, w.maxImagePixels, part, collect); err != nil {
-		return "", err
-	}
-	if err := w.canWritePartWithRelLocked(part, source, media, int64(len(data))); err != nil {
-		return "", err
-	}
-	if err := w.writePartLocked(ctx, part, media, data, true); err != nil {
-		return "", err
-	}
-	w.commitNameLocked(pattern, part)
-	if err := w.appendRelationLocked(source, thumbnailRelationship, part, false); err != nil {
-		return "", w.failLocked(err)
-	}
-	if w.earlyContentTypes {
-		if err := w.flushStreamRelationsLocked(ctx, source); err != nil {
-			return "", w.failLocked(err)
-		}
-		w.trackOpenPageRelLocked(source)
-	}
-	flush()
-	return part, nil
-}
-
-// SetDocumentStructure 编码指定固定文档的目录与故事结构、立即落盘并绑定documentstructure关系，关闭时终检大纲目标与故事交叉对应，同一文档重复设置返回ErrInvalid
-// 入参: ctx 取消Context，nil采用Background, docIndex 固定文档序号, structure 文档结构模型
-// 返回: error 序号、重复设置、编码、预算、取消或写出错误
-func (w *StreamWriter) SetDocumentStructure(ctx context.Context, docIndex int, structure *DocumentStructure) error {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	if structure == nil {
-		return fmt.Errorf("%w: nil document structure", ErrInvalid)
-	}
-	if err := w.lock(ctx); err != nil {
-		return err
-	}
-	defer w.mu.Unlock()
-	if docIndex < 0 || docIndex >= len(w.documents) {
-		return fmt.Errorf("%w: stream document index", ErrInvalid)
-	}
-	source := w.documents[docIndex].Part
-	relType := formatNamespace(w.format) + "/documentstructure"
-	if w.hasRelationLocked(source, relType) {
-		return fmt.Errorf("%w: stream document structure already set for %s", ErrInvalid, source)
-	}
-	if err := w.canReserveRelationPartLocked(source); err != nil {
-		return err
-	}
-	info := &streamDocStructInfo{storyNames: make(map[string]bool, len(structure.Stories))}
-	for _, story := range structure.Stories {
-		info.storyNames[story.Name] = true
-		for _, ref := range story.Fragments {
-			if ref.PageNumber < 1 {
-				return fmt.Errorf("%w: invalid story fragment page number %d", ErrInvalid, ref.PageNumber)
-			}
-			info.storyRefs = append(info.storyRefs, streamStoryFragmentRef{
-				storyName:    story.Name,
-				pageNumber:   ref.PageNumber,
-				fragmentName: cloneOptionalString(ref.FragmentName),
-			})
-		}
-	}
-	if structure.Outline != nil {
-		for _, entry := range structure.Outline.Entries {
-			if entry.Target != "" {
-				info.outlineTargets = append(info.outlineTargets, entry.Target)
-			}
-		}
-	}
-	data, err := createdDocumentStructure(structure, w.format, w.limits, ctx)
-	if err != nil {
-		return err
-	}
-	pattern := source[:strings.LastIndexByte(source, '/')+1] + "Structure%d.struct"
-	part := structure.Part
-	usedPattern := ""
-	if part == "" {
-		usedPattern = pattern
-		part, err = w.newNameLocked(pattern, ctx)
-		if err != nil {
-			return err
-		}
-	} else {
-		part, err = opcPartName(part)
-		if err != nil {
-			return err
-		}
-		if err := w.availableLocked(part); err != nil {
-			return err
-		}
-	}
-	if err := w.canWritePartWithRelLocked(part, source, fixedContentType("documentstructure"), int64(len(data))); err != nil {
-		return err
-	}
-	if err := w.writePartLocked(ctx, part, fixedContentType("documentstructure"), data, true); err != nil {
-		return err
-	}
-	w.commitNameLocked(usedPattern, part)
-	info.part = part
-	w.docStructures[docIndex] = info
-	if err := w.appendRelationLocked(source, relType, part, false); err != nil {
-		return w.failLocked(err)
-	}
-	if w.earlyContentTypes {
-		return w.failLocked(w.flushStreamRelationsLocked(ctx, source))
-	}
-	return nil
-}
-
-// SetStoryFragments 编码指定页面的故事片段、立即落盘并绑定storyfragments关系，关闭时终检故事归属与命名元素存在性，同一页面重复设置返回ErrInvalid
-// 入参: ctx 取消Context，nil采用Background, docIndex 文档序号, pageIndex 文档内页面序号, fragments 故事片段模型
-// 返回: error 序号、重复设置、编码、预算、取消或写出错误
-func (w *StreamWriter) SetStoryFragments(ctx context.Context, docIndex, pageIndex int, fragments *StoryFragments) error {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	if fragments == nil {
-		return fmt.Errorf("%w: nil story fragments", ErrInvalid)
-	}
-	if err := w.lock(ctx); err != nil {
-		return err
-	}
-	defer w.mu.Unlock()
-	if docIndex < 0 || docIndex >= len(w.documents) || pageIndex < 0 || pageIndex >= len(w.documents[docIndex].Pages) {
-		return fmt.Errorf("%w: stream document or page index", ErrInvalid)
-	}
-	source := w.documents[docIndex].Pages[pageIndex].Part
-	relType := formatNamespace(w.format) + "/storyfragments"
-	if w.hasRelationLocked(source, relType) {
-		return fmt.Errorf("%w: stream story fragments already set for %s", ErrInvalid, source)
-	}
-	if err := w.canReserveRelationPartLocked(source); err != nil {
-		return err
-	}
-	storyInfo := &streamPageStoryInfo{fragments: make([]streamPageStoryFragment, 0, len(fragments.Fragments))}
-	for _, frag := range fragments.Fragments {
-		storyInfo.fragments = append(storyInfo.fragments, streamPageStoryFragment{
-			storyName:    cloneOptionalString(frag.StoryName),
-			fragmentName: cloneOptionalString(frag.FragmentName),
-		})
-		refs, err := collectStreamStoryNamedRefs(frag.Content, w.limits.MaxXMLDepth)
-		if err != nil {
-			return err
-		}
-		storyInfo.namedRefs = append(storyInfo.namedRefs, refs...)
-	}
-	data, err := createdStoryFragments(fragments, w.format, w.limits, ctx)
-	if err != nil {
-		return err
-	}
-	pattern := source[:strings.LastIndexByte(source, '/')+1] + "Structure/%d.frag"
-	part := fragments.Part
-	usedPattern := ""
-	if part == "" {
-		usedPattern = pattern
-		part, err = w.newNameLocked(pattern, ctx)
-		if err != nil {
-			return err
-		}
-	} else {
-		part, err = opcPartName(part)
-		if err != nil {
-			return err
-		}
-		if err := w.availableLocked(part); err != nil {
-			return err
-		}
-	}
-	if err := w.canWritePartWithRelLocked(part, source, fixedContentType("storyfragments"), int64(len(data))); err != nil {
-		return err
-	}
-	if err := w.writePartLocked(ctx, part, fixedContentType("storyfragments"), data, true); err != nil {
-		return err
-	}
-	w.commitNameLocked(usedPattern, part)
-	storyInfo.part = part
-	w.pageStories[strings.ToLower(source)] = storyInfo
-	if err := w.appendRelationLocked(source, relType, part, false); err != nil {
-		return w.failLocked(err)
-	}
-	if w.earlyContentTypes {
-		if err := w.flushStreamRelationsLocked(ctx, source); err != nil {
-			return w.failLocked(err)
-		}
-		w.trackOpenPageRelLocked(source)
-	}
-	return nil
-}
-
-// SetSignatureDefinitions 编码指定固定文档的签署请求定义、校验全局SpotID唯一、立即落盘并绑定signature-definitions关系
-// 入参: ctx 取消Context，nil采用Background, docIndex 零基固定文档序号, definitions 非空签署请求列表
-// 返回: string 写入的签名定义部件URI, error 序号、重复SpotID、编码、预算、取消或写出错误
-func (w *StreamWriter) SetSignatureDefinitions(ctx context.Context, docIndex int, definitions []SignatureDefinition) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if err := w.lock(ctx); err != nil {
-		return "", err
-	}
-	defer w.mu.Unlock()
-	if docIndex < 0 || docIndex >= len(w.documents) || len(definitions) == 0 {
-		return "", fmt.Errorf("%w: signature definition document index or empty requests", ErrInvalid)
-	}
-	source := w.documents[docIndex].Part
-	if err := w.canReserveRelationPartLocked(source); err != nil {
-		return "", err
-	}
-	var encoded bytes.Buffer
-	if _, err := EncodeSignatureDefinitions(ctx, &encoded, definitions, &EncodeOptions{Format: w.format, Limits: w.limits}); err != nil {
-		return "", err
-	}
-	batchIDs := make(map[string]bool, len(definitions))
-	for _, def := range definitions {
-		id := strings.Trim(def.ID, " \t\r\n")
-		if id == "" || w.signatureSpotIDs[id] || batchIDs[id] {
-			return "", fmt.Errorf("%w: duplicate or empty global signature spot ID %q", ErrInvalid, id)
-		}
-		batchIDs[id] = true
-	}
-	data := encoded.Bytes()
-	if int64(len(data)) > min(w.limits.MaxPartBytes, w.limits.MaxMetadataBytes) {
-		return "", fmt.Errorf("%w: signature definitions byte budget", ErrLimit)
-	}
-	media := signatureDefinitionsContentType(w.format)
-	ext := "xml"
-	if w.earlyContentTypes {
-		ext = "psigdef"
-		if expected, ok := w.earlyDefaults[ext]; !ok || !matchEarlyDefaultContentType(w.format, media, expected) {
-			for _, candidateExt := range slices.Sorted(maps.Keys(w.earlyDefaults)) {
-				if matchEarlyDefaultContentType(w.format, media, w.earlyDefaults[candidateExt]) {
-					ext = candidateExt
-					break
-				}
-			}
-		}
-	}
-	pattern := "/Metadata/SignatureDefinitions%d." + ext
-	part, err := w.newNameLocked(pattern, ctx)
-	if err != nil {
-		return "", err
-	}
-	if err := w.canWritePartWithRelLocked(part, source, media, int64(len(data))); err != nil {
-		return "", err
-	}
-	if err := w.writePartLocked(ctx, part, media, data, true); err != nil {
-		return "", err
-	}
-	w.commitNameLocked(pattern, part)
-	for id := range batchIDs {
-		w.signatureSpotIDs[id] = true
-	}
-	if err := w.appendRelationLocked(source, formatNamespace(w.format)+"/signature-definitions", part, false); err != nil {
-		return "", w.failLocked(err)
-	}
-	if w.earlyContentTypes {
-		if err := w.flushStreamRelationsLocked(ctx, source); err != nil {
-			return "", w.failLocked(err)
-		}
-	}
-	return part, nil
-}
-
-// Close 幂等完成流式包收尾：终检依赖、导航目标与故事结构，补齐或闭合固定布局、释放提示、全部.rels与[Content_Types].xml并关闭ZIP容器
-// 入参: ctx 取消Context，nil采用Background
-// 返回: error 结构、依赖、导航、故事、编码、预算、取消或ZIP关闭错误
-func (w *StreamWriter) Close(ctx context.Context) error {
-	ctx = normalizeContext(ctx)
-	if w == nil || w.archive == nil {
-		return fmt.Errorf("%w: nil stream writer", ErrInvalid)
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.closed {
-		return w.closeErr
-	}
-	w.closed = true
-	if w.optimizer != nil {
-		defer w.optimizer.Close()
-	}
-	if w.deflater != nil {
-		defer w.deflater.Close()
-	}
-	if w.failed != nil {
-		w.closeErr = w.failed
-		return w.closeErr
-	}
-	if w.activeStreamPart != "" {
-		w.closeErr = fmt.Errorf("%w: unclosed streaming image writer %s", ErrInvalid, w.activeStreamPart)
-		return w.closeErr
-	}
-	if err := checkContext(ctx); err != nil {
-		w.closeErr = err
-		return err
-	}
-	w.counted.context = ctx
-	w.archive.context = ctx
-	w.closeErr = w.finalizeLocked(ctx)
-	return w.closeErr
 }
 
 // finalizeLocked 在Close期间执行终检、延迟字体子集落盘、展开后置字典依赖、写出或闭合剩余索引、释放提示、关系与内容类型表并关闭ZIP
@@ -4104,7 +4151,7 @@ func (w *StreamWriter) writeZIPPayloadLocked(ctx context.Context, entryName stri
 	precompressed := isPrecompressedMediaEntry(entryName)
 	if w.earlyContentTypes && w.compression == CompressionDeflate && !precompressed && len(data) <= compressionBufferLimit {
 		if w.deflater == nil {
-			fw, err := flate.NewWriter(io.Discard, flate.DefaultCompression)
+			fw, err := acquireFlateWriter(flate.DefaultCompression)
 			if err != nil {
 				return err
 			}
@@ -4155,67 +4202,6 @@ func (s *streamPieceSink) pieceSize() int64 {
 		return streamEarlyAutoPieceBytes
 	}
 	return 0
-}
-
-// Write 接收流式编码器输出的字节块，无分片Deflate直写、无分片Store/Optimize受控缓冲走CreateRaw、分片模式滞后冲刷上一满片消除0字节尾片
-// 入参: p 待写字节切片
-// 返回: int 已接收字节数, error 预算、取消或ZIP写出错误
-func (s *streamPieceSink) Write(p []byte) (int, error) {
-	if err := checkContext(s.ctx); err != nil {
-		return 0, err
-	}
-	if int64(len(p)) > s.maxBytes-s.written {
-		return 0, fmt.Errorf("%w: streaming image exceeds byte budget", ErrLimit)
-	}
-	pieceLimit := s.pieceSize()
-	if pieceLimit == 0 && s.writer.compression == CompressionDeflate {
-		if s.direct == nil {
-			if s.writer.entryCount >= streamMaxPhysicalEntries(s.writer.limits.MaxPartCount) {
-				return 0, fmt.Errorf("%w: stream ZIP entry count", ErrLimit)
-			}
-			s.writer.entryCount++
-			method := zip.Deflate
-			if isPrecompressedMediaEntry(s.part) {
-				method = zip.Store
-			}
-			header := zip.FileHeader{Name: strings.TrimPrefix(s.part, "/"), Method: method, Modified: s.writer.fixedTime}
-			s.touched = true
-			out, err := s.writer.archive.CreateHeader(&header)
-			if err != nil {
-				return 0, err
-			}
-			s.direct = out
-		}
-		n, err := s.direct.Write(p)
-		s.written += int64(n)
-		return n, err
-	}
-	if pieceLimit == 0 {
-		n, err := s.buf.Write(p)
-		s.written += int64(n)
-		return n, err
-	}
-	limit := int(pieceLimit)
-	total := 0
-	for len(p) > 0 {
-		space := limit - s.buf.Len()
-		if space == 0 {
-			name := strings.TrimPrefix(s.part, "/") + "/[" + strconv.Itoa(s.pieceIdx) + "].piece"
-			s.touched = true
-			if err := s.writer.writeZIPPayloadLocked(s.ctx, name, s.buf.Bytes()); err != nil {
-				return total, err
-			}
-			s.buf.Reset()
-			s.pieceIdx++
-			space = limit
-		}
-		take := min(len(p), space)
-		s.buf.Write(p[:take])
-		p = p[take:]
-		total += take
-		s.written += int64(take)
-	}
-	return total, nil
 }
 
 // finish 刷写剩余分片或Store/Optimize整部件缓冲至底层ZIP流，复用writeZIPBufferEntry与prepareRawZIPHeader保持时间戳和UTF-8标志一致
@@ -4885,13 +4871,13 @@ func (w *StreamWriter) validateStreamNavigationAndStoriesLocked(ctx context.Cont
 		if linkExternal(value) {
 			return nil
 		}
-		uri, err := url.Parse(value)
+		escapedPath, fragment, _, err := parseInternalURI(value)
 		if err != nil {
 			return fmt.Errorf("%w: navigation URI: %w", ErrInvalid, err)
 		}
 		targetPart := sourcePart
-		if uri.Path != "" {
-			targetPart, err = resolvePart(sourcePart, uri.EscapedPath())
+		if escapedPath != "" {
+			targetPart, err = resolvePart(sourcePart, escapedPath)
 			if err != nil {
 				return err
 			}
@@ -4903,16 +4889,16 @@ func (w *StreamWriter) validateStreamNavigationAndStoriesLocked(ctx context.Cont
 				return fmt.Errorf("%w: navigation target part %s does not exist", ErrInvalid, targetPart)
 			}
 		}
-		if uri.Fragment == "" {
+		if fragment == "" {
 			return nil
 		}
-		if linkPageNumber(uri.Fragment) {
+		if linkPageNumber(fragment) {
 			if kind != createdNavigationSequence {
 				return fmt.Errorf("%w: M9.8 page address must target the fixed document sequence", ErrInvalid)
 			}
-			number, parseErr := strconv.ParseUint(uri.Fragment, 10, 64)
+			number, parseErr := strconv.ParseUint(fragment, 10, 64)
 			if parseErr != nil || number < 1 || number > uint64(len(w.allPages)) {
-				return fmt.Errorf("%w: navigation page number #%s out of range (1..%d)", ErrInvalid, uri.Fragment, len(w.allPages))
+				return fmt.Errorf("%w: navigation page number #%s out of range (1..%d)", ErrInvalid, fragment, len(w.allPages))
 			}
 			return nil
 		}
@@ -4921,12 +4907,12 @@ func (w *StreamWriter) validateStreamNavigationAndStoriesLocked(ctx context.Cont
 		}
 		if kind == createdNavigationDocument {
 			docIdx := docIndexByKey[targetKey]
-			if !docTargets[docIdx][uri.Fragment] {
-				return fmt.Errorf("%w: navigation LinkTarget %q does not exist in %s", ErrInvalid, uri.Fragment, targetPart)
+			if !docTargets[docIdx][fragment] {
+				return fmt.Errorf("%w: navigation LinkTarget %q does not exist in %s", ErrInvalid, fragment, targetPart)
 			}
 		} else if kind == createdNavigationSequence {
-			if !allTargets[uri.Fragment] {
-				return fmt.Errorf("%w: navigation LinkTarget %q does not exist in %s", ErrInvalid, uri.Fragment, targetPart)
+			if !allTargets[fragment] {
+				return fmt.Errorf("%w: navigation LinkTarget %q does not exist in %s", ErrInvalid, fragment, targetPart)
 			}
 		}
 		return nil
@@ -5352,6 +5338,23 @@ func (w *StreamWriter) commitNameLocked(pattern, part string) {
 	}
 }
 
+// releasePoolsLocked 幂等归还流式写出器借用的flate压缩器与写入缓冲区，调用方须持有写出器锁
+func (w *StreamWriter) releasePoolsLocked() {
+	if w.optimizer != nil {
+		releaseFlateWriter(flate.BestCompression, w.optimizer)
+		w.optimizer = nil
+	}
+	if w.deflater != nil {
+		releaseFlateWriter(flate.DefaultCompression, w.deflater)
+		w.deflater = nil
+	}
+	if w.copyBufHolder != nil {
+		releaseWriteCopyBuf(w.copyBufHolder)
+		w.copyBufHolder = nil
+		w.copyBuf = nil
+	}
+}
+
 // precompressPagePayload 使用池化Deflate写入器无锁预压缩单页数据并计算CRC32，供StreamWriter直接CreateRaw落盘
 // 入参: ctx 已规范化取消Context, data 未压缩FixedPage字节, mode 压缩策略
 // 返回: []byte 最终ZIP条目载荷, uint32 CRC32校验值, uint16 ZIP压缩方法, bool 是否成功预压缩, error 取消错误
@@ -5366,21 +5369,15 @@ func precompressPagePayload(ctx context.Context, data []byte, mode Compression) 
 	if err != nil {
 		return nil, 0, 0, false, err
 	}
-	pool := &xpsgoPrecompDeflatePool
 	level := flate.DefaultCompression
 	if mode == CompressionOptimize {
-		pool = &xpsgoPrecompBestPool
 		level = flate.BestCompression
 	}
-	var fw *flate.Writer
-	if v := pool.Get(); v != nil {
-		fw = v.(*flate.Writer)
-	} else {
-		fw, err = flate.NewWriter(io.Discard, level)
-		if err != nil {
-			return nil, 0, 0, false, nil
-		}
+	fw, err := acquireFlateWriter(level)
+	if err != nil {
+		return nil, 0, 0, false, nil
 	}
+	copyBufHolder := acquireWriteCopyBuf()
 	var out compressionBuffer
 	limit := compressionBufferLimit
 	if mode == CompressionOptimize && len(data) > 0 && len(data)-1 < limit {
@@ -5388,11 +5385,10 @@ func precompressPagePayload(ctx context.Context, data []byte, mode Compression) 
 	}
 	out.reset(limit)
 	fw.Reset(&out)
-	var copyBuf [32 << 10]byte
-	writeErr := writeCompressionInput(fw, bytes.NewReader(data), copyBuf[:], ctx)
+	writeErr := writeCompressionInput(fw, bytes.NewReader(data), *copyBufHolder, ctx)
 	closeErr := fw.Close()
-	fw.Reset(io.Discard)
-	pool.Put(fw)
+	releaseFlateWriter(level, fw)
+	releaseWriteCopyBuf(copyBufHolder)
 	if err := checkContext(ctx); err != nil {
 		return nil, 0, 0, false, err
 	}

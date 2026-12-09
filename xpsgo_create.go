@@ -29,7 +29,6 @@ import (
 	"maps"
 	"math"
 	"mime"
-	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -241,40 +240,6 @@ func (p *Package) AddDocument(part string) (int, error) {
 	return p.addDocumentLocked(part)
 }
 
-// addDocumentLocked 在调用方持有包写锁时新增固定文档
-// 入参: part 文档部件URI，空值自动分配
-// 返回: int 新文档序号, error 名称冲突、编辑许可或资源错误
-func (p *Package) addDocumentLocked(part string) (int, error) {
-	pattern := ""
-	if part == "" {
-		pattern = "/Documents/%d/FixedDoc.fdoc"
-		var err error
-		part, err = p.newName(pattern, nil)
-		if err != nil {
-			return 0, err
-		}
-	}
-	canonical, err := opcPartName(part)
-	if err != nil {
-		return 0, err
-	}
-	if err := p.available(canonical); err != nil {
-		return 0, err
-	}
-	if err := p.editable(canonical, p.sequence); err != nil {
-		return 0, err
-	}
-	if len(p.names) >= p.limits.MaxPartCount-1 {
-		return 0, fmt.Errorf("%w: package part count", ErrLimit)
-	}
-	p.documents = append(p.documents, Document{Part: canonical})
-	p.registerName(canonical)
-	p.layout[strings.ToLower(canonical)] = true
-	p.dirty[strings.ToLower(p.sequence)] = true
-	p.commitName(pattern, canonical)
-	return len(p.documents) - 1, nil
-}
-
 // AddPage 将类型化页面加入默认首文档，包尚无文档时自动创建首文档并在失败时回滚
 // 入参: ctx 取消Context，nil采用Background, page 页面模型，Part为空时自动分配
 // 返回: int 新页面在首文档内的序号, error 模型、名称、编码、取消或资源错误
@@ -315,62 +280,6 @@ func (p *Package) AddPageTo(ctx context.Context, docIndex int, page *Page) (int,
 	}
 	defer p.mu.Unlock()
 	return p.addPageLocked(ctx, docIndex, page)
-}
-
-// addPageLocked 在调用方持有包写锁时编码并将页面加入指定文档
-// 入参: ctx 取消Context, docIndex 文档序号, page 页面模型
-// 返回: int 新页面在文档内的序号, error 模型、名称、编码、取消或资源错误
-func (p *Package) addPageLocked(ctx context.Context, docIndex int, page *Page) (int, error) {
-	if err := checkContext(ctx); err != nil {
-		return 0, err
-	}
-	if docIndex < 0 || docIndex >= len(p.documents) || page == nil {
-		return 0, fmt.Errorf("%w: document index or page", ErrInvalid)
-	}
-	if err := p.editable(p.documents[docIndex].Part); err != nil {
-		return 0, err
-	}
-	if p.pageCount >= p.limits.MaxPageCount {
-		return 0, fmt.Errorf("%w: page count", ErrLimit)
-	}
-	value := *page
-	pattern := ""
-	if value.Part == "" {
-		base := p.documents[docIndex].Part
-		base = base[:strings.LastIndexByte(base, '/')+1]
-		pattern = base + "Pages/%d.fpage"
-		var err error
-		value.Part, err = p.newName(pattern, ctx)
-		if err != nil {
-			return 0, err
-		}
-	}
-	part, err := opcPartName(value.Part)
-	if err != nil {
-		return 0, err
-	}
-	if err := p.available(part); err != nil {
-		return 0, err
-	}
-	if err := p.editable(part); err != nil {
-		return 0, err
-	}
-	value.Part = part
-	if err := p.mutateWithDiscardSync(func(target *Package) error {
-		targets, err := target.storePage(&value, docIndex, -1, ctx)
-		if err != nil {
-			return err
-		}
-		target.layout[strings.ToLower(part)] = true
-		target.documents[docIndex].Pages = append(target.documents[docIndex].Pages, PageReference{Part: part, Width: value.Width, Height: value.Height, LinkTargets: targets})
-		target.pageCount++
-		target.dirty[strings.ToLower(target.documents[docIndex].Part)] = true
-		target.commitName(pattern, part)
-		return nil
-	}); err != nil {
-		return 0, err
-	}
-	return len(p.documents[docIndex].Pages) - 1, nil
 }
 
 // AddFont 校验字体嵌入许可后按唯一GUID路径混淆存入包中，禁止嵌入的字体返回ErrRestricted
@@ -453,6 +362,523 @@ func (p *Package) AddFontWithOptions(ctx context.Context, data []byte, options *
 		return fmt.Sprintf("%s#%d", part, collectionIndex), nil
 	}
 	return part, nil
+}
+
+// AddImage 按魔数识别PNG、JPEG、TIFF或JPEG XR图像并分配唯一路径存入包中
+// 入参: data 原始图像字节
+// 返回: string 图像部件的包根URI, error 格式、预算或名称冲突错误
+func (p *Package) AddImage(data []byte) (string, error) {
+	return p.AddImageWithOptions(context.Background(), data, nil)
+}
+
+// AddImageWithOptions 按魔数识别图像并支持内容去重后存入包中
+// 入参: ctx 取消Context，nil采用Background, data 原始图像字节, options 嵌入选项，nil禁用去重
+// 返回: string 图像部件的包根URI, error 格式、预算、取消或名称冲突错误
+func (p *Package) AddImageWithOptions(ctx context.Context, data []byte, options *AddImageOptions) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	if len(data) == 0 {
+		return "", fmt.Errorf("%w: empty image data", ErrInvalid)
+	}
+	media, ext, err := detectImageFormat(data)
+	if err != nil {
+		return "", err
+	}
+	return p.storeDeduplicatedResourceLocked(ctx, "/Resources/Images/%d."+ext, media, data, options != nil && options.Deduplicate)
+}
+
+// AddGoImage 将Go标准图像按指定格式、质量、分辨率与ICC配置编码并嵌入包中，支持内容去重
+// 入参: ctx 取消Context，nil采用Background, img 标准Go图像, options 编码与去重选项，nil自动选择格式
+// 返回: string 图像部件的包根URI, error 编码、许可、预算或取消错误
+func (p *Package) AddGoImage(ctx context.Context, img image.Image, options *ImageEncodeOptions) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	data, media, ext, err := encodeGoImageWithLimits(ctx, img, options, p.limits.MaxPartBytes, p.maxImagePixels)
+	if err != nil {
+		return "", err
+	}
+	return p.storeDeduplicatedResourceLocked(ctx, "/Resources/Images/%d."+ext, media, data, options != nil && options.Deduplicate)
+}
+
+// AddImageFromRows 通过逐行流式回调对接jxrgo.EncodeRows编码为JPEG XR图像并嵌入包中
+// 入参: ctx 取消Context，nil采用Background, info JPEG XR图像头信息, read 按行读取回调, options JPEG XR编码选项，nil采用默认值
+// 返回: string 图像部件的包根URI, error 编码、预算或取消错误
+func (p *Package) AddImageFromRows(ctx context.Context, info jxrgo.Info, read jxrgo.RasterRowReader, options *jxrgo.EncodeOptions) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if read == nil {
+		return "", fmt.Errorf("%w: missing row reader", ErrInvalid)
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	if err := validateImageRowsInfoLimits(info, p.maxImagePixels); err != nil {
+		return "", err
+	}
+	var cfg jxrgo.EncodeOptions
+	if options != nil {
+		cfg = *options
+	}
+	if cfg.MaxOutputBytes == 0 || cfg.MaxOutputBytes > uint64(p.limits.MaxPartBytes) {
+		cfg.MaxOutputBytes = uint64(p.limits.MaxPartBytes)
+	}
+	if cfg.Limits.MaxPixels == 0 || cfg.Limits.MaxPixels > p.maxImagePixels {
+		cfg.Limits.MaxPixels = p.maxImagePixels
+	}
+	var buf bytes.Buffer
+	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
+	if err := jxrgo.EncodeRows(ctx, &counted, info, read, &cfg); err != nil {
+		return "", err
+	}
+	return p.storeAllocatedResourceLocked(ctx, "/Resources/Images/%d.jxr", "image/vnd.ms-photo", buf.Bytes())
+}
+
+// AddPNGFromRows 通过逐行扫描回调流式编码标准PNG图像并嵌入包中
+// 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、分辨率与ICC配置, readRow 按零基行号填充原始扫描行的回调
+// 返回: string 图像部件的包根URI, error 参数、回调、编码、预算或取消错误
+func (p *Package) AddPNGFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if readRow == nil {
+		return "", fmt.Errorf("%w: missing PNG row reader", ErrInvalid)
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	var buf bytes.Buffer
+	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
+	if err := encodePNGFromRowsTo(ctx, &counted, options, p.maxImagePixels, readRow); err != nil {
+		return "", err
+	}
+	return p.storeAllocatedResourceLocked(ctx, "/Resources/Images/%d.png", "image/png", buf.Bytes())
+}
+
+// AddTIFFFromRows 通过逐行扫描回调按多Strip编码Little-Endian Baseline TIFF并嵌入包中
+// 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、压缩方式、分辨率与ICC配置, readRow 按零基行号填充原始像素的回调，16位样本按大端字节序
+// 返回: string 图像部件的包根URI, error 参数、回调、编码、预算或取消错误
+func (p *Package) AddTIFFFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if readRow == nil {
+		return "", fmt.Errorf("%w: missing TIFF row reader", ErrInvalid)
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	var buf bytes.Buffer
+	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
+	if err := encodeTIFFFromRowsTo(ctx, &counted, options, p.limits.MaxPartBytes, p.maxImagePixels, readRow); err != nil {
+		return "", err
+	}
+	return p.storeAllocatedResourceLocked(ctx, "/Resources/Images/%d.tif", "image/tiff", buf.Bytes())
+}
+
+// AddColorProfile 校验ICC颜色配置文件并分配唯一路径存入包中
+// 入参: data 原始ICC颜色配置文件字节
+// 返回: string 配置文件部件的包根URI, error 格式、预算或名称冲突错误
+func (p *Package) AddColorProfile(data []byte) (string, error) {
+	return p.AddColorProfileWithOptions(context.Background(), data, false)
+}
+
+// AddColorProfileWithOptions 校验ICC颜色配置文件并支持按内容去重后存入包中
+// 入参: ctx 取消Context，nil采用Background, data 原始ICC颜色配置文件字节, deduplicate 是否按内容去重复用已有部件
+// 返回: string 配置文件部件的包根URI, error 格式、预算、取消或名称冲突错误
+func (p *Package) AddColorProfileWithOptions(ctx context.Context, data []byte, deduplicate bool) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	if len(data) == 0 {
+		return "", fmt.Errorf("%w: empty color profile data", ErrInvalid)
+	}
+	if int64(len(data)) > p.limits.MaxPartBytes {
+		return "", fmt.Errorf("%w: color profile byte budget", ErrLimit)
+	}
+	if _, err := validateCreatedICCProfile(data, ctx); err != nil {
+		return "", err
+	}
+	return p.storeDeduplicatedResourceLocked(ctx, "/Resources/Profiles/%d.icc", "application/vnd.ms-color.iccprofile", data, deduplicate)
+}
+
+// AddResourceDictionary 编码共享远程资源字典并分配唯一部件路径存入包中
+// 入参: ctx 取消Context，nil采用Background, dict 资源字典模型，Source必须为空
+// 返回: string 资源字典部件的包根URI, error 模型、编码、预算或取消错误
+func (p *Package) AddResourceDictionary(ctx context.Context, dict *ResourceDictionary) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if dict == nil {
+		return "", fmt.Errorf("%w: nil resource dictionary", ErrInvalid)
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	const pattern = "/Resources/Dictionaries/%d.dict"
+	part, err := p.newName(pattern, ctx)
+	if err != nil {
+		return "", err
+	}
+	_, data, err := encodeResourceDictionaryTree(ctx, dict, &EncodeOptions{Format: p.format, Limits: p.limits, Part: part, Compact: p.compact})
+	if err != nil {
+		return "", err
+	}
+	if err := p.editable(part); err != nil {
+		return "", err
+	}
+	if err := p.storePart(part, resourceDictionaryContentType, data, false); err != nil {
+		return "", err
+	}
+	p.commitName(pattern, part)
+	return part, nil
+}
+
+// SetPart 新增或替换资源及扩展部件，名称与数据独立保存，不允许覆盖受文档模型管理的部件
+// 入参: part 部件URI, media 内容类型, data 部件内容
+// 返回: error 名称、媒体类型、冲突或预算错误
+func (p *Package) SetPart(part, media string, data []byte) error {
+	if err := p.lock(); err != nil {
+		return err
+	}
+	defer p.mu.Unlock()
+	canonical, err := opcPartName(part)
+	if err != nil {
+		return err
+	}
+	if p.managed(canonical) || opcRelationshipName(canonical) {
+		return fmt.Errorf("%w: managed package part", ErrInvalid)
+	}
+	if err := p.editable(canonical); err != nil {
+		return err
+	}
+	if err := p.store(canonical, media, data); err != nil {
+		return err
+	}
+	delete(p.deleted, strings.ToLower(canonical))
+	return nil
+}
+
+// ReadPart 返回已经存入模型的页面、资源或扩展部件副本，生成的索引与关系通过Reader读取
+// 入参: part 部件URI
+// 返回: []byte 独立数据, error 名称或部件不存在错误
+func (p *Package) ReadPart(part string) ([]byte, error) {
+	if err := p.lock(); err != nil {
+		return nil, err
+	}
+	defer p.mu.Unlock()
+	canonical, err := opcPartName(part)
+	if err != nil {
+		return nil, err
+	}
+	value, exists := p.parts[strings.ToLower(canonical)]
+	if !exists {
+		return nil, fmt.Errorf("%w: missing package part %s", ErrInvalid, canonical)
+	}
+	return bytes.Clone(value.data), nil
+}
+
+// Reader 生成独立只读快照并校验固定布局与资源关系，不压缩生成中间ZIP，不接管原模型生命周期
+// 入参: ctx 取消Context，nil采用Background
+// 返回: *Reader 独立快照, error 标准结构、资源或取消错误
+func (p *Package) Reader(ctx context.Context) (*Reader, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := p.lock(); err != nil {
+		return nil, err
+	}
+	snapshot := p.snapshot()
+	p.mu.Unlock()
+	return snapshot.reader(ctx)
+}
+
+// Write 校验完整只读快照后写出包，启用SubsetFonts时仅对临时副本子集化而不修改原包
+// 入参: ctx 取消Context，nil采用Background, output 输出流, options 写出选项，nil采用默认值
+// 返回: int64 已写字节数, error 校验、子集化、取消、压缩或输出错误
+func (p *Package) Write(ctx context.Context, output io.Writer, options *WriteOptions) (int64, error) {
+	ctx = normalizeContext(ctx)
+	if output == nil || !validPackageWriteOptions(options) {
+		return 0, fmt.Errorf("%w: package write parameters", ErrInvalid)
+	}
+	r, flush, err := p.writeReader(ctx, options)
+	if err != nil {
+		return 0, err
+	}
+	defer r.Close()
+	written, err := r.Write(ctx, output, options)
+	if err != nil {
+		return written, err
+	}
+	flush()
+	return written, nil
+}
+
+// WriteFile 校验完整只读快照后写出到目标文件，写出或关闭失败时清理新建残缺文件
+// 入参: ctx 取消Context，nil采用Background, path 目标文件路径, options 写出选项，nil采用默认值
+// 返回: error 参数、校验、子集化、取消或文件写入错误
+func (p *Package) WriteFile(ctx context.Context, path string, options *WriteOptions) error {
+	ctx = normalizeContext(ctx)
+	if path == "" || !validPackageWriteOptions(options) {
+		return fmt.Errorf("%w: package write parameters", ErrInvalid)
+	}
+	r, flush, err := p.writeReader(ctx, options)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	_, writeErr := r.Write(ctx, file, options)
+	closeErr := file.Close()
+	if writeErr != nil {
+		_ = os.Remove(path)
+		return writeErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(path)
+		return closeErr
+	}
+	flush()
+	return nil
+}
+
+// WriteTo 将当前模型写入输出流，不关闭调用方输出流
+// 入参: output 输出流
+// 返回: int64 已写字节数, error 校验或写出错误
+func (p *Package) WriteTo(output io.Writer) (int64, error) {
+	return p.Write(context.Background(), output, nil)
+}
+
+// NewPage 创建页面模型，方言留空以继承目标包格式，尺寸与语言在编码时校验
+// 入参: width 页面宽度, height 页面高度，均以1/96英寸计, language 页面语言
+// 返回: *Page 页面模型
+func NewPage(width, height float64, language string) *Page {
+	box := Rect{Width: width, Height: height}
+	return &Page{Width: width, Height: height, Language: language, ContentBox: box, BleedBox: box}
+}
+
+// NewCanvas 创建采用标准缺省属性的不透明画布
+// 返回: *Canvas 画布模型
+func NewCanvas() *Canvas {
+	return &Canvas{ElementProperties: ElementProperties{Opacity: 1}}
+}
+
+// NewPath 创建采用标准缺省描边参数的不透明路径，不自动添加填充或描边画刷
+// 入参: data 路径几何，nil表示未指定
+// 返回: *Path 路径模型
+func NewPath(data *Geometry) *Path {
+	return &Path{ElementProperties: ElementProperties{Opacity: 1}, Data: data, StrokeThickness: 1, StrokeMiterLimit: 10, StrokeDashCap: LineCapFlat, StrokeStartLineCap: LineCapFlat, StrokeEndLineCap: LineCapFlat, StrokeLineJoin: LineJoinMiter}
+}
+
+// NewGlyphs 创建采用标准缺省属性的字形模型，不执行排版或字体查询
+// 入参: fontURI 字体URI, size 字号，以1/96英寸计, text 文字，不含标记转义前缀
+// 返回: *Glyphs 字形模型
+func NewGlyphs(fontURI string, size float64, text string) *Glyphs {
+	return &Glyphs{ElementProperties: ElementProperties{Opacity: 1}, FontURI: fontURI, FontRenderingEmSize: size, Text: text, StyleSimulations: StyleSimulationNone}
+}
+
+// NewBrush 创建不透明画刷模型，插值和延展方式采用标准缺省值，具体内容由调用方填充
+// 入参: kind 画刷种类
+// 返回: *Brush 画刷模型
+func NewBrush(kind BrushKind) *Brush {
+	return &Brush{Kind: kind, Opacity: 1}
+}
+
+// SolidBrush 将标准颜色转换为精确8位sRGB纯色画刷，nil返回全透明黑色画刷
+// 入参: c 标准颜色值，nil表示全透明黑色
+// 返回: *Brush 纯色画刷模型
+func SolidBrush(c color.Color) *Brush {
+	return &Brush{Kind: BrushSolidColor, Opacity: 1, Color: colorToSRGB(c)}
+}
+
+// ImageBrush 创建不透明非平铺图像画刷
+// 入参: imageURI 图像部件URI, viewbox 源图像区域, viewport 目标绘制区域
+// 返回: *Brush 图像画刷模型
+func ImageBrush(imageURI string, viewbox, viewport Rect) *Brush {
+	return &Brush{Kind: BrushImage, Opacity: 1, ImageSource: imageURI, Viewbox: viewbox, Viewport: viewport, TileMode: TileNone}
+}
+
+// AddText 向页面追加文字字形元素，fill为nil时默认使用纯黑画刷，页面为nil时返回nil
+// 入参: fontURI 字体部件URI, origin 基线起点坐标, size 字号，以1/96英寸计, text 文字内容, fill 填充颜色
+// 返回: *Glyphs 新建并已追加的字形元素
+func (p *Page) AddText(fontURI string, origin Point, size float64, text string, fill color.Color) *Glyphs {
+	if p == nil {
+		return nil
+	}
+	if fill == nil {
+		fill = color.Black
+	}
+	glyphs := NewGlyphs(fontURI, size, text)
+	glyphs.Origin = origin
+	glyphs.Fill = SolidBrush(fill)
+	p.Elements = append(p.Elements, glyphs)
+	return glyphs
+}
+
+// AddPath 向页面追加路径元素，页面为nil时返回nil
+// 入参: data 路径几何，nil表示未指定, fill 填充画刷, stroke 描边画刷
+// 返回: *Path 新建并已追加的路径元素
+func (p *Page) AddPath(data *Geometry, fill, stroke *Brush) *Path {
+	if p == nil {
+		return nil
+	}
+	path := NewPath(data)
+	path.Fill, path.Stroke = fill, stroke
+	p.Elements = append(p.Elements, path)
+	return path
+}
+
+// AddImage 向页面追加覆盖目标区域的矩形图像路径元素，页面为nil时返回nil
+// 入参: imageURI 图像部件URI, viewbox 源图像裁切区域, viewport 目标页面矩形区域
+// 返回: *Path 新建并已追加的图像路径元素
+func (p *Page) AddImage(imageURI string, viewbox, viewport Rect) *Path {
+	if p == nil {
+		return nil
+	}
+	geometry := &Geometry{
+		FillRule: GeometryEvenOdd,
+		Figures: []GeometryFigure{{
+			StartPoint: Point{X: viewport.X, Y: viewport.Y},
+			IsClosed:   true,
+			IsFilled:   true,
+			Segments: []GeometrySegment{
+				{Kind: GeometryLine, Point: Point{X: viewport.X + viewport.Width, Y: viewport.Y}, IsStroked: true},
+				{Kind: GeometryLine, Point: Point{X: viewport.X + viewport.Width, Y: viewport.Y + viewport.Height}, IsStroked: true},
+				{Kind: GeometryLine, Point: Point{X: viewport.X, Y: viewport.Y + viewport.Height}, IsStroked: true},
+			},
+		}},
+	}
+	return p.AddPath(geometry, ImageBrush(imageURI, viewbox, viewport), nil)
+}
+
+// AddCanvas 向页面追加不透明画布容器元素，页面为nil时返回nil
+// 返回: *Canvas 新建并已追加的画布元素
+func (p *Page) AddCanvas() *Canvas {
+	if p == nil {
+		return nil
+	}
+	canvas := NewCanvas()
+	p.Elements = append(p.Elements, canvas)
+	return canvas
+}
+
+// addDocumentLocked 在调用方持有包写锁时新增固定文档
+// 入参: part 文档部件URI，空值自动分配
+// 返回: int 新文档序号, error 名称冲突、编辑许可或资源错误
+func (p *Package) addDocumentLocked(part string) (int, error) {
+	pattern := ""
+	if part == "" {
+		pattern = "/Documents/%d/FixedDoc.fdoc"
+		var err error
+		part, err = p.newName(pattern, nil)
+		if err != nil {
+			return 0, err
+		}
+	}
+	canonical, err := opcPartName(part)
+	if err != nil {
+		return 0, err
+	}
+	if err := p.available(canonical); err != nil {
+		return 0, err
+	}
+	if err := p.editable(canonical, p.sequence); err != nil {
+		return 0, err
+	}
+	if len(p.names) >= p.limits.MaxPartCount-1 {
+		return 0, fmt.Errorf("%w: package part count", ErrLimit)
+	}
+	p.documents = append(p.documents, Document{Part: canonical})
+	p.registerName(canonical)
+	p.layout[strings.ToLower(canonical)] = true
+	p.dirty[strings.ToLower(p.sequence)] = true
+	p.commitName(pattern, canonical)
+	return len(p.documents) - 1, nil
+}
+
+// addPageLocked 在调用方持有包写锁时编码并将页面加入指定文档
+// 入参: ctx 取消Context, docIndex 文档序号, page 页面模型
+// 返回: int 新页面在文档内的序号, error 模型、名称、编码、取消或资源错误
+func (p *Package) addPageLocked(ctx context.Context, docIndex int, page *Page) (int, error) {
+	if err := checkContext(ctx); err != nil {
+		return 0, err
+	}
+	if docIndex < 0 || docIndex >= len(p.documents) || page == nil {
+		return 0, fmt.Errorf("%w: document index or page", ErrInvalid)
+	}
+	if err := p.editable(p.documents[docIndex].Part); err != nil {
+		return 0, err
+	}
+	if p.pageCount >= p.limits.MaxPageCount {
+		return 0, fmt.Errorf("%w: page count", ErrLimit)
+	}
+	value := *page
+	pattern := ""
+	if value.Part == "" {
+		base := p.documents[docIndex].Part
+		base = base[:strings.LastIndexByte(base, '/')+1]
+		pattern = base + "Pages/%d.fpage"
+		var err error
+		value.Part, err = p.newName(pattern, ctx)
+		if err != nil {
+			return 0, err
+		}
+	}
+	part, err := opcPartName(value.Part)
+	if err != nil {
+		return 0, err
+	}
+	if err := p.available(part); err != nil {
+		return 0, err
+	}
+	if err := p.editable(part); err != nil {
+		return 0, err
+	}
+	value.Part = part
+	if err := p.mutateWithDiscardSync(func(target *Package) error {
+		targets, err := target.storePage(&value, docIndex, -1, ctx)
+		if err != nil {
+			return err
+		}
+		target.layout[strings.ToLower(part)] = true
+		target.documents[docIndex].Pages = append(target.documents[docIndex].Pages, PageReference{Part: part, Width: value.Width, Height: value.Height, LinkTargets: targets})
+		target.pageCount++
+		target.dirty[strings.ToLower(target.documents[docIndex].Part)] = true
+		target.commitName(pattern, part)
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	return len(p.documents[docIndex].Pages) - 1, nil
 }
 
 // fontFaceHasVectorOutline 判断OpenType或TrueType字体面是否包含矢量字形轮廓表
@@ -799,136 +1225,6 @@ func (p *Package) findDuplicatePartLocked(media string, data []byte) (string, bo
 	return "", false
 }
 
-// AddImage 按魔数识别PNG、JPEG、TIFF或JPEG XR图像并分配唯一路径存入包中
-// 入参: data 原始图像字节
-// 返回: string 图像部件的包根URI, error 格式、预算或名称冲突错误
-func (p *Package) AddImage(data []byte) (string, error) {
-	return p.AddImageWithOptions(context.Background(), data, nil)
-}
-
-// AddImageWithOptions 按魔数识别图像并支持内容去重后存入包中
-// 入参: ctx 取消Context，nil采用Background, data 原始图像字节, options 嵌入选项，nil禁用去重
-// 返回: string 图像部件的包根URI, error 格式、预算、取消或名称冲突错误
-func (p *Package) AddImageWithOptions(ctx context.Context, data []byte, options *AddImageOptions) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	if len(data) == 0 {
-		return "", fmt.Errorf("%w: empty image data", ErrInvalid)
-	}
-	media, ext, err := detectImageFormat(data)
-	if err != nil {
-		return "", err
-	}
-	return p.storeDeduplicatedResourceLocked(ctx, "/Resources/Images/%d."+ext, media, data, options != nil && options.Deduplicate)
-}
-
-// AddGoImage 将Go标准图像按指定格式、质量、分辨率与ICC配置编码并嵌入包中，支持内容去重
-// 入参: ctx 取消Context，nil采用Background, img 标准Go图像, options 编码与去重选项，nil自动选择格式
-// 返回: string 图像部件的包根URI, error 编码、许可、预算或取消错误
-func (p *Package) AddGoImage(ctx context.Context, img image.Image, options *ImageEncodeOptions) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	data, media, ext, err := encodeGoImageWithLimits(ctx, img, options, p.limits.MaxPartBytes, p.maxImagePixels)
-	if err != nil {
-		return "", err
-	}
-	return p.storeDeduplicatedResourceLocked(ctx, "/Resources/Images/%d."+ext, media, data, options != nil && options.Deduplicate)
-}
-
-// AddImageFromRows 通过逐行流式回调对接jxrgo.EncodeRows编码为JPEG XR图像并嵌入包中
-// 入参: ctx 取消Context，nil采用Background, info JPEG XR图像头信息, read 按行读取回调, options JPEG XR编码选项，nil采用默认值
-// 返回: string 图像部件的包根URI, error 编码、预算或取消错误
-func (p *Package) AddImageFromRows(ctx context.Context, info jxrgo.Info, read jxrgo.RasterRowReader, options *jxrgo.EncodeOptions) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if read == nil {
-		return "", fmt.Errorf("%w: missing row reader", ErrInvalid)
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	if err := validateImageRowsInfoLimits(info, p.maxImagePixels); err != nil {
-		return "", err
-	}
-	var cfg jxrgo.EncodeOptions
-	if options != nil {
-		cfg = *options
-	}
-	if cfg.MaxOutputBytes == 0 || cfg.MaxOutputBytes > uint64(p.limits.MaxPartBytes) {
-		cfg.MaxOutputBytes = uint64(p.limits.MaxPartBytes)
-	}
-	if cfg.Limits.MaxPixels == 0 || cfg.Limits.MaxPixels > p.maxImagePixels {
-		cfg.Limits.MaxPixels = p.maxImagePixels
-	}
-	var buf bytes.Buffer
-	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
-	if err := jxrgo.EncodeRows(ctx, &counted, info, read, &cfg); err != nil {
-		return "", err
-	}
-	return p.storeAllocatedResourceLocked(ctx, "/Resources/Images/%d.jxr", "image/vnd.ms-photo", buf.Bytes())
-}
-
-// AddPNGFromRows 通过逐行扫描回调流式编码标准PNG图像并嵌入包中
-// 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、分辨率与ICC配置, readRow 按零基行号填充原始扫描行的回调
-// 返回: string 图像部件的包根URI, error 参数、回调、编码、预算或取消错误
-func (p *Package) AddPNGFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if readRow == nil {
-		return "", fmt.Errorf("%w: missing PNG row reader", ErrInvalid)
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	var buf bytes.Buffer
-	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
-	if err := encodePNGFromRowsTo(ctx, &counted, options, p.maxImagePixels, readRow); err != nil {
-		return "", err
-	}
-	return p.storeAllocatedResourceLocked(ctx, "/Resources/Images/%d.png", "image/png", buf.Bytes())
-}
-
-// AddTIFFFromRows 通过逐行扫描回调按多Strip编码Little-Endian Baseline TIFF并嵌入包中
-// 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、压缩方式、分辨率与ICC配置, readRow 按零基行号填充原始像素的回调，16位样本按大端字节序
-// 返回: string 图像部件的包根URI, error 参数、回调、编码、预算或取消错误
-func (p *Package) AddTIFFFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if readRow == nil {
-		return "", fmt.Errorf("%w: missing TIFF row reader", ErrInvalid)
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	var buf bytes.Buffer
-	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
-	if err := encodeTIFFFromRowsTo(ctx, &counted, options, p.limits.MaxPartBytes, p.maxImagePixels, readRow); err != nil {
-		return "", err
-	}
-	return p.storeAllocatedResourceLocked(ctx, "/Resources/Images/%d.tif", "image/tiff", buf.Bytes())
-}
-
 // validateImageRowsInfoLimits 前置校验逐行流式编码图像头尺寸与像素预算上限
 // 入参: info JPEG XR图像头信息, maxPixels 像素总数上限
 // 返回: error 尺寸非法或像素超限错误
@@ -946,37 +1242,6 @@ func validateImageRowsInfoLimits(info jxrgo.Info, maxPixels uint64) error {
 	return nil
 }
 
-// AddColorProfile 校验ICC颜色配置文件并分配唯一路径存入包中
-// 入参: data 原始ICC颜色配置文件字节
-// 返回: string 配置文件部件的包根URI, error 格式、预算或名称冲突错误
-func (p *Package) AddColorProfile(data []byte) (string, error) {
-	return p.AddColorProfileWithOptions(context.Background(), data, false)
-}
-
-// AddColorProfileWithOptions 校验ICC颜色配置文件并支持按内容去重后存入包中
-// 入参: ctx 取消Context，nil采用Background, data 原始ICC颜色配置文件字节, deduplicate 是否按内容去重复用已有部件
-// 返回: string 配置文件部件的包根URI, error 格式、预算、取消或名称冲突错误
-func (p *Package) AddColorProfileWithOptions(ctx context.Context, data []byte, deduplicate bool) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	if len(data) == 0 {
-		return "", fmt.Errorf("%w: empty color profile data", ErrInvalid)
-	}
-	if int64(len(data)) > p.limits.MaxPartBytes {
-		return "", fmt.Errorf("%w: color profile byte budget", ErrLimit)
-	}
-	if _, err := validateCreatedICCProfile(data, ctx); err != nil {
-		return "", err
-	}
-	return p.storeDeduplicatedResourceLocked(ctx, "/Resources/Profiles/%d.icc", "application/vnd.ms-color.iccprofile", data, deduplicate)
-}
-
 // storeDeduplicatedResourceLocked 在持有写锁时按可选字节去重复用已有部件或分配路径原子存储
 // 入参: ctx 已规范化取消Context, pattern 路径模板, media 内容类型, data 资源字节, deduplicate 是否启用内容去重
 // 返回: string 资源部件URI, error 名称、预算、许可或取消错误
@@ -987,40 +1252,6 @@ func (p *Package) storeDeduplicatedResourceLocked(ctx context.Context, pattern, 
 		}
 	}
 	return p.storeAllocatedResourceLocked(ctx, pattern, media, data)
-}
-
-// AddResourceDictionary 编码共享远程资源字典并分配唯一部件路径存入包中
-// 入参: ctx 取消Context，nil采用Background, dict 资源字典模型，Source必须为空
-// 返回: string 资源字典部件的包根URI, error 模型、编码、预算或取消错误
-func (p *Package) AddResourceDictionary(ctx context.Context, dict *ResourceDictionary) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if dict == nil {
-		return "", fmt.Errorf("%w: nil resource dictionary", ErrInvalid)
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	const pattern = "/Resources/Dictionaries/%d.dict"
-	part, err := p.newName(pattern, ctx)
-	if err != nil {
-		return "", err
-	}
-	_, data, err := encodeResourceDictionaryTree(ctx, dict, &EncodeOptions{Format: p.format, Limits: p.limits, Part: part, Compact: p.compact})
-	if err != nil {
-		return "", err
-	}
-	if err := p.editable(part); err != nil {
-		return "", err
-	}
-	if err := p.storePart(part, resourceDictionaryContentType, data, false); err != nil {
-		return "", err
-	}
-	p.commitName(pattern, part)
-	return part, nil
 }
 
 // storeAllocatedResourceLocked 在持有写锁时按模板分配资源部件路径并原子存储
@@ -1058,118 +1289,6 @@ func detectImageFormat(data []byte) (string, string, error) {
 		return "image/tiff", "tif", nil
 	}
 	return "", "", fmt.Errorf("%w: unsupported image format", ErrUnsupported)
-}
-
-// SetPart 新增或替换资源及扩展部件，名称与数据独立保存，不允许覆盖受文档模型管理的部件
-// 入参: part 部件URI, media 内容类型, data 部件内容
-// 返回: error 名称、媒体类型、冲突或预算错误
-func (p *Package) SetPart(part, media string, data []byte) error {
-	if err := p.lock(); err != nil {
-		return err
-	}
-	defer p.mu.Unlock()
-	canonical, err := opcPartName(part)
-	if err != nil {
-		return err
-	}
-	if p.managed(canonical) || opcRelationshipName(canonical) {
-		return fmt.Errorf("%w: managed package part", ErrInvalid)
-	}
-	if err := p.editable(canonical); err != nil {
-		return err
-	}
-	if err := p.store(canonical, media, data); err != nil {
-		return err
-	}
-	delete(p.deleted, strings.ToLower(canonical))
-	return nil
-}
-
-// ReadPart 返回已经存入模型的页面、资源或扩展部件副本，生成的索引与关系通过Reader读取
-// 入参: part 部件URI
-// 返回: []byte 独立数据, error 名称或部件不存在错误
-func (p *Package) ReadPart(part string) ([]byte, error) {
-	if err := p.lock(); err != nil {
-		return nil, err
-	}
-	defer p.mu.Unlock()
-	canonical, err := opcPartName(part)
-	if err != nil {
-		return nil, err
-	}
-	value, exists := p.parts[strings.ToLower(canonical)]
-	if !exists {
-		return nil, fmt.Errorf("%w: missing package part %s", ErrInvalid, canonical)
-	}
-	return bytes.Clone(value.data), nil
-}
-
-// Reader 生成独立只读快照并校验固定布局与资源关系，不压缩生成中间ZIP，不接管原模型生命周期
-// 入参: ctx 取消Context，nil采用Background
-// 返回: *Reader 独立快照, error 标准结构、资源或取消错误
-func (p *Package) Reader(ctx context.Context) (*Reader, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if err := p.lock(); err != nil {
-		return nil, err
-	}
-	snapshot := p.snapshot()
-	p.mu.Unlock()
-	return snapshot.reader(ctx)
-}
-
-// Write 校验完整只读快照后写出包，启用SubsetFonts时仅对临时副本子集化而不修改原包
-// 入参: ctx 取消Context，nil采用Background, output 输出流, options 写出选项，nil采用默认值
-// 返回: int64 已写字节数, error 校验、子集化、取消、压缩或输出错误
-func (p *Package) Write(ctx context.Context, output io.Writer, options *WriteOptions) (int64, error) {
-	ctx = normalizeContext(ctx)
-	if output == nil || !validPackageWriteOptions(options) {
-		return 0, fmt.Errorf("%w: package write parameters", ErrInvalid)
-	}
-	r, flush, err := p.writeReader(ctx, options)
-	if err != nil {
-		return 0, err
-	}
-	defer r.Close()
-	written, err := r.Write(ctx, output, options)
-	if err != nil {
-		return written, err
-	}
-	flush()
-	return written, nil
-}
-
-// WriteFile 校验完整只读快照后写出到目标文件，写出或关闭失败时清理新建残缺文件
-// 入参: ctx 取消Context，nil采用Background, path 目标文件路径, options 写出选项，nil采用默认值
-// 返回: error 参数、校验、子集化、取消或文件写入错误
-func (p *Package) WriteFile(ctx context.Context, path string, options *WriteOptions) error {
-	ctx = normalizeContext(ctx)
-	if path == "" || !validPackageWriteOptions(options) {
-		return fmt.Errorf("%w: package write parameters", ErrInvalid)
-	}
-	r, flush, err := p.writeReader(ctx, options)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	file, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	_, writeErr := r.Write(ctx, file, options)
-	closeErr := file.Close()
-	if writeErr != nil {
-		_ = os.Remove(path)
-		return writeErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(path)
-		return closeErr
-	}
-	flush()
-	return nil
 }
 
 // validPackageWriteOptions 校验Package写出阶段接受的选项参数合法性
@@ -1216,13 +1335,6 @@ func (p *Package) writeReader(ctx context.Context, options *WriteOptions) (*Read
 		return nil, nil, err
 	}
 	return view, flush, nil
-}
-
-// WriteTo 将当前模型写入输出流，不关闭调用方输出流
-// 入参: output 输出流
-// 返回: int64 已写字节数, error 校验或写出错误
-func (p *Package) WriteTo(output io.Writer) (int64, error) {
-	return p.Write(context.Background(), output, nil)
 }
 
 // lock 校验可编辑包状态并获取写锁，成功后由调用方负责释放写锁
@@ -1415,48 +1527,6 @@ func createdPageTargets(root *xmlElement) []string {
 	return result
 }
 
-// NewPage 创建页面模型，方言留空以继承目标包格式，尺寸与语言在编码时校验
-// 入参: width 页面宽度, height 页面高度，均以1/96英寸计, language 页面语言
-// 返回: *Page 页面模型
-func NewPage(width, height float64, language string) *Page {
-	box := Rect{Width: width, Height: height}
-	return &Page{Width: width, Height: height, Language: language, ContentBox: box, BleedBox: box}
-}
-
-// NewCanvas 创建采用标准缺省属性的不透明画布
-// 返回: *Canvas 画布模型
-func NewCanvas() *Canvas {
-	return &Canvas{ElementProperties: ElementProperties{Opacity: 1}}
-}
-
-// NewPath 创建采用标准缺省描边参数的不透明路径，不自动添加填充或描边画刷
-// 入参: data 路径几何，nil表示未指定
-// 返回: *Path 路径模型
-func NewPath(data *Geometry) *Path {
-	return &Path{ElementProperties: ElementProperties{Opacity: 1}, Data: data, StrokeThickness: 1, StrokeMiterLimit: 10, StrokeDashCap: LineCapFlat, StrokeStartLineCap: LineCapFlat, StrokeEndLineCap: LineCapFlat, StrokeLineJoin: LineJoinMiter}
-}
-
-// NewGlyphs 创建采用标准缺省属性的字形模型，不执行排版或字体查询
-// 入参: fontURI 字体URI, size 字号，以1/96英寸计, text 文字，不含标记转义前缀
-// 返回: *Glyphs 字形模型
-func NewGlyphs(fontURI string, size float64, text string) *Glyphs {
-	return &Glyphs{ElementProperties: ElementProperties{Opacity: 1}, FontURI: fontURI, FontRenderingEmSize: size, Text: text, StyleSimulations: StyleSimulationNone}
-}
-
-// NewBrush 创建不透明画刷模型，插值和延展方式采用标准缺省值，具体内容由调用方填充
-// 入参: kind 画刷种类
-// 返回: *Brush 画刷模型
-func NewBrush(kind BrushKind) *Brush {
-	return &Brush{Kind: kind, Opacity: 1}
-}
-
-// SolidBrush 将标准颜色转换为精确8位sRGB纯色画刷，nil返回全透明黑色画刷
-// 入参: c 标准颜色值，nil表示全透明黑色
-// 返回: *Brush 纯色画刷模型
-func SolidBrush(c color.Color) *Brush {
-	return &Brush{Kind: BrushSolidColor, Opacity: 1, Color: colorToSRGB(c)}
-}
-
 // colorToSRGB 将标准颜色量化转换为8位非预乘sRGB颜色
 // 入参: c 标准颜色值
 // 返回: Color 精确8位sRGB颜色
@@ -1489,77 +1559,6 @@ func colorToSRGB(c color.Color) Color {
 // 返回: float64 精确8位sRGB分量
 func quantizeSRGB8(value float64) float64 {
 	return math.Round(value*255) / 255
-}
-
-// ImageBrush 创建不透明非平铺图像画刷
-// 入参: imageURI 图像部件URI, viewbox 源图像区域, viewport 目标绘制区域
-// 返回: *Brush 图像画刷模型
-func ImageBrush(imageURI string, viewbox, viewport Rect) *Brush {
-	return &Brush{Kind: BrushImage, Opacity: 1, ImageSource: imageURI, Viewbox: viewbox, Viewport: viewport, TileMode: TileNone}
-}
-
-// AddText 向页面追加文字字形元素，fill为nil时默认使用纯黑画刷，页面为nil时返回nil
-// 入参: fontURI 字体部件URI, origin 基线起点坐标, size 字号，以1/96英寸计, text 文字内容, fill 填充颜色
-// 返回: *Glyphs 新建并已追加的字形元素
-func (p *Page) AddText(fontURI string, origin Point, size float64, text string, fill color.Color) *Glyphs {
-	if p == nil {
-		return nil
-	}
-	if fill == nil {
-		fill = color.Black
-	}
-	glyphs := NewGlyphs(fontURI, size, text)
-	glyphs.Origin = origin
-	glyphs.Fill = SolidBrush(fill)
-	p.Elements = append(p.Elements, glyphs)
-	return glyphs
-}
-
-// AddPath 向页面追加路径元素，页面为nil时返回nil
-// 入参: data 路径几何，nil表示未指定, fill 填充画刷, stroke 描边画刷
-// 返回: *Path 新建并已追加的路径元素
-func (p *Page) AddPath(data *Geometry, fill, stroke *Brush) *Path {
-	if p == nil {
-		return nil
-	}
-	path := NewPath(data)
-	path.Fill, path.Stroke = fill, stroke
-	p.Elements = append(p.Elements, path)
-	return path
-}
-
-// AddImage 向页面追加覆盖目标区域的矩形图像路径元素，页面为nil时返回nil
-// 入参: imageURI 图像部件URI, viewbox 源图像裁切区域, viewport 目标页面矩形区域
-// 返回: *Path 新建并已追加的图像路径元素
-func (p *Page) AddImage(imageURI string, viewbox, viewport Rect) *Path {
-	if p == nil {
-		return nil
-	}
-	geometry := &Geometry{
-		FillRule: GeometryEvenOdd,
-		Figures: []GeometryFigure{{
-			StartPoint: Point{X: viewport.X, Y: viewport.Y},
-			IsClosed:   true,
-			IsFilled:   true,
-			Segments: []GeometrySegment{
-				{Kind: GeometryLine, Point: Point{X: viewport.X + viewport.Width, Y: viewport.Y}, IsStroked: true},
-				{Kind: GeometryLine, Point: Point{X: viewport.X + viewport.Width, Y: viewport.Y + viewport.Height}, IsStroked: true},
-				{Kind: GeometryLine, Point: Point{X: viewport.X, Y: viewport.Y + viewport.Height}, IsStroked: true},
-			},
-		}},
-	}
-	return p.AddPath(geometry, ImageBrush(imageURI, viewbox, viewport), nil)
-}
-
-// AddCanvas 向页面追加不透明画布容器元素，页面为nil时返回nil
-// 返回: *Canvas 新建并已追加的画布元素
-func (p *Page) AddCanvas() *Canvas {
-	if p == nil {
-		return nil
-	}
-	canvas := NewCanvas()
-	p.Elements = append(p.Elements, canvas)
-	return canvas
 }
 
 // validateRequiredResourceLinks 校验待写包全部关系分支的必要资源来源、内部目标及存在性，不解码额外资源
@@ -1701,16 +1700,16 @@ func (n *createdNavigation) target(source, value string) error {
 	if linkExternal(value) {
 		return nil
 	}
-	uri, err := url.Parse(value)
+	escapedPath, fragment, _, err := parseInternalURI(value)
 	if err != nil {
 		return fmt.Errorf("%w: navigation URI: %w", ErrInvalid, err)
 	}
-	if uri.Fragment == "" {
+	if fragment == "" {
 		return nil
 	}
 	part := source
-	if uri.Path != "" {
-		part, err = resolvePart(source, uri.EscapedPath())
+	if escapedPath != "" {
+		part, err = resolvePart(source, escapedPath)
 		if err != nil {
 			return err
 		}
@@ -1719,7 +1718,7 @@ func (n *createdNavigation) target(source, value string) error {
 	if kind == createdNavigationOther {
 		return nil
 	}
-	if linkPageNumber(uri.Fragment) {
+	if linkPageNumber(fragment) {
 		if kind != createdNavigationSequence {
 			return fmt.Errorf("%w: M9.8 page address must target the fixed document sequence", ErrInvalid)
 		}
@@ -1740,13 +1739,13 @@ func (n *createdNavigation) outlineTarget(source, value string) error {
 	if linkExternal(value) {
 		return nil
 	}
-	uri, err := url.Parse(value)
+	escapedPath, fragment, _, err := parseInternalURI(value)
 	if err != nil {
 		return fmt.Errorf("%w: outline target URI: %w", ErrInvalid, err)
 	}
 	part := source
-	if uri.Path != "" {
-		part, err = resolvePart(source, uri.EscapedPath())
+	if escapedPath != "" {
+		part, err = resolvePart(source, escapedPath)
 		if err != nil {
 			return err
 		}
@@ -1759,16 +1758,16 @@ func (n *createdNavigation) outlineTarget(source, value string) error {
 		}
 		return nil
 	}
-	if uri.Fragment == "" {
+	if fragment == "" {
 		return nil
 	}
-	if linkPageNumber(uri.Fragment) {
+	if linkPageNumber(fragment) {
 		if kind != createdNavigationSequence {
 			return fmt.Errorf("%w: M9.8 page address must target the fixed document sequence", ErrInvalid)
 		}
-		number, parseErr := strconv.ParseUint(uri.Fragment, 10, 64)
+		number, parseErr := strconv.ParseUint(fragment, 10, 64)
 		if parseErr != nil || number < 1 || number > uint64(n.pageCount) {
-			return fmt.Errorf("%w: outline page number #%s out of range (1..%d)", ErrInvalid, uri.Fragment, n.pageCount)
+			return fmt.Errorf("%w: outline page number #%s out of range (1..%d)", ErrInvalid, fragment, n.pageCount)
 		}
 		return nil
 	}
@@ -1776,12 +1775,12 @@ func (n *createdNavigation) outlineTarget(source, value string) error {
 		return fmt.Errorf("%w: M9.4 named address must target a fixed document or sequence", ErrInvalid)
 	}
 	if kind == createdNavigationDocument {
-		if !n.docTargets[partKey][uri.Fragment] {
-			return fmt.Errorf("%w: outline LinkTarget %q does not exist in %s", ErrInvalid, uri.Fragment, part)
+		if !n.docTargets[partKey][fragment] {
+			return fmt.Errorf("%w: outline LinkTarget %q does not exist in %s", ErrInvalid, fragment, part)
 		}
 	} else if kind == createdNavigationSequence {
-		if !n.allTargets[uri.Fragment] {
-			return fmt.Errorf("%w: outline LinkTarget %q does not exist in %s", ErrInvalid, uri.Fragment, part)
+		if !n.allTargets[fragment] {
+			return fmt.Errorf("%w: outline LinkTarget %q does not exist in %s", ErrInvalid, fragment, part)
 		}
 	}
 	return nil
@@ -1952,6 +1951,7 @@ func validateCreatedFontsCollect(cache *fontCache, graph *resourceGraph, format 
 	var restricted []string
 	seen := make(map[string]bool)
 	parser := newSceneParser(format, graph)
+	parser.shareSolid = true
 	remaining := cache.pkg.limits.MaxXMLNodes
 	checkedGlyphs := make(map[fontCacheKey]map[uint16]bool)
 	report := func(part, element, attr string, err error) (bool, error) {
@@ -2995,7 +2995,9 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 				}
 				continue
 			}
-			if _, err := newSceneParser(r.format, graph).parse(root); err != nil {
+			parser := newSceneParser(r.format, graph)
+			parser.shareSolid = true
+			if _, err := parser.parse(root); err != nil {
 				if retErr := report(page.Part, "FixedPage", "", err); retErr != nil {
 					return nil, nil, retErr
 				}
