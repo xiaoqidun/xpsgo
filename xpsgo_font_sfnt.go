@@ -61,12 +61,14 @@ const (
 // fontGlyphRunesLimit 限制单次GlyphRunes反向查询返回的最大Unicode码点数量，防止Format 13单组展开内存放大
 const fontGlyphRunesLimit = 1024
 
-// fontOutlineCacheMaxEntries 等常量定义单字体源轮廓与粗体轮廓缓存的有界条目与字节上限
+// fontOutlineCacheMaxEntries 等常量定义单字体源轮廓与粗体轮廓缓存的有界条目、字节上限与分片配置
 const (
 	fontOutlineCacheMaxEntries     = 4096
 	fontOutlineCacheMaxBytes       = 8 << 20
 	fontBoldOutlineCacheMaxEntries = 2048
 	fontBoldOutlineCacheMaxBytes   = 8 << 20
+	fontOutlineCacheShards         = 16
+	fontOutlineFastSlots           = 512
 )
 
 // cffFontDict 保存字体字典、私有参数及显式矩阵，缺省矩阵由坐标转换层解释
@@ -111,8 +113,8 @@ type cachedBoldResult struct {
 	err  error
 }
 
-// fontOutlineCache 保存单字体源的并发安全有界只读字形轮廓缓存
-type fontOutlineCache struct {
+// fontOutlineShard 保存轮廓缓存单个哈希分片的读写锁与有界淘汰状态
+type fontOutlineShard struct {
 	mu    sync.RWMutex
 	items map[uint16]*Geometry
 	order []uint16
@@ -120,13 +122,24 @@ type fontOutlineCache struct {
 	bytes int64
 }
 
-// fontBoldOutlineCache 保存单字体源的并发安全有界只读粗体轮廓缓存
-type fontBoldOutlineCache struct {
+// fontOutlineCache 保存单字体源的16分片并发安全有界只读字形轮廓缓存及低GID无锁快路
+type fontOutlineCache struct {
+	fast   [fontOutlineFastSlots]atomic.Pointer[Geometry]
+	shards [fontOutlineCacheShards]fontOutlineShard
+}
+
+// fontBoldOutlineShard 保存粗体轮廓缓存单个哈希分片的读写锁与有界淘汰状态
+type fontBoldOutlineShard struct {
 	mu    sync.RWMutex
 	items map[boldOutlineCacheKey]cachedBoldResult
 	order []boldOutlineCacheKey
 	sizes map[boldOutlineCacheKey]int64
 	bytes int64
+}
+
+// fontBoldOutlineCache 保存单字体源的16分片并发安全有界只读粗体轮廓缓存
+type fontBoldOutlineCache struct {
+	shards [fontOutlineCacheShards]fontBoldOutlineShard
 }
 
 // fontSource 持有共享的只读字体数据，字符映射、轮廓、粗体轮廓和位图索引分别按需解析与缓存
@@ -1065,82 +1078,101 @@ func cloneGeometryValue(src Geometry) Geometry {
 	return out
 }
 
-// get 从有界轮廓缓存读取只读字形几何指针
+// get 从有界轮廓缓存读取只读字形几何指针，低GID优先命中无锁原子快路
 // 入参: gid 字形编号
 // 返回: *Geometry 只读几何指针, bool 是否命中
 func (c *fontOutlineCache) get(gid uint16) (*Geometry, bool) {
-	c.mu.RLock()
-	geom, ok := c.items[gid]
-	c.mu.RUnlock()
+	if int(gid) < fontOutlineFastSlots {
+		if geom := c.fast[gid].Load(); geom != nil {
+			return geom, true
+		}
+	}
+	shard := &c.shards[gid&(fontOutlineCacheShards-1)]
+	shard.mu.RLock()
+	geom, ok := shard.items[gid]
+	shard.mu.RUnlock()
 	return geom, ok
 }
 
-// put 将不可变字形几何写入有界缓存，超出条目或字节上限时按先入先出淘汰旧项
+// put 将不可变字形几何写入分片有界缓存，超出分片条目或字节上限时按先入先出淘汰旧项
 // 入参: gid 字形编号, geom 不可变几何指针
 func (c *fontOutlineCache) put(gid uint16, geom *Geometry) {
+	const shardMaxEntries = fontOutlineCacheMaxEntries / fontOutlineCacheShards
+	const shardMaxBytes = fontOutlineCacheMaxBytes / fontOutlineCacheShards
 	cost := geometryMemBytes(geom)
-	if cost > fontOutlineCacheMaxBytes {
+	if cost > shardMaxBytes {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, exists := c.items[gid]; exists {
+	shard := &c.shards[gid&(fontOutlineCacheShards-1)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if _, exists := shard.items[gid]; exists {
 		return
 	}
-	if c.items == nil {
-		c.items = make(map[uint16]*Geometry, 64)
-		c.sizes = make(map[uint16]int64, 64)
+	if shard.items == nil {
+		shard.items = make(map[uint16]*Geometry, 16)
+		shard.sizes = make(map[uint16]int64, 16)
 	}
-	for len(c.order) > 0 && (len(c.items) >= fontOutlineCacheMaxEntries || c.bytes+cost > fontOutlineCacheMaxBytes) {
-		evict := c.order[0]
-		c.order = c.order[1:]
-		delete(c.items, evict)
-		c.bytes -= c.sizes[evict]
-		delete(c.sizes, evict)
+	for len(shard.order) > 0 && (len(shard.items) >= shardMaxEntries || shard.bytes+cost > shardMaxBytes) {
+		evict := shard.order[0]
+		shard.order = shard.order[1:]
+		delete(shard.items, evict)
+		shard.bytes -= shard.sizes[evict]
+		delete(shard.sizes, evict)
+		if int(evict) < fontOutlineFastSlots {
+			c.fast[evict].Store(nil)
+		}
 	}
-	c.items[gid] = geom
-	c.sizes[gid] = cost
-	c.order = append(c.order, gid)
-	c.bytes += cost
+	shard.items[gid] = geom
+	shard.sizes[gid] = cost
+	shard.order = append(shard.order, gid)
+	shard.bytes += cost
+	if int(gid) < fontOutlineFastSlots && geom != nil {
+		c.fast[gid].Store(geom)
+	}
 }
 
-// get 从有界粗体轮廓缓存读取只读加粗结果或确定性错误
+// get 从16分片有界粗体轮廓缓存读取只读加粗结果或确定性错误
 // 入参: key 粗体轮廓缓存键
 // 返回: cachedBoldResult 缓存结果, bool 是否命中
 func (c *fontBoldOutlineCache) get(key boldOutlineCacheKey) (cachedBoldResult, bool) {
-	c.mu.RLock()
-	res, ok := c.items[key]
-	c.mu.RUnlock()
+	shard := &c.shards[key.gid&(fontOutlineCacheShards-1)]
+	shard.mu.RLock()
+	res, ok := shard.items[key]
+	shard.mu.RUnlock()
 	return res, ok
 }
 
-// put 将粗体扩张结果或确定性错误写入有界缓存，超出条目或字节上限时按先入先出淘汰旧项
+// put 将粗体扩张结果或确定性错误写入16分片有界缓存，超出分片条目或字节上限时按先入先出淘汰旧项
 // 入参: key 粗体轮廓缓存键, res 只读结果或确定性错误
 func (c *fontBoldOutlineCache) put(key boldOutlineCacheKey, res cachedBoldResult) {
+	const shardMaxEntries = fontBoldOutlineCacheMaxEntries / fontOutlineCacheShards
+	const shardMaxBytes = fontBoldOutlineCacheMaxBytes / fontOutlineCacheShards
 	cost := geometryMemBytes(res.geom)
-	if cost > fontBoldOutlineCacheMaxBytes {
+	if cost > shardMaxBytes {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, exists := c.items[key]; exists {
+	shard := &c.shards[key.gid&(fontOutlineCacheShards-1)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	if _, exists := shard.items[key]; exists {
 		return
 	}
-	if c.items == nil {
-		c.items = make(map[boldOutlineCacheKey]cachedBoldResult, 32)
-		c.sizes = make(map[boldOutlineCacheKey]int64, 32)
+	if shard.items == nil {
+		shard.items = make(map[boldOutlineCacheKey]cachedBoldResult, 8)
+		shard.sizes = make(map[boldOutlineCacheKey]int64, 8)
 	}
-	for len(c.order) > 0 && (len(c.items) >= fontBoldOutlineCacheMaxEntries || c.bytes+cost > fontBoldOutlineCacheMaxBytes) {
-		evict := c.order[0]
-		c.order = c.order[1:]
-		delete(c.items, evict)
-		c.bytes -= c.sizes[evict]
-		delete(c.sizes, evict)
+	for len(shard.order) > 0 && (len(shard.items) >= shardMaxEntries || shard.bytes+cost > shardMaxBytes) {
+		evict := shard.order[0]
+		shard.order = shard.order[1:]
+		delete(shard.items, evict)
+		shard.bytes -= shard.sizes[evict]
+		delete(shard.sizes, evict)
 	}
-	c.items[key] = res
-	c.sizes[key] = cost
-	c.order = append(c.order, key)
-	c.bytes += cost
+	shard.items[key] = res
+	shard.sizes[key] = cost
+	shard.order = append(shard.order, key)
+	shard.bytes += cost
 }
 
 // glyphOutlineCached 返回以水平字符原点为基准的只读共享设计单位轮廓，调用方不得修改返回的Geometry及其切片

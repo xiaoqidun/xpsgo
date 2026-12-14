@@ -23,6 +23,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"io/fs"
 	"mime"
@@ -36,6 +37,7 @@ import (
 	"unicode/utf8"
 )
 
+// TargetModeInternal 等常量表示OPC关系的目标模式枚举
 const (
 	// TargetModeInternal 表示OPC关系指向包内部件
 	TargetModeInternal TargetMode = "Internal"
@@ -98,6 +100,9 @@ var opcPathByteTable = buildOPCPathByteTable()
 // zipReadBufPool 池化单条目ZIP短生命周期XML读取字节缓冲
 var zipReadBufPool sync.Pool
 
+// zipCompBufPool 池化单次ReadAt读取压缩ZIP条目载荷的字节缓冲
+var zipCompBufPool sync.Pool
+
 // pooledFlateReadCloser 封装从对象池借用的flate解压流，防止重复Close引发并发池污染
 type pooledFlateReadCloser struct {
 	rc     io.ReadCloser
@@ -115,8 +120,47 @@ type Relationship struct {
 	TargetMode TargetMode
 }
 
+// cachedRelationships 保存单个源部件已解析的只读关系列表或无关系部件标记
+type cachedRelationships struct {
+	items []Relationship
+	none  bool
+}
+
+// reqResValidatedKey 按文档方言与小写资源部件键标识已完成无required-resource校验的资源
+type reqResValidatedKey struct {
+	format Format
+	part   string
+}
+
+// reqResKey 按资源类别与小写部件名唯一标识单页内的必需资源依赖
+type reqResKey struct {
+	kind requiredResourceKind
+	part string
+}
+
+// packageMetaCache 为不可变packageReader提供并发只读关系列表与必需资源校验结果缓存
+type packageMetaCache struct {
+	relsMu     sync.RWMutex
+	rels       map[string]cachedRelationships
+	resNoReqMu sync.RWMutex
+	resNoReq   map[reqResValidatedKey]bool
+}
+
+// memoryPieceReader 基于已单次读入内存的ZIP压缩载荷执行流式解压与尾部尺寸CRC校验
+type memoryPieceReader struct {
+	file       *zip.File
+	raw        bytes.Reader
+	flateRC    io.ReadCloser
+	crc        uint32
+	readBytes  uint64
+	compHolder *[]byte
+	closed     bool
+}
+
 // packageReader 持有只读OPC索引，不接管输入生命周期，可在底层ReaderAt支持时并发读取
 type packageReader struct {
+	input       io.ReaderAt
+	rawData     []byte
 	files       []*zip.File
 	comment     string
 	parts       map[string][]*zip.File
@@ -126,9 +170,11 @@ type packageReader struct {
 	original    map[string]packagePart
 	zipLayout   packageZIPLayout
 	zipRecords  []packageZIPLocal
+	fileLocals  map[*zip.File]packageZIPLocal
 	defaults    map[string]string
 	overrides   map[string]string
 	limits      Limits
+	baseLimits  Limits
 	warning     func(Diagnostic)
 	diagnostics []Diagnostic
 	beforeRead  func(string, uint64, int64) (int64, error)
@@ -136,6 +182,7 @@ type packageReader struct {
 	missing     func(string)
 	relation    func(string) ([]Relationship, bool, error)
 	cache       *streamResourceCache
+	metaCache   *packageMetaCache
 }
 
 // opcPiece 保存交错部件的分片编号及结束标记
@@ -275,12 +322,13 @@ func (e *packageReadError) Unwrap() error { return e.err }
 // 大小写按包中首次出现的部件名称保留，百分号编码统一为大写
 // 返回: []PartInfo 部件索引, error 阅读器关闭或索引错误
 func (r *Reader) Parts() ([]PartInfo, error) {
-	if err := r.readLock(); err != nil {
+	pkg, release, err := r.readAcquire()
+	if err != nil {
 		return nil, err
 	}
-	defer r.mu.RUnlock()
-	keys := make([]string, 0, len(r.pkg.parts))
-	for key := range r.pkg.parts {
+	defer release()
+	keys := make([]string, 0, len(pkg.parts))
+	for key := range pkg.parts {
 		if key != strings.ToLower(opcTypesName) {
 			keys = append(keys, key)
 		}
@@ -288,15 +336,15 @@ func (r *Reader) Parts() ([]PartInfo, error) {
 	slices.Sort(keys)
 	result := make([]PartInfo, 0, len(keys))
 	for _, key := range keys {
-		name := r.pkg.names[key]
-		if r.pkg.isSkippedUntypedPart(name, r.pkg.warning != nil) {
+		name := pkg.names[key]
+		if pkg.isSkippedUntypedPart(name, pkg.warning != nil) {
 			continue
 		}
-		media, err := r.pkg.contentType(name)
+		media, err := pkg.contentType(name)
 		if err != nil {
 			return nil, err
 		}
-		size, err := r.pkg.partSize(key)
+		size, err := pkg.partSize(key)
 		if err != nil {
 			return nil, err
 		}
@@ -311,16 +359,17 @@ func (r *Reader) Parts() ([]PartInfo, error) {
 // 返回: io.ReadCloser 部件流，失败为nil, error 部件、预算、关闭或取消错误
 func (r *Reader) OpenPart(ctx context.Context, name string, options *PartReadOptions) (io.ReadCloser, error) {
 	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
+	pkg, release, err := r.readAcquire()
+	if err != nil {
 		return nil, err
 	}
-	defer r.mu.RUnlock()
+	defer release()
 	part, err := opcPartName(name)
 	if err != nil {
 		return nil, err
 	}
-	if r.pkg.warning != nil {
-		if _, err := r.pkg.contentType(part); err != nil {
+	if pkg.warning != nil {
+		if _, err := pkg.contentType(part); err != nil {
 			return nil, err
 		}
 	}
@@ -328,7 +377,7 @@ func (r *Reader) OpenPart(ctx context.Context, name string, options *PartReadOpt
 	if options != nil && options.MaxBytes != 0 {
 		configuration.MaxBytes = options.MaxBytes
 	}
-	stream, err := r.pkg.openPartStream(ctx, strings.ToLower(part), configuration)
+	stream, err := pkg.openPartStream(ctx, strings.ToLower(part), configuration)
 	if err != nil {
 		return nil, err
 	}
@@ -346,11 +395,11 @@ func (s *partStream) Read(output []byte) (int, error) {
 		return 0, ErrClosed
 	}
 	if s.owner != nil {
-		s.owner.mu.RLock()
-		defer s.owner.mu.RUnlock()
-		if s.owner.closed {
-			return 0, s.finish(ErrClosed)
+		_, release, err := s.owner.readAcquire()
+		if err != nil {
+			return 0, s.finish(err)
 		}
+		defer release()
 	}
 	if s.terminal != nil {
 		return 0, s.terminal
@@ -383,7 +432,7 @@ func (s *partStream) Read(output []byte) (int, error) {
 				return 0, s.finish(io.EOF)
 			}
 			var err error
-			s.input, err = s.pkg.parts[s.key][s.index].Open()
+			s.input, err = s.pkg.openZIPPieceReader(s.pkg.parts[s.key][s.index])
 			if err != nil {
 				return 0, s.finish(s.streamError(&packageReadError{err: err}))
 			}
@@ -485,6 +534,20 @@ func openPooledFlateReader(r io.Reader) io.ReadCloser {
 // 入参: ctx 取消Context, r 随机读取器, size ZIP数据长度, limits 包、部件及XML资源上限, warning 非标准恢复警告回调
 // 返回: *packageReader 包读取器, error 错误信息
 func newPackageReaderWithWarning(ctx context.Context, r io.ReaderAt, size int64, limits Limits, warning func(Diagnostic)) (*packageReader, error) {
+	return newPackageReaderCore(ctx, r, nil, size, limits, warning)
+}
+
+// newPackageReaderWithBytes 直接基于只读完整ZIP字节切片建立OPC包索引，免除读取期间系统调用与锁竞争
+// 入参: ctx 取消Context, data 只读完整ZIP字节切片, limits 包、部件及XML资源上限, warning 非标准恢复警告回调
+// 返回: *packageReader 包读取器, error 错误信息
+func newPackageReaderWithBytes(ctx context.Context, data []byte, limits Limits, warning func(Diagnostic)) (*packageReader, error) {
+	return newPackageReaderCore(ctx, bytes.NewReader(data), data, int64(len(data)), limits, warning)
+}
+
+// newPackageReaderCore 统一执行ZIP校验、本地偏移映射构建、并发元数据缓存初始化与内容类型解析
+// 入参: ctx 取消Context, r 随机读取器, rawData 可选只读完整ZIP字节切片, size ZIP数据长度, limits 资源上限, warning 非标准恢复警告回调
+// 返回: *packageReader 包读取器, error 错误信息
+func newPackageReaderCore(ctx context.Context, r io.ReaderAt, rawData []byte, size int64, limits Limits, warning func(Diagnostic)) (*packageReader, error) {
 	if r == nil || size < 0 {
 		return nil, fmt.Errorf("%w: invalid package input", ErrInvalid)
 	}
@@ -514,7 +577,21 @@ func newPackageReaderWithWarning(ctx context.Context, r io.ReaderAt, size int64,
 	if len(z.File) > limits.MaxPartCount {
 		return nil, fmt.Errorf("%w: ZIP has more than %d entries", ErrLimit, limits.MaxPartCount)
 	}
-	p := &packageReader{files: z.File, comment: z.Comment, parts: make(map[string][]*zip.File, len(z.File)), names: make(map[string]string, len(z.File)), exactKeys: make(map[string]string, len(z.File)), defaults: make(map[string]string), overrides: make(map[string]string), limits: limits, warning: warning}
+	p := &packageReader{
+		input:      r,
+		rawData:    rawData,
+		files:      z.File,
+		comment:    z.Comment,
+		parts:      make(map[string][]*zip.File, len(z.File)),
+		names:      make(map[string]string, len(z.File)),
+		exactKeys:  make(map[string]string, len(z.File)),
+		defaults:   make(map[string]string),
+		overrides:  make(map[string]string),
+		limits:     limits,
+		baseLimits: limits,
+		warning:    warning,
+		metaCache:  &packageMetaCache{},
+	}
 	pieces := make(map[string][]opcPiece)
 	seen := make(map[string]bool)
 	var total uint64
@@ -613,6 +690,12 @@ func newPackageReaderWithWarning(ctx context.Context, r io.ReaderAt, size int64,
 		return nil, err
 	}
 	p.zipLayout, p.zipRecords = layout, records
+	p.fileLocals = make(map[*zip.File]packageZIPLocal, len(records))
+	for _, rec := range records {
+		if rec.file != nil {
+			p.fileLocals[rec.file] = rec
+		}
+	}
 	data, err := p.readItemsContext(ctx, opcTypesKey, min(limit, limits.MaxMetadataBytes))
 	if err != nil {
 		return nil, fmt.Errorf("content types: %w", err)
@@ -799,7 +882,7 @@ func (p *packageReader) readItemsContext(ctx context.Context, key string, limit 
 		if file.UncompressedSize64 > uint64(limit) {
 			return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
 		}
-		return readPackageZIPFileBounded(ctx, key, file, limit)
+		return p.readPackageZIPFileBounded(ctx, key, file, limit)
 	}
 	var totalDeclared uint64
 	for _, file := range files {
@@ -820,7 +903,7 @@ func (p *packageReader) readItemsContext(ctx context.Context, key string, limit 
 			return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
 		}
 		var err error
-		result, err = appendPackageZIPFileBounded(key, file, remaining, result)
+		result, err = p.appendPackageZIPFileBounded(key, file, remaining, result)
 		if err != nil {
 			return nil, err
 		}
@@ -831,13 +914,150 @@ func (p *packageReader) readItemsContext(ctx context.Context, key string, limit 
 	return result, nil
 }
 
-// readPackageZIPFileBounded 有界预分配并读取单个ZIP条目载荷，避免io.ReadAll多次扩容复制且不信任超大声明长度
+// acquireZIPCompBuf 从对象池借用压缩载荷缓冲，满足单次ReadAt读取压缩条目需求
+// 入参: size 目标字节长度
+// 返回: []byte 定长缓冲切片, *[]byte 归还池句柄
+func acquireZIPCompBuf(size int) ([]byte, *[]byte) {
+	var holder *[]byte
+	if pooled := zipCompBufPool.Get(); pooled != nil {
+		holder = pooled.(*[]byte)
+	} else {
+		holder = new([]byte)
+	}
+	buf := *holder
+	if cap(buf) < size {
+		buf = make([]byte, size)
+	} else {
+		buf = buf[:size]
+	}
+	*holder = buf[:0]
+	return buf, holder
+}
+
+// releaseZIPCompBuf 将容量受控的压缩载荷缓冲安全归还复用池
+// 入参: holder 缓冲池句柄，nil时忽略
+func releaseZIPCompBuf(holder *[]byte) {
+	if holder == nil || cap(*holder) > packageZIPMaxPrealloc {
+		return
+	}
+	*holder = (*holder)[:0]
+	zipCompBufPool.Put(holder)
+}
+
+// loadZIPCompressedPayload 利用已校验物理偏移获取条目压缩字节，优先零拷贝内存视图，否则单次ReadAt读入池化缓冲
+// 入参: file ZIP条目
+// 返回: []byte 压缩载荷视图, *[]byte 池句柄（零拷贝或回退时为nil）, bool 是否已直读载荷, error 读取错误
+func (p *packageReader) loadZIPCompressedPayload(file *zip.File) ([]byte, *[]byte, bool, error) {
+	if p == nil || p.fileLocals == nil {
+		return nil, nil, false, nil
+	}
+	loc, ok := p.fileLocals[file]
+	if !ok || loc.data < 0 || loc.end < loc.data || uint64(loc.end-loc.data) != file.CompressedSize64 {
+		return nil, nil, false, nil
+	}
+	if p.rawData != nil && loc.end <= int64(len(p.rawData)) {
+		return p.rawData[loc.data:loc.end], nil, true, nil
+	}
+	if p.input == nil || file.CompressedSize64 > packageZIPMaxPrealloc {
+		return nil, nil, false, nil
+	}
+	compLen := int(file.CompressedSize64)
+	if compLen == 0 {
+		return nil, nil, true, nil
+	}
+	buf, holder := acquireZIPCompBuf(compLen)
+	n, err := p.input.ReadAt(buf, loc.data)
+	if n != compLen || (err != nil && err != io.EOF) {
+		releaseZIPCompBuf(holder)
+		if err == nil || err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, nil, true, &packageReadError{err: fmt.Errorf("%w: read %q: %w", ErrInvalid, file.Name, err)}
+	}
+	return buf, holder, true, nil
+}
+
+// openZIPPieceReader 为流式分片读取构造优先基于内存或单次ReadAt的解压校验流，超大条目回退标准file.Open
+// 入参: file ZIP条目
+// 返回: io.ReadCloser 分片解压流, error 打开或读取错误
+func (p *packageReader) openZIPPieceReader(file *zip.File) (io.ReadCloser, error) {
+	if file.Method != zip.Store && file.Method != zip.Deflate {
+		return nil, zip.ErrAlgorithm
+	}
+	comp, holder, ok, err := p.loadZIPCompressedPayload(file)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return file.Open()
+	}
+	reader := &memoryPieceReader{file: file, compHolder: holder}
+	reader.raw.Reset(comp)
+	if file.Method == zip.Deflate {
+		reader.flateRC = openPooledFlateReader(&reader.raw)
+	}
+	return reader, nil
+}
+
+// Read 从内存压缩载荷中读取解压数据并增量累加CRC32，读至EOF时严格核对尺寸与校验和
+// 入参: dst 目标输出缓冲
+// 返回: int 实际读取字节数, error 解压、尺寸、校验和或EOF错误
+func (m *memoryPieceReader) Read(dst []byte) (int, error) {
+	if m.closed {
+		return 0, io.EOF
+	}
+	var n int
+	var err error
+	if m.flateRC != nil {
+		n, err = m.flateRC.Read(dst)
+	} else {
+		n, err = m.raw.Read(dst)
+	}
+	if n > 0 {
+		m.crc = crc32.Update(m.crc, crc32.IEEETable, dst[:n])
+		m.readBytes += uint64(n)
+	}
+	if err == io.EOF {
+		if m.readBytes != m.file.UncompressedSize64 {
+			return n, io.ErrUnexpectedEOF
+		}
+		if m.crc != m.file.CRC32 {
+			return n, zip.ErrChecksum
+		}
+	}
+	return n, err
+}
+
+// Close 归还池化解压器与压缩载荷缓冲，重复关闭无副作用
+// 返回: error 关闭错误
+func (m *memoryPieceReader) Close() error {
+	if m.closed {
+		return nil
+	}
+	m.closed = true
+	var err error
+	if m.flateRC != nil {
+		err = m.flateRC.Close()
+		m.flateRC = nil
+	}
+	if m.compHolder != nil {
+		releaseZIPCompBuf(m.compHolder)
+		m.compHolder = nil
+	}
+	m.raw.Reset(nil)
+	return err
+}
+
+// readPackageZIPFileBounded 有界预分配并读取单个ZIP条目载荷，优先零拷贝内存视图或单次ReadAt
 // 入参: ctx 取消Context, key 部件小写键, file ZIP条目, limit 最大允许字节数
 // 返回: []byte 完整条目载荷, error 限额、读取或关闭错误
-func readPackageZIPFileBounded(ctx context.Context, key string, file *zip.File, limit int64) ([]byte, error) {
+func (p *packageReader) readPackageZIPFileBounded(ctx context.Context, key string, file *zip.File, limit int64) ([]byte, error) {
+	if limit < 0 {
+		return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
+	}
 	hint := int(min(file.UncompressedSize64, uint64(limit), packageZIPMaxPrealloc))
 	buf := make([]byte, 0, hint)
-	data, err := appendPackageZIPFileBounded(key, file, limit, buf)
+	data, err := p.appendPackageZIPFileBounded(key, file, limit, buf)
 	if err != nil {
 		return nil, err
 	}
@@ -850,7 +1070,10 @@ func readPackageZIPFileBounded(ctx context.Context, key string, file *zip.File, 
 // readPackageZIPFilePooled 借用可回收字节缓冲读取单个ZIP条目供短生命周期XML解析，调用方须在解析后归还缓冲句柄
 // 入参: ctx 取消Context, key 部件小写键, file ZIP条目, limit 最大允许字节数
 // 返回: []byte 条目载荷视图, *[]byte 归还池句柄, error 限额、读取或关闭错误
-func readPackageZIPFilePooled(ctx context.Context, key string, file *zip.File, limit int64) ([]byte, *[]byte, error) {
+func (p *packageReader) readPackageZIPFilePooled(ctx context.Context, key string, file *zip.File, limit int64) ([]byte, *[]byte, error) {
+	if limit < 0 {
+		return nil, nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
+	}
 	hint := int(min(file.UncompressedSize64, uint64(limit), packageZIPMaxPrealloc))
 	var holder *[]byte
 	if pooled := zipReadBufPool.Get(); pooled != nil {
@@ -862,7 +1085,7 @@ func readPackageZIPFilePooled(ctx context.Context, key string, file *zip.File, l
 	if cap(buf) < hint {
 		buf = make([]byte, 0, hint)
 	}
-	data, err := appendPackageZIPFileBounded(key, file, limit, buf)
+	data, err := p.appendPackageZIPFileBounded(key, file, limit, buf)
 	if err != nil {
 		if cap(buf) <= packageZIPMaxPrealloc {
 			*holder = buf[:0]
@@ -894,10 +1117,142 @@ func releasePackageZIPReadBuf(holder *[]byte) {
 	zipReadBufPool.Put(holder)
 }
 
-// appendPackageZIPFileBounded 读取单个ZIP条目并追加到目标切片，严格校验实际读取字节不超过remaining
+// appendPackageZIPFileBounded 读取单个ZIP条目并追加到目标切片，优先走单次ReadAt内存解压并严格校验尺寸、预算与CRC32
+// 入参: key 部件小写键, file ZIP条目, remaining 当前剩余允许字节数, dst 目标切片
+// 返回: []byte 追加后的切片, error 限额、读取、校验或关闭错误
+func (p *packageReader) appendPackageZIPFileBounded(key string, file *zip.File, remaining int64, dst []byte) ([]byte, error) {
+	comp, holder, direct, err := p.loadZIPCompressedPayload(file)
+	if err != nil {
+		return nil, err
+	}
+	if direct {
+		if holder != nil {
+			defer releaseZIPCompBuf(holder)
+		}
+		return appendZIPPayloadMemoryBounded(key, file, comp, remaining, dst)
+	}
+	return appendPackageZIPFileStreamBounded(key, file, remaining, dst)
+}
+
+// appendZIPPayloadMemoryBounded 在纯内存中解压并校验已读入的ZIP条目载荷，零额外系统调用
+// 入参: key 部件小写键, file ZIP条目, comp 压缩载荷字节, remaining 剩余允许字节数, dst 目标切片
+// 返回: []byte 追加后的切片, error 限额、解压、尺寸或CRC32错误
+func appendZIPPayloadMemoryBounded(key string, file *zip.File, comp []byte, remaining int64, dst []byte) ([]byte, error) {
+	if remaining < 0 {
+		return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
+	}
+	if file.Method == zip.Store {
+		if uint64(len(comp)) != file.UncompressedSize64 {
+			return nil, &packageReadError{err: fmt.Errorf("%w: read %q: %w", ErrInvalid, file.Name, io.ErrUnexpectedEOF)}
+		}
+		if uint64(len(comp)) > uint64(remaining) {
+			return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
+		}
+		if crc32.ChecksumIEEE(comp) != file.CRC32 {
+			return nil, &packageReadError{err: fmt.Errorf("%w: close %q: %w", ErrInvalid, file.Name, zip.ErrChecksum)}
+		}
+		return append(dst, comp...), nil
+	}
+	if file.Method != zip.Deflate {
+		return appendPackageZIPFileStreamBounded(key, file, remaining, dst)
+	}
+	var br bytes.Reader
+	br.Reset(comp)
+	var rc io.ReadCloser
+	if cached := xpsgoFlateReaderPool.Get(); cached != nil {
+		if pooled, ok := cached.(io.ReadCloser); ok {
+			if resetter, ok := pooled.(flate.Resetter); ok && resetter.Reset(&br, nil) == nil {
+				rc = pooled
+			}
+		}
+	}
+	if rc == nil {
+		rc = flate.NewReader(&br)
+	}
+	defer func() {
+		_ = rc.Close()
+		if resetter, ok := rc.(flate.Resetter); ok {
+			_ = resetter.Reset(emptyFlateSource, nil)
+			xpsgoFlateReaderPool.Put(rc)
+		}
+	}()
+	startLen := len(dst)
+	target := int(min(file.UncompressedSize64, uint64(remaining), packageZIPMaxPrealloc))
+	var out []byte
+	var readErr error
+	if target > 0 && file.UncompressedSize64 <= packageZIPMaxPrealloc {
+		if cap(dst)-startLen < target {
+			grown := make([]byte, startLen, startLen+target)
+			copy(grown, dst)
+			dst = grown
+		}
+		slot := dst[startLen : startLen+target]
+		n, err := io.ReadFull(rc, slot)
+		out = dst[:startLen+n]
+		if err == nil {
+			var extra [1]byte
+			m, probeErr := rc.Read(extra[:])
+			if m != 0 {
+				if int64(n) == remaining {
+					return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
+				}
+				return nil, &packageReadError{err: fmt.Errorf("%w: read %q: %w", ErrInvalid, file.Name, zip.ErrChecksum)}
+			}
+			if probeErr != nil && probeErr != io.EOF {
+				return nil, &packageReadError{err: fmt.Errorf("%w: read %q: %w", ErrInvalid, file.Name, probeErr)}
+			}
+		} else if err != io.EOF && err != io.ErrUnexpectedEOF {
+			return nil, &packageReadError{err: fmt.Errorf("%w: read %q: %w", ErrInvalid, file.Name, err)}
+		}
+	} else {
+		readTotal := int64(0)
+		var chunk [32 << 10]byte
+		out = dst
+		for readTotal < remaining {
+			want := int(min(int64(len(chunk)), remaining-readTotal))
+			n, err := rc.Read(chunk[:want])
+			if n > 0 {
+				out = append(out, chunk[:n]...)
+				readTotal += int64(n)
+			}
+			if err != nil {
+				if err != io.EOF {
+					readErr = err
+				}
+				break
+			}
+		}
+		if readErr != nil {
+			return nil, &packageReadError{err: fmt.Errorf("%w: read %q: %w", ErrInvalid, file.Name, readErr)}
+		}
+		if readTotal == remaining {
+			var extra [1]byte
+			n, probeErr := rc.Read(extra[:])
+			if n != 0 {
+				return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
+			}
+			if probeErr != nil && probeErr != io.EOF {
+				return nil, &packageReadError{err: fmt.Errorf("%w: read %q: %w", ErrInvalid, file.Name, probeErr)}
+			}
+		}
+	}
+	payload := out[startLen:]
+	if uint64(len(payload)) != file.UncompressedSize64 {
+		return nil, &packageReadError{err: fmt.Errorf("%w: read %q: %w", ErrInvalid, file.Name, io.ErrUnexpectedEOF)}
+	}
+	if crc32.ChecksumIEEE(payload) != file.CRC32 {
+		return nil, &packageReadError{err: fmt.Errorf("%w: close %q: %w", ErrInvalid, file.Name, zip.ErrChecksum)}
+	}
+	return out, nil
+}
+
+// appendPackageZIPFileStreamBounded 回退标准zip.File.Open分块读取超大或无直读偏移ZIP条目
 // 入参: key 部件小写键, file ZIP条目, remaining 当前剩余允许字节数, dst 目标切片
 // 返回: []byte 追加后的切片, error 限额、读取或关闭错误
-func appendPackageZIPFileBounded(key string, file *zip.File, remaining int64, dst []byte) ([]byte, error) {
+func appendPackageZIPFileStreamBounded(key string, file *zip.File, remaining int64, dst []byte) ([]byte, error) {
+	if remaining < 0 {
+		return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
+	}
 	stream, err := file.Open()
 	if err != nil {
 		return nil, &packageReadError{err: fmt.Errorf("%w: open %q: %w", ErrInvalid, file.Name, err)}
@@ -1238,16 +1593,34 @@ func (p *packageReader) relationships(source string) ([]Relationship, error) {
 	return p.relationshipsContext(nil, source)
 }
 
-// relationshipsContext 在取消检查下获取指定源的OPC关系，外部目标仅保留元数据，不访问网络或文件系统
+// canUseMetaCache 判断当前包视图是否处于无钩子、无覆写且全部相关限额与基线严格一致的纯不可变只读状态
+// 返回: bool 是否允许读写共享并发元数据缓存
+func (p *packageReader) canUseMetaCache() bool {
+	return p != nil && p.metaCache != nil && p.relation == nil && p.beforeRead == nil && p.open == nil && p.missing == nil && p.warning == nil && len(p.data) == 0 && p.limits.MaxMetadataBytes == p.baseLimits.MaxMetadataBytes && p.limits.MaxPartBytes == p.baseLimits.MaxPartBytes && p.limits.MaxPackageBytes == p.baseLimits.MaxPackageBytes && p.limits.MaxXMLNodes == p.baseLimits.MaxXMLNodes && p.limits.MaxXMLDepth == p.baseLimits.MaxXMLDepth && p.limits.MaxXMLBindings == p.baseLimits.MaxXMLBindings
+}
+
+// relationshipsContext 在取消检查下获取指定源的OPC关系副本，优先命中并发只读缓存
 // 入参: ctx 取消Context, source 源部件的包根URI，包级关系使用/
-// 返回: []Relationship 关系列表，无关系部件时为空, error 错误信息
+// 返回: []Relationship 独立关系列表，无关系部件时为空, error 错误信息
 func (p *packageReader) relationshipsContext(ctx context.Context, source string) ([]Relationship, error) {
+	items, err := p.relationshipsReadOnlyContext(ctx, source)
+	if err != nil || len(items) == 0 {
+		return items, err
+	}
+	return slices.Clone(items), nil
+}
+
+// relationshipsReadOnlyContext 在取消检查下获取指定源的只读OPC关系视图，优先命中并发只读缓存，调用方不得修改返回切片
+// 入参: ctx 取消Context, source 源部件的包根URI，包级关系使用/
+// 返回: []Relationship 只读关系列表，无关系部件时为空, error 错误信息
+func (p *packageReader) relationshipsReadOnlyContext(ctx context.Context, source string) ([]Relationship, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
 	name := "/_rels/.rels"
+	sourceKey := "/"
 	if source != "/" {
-		canonical, err := opcPartName(source)
+		canonical, key, err := p.resolveCanonicalKey(source)
 		if err != nil {
 			return nil, err
 		}
@@ -1255,6 +1628,7 @@ func (p *packageReader) relationshipsContext(ctx context.Context, source string)
 			return nil, fmt.Errorf("%w: relationships cannot originate from a relationships part", ErrInvalid)
 		}
 		source = canonical
+		sourceKey = key
 	}
 	if p.relation != nil {
 		if items, handled, err := p.relation(source); handled || err != nil {
@@ -1262,10 +1636,23 @@ func (p *packageReader) relationshipsContext(ctx context.Context, source string)
 		}
 	}
 	if source != "/" {
-		key := strings.ToLower(source)
-		if _, ok := p.parts[key]; !ok {
-			return nil, fmt.Errorf("%w: part %q: %w", ErrNotFound, key, fs.ErrNotExist)
+		if _, ok := p.parts[sourceKey]; !ok {
+			return nil, fmt.Errorf("%w: part %q: %w", ErrNotFound, sourceKey, fs.ErrNotExist)
 		}
+	}
+	useCache := p.canUseMetaCache()
+	if useCache {
+		p.metaCache.relsMu.RLock()
+		cached, hit := p.metaCache.rels[sourceKey]
+		p.metaCache.relsMu.RUnlock()
+		if hit {
+			if cached.none {
+				return nil, nil
+			}
+			return cached.items, nil
+		}
+	}
+	if source != "/" {
 		if p.warning != nil {
 			if _, err := p.contentType(source); err != nil {
 				return nil, err
@@ -1279,9 +1666,29 @@ func (p *packageReader) relationshipsContext(ctx context.Context, source string)
 		if p.missing != nil {
 			p.missing(key)
 		}
+		if useCache {
+			p.metaCache.relsMu.Lock()
+			if p.metaCache.rels == nil {
+				p.metaCache.rels = make(map[string]cachedRelationships, 16)
+			}
+			p.metaCache.rels[sourceKey] = cachedRelationships{none: true}
+			p.metaCache.relsMu.Unlock()
+		}
 		return nil, nil
 	}
-	return p.readRelationshipsContext(ctx, source, name)
+	items, err := p.readRelationshipsContext(ctx, source, name)
+	if err != nil {
+		return nil, err
+	}
+	if useCache {
+		p.metaCache.relsMu.Lock()
+		if p.metaCache.rels == nil {
+			p.metaCache.rels = make(map[string]cachedRelationships, 16)
+		}
+		p.metaCache.rels[sourceKey] = cachedRelationships{items: items}
+		p.metaCache.relsMu.Unlock()
+	}
+	return items, nil
 }
 
 // readRelationships 共用完整关系部件解析，源存在性由普通读取器或临时关系后端验证
@@ -1291,7 +1698,7 @@ func (p *packageReader) readRelationships(source, name string) ([]Relationship, 
 	return p.readRelationshipsContext(nil, source, name)
 }
 
-// readRelationshipsContext 在取消检查下共用完整关系部件解析，源存在性由普通读取器或临时关系后端验证
+// readRelationshipsContext 在取消检查下共用完整关系部件解析，优先走零反射快速关系解析器
 // 入参: ctx 取消Context, source 已校验源URI, name 完整关系部件URI
 // 返回: []Relationship 完整关系, error 读取、XML、结构或关系错误
 func (p *packageReader) readRelationshipsContext(ctx context.Context, source, name string) ([]Relationship, error) {
@@ -1301,9 +1708,30 @@ func (p *packageReader) readRelationshipsContext(ctx context.Context, source, na
 		}
 	}
 	key := strings.ToLower(name)
-	data, err := p.readItemsContext(ctx, key, min(p.limits.MaxPartBytes, p.limits.MaxMetadataBytes))
-	if err != nil {
-		return nil, err
+	limit := min(p.limits.MaxPartBytes, p.limits.MaxMetadataBytes)
+	var data []byte
+	var holder *[]byte
+	var err error
+	if p.open == nil && p.cache == nil && p.beforeRead == nil && len(p.data) == 0 {
+		if files := p.parts[key]; len(files) == 1 && files[0] != nil && files[0].UncompressedSize64 <= uint64(min(limit, p.limits.MaxPackageBytes)) && files[0].UncompressedSize64 <= packageZIPMaxPrealloc {
+			data, holder, err = p.readPackageZIPFilePooled(ctx, key, files[0], min(limit, p.limits.MaxPackageBytes))
+			if err != nil {
+				return nil, err
+			}
+			defer releasePackageZIPReadBuf(holder)
+		}
+	}
+	if data == nil {
+		data, err = p.readItemsContext(ctx, key, limit)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if fastRels, handled, fastErr := parseFastRelationshipsContext(ctx, data, p.limits, source); handled {
+		if fastErr != nil {
+			return nil, fmt.Errorf("relationship part %q: %w", name, fastErr)
+		}
+		return fastRels, nil
 	}
 	var result []Relationship
 	ids := make(map[string]bool)
@@ -1322,6 +1750,572 @@ func (p *packageReader) readRelationshipsContext(ctx context.Context, source, na
 		return nil, fmt.Errorf("relationship part %q: %w", name, err)
 	}
 	return result, nil
+}
+
+// isStandardRelationshipTypeURI 零分配识别高频标准OPC与XPS关系类型绝对URI
+// 入参: value 关系Type属性值
+// 返回: bool 是否为已确认合法的标准绝对URI
+func isStandardRelationshipTypeURI(value string) bool {
+	switch value {
+	case xpsNamespace + "/required-resource",
+		openXPSNamespace + "/required-resource",
+		xpsNamespace + "/fixedrepresentation",
+		openXPSNamespace + "/fixedrepresentation",
+		xpsNamespace + "/restricted-font",
+		openXPSNamespace + "/restricted-font",
+		xpsNamespace + "/documentstructure",
+		openXPSNamespace + "/documentstructure",
+		xpsNamespace + "/storyfragments",
+		openXPSNamespace + "/storyfragments",
+		xpsNamespace + "/discard-control",
+		openXPSNamespace + "/discard-control",
+		xpsNamespace + "/printticket",
+		openXPSNamespace + "/printticket",
+		opcCoreRel,
+		thumbnailRelationship,
+		opcSignatureOriginRel,
+		opcSignatureRel,
+		opcCertificateRel:
+		return true
+	}
+	return false
+}
+
+// parseFastRelationshipsContext 使用零反射零DOM单遍字节扫描快速解析标准UTF-8关系部件，遇非标准前缀、MCE或CDATA时无缝回退通用管线
+// 入参: ctx 取消Context, data 原始关系XML字节, limits XML资源上限, source 关系源部件URI
+// 返回: []Relationship 解析结果, bool 是否由快速路径处理完成, error XML、关系或预算错误
+func parseFastRelationshipsContext(ctx context.Context, data []byte, limits Limits, source string) ([]Relationship, bool, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, true, err
+	}
+	namespaceLimit := limits.MaxXMLBindings
+	if namespaceLimit == 0 {
+		namespaceLimit = DefaultLimits().MaxXMLBindings
+	}
+	if namespaceLimit < 1 {
+		return nil, true, fmt.Errorf("%w: XML namespace binding limit", ErrInvalid)
+	}
+	decoded, encoding, err := xmlDecodedUTF8WithLimit(data, limits.MaxPartBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	n := len(decoded)
+	pos := 0
+	started := false
+	skipMisc := func() (bool, error) {
+		for pos < n {
+			if decoded[pos] != '<' {
+				textStart := pos
+				lt := bytes.IndexByte(decoded[pos:], '<')
+				if lt < 0 {
+					pos = n
+				} else {
+					pos += lt
+				}
+				if !xmlWhitespaceBytes(decoded[textStart:pos]) {
+					return false, fmt.Errorf("%w: text outside XML root", ErrInvalid)
+				}
+				started = true
+				continue
+			}
+			if pos+1 >= n {
+				return false, fmt.Errorf("%w: unexpected EOF after <", ErrInvalid)
+			}
+			switch decoded[pos+1] {
+			case '!':
+				if bytes.HasPrefix(decoded[pos:], xmlCommentPrefix) {
+					end := bytes.Index(decoded[pos+4:], xmlCommentSuffix)
+					if end < 0 {
+						return false, fmt.Errorf("%w: unclosed XML comment", ErrInvalid)
+					}
+					body := decoded[pos+4 : pos+4+end]
+					if bytes.Contains(body, xmlCommentDashDash) || len(body) > 0 && body[len(body)-1] == '-' || !xmlValidBytes(body) {
+						return false, fmt.Errorf("%w: invalid XML comment", ErrInvalid)
+					}
+					pos += 4 + end + 3
+					started = true
+					continue
+				}
+				if bytes.HasPrefix(decoded[pos:], xmlCDATAPrefix) {
+					return true, nil
+				}
+				return false, fmt.Errorf("%w: XML document type declarations are forbidden", ErrInvalid)
+			case '?':
+				end := bytes.Index(decoded[pos+2:], xmlPISuffix)
+				if end < 0 {
+					return false, fmt.Errorf("%w: unclosed XML processing instruction", ErrInvalid)
+				}
+				piRaw := decoded[pos : pos+2+end+2]
+				inner := decoded[pos+2 : pos+2+end]
+				if !xmlValidBytes(inner) {
+					return false, fmt.Errorf("%w: invalid XML processing instruction", ErrInvalid)
+				}
+				tEnd := 0
+				for tEnd < len(inner) && !xmlSpace(inner[tEnd]) {
+					tEnd++
+				}
+				target := string(inner[:tEnd])
+				if !xmlNCName(target) {
+					return false, fmt.Errorf("%w: invalid XML processing instruction", ErrInvalid)
+				}
+				sep := 2 + len(target)
+				if sep >= len(piRaw) || !xmlSpace(piRaw[sep]) && !bytes.Equal(piRaw[sep:], xmlPISuffix) {
+					return false, fmt.Errorf("%w: invalid XML processing instruction", ErrInvalid)
+				}
+				if strings.EqualFold(target, "xml") {
+					if started || target != "xml" {
+						return false, fmt.Errorf("%w: misplaced XML declaration", ErrInvalid)
+					}
+					inst := bytes.TrimLeft(inner[tEnd:], " \t\r\n")
+					if err := xmlDeclaration(inst, encoding); err != nil {
+						return false, err
+					}
+				}
+				pos += 2 + end + 2
+				started = true
+				continue
+			default:
+				return false, nil
+			}
+		}
+		return false, nil
+	}
+	fallback, err := skipMisc()
+	if fallback {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	if pos >= n || decoded[pos] != '<' {
+		return nil, true, fmt.Errorf("%w: empty XML", ErrInvalid)
+	}
+	if pos+1 >= n || decoded[pos+1] == '/' {
+		return nil, true, fmt.Errorf("%w: mismatched XML end element", ErrInvalid)
+	}
+	pos++
+	rootSp, rootLoc, nextPos, nameFallback, err := scanFastXMLQNameBytes(decoded, pos)
+	if nameFallback {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	if len(rootSp) != 0 || string(rootLoc) != "Relationships" {
+		return nil, false, nil
+	}
+	pos = nextPos
+	scratch := acquireFastXMLScratch()
+	defer releaseFastXMLScratch(scratch)
+	var localIntern [128]string
+	rootSelfClosing := false
+	hasDefaultNS := false
+	nsBindings := 1
+	for {
+		wsStart := pos
+		for pos < n && xmlSpace(decoded[pos]) {
+			pos++
+		}
+		if pos >= n {
+			return nil, true, fmt.Errorf("%w: incomplete start tag", ErrInvalid)
+		}
+		if decoded[pos] == '>' {
+			pos++
+			break
+		}
+		if decoded[pos] == '/' {
+			if pos+1 >= n || decoded[pos+1] != '>' {
+				return nil, true, fmt.Errorf("%w: malformed empty XML element", ErrInvalid)
+			}
+			rootSelfClosing = true
+			pos += 2
+			break
+		}
+		if pos == wsStart {
+			return nil, true, fmt.Errorf("%w: missing whitespace between XML attributes", ErrInvalid)
+		}
+		aSp, aLoc, afterName, aFallback, aErr := scanFastXMLQNameBytes(decoded, pos)
+		if aFallback {
+			return nil, false, nil
+		}
+		if aErr != nil {
+			return nil, true, aErr
+		}
+		pos = afterName
+		for pos < n && xmlSpace(decoded[pos]) {
+			pos++
+		}
+		if pos >= n || decoded[pos] != '=' {
+			return nil, true, fmt.Errorf("%w: missing XML attribute assignment", ErrInvalid)
+		}
+		pos++
+		for pos < n && xmlSpace(decoded[pos]) {
+			pos++
+		}
+		if pos >= n || decoded[pos] != '"' && decoded[pos] != '\'' {
+			return nil, true, fmt.Errorf("%w: unquoted XML attribute", ErrInvalid)
+		}
+		quote := decoded[pos]
+		pos++
+		qIdx := bytes.IndexByte(decoded[pos:], quote)
+		if qIdx < 0 {
+			return nil, true, fmt.Errorf("%w: incomplete XML attribute", ErrInvalid)
+		}
+		val, nextBuf, valErr := decodeFastXMLAttrBytes(decoded[pos:pos+qIdx], scratch.decodeBuf, &localIntern)
+		scratch.decodeBuf = nextBuf
+		if valErr != nil {
+			return nil, true, valErr
+		}
+		pos += qIdx + 1
+		if len(aSp) == 0 && string(aLoc) == "xmlns" {
+			if hasDefaultNS {
+				return nil, true, fmt.Errorf("%w: duplicate XML attribute xmlns", ErrInvalid)
+			}
+			if val != opcRelsNS {
+				return nil, false, nil
+			}
+			hasDefaultNS = true
+			nsBindings++
+			if nsBindings > namespaceLimit {
+				return nil, true, fmt.Errorf("%w: XML namespace binding budget", ErrLimit)
+			}
+			continue
+		}
+		return nil, false, nil
+	}
+	if !hasDefaultNS {
+		return nil, false, nil
+	}
+	count := 1
+	if count > limits.MaxXMLNodes || limits.MaxXMLDepth < 1 {
+		return nil, true, fmt.Errorf("%w: XML complexity", ErrLimit)
+	}
+	var result []Relationship
+	var ids map[string]struct{}
+	if !rootSelfClosing {
+		closedRoot := false
+		for pos < n {
+			if ctx != nil && count&63 == 0 {
+				if err := checkContext(ctx); err != nil {
+					return nil, true, err
+				}
+			}
+			if decoded[pos] != '<' {
+				textStart := pos
+				lt := bytes.IndexByte(decoded[pos:], '<')
+				if lt < 0 {
+					return nil, true, fmt.Errorf("%w: unclosed XML element", ErrInvalid)
+				}
+				chunk := decoded[textStart : pos+lt]
+				if !xmlWhitespaceBytes(chunk) {
+					return nil, false, nil
+				}
+				pos += lt
+				continue
+			}
+			if pos+1 >= n {
+				return nil, true, fmt.Errorf("%w: unexpected EOF after <", ErrInvalid)
+			}
+			switch decoded[pos+1] {
+			case '!':
+				if bytes.HasPrefix(decoded[pos:], xmlCommentPrefix) {
+					end := bytes.Index(decoded[pos+4:], xmlCommentSuffix)
+					if end < 0 {
+						return nil, true, fmt.Errorf("%w: unclosed XML comment", ErrInvalid)
+					}
+					body := decoded[pos+4 : pos+4+end]
+					if bytes.Contains(body, xmlCommentDashDash) || len(body) > 0 && body[len(body)-1] == '-' || !xmlValidBytes(body) {
+						return nil, true, fmt.Errorf("%w: invalid XML comment", ErrInvalid)
+					}
+					pos += 4 + end + 3
+					continue
+				}
+				if bytes.HasPrefix(decoded[pos:], xmlCDATAPrefix) {
+					return nil, false, nil
+				}
+				return nil, true, fmt.Errorf("%w: XML document type declarations are forbidden", ErrInvalid)
+			case '?':
+				end := bytes.Index(decoded[pos+2:], xmlPISuffix)
+				if end < 0 {
+					return nil, true, fmt.Errorf("%w: unclosed XML processing instruction", ErrInvalid)
+				}
+				piRaw := decoded[pos : pos+2+end+2]
+				inner := decoded[pos+2 : pos+2+end]
+				if !xmlValidBytes(inner) {
+					return nil, true, fmt.Errorf("%w: invalid XML processing instruction", ErrInvalid)
+				}
+				tEnd := 0
+				for tEnd < len(inner) && !xmlSpace(inner[tEnd]) {
+					tEnd++
+				}
+				target := string(inner[:tEnd])
+				if !xmlNCName(target) {
+					return nil, true, fmt.Errorf("%w: invalid XML processing instruction", ErrInvalid)
+				}
+				sep := 2 + len(target)
+				if sep >= len(piRaw) || !xmlSpace(piRaw[sep]) && !bytes.Equal(piRaw[sep:], xmlPISuffix) {
+					return nil, true, fmt.Errorf("%w: invalid XML processing instruction", ErrInvalid)
+				}
+				if strings.EqualFold(target, "xml") {
+					return nil, true, fmt.Errorf("%w: misplaced XML declaration", ErrInvalid)
+				}
+				pos += 2 + end + 2
+				continue
+			case '/':
+				pos += 2
+				endSp, endLoc, afterEnd, endFallback, endErr := scanFastXMLQNameBytes(decoded, pos)
+				if endFallback {
+					return nil, false, nil
+				}
+				if endErr != nil {
+					return nil, true, endErr
+				}
+				pos = afterEnd
+				for pos < n && xmlSpace(decoded[pos]) {
+					pos++
+				}
+				if pos >= n || decoded[pos] != '>' {
+					return nil, true, fmt.Errorf("%w: unclosed XML end tag", ErrInvalid)
+				}
+				pos++
+				if len(endSp) != 0 || string(endLoc) != "Relationships" {
+					return nil, true, fmt.Errorf("%w: mismatched XML end element", ErrInvalid)
+				}
+				closedRoot = true
+			}
+			if closedRoot {
+				break
+			}
+			pos++
+			childSp, childLoc, afterChild, childFallback, childErr := scanFastXMLQNameBytes(decoded, pos)
+			if childFallback {
+				return nil, false, nil
+			}
+			if childErr != nil {
+				return nil, true, childErr
+			}
+			if len(childSp) != 0 || string(childLoc) != "Relationship" {
+				return nil, false, nil
+			}
+			pos = afterChild
+			count++
+			if count > limits.MaxXMLNodes || limits.MaxXMLDepth < 2 {
+				return nil, true, fmt.Errorf("%w: XML complexity", ErrLimit)
+			}
+			var idVal, typeVal, targetVal, modeVal string
+			var seenMask uint8
+			selfClosing := false
+			for {
+				wsStart := pos
+				for pos < n && xmlSpace(decoded[pos]) {
+					pos++
+				}
+				if pos >= n {
+					return nil, true, fmt.Errorf("%w: incomplete start tag", ErrInvalid)
+				}
+				if decoded[pos] == '>' {
+					pos++
+					break
+				}
+				if decoded[pos] == '/' {
+					if pos+1 >= n || decoded[pos+1] != '>' {
+						return nil, true, fmt.Errorf("%w: malformed empty XML element", ErrInvalid)
+					}
+					selfClosing = true
+					pos += 2
+					break
+				}
+				if pos == wsStart {
+					return nil, true, fmt.Errorf("%w: missing whitespace between XML attributes", ErrInvalid)
+				}
+				aSp, aLoc, afterAttr, aFallback, aErr := scanFastXMLQNameBytes(decoded, pos)
+				if aFallback {
+					return nil, false, nil
+				}
+				if aErr != nil {
+					return nil, true, aErr
+				}
+				if len(aSp) != 0 {
+					return nil, false, nil
+				}
+				pos = afterAttr
+				for pos < n && xmlSpace(decoded[pos]) {
+					pos++
+				}
+				if pos >= n || decoded[pos] != '=' {
+					return nil, true, fmt.Errorf("%w: missing XML attribute assignment", ErrInvalid)
+				}
+				pos++
+				for pos < n && xmlSpace(decoded[pos]) {
+					pos++
+				}
+				if pos >= n || decoded[pos] != '"' && decoded[pos] != '\'' {
+					return nil, true, fmt.Errorf("%w: unquoted XML attribute", ErrInvalid)
+				}
+				quote := decoded[pos]
+				pos++
+				qIdx := bytes.IndexByte(decoded[pos:], quote)
+				if qIdx < 0 {
+					return nil, true, fmt.Errorf("%w: incomplete XML attribute", ErrInvalid)
+				}
+				val, nextBuf, valErr := decodeFastXMLAttrBytes(decoded[pos:pos+qIdx], scratch.decodeBuf, &localIntern)
+				scratch.decodeBuf = nextBuf
+				if valErr != nil {
+					return nil, true, valErr
+				}
+				pos += qIdx + 1
+				switch string(aLoc) {
+				case "Id":
+					if seenMask&1 != 0 {
+						return nil, true, fmt.Errorf("%w: duplicate XML attribute Id", ErrInvalid)
+					}
+					seenMask |= 1
+					idVal = val
+				case "Type":
+					if seenMask&2 != 0 {
+						return nil, true, fmt.Errorf("%w: duplicate XML attribute Type", ErrInvalid)
+					}
+					seenMask |= 2
+					typeVal = val
+				case "Target":
+					if seenMask&4 != 0 {
+						return nil, true, fmt.Errorf("%w: duplicate XML attribute Target", ErrInvalid)
+					}
+					seenMask |= 4
+					targetVal = val
+				case "TargetMode":
+					if seenMask&8 != 0 {
+						return nil, true, fmt.Errorf("%w: duplicate XML attribute TargetMode", ErrInvalid)
+					}
+					seenMask |= 8
+					modeVal = val
+				case "xmlns":
+					return nil, false, nil
+				default:
+					return nil, true, fmt.Errorf("%w: unexpected OPC attribute %q", ErrInvalid, string(aLoc))
+				}
+			}
+			if !selfClosing {
+				closedChild := false
+				for pos < n {
+					if decoded[pos] != '<' {
+						textStart := pos
+						lt := bytes.IndexByte(decoded[pos:], '<')
+						if lt < 0 {
+							return nil, true, fmt.Errorf("%w: unclosed XML element", ErrInvalid)
+						}
+						_, nextBuf, txtErr := decodeFastXMLTextBytes(decoded[textStart:pos+lt], scratch.decodeBuf)
+						scratch.decodeBuf = nextBuf
+						if txtErr != nil {
+							return nil, true, txtErr
+						}
+						pos += lt
+						continue
+					}
+					if pos+1 >= n {
+						return nil, true, fmt.Errorf("%w: unexpected EOF after <", ErrInvalid)
+					}
+					if decoded[pos+1] == '/' {
+						pos += 2
+						eSp, eLoc, afterEnd, eFallback, eErr := scanFastXMLQNameBytes(decoded, pos)
+						if eFallback {
+							return nil, false, nil
+						}
+						if eErr != nil {
+							return nil, true, eErr
+						}
+						pos = afterEnd
+						for pos < n && xmlSpace(decoded[pos]) {
+							pos++
+						}
+						if pos >= n || decoded[pos] != '>' {
+							return nil, true, fmt.Errorf("%w: unclosed XML end tag", ErrInvalid)
+						}
+						pos++
+						if len(eSp) != 0 || string(eLoc) != "Relationship" {
+							return nil, true, fmt.Errorf("%w: mismatched XML end element", ErrInvalid)
+						}
+						closedChild = true
+						break
+					}
+					if decoded[pos+1] == '!' && bytes.HasPrefix(decoded[pos:], xmlCommentPrefix) {
+						end := bytes.Index(decoded[pos+4:], xmlCommentSuffix)
+						if end < 0 {
+							return nil, true, fmt.Errorf("%w: unclosed XML comment", ErrInvalid)
+						}
+						body := decoded[pos+4 : pos+4+end]
+						if bytes.Contains(body, xmlCommentDashDash) || len(body) > 0 && body[len(body)-1] == '-' || !xmlValidBytes(body) {
+							return nil, true, fmt.Errorf("%w: invalid XML comment", ErrInvalid)
+						}
+						pos += 4 + end + 3
+						continue
+					}
+					return nil, false, nil
+				}
+				if !closedChild {
+					return nil, true, fmt.Errorf("%w: unclosed XML element", ErrInvalid)
+				}
+			}
+			rel := Relationship{ID: strings.Trim(idVal, " \t\r\n"), Type: typeVal, Target: targetVal, TargetMode: TargetMode(modeVal)}
+			if !xmlNCName(rel.ID) {
+				return nil, true, fmt.Errorf("%w: invalid or duplicate relationship ID %q", ErrInvalid, rel.ID)
+			}
+			if ids == nil {
+				ids = make(map[string]struct{}, 8)
+			}
+			if _, dup := ids[rel.ID]; dup {
+				return nil, true, fmt.Errorf("%w: invalid or duplicate relationship ID %q", ErrInvalid, rel.ID)
+			}
+			ids[rel.ID] = struct{}{}
+			if !isStandardRelationshipTypeURI(rel.Type) {
+				typeURI, uErr := opcURI(rel.Type)
+				if uErr != nil || typeURI.Scheme == "" {
+					return nil, true, fmt.Errorf("%w: relationship type must be an absolute URI", ErrInvalid)
+				}
+			}
+			if seenMask&8 == 0 {
+				rel.TargetMode = TargetModeInternal
+			}
+			if rel.Target == "" {
+				return nil, true, fmt.Errorf("%w: empty relationship target", ErrInvalid)
+			}
+			switch rel.TargetMode {
+			case TargetModeInternal:
+				target, rErr := resolvePart(source, rel.Target)
+				if rErr != nil {
+					return nil, true, fmt.Errorf("%w: relationship %q: %w", ErrInvalid, rel.ID, rErr)
+				}
+				if opcRelationshipName(target) {
+					return nil, true, fmt.Errorf("%w: relationship targets a relationships part", ErrInvalid)
+				}
+			case TargetModeExternal:
+				if _, uErr := opcURI(rel.Target); uErr != nil {
+					return nil, true, fmt.Errorf("%w: relationship %q: %w", ErrInvalid, rel.ID, uErr)
+				}
+			default:
+				return nil, true, fmt.Errorf("%w: invalid TargetMode %q", ErrInvalid, rel.TargetMode)
+			}
+			result = append(result, rel)
+		}
+		if !closedRoot {
+			return nil, true, fmt.Errorf("%w: unclosed XML element", ErrInvalid)
+		}
+	}
+	started = true
+	tailFallback, err := skipMisc()
+	if tailFallback {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, true, err
+	}
+	if pos < n {
+		return nil, true, fmt.Errorf("%w: multiple XML roots", ErrInvalid)
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, true, err
+	}
+	return result, true, nil
 }
 
 // parseRelationship 共用关系属性、部件内ID及URI校验，不访问内部或外部目标
@@ -1368,14 +2362,14 @@ func parseRelationship(source string, element xml.StartElement, attrs map[string
 	return rel, nil
 }
 
-// opcMetadataContext 在取消检查下校验两层OPC元数据，对内容类型流与关系部件均执行兼容性预处理
+// opcMetadataContext 在取消检查下校验两层OPC元数据，对内容类型流与关系部件均执行快速UTF-8解析与兼容性预处理
 // 入参: ctx 取消Context, data XML数据, limits 资源上限, namespace 预期命名空间, root 根元素名, visit 子元素处理函数
 // 返回: error 错误信息
 func opcMetadataContext(ctx context.Context, data []byte, limits Limits, namespace, root string, visit func(xml.StartElement, map[string]string) error) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	document, err := decodeXMLVisit(data, limits, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
+	document, err := decodeXMLContext(data, limits, ctx)
 	if err != nil {
 		return err
 	}
@@ -1478,6 +2472,50 @@ func (p *packageReader) readXMLPart(name string, ctx context.Context) (*xmlEleme
 	return root, err
 }
 
+// readXMLPartArena 解析逻辑部件XML树并尽量借用可回收块Arena，调用方在消费完XML树后须归还Arena
+// 入参: name 部件URI, ctx 取消Context, limits 本次解析上限
+// 返回: *xmlElement 完整根元素, *fastXMLArena 可回收Arena句柄（未使用时为nil）, error 部件、XML、CRC、预算或取消错误
+func (p *packageReader) readXMLPartArena(name string, ctx context.Context, limits Limits) (*xmlElement, *fastXMLArena, error) {
+	_, key, err := p.resolveCanonicalKey(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if p.beforeRead == nil && limits.MaxPartBytes > 0 && limits.MaxPackageBytes > 0 && limits.MaxXMLDepth > 0 && limits.MaxXMLNodes > 0 {
+		limit := min(limits.MaxPartBytes, p.limits.MaxPartBytes, limits.MaxPackageBytes, p.limits.MaxPackageBytes)
+		if opcRelationshipName(p.names[key]) || key == opcTypesKey {
+			limit = min(limit, p.limits.MaxMetadataBytes)
+		}
+		if data, present := p.data[key]; present {
+			if int64(len(data)) > limit {
+				return nil, nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
+			}
+			return decodeXMLContextArena(data, limits, ctx)
+		}
+		if p.cache != nil {
+			if data, present := p.cache.get(key); present {
+				if int64(len(data)) > limit {
+					return nil, nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
+				}
+				return decodeXMLContextArena(data, limits, ctx)
+			}
+		} else if p.open == nil {
+			if size, sizeErr := p.partSize(key); sizeErr == nil && size <= packageZIPMaxPrealloc && size <= uint64(limit) {
+				items := p.parts[key]
+				if len(items) == 1 && items[0] != nil {
+					data, holder, readErr := p.readPackageZIPFilePooled(ctx, key, items[0], limit)
+					if readErr != nil {
+						return nil, nil, readErr
+					}
+					defer releasePackageZIPReadBuf(holder)
+					return decodeXMLContextArena(data, limits, ctx)
+				}
+			}
+		}
+	}
+	root, err := p.readXMLPartLimits(name, ctx, limits, nil)
+	return root, nil, err
+}
+
 // readXMLPartLimits 通过独立流按调用方的只读上限解析XML，不填充共享字节缓存
 // 入参: name 部件URI, ctx 取消Context, limits 本次解析上限, visit 可选词元访问器
 // 返回: *xmlElement 完整根元素，失败为nil, error 部件、XML、CRC、预算或取消错误
@@ -1508,7 +2546,7 @@ func (p *packageReader) readXMLPartLimits(name string, ctx context.Context, limi
 			if size, sizeErr := p.partSize(key); sizeErr == nil && size <= packageZIPMaxPrealloc && size <= uint64(limit) {
 				items := p.parts[key]
 				if len(items) == 1 && items[0] != nil {
-					data, holder, readErr := readPackageZIPFilePooled(ctx, key, items[0], limit)
+					data, holder, readErr := p.readPackageZIPFilePooled(ctx, key, items[0], limit)
 					if readErr != nil {
 						return nil, readErr
 					}
@@ -3003,12 +4041,22 @@ func (r *Reader) validateRequiredResources(ctx context.Context, part string, gra
 	if err != nil {
 		return nil, err
 	}
-	relations, err := r.pkg.relationshipsContext(ctx, canonical)
+	return r.validateRequiredResourcesList(ctx, canonical, resources)
+}
+
+// validateRequiredResourcesList 核对单页已收集的必需资源依赖与页面关系、媒体类型及资源部件无反向关系约束，复用并发只读校验缓存
+// 入参: ctx 取消Context, canonical 已规范化页面部件URI, resources 已去重的必需资源依赖切片
+// 返回: []requiredResource 已通过校验的资源依赖切片, error 关系、类型或取消错误
+func (r *Reader) validateRequiredResourcesList(ctx context.Context, canonical string, resources []requiredResource) ([]requiredResource, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	relations, err := r.pkg.relationshipsReadOnlyContext(ctx, canonical)
 	if err != nil {
 		return nil, &PartError{Part: canonical, Err: err}
 	}
 	typeURI := formatNamespace(r.format) + "/required-resource"
-	targets := make(map[string]string)
+	var targets map[string]string
 	for _, relation := range relations {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -3027,6 +4075,9 @@ func (r *Reader) validateRequiredResources(ctx context.Context, part string, gra
 		if err != nil {
 			return nil, &PartError{Part: canonical, Err: fmt.Errorf("Required Resource relationship %q target %s: %w", relation.ID, target, err)}
 		}
+		if targets == nil {
+			targets = make(map[string]string, len(relations))
+		}
 		targets[strings.ToLower(target)] = media
 	}
 	for _, dependency := range resources {
@@ -3038,24 +4089,45 @@ func (r *Reader) validateRequiredResources(ctx context.Context, part string, gra
 			return nil, requiredResourceError(dependency, fmt.Errorf("%w: unexpected resource content type %q for %s", ErrInvalid, media, dependency.Part))
 		}
 	}
-	checked := make(map[string]bool)
+	if len(resources) == 0 {
+		return resources, checkContext(ctx)
+	}
+	useCache := r.pkg.canUseMetaCache()
+	checked := make(map[string]struct{}, len(resources))
 	for _, dependency := range resources {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
 		key := strings.ToLower(dependency.Part)
-		if checked[key] {
+		if _, done := checked[key]; done {
 			continue
 		}
-		checked[key] = true
-		relations, err := r.pkg.relationshipsContext(ctx, dependency.Part)
+		checked[key] = struct{}{}
+		valKey := reqResValidatedKey{format: r.format, part: key}
+		if useCache {
+			r.pkg.metaCache.resNoReqMu.RLock()
+			ok := r.pkg.metaCache.resNoReq[valKey]
+			r.pkg.metaCache.resNoReqMu.RUnlock()
+			if ok {
+				continue
+			}
+		}
+		resRels, err := r.pkg.relationshipsReadOnlyContext(ctx, dependency.Part)
 		if err != nil {
 			return nil, &PartError{Part: dependency.Part, Err: err}
 		}
-		for _, relation := range relations {
+		for _, relation := range resRels {
 			if relation.Type == typeURI {
 				return nil, &PartError{Part: dependency.Part, Err: fmt.Errorf("%w: Required Resource relationship %q must originate from FixedPage, not a resource part", ErrInvalid, relation.ID)}
 			}
+		}
+		if useCache {
+			r.pkg.metaCache.resNoReqMu.Lock()
+			if r.pkg.metaCache.resNoReq == nil {
+				r.pkg.metaCache.resNoReq = make(map[reqResValidatedKey]bool, 16)
+			}
+			r.pkg.metaCache.resNoReq[valKey] = true
+			r.pkg.metaCache.resNoReqMu.Unlock()
 		}
 	}
 	return resources, checkContext(ctx)
@@ -3068,26 +4140,17 @@ func collectRequiredResources(graph *resourceGraph, format Format) ([]requiredRe
 	if graph == nil || len(graph.Nodes) == 0 || formatNamespace(format) == "" {
 		return nil, fmt.Errorf("%w: incomplete required resource graph", ErrInvalid)
 	}
+	type resolvedRef struct {
+		part  string
+		lower string
+	}
 	var result []requiredResource
-	seen := make(map[string]bool)
+	seen := make(map[reqResKey]struct{}, 8)
+	var uriCache map[scenePartURIKey]resolvedRef
 	for _, node := range graph.Nodes {
 		nodePart := graph.partOf(node)
 		if node == nil || node.Name.Space != formatNamespace(format) || nodePart == "" {
 			return nil, fmt.Errorf("%w: missing resource definition provenance", ErrInvalid)
-		}
-		add := func(uri string, kind requiredResourceKind, attribute string) error {
-			dependency := requiredResource{Kind: kind, SourcePart: nodePart, Element: node.Name.Local, Attribute: attribute}
-			part, err := resolvePart(dependency.SourcePart, uri)
-			if err != nil {
-				return requiredResourceError(dependency, err)
-			}
-			dependency.Part = part
-			key := fmt.Sprintf("%d:%s", kind, strings.ToLower(part))
-			if !seen[key] {
-				seen[key] = true
-				result = append(result, dependency)
-			}
-			return nil
 		}
 		mandatory := ""
 		switch node.Name.Local {
@@ -3101,8 +4164,12 @@ func collectRequiredResources(graph *resourceGraph, format Format) ([]requiredRe
 				return nil, resourceError(nodePart, node, "missing "+mandatory)
 			}
 		}
+		var bindings map[string]*resourceDefinition
+		if graph.Bindings != nil {
+			bindings = graph.Bindings[node]
+		}
 		for _, attr := range node.Attr {
-			if graph.Bindings[node][attr.Name.Local] != nil {
+			if bindings != nil && bindings[attr.Name.Local] != nil {
 				continue
 			}
 			references, err := resourceAttributeReferences(node, attr)
@@ -3110,8 +4177,23 @@ func collectRequiredResources(graph *resourceGraph, format Format) ([]requiredRe
 				return nil, &PartError{Part: nodePart, Element: node.Name.Local, Err: fmt.Errorf("%s: %w", attr.Name.Local, err)}
 			}
 			for _, reference := range references {
-				if err := add(reference.uri, reference.kind, attr.Name.Local); err != nil {
-					return nil, err
+				uKey := scenePartURIKey{source: nodePart, target: reference.uri}
+				resolved, hit := uriCache[uKey]
+				if !hit {
+					part, rErr := resolvePart(nodePart, reference.uri)
+					if rErr != nil {
+						return nil, requiredResourceError(requiredResource{Kind: reference.kind, SourcePart: nodePart, Element: node.Name.Local, Attribute: attr.Name.Local}, rErr)
+					}
+					resolved = resolvedRef{part: part, lower: strings.ToLower(part)}
+					if uriCache == nil {
+						uriCache = make(map[scenePartURIKey]resolvedRef, 8)
+					}
+					uriCache[uKey] = resolved
+				}
+				rk := reqResKey{kind: reference.kind, part: resolved.lower}
+				if _, dup := seen[rk]; !dup {
+					seen[rk] = struct{}{}
+					result = append(result, requiredResource{Part: resolved.part, Kind: reference.kind, SourcePart: nodePart, Element: node.Name.Local, Attribute: attr.Name.Local})
 				}
 			}
 		}

@@ -38,6 +38,7 @@ import (
 // hexUpperDigits 定义大写十六进制颜色查表字符
 const hexUpperDigits = "0123456789ABCDEF"
 
+// CompressionOriginal 等常量表示写出ZIP条目时的压缩策略枚举
 const (
 	// CompressionOriginal 表示写出时保留原有压缩载荷与方式
 	CompressionOriginal Compression = iota
@@ -107,6 +108,7 @@ type pageEncoder struct {
 	refCache        map[pageRefKey]pageRefTarget
 	relCache        map[string]string
 	scratch         []byte
+	stepFn          func(int) error
 	hasResourceKeys bool
 	hasRemoteDict   bool
 }
@@ -519,6 +521,13 @@ func releaseDirectPageEncoder(d *directPageEncoder) {
 	d.buf = nil
 	d.ns = ""
 	d.part = ""
+	d.remoteCount = 0
+	d.inVisualBrush = 0
+	d.inResourceDict = 0
+	d.prescanWork = 0
+	d.work = 0
+	d.hasResourceKeys = false
+	d.hasRemoteDict = false
 	d.pageTargetNames = nil
 	d.pageNavs = nil
 	d.deps = nil
@@ -718,6 +727,7 @@ func encodePageRoot(ctx context.Context, page *Page, options *EncodeOptions) (*x
 		return nil, Limits{}, fmt.Errorf("%w: invalid page format", ErrInvalid)
 	}
 	p := pageEncoder{format: configuration.Format, ns: formatNamespace(configuration.Format), part: page.Part, limits: configuration.Limits, compact: configuration.Compact, ctx: ctx}
+	p.stepFn = p.step
 	p.scope = map[string]string{"": p.ns, "xml": xmlNamespace}
 	var err error
 	if p.part == "" {
@@ -804,6 +814,7 @@ func encodeResourceDictionaryRoot(ctx context.Context, dict *ResourceDictionary,
 		return nil, Limits{}, err
 	}
 	p := pageEncoder{format: configuration.Format, ns: formatNamespace(configuration.Format), part: part, limits: configuration.Limits, compact: configuration.Compact, ctx: ctx}
+	p.stepFn = p.step
 	p.scope = map[string]string{"": p.ns, "xml": xmlNamespace, "r": p.ns + "/resourcedictionary-key"}
 	if err := p.prescanDictionary(dict, 1); err != nil {
 		return nil, Limits{}, err
@@ -931,9 +942,6 @@ func writeXMLEscapedString(buf *bytes.Buffer, src string, escapeAttr bool) {
 		case '\r':
 			esc = "&#xD;"
 		case '\t':
-			if !escapeAttr {
-				continue
-			}
 			esc = "&#x9;"
 		case '\n':
 			if !escapeAttr {
@@ -974,9 +982,6 @@ func writeXMLEscapedBytes(buf *bytes.Buffer, src []byte, escapeAttr bool) {
 		case '\r':
 			esc = "&#xD;"
 		case '\t':
-			if !escapeAttr {
-				continue
-			}
 			esc = "&#x9;"
 		case '\n':
 			if !escapeAttr {
@@ -1271,6 +1276,21 @@ func (d *directPageEncoder) checkBudget() error {
 	return nil
 }
 
+// writeAttrGlyphString 按已通过合法性校验的字形文本属性直写，按需补齐前导{}转义并免去临时拼接分配
+// 入参: name 属性名, value 已通过validateGlyphTextForWrite校验的纯文本, needsEscape 是否需要写前导{}
+// 返回: error 字节预算错误
+func (d *directPageEncoder) writeAttrGlyphString(name, value string, needsEscape bool) error {
+	d.buf.WriteByte(' ')
+	d.buf.WriteString(name)
+	d.buf.WriteString(`="`)
+	if needsEscape {
+		d.buf.WriteString("{}")
+	}
+	writeXMLEscapedString(d.buf, value, true)
+	d.buf.WriteByte('"')
+	return d.checkBudget()
+}
+
 // writeAttrString 校验XML文本合法性后直写转义属性值并检查字节预算
 // 入参: name 属性名（可含xml:或r:前缀）, value 属性文本
 // 返回: error 非法字符或字节预算错误
@@ -1530,6 +1550,11 @@ func (d *directPageEncoder) writeResourceDictionary(dict *ResourceDictionary, de
 		delete(d.active, dict)
 	}()
 	d.buf.WriteString("<ResourceDictionary")
+	if dict.Source == "" && len(dict.Entries) != 0 && !d.hasResourceKeys {
+		if err := d.writeAttrRaw("xmlns:r", d.ns+"/resourcedictionary-key"); err != nil {
+			return nil, err
+		}
+	}
 	if dict.Source != "" {
 		if len(dict.Entries) != 0 {
 			return nil, fmt.Errorf("%w: resource dictionary Source conflicts with local entries or remote root", ErrInvalid)
@@ -2241,27 +2266,26 @@ func (d *directPageEncoder) writeGlyphsAttrs(value *Glyphs, depth int, scope *di
 		return false, fmt.Errorf("%w: collection index needs an explicit presence flag", ErrInvalid)
 	}
 	d.addDep(targetPart, requiredFont, index, true)
-	rawUnicode := ""
-	if value.Text != "" {
-		rawUnicode = EscapeUnicodeString(value.Text)
-		if err := validateUnicodeString(rawUnicode, d.format); err != nil {
-			return false, fmt.Errorf("UnicodeString: %w", err)
-		}
+	unicodeNeedsEscape, err := validateGlyphTextForWrite(value.Text, d.format)
+	if err != nil {
+		return false, fmt.Errorf("UnicodeString: %w", err)
 	}
-	rawDeviceFont := ""
-	if value.DeviceFontName != "" {
-		rawDeviceFont = EscapeUnicodeString(value.DeviceFontName)
-		if err := validateUnicodeString(rawDeviceFont, d.format); err != nil {
-			return false, fmt.Errorf("DeviceFontName: %w", err)
-		}
+	deviceFontNeedsEscape, err := validateGlyphTextForWrite(value.DeviceFontName, d.format)
+	if err != nil {
+		return false, fmt.Errorf("DeviceFontName: %w", err)
 	}
 	if value.CaretStops != "" {
-		if _, err := ParseCaretStops(value.CaretStops, rawUnicode); err != nil {
+		if _, _, err := validateCaretStopsCount(value.CaretStops, value.Text); err != nil {
 			return false, err
 		}
 	}
-	if err := ValidateGlyphIndices(value.Indices, rawUnicode); err != nil {
-		return false, err
+	if len(value.Indices) == 0 {
+		if value.Text == "" {
+			return false, fmt.Errorf("%w: neither UnicodeString nor glyph indices are present", ErrInvalid)
+		}
+		if err := validateUnmappedBMPText(value.Text); err != nil {
+			return false, err
+		}
 	}
 	if present {
 		if !xmlTextValid(relFont) {
@@ -2312,24 +2336,25 @@ func (d *directPageEncoder) writeGlyphsAttrs(value *Glyphs, depth int, scope *di
 			return false, err
 		}
 	}
-	if rawUnicode != "" {
-		if err := d.writeAttrString("UnicodeString", rawUnicode); err != nil {
+	if value.Text != "" {
+		if err := d.writeAttrGlyphString("UnicodeString", value.Text, unicodeNeedsEscape); err != nil {
 			return false, err
 		}
 	}
-	if rawDeviceFont != "" {
-		if err := d.writeAttrString("DeviceFontName", rawDeviceFont); err != nil {
+	if value.DeviceFontName != "" {
+		if err := d.writeAttrGlyphString("DeviceFontName", value.DeviceFontName, deviceFontNeedsEscape); err != nil {
 			return false, err
 		}
 	}
 	var usedIndices []GlyphCluster
 	if len(value.Indices) != 0 {
 		maxLen := d.limits.MaxPartBytes - int64(d.buf.Len())
-		d.scratch, err = appendGlyphIndices(d.scratch[:0], value.Indices, depth, d.step, maxLen)
+		var hasNonSemicolon bool
+		d.scratch, hasNonSemicolon, err = appendValidatedGlyphIndices(d.scratch[:0], value.Indices, value.Text, depth, d.stepFn, maxLen)
 		if err != nil {
 			return false, err
 		}
-		if bytesAllSemicolon(d.scratch) {
+		if !hasNonSemicolon {
 			if value.Text == "" {
 				return false, fmt.Errorf("%w: glyphs requires UnicodeString or non-empty Indices", ErrInvalid)
 			}
@@ -2698,7 +2723,7 @@ func (d *directPageEncoder) writeGeometry(value *Geometry, depth int, allowAbbre
 		}
 		if abbreviated {
 			maxLen := d.limits.MaxPartBytes - int64(d.buf.Len())
-			d.scratch, err = appendGeometryFigures(d.scratch[:0], value.Figures, depth, d.step, maxLen)
+			d.scratch, err = appendGeometryFigures(d.scratch[:0], value.Figures, depth, d.stepFn, maxLen)
 			if err != nil {
 				return err
 			}
@@ -3129,6 +3154,15 @@ func (p *pageEncoder) prescanBrush(value *Brush, depth int) error {
 	return err
 }
 
+// getStepFn 懒初始化并返回pageEncoder缓存的工作量计费函数，兼容未显式初始化stepFn的结构体构造
+// 返回: func(int) error 计费回调
+func (p *pageEncoder) getStepFn() func(int) error {
+	if p.stepFn == nil {
+		p.stepFn = p.step
+	}
+	return p.stepFn
+}
+
 // step 累计一次模型展开工作，不以共享对象数量代替实际输出复杂度
 // 入参: depth 当前XML深度
 // 返回: error 取消或复杂度错误
@@ -3445,24 +3479,68 @@ func (p *pageEncoder) relative(target string) (string, error) {
 	return rel, nil
 }
 
-// appendNumber 将标准实数零分配追加至目标缓冲，并将负零规范为零
+// appendNumber 将标准实数零分配追加至目标缓冲，并将负零规范为零，与strconv.AppendFloat('g',-1,64)逐字节等价
 // 入参: dst 目标缓冲, value 有限数值
 // 返回: []byte 追加后的缓冲
 func appendNumber(dst []byte, value float64) []byte {
 	if value == 0 {
 		return append(dst, '0')
 	}
+	if value >= -999999 && value <= 999999 {
+		iv := int64(value)
+		if float64(iv) == value {
+			return strconv.AppendInt(dst, iv, 10)
+		}
+		if value > -10000 && value < 10000 {
+			n := int64(math.Round(value * 100))
+			if n != 0 && float64(n)/100 == value {
+				return appendShortFixed2(dst, n)
+			}
+		}
+	}
 	return strconv.AppendFloat(dst, value, 'g', -1, 64)
 }
 
-// appendDecimal 将不含指数的十进制实数零分配追加至目标缓冲，满足颜色词法要求
+// appendDecimal 将不含指数的十进制实数零分配追加至目标缓冲，满足颜色词法要求，与strconv.AppendFloat('f',-1,64)逐字节等价
 // 入参: dst 目标缓冲, value 有限数值
 // 返回: []byte 追加后的缓冲
 func appendDecimal(dst []byte, value float64) []byte {
 	if value == 0 {
 		return append(dst, '0')
 	}
+	if value >= -9007199254740991 && value <= 9007199254740991 {
+		iv := int64(value)
+		if float64(iv) == value {
+			return strconv.AppendInt(dst, iv, 10)
+		}
+		if value > -10000 && value < 10000 {
+			n := int64(math.Round(value * 100))
+			if n != 0 && float64(n)/100 == value {
+				return appendShortFixed2(dst, n)
+			}
+		}
+	}
 	return strconv.AppendFloat(dst, value, 'f', -1, 64)
+}
+
+// appendShortFixed2 将已验证精确对应百分位小数的整数n/100按去尾零十进制格式追加至目标缓冲
+// 入参: dst 目标缓冲, n 非零百分位缩放整数
+// 返回: []byte 追加后的缓冲
+func appendShortFixed2(dst []byte, n int64) []byte {
+	if n < 0 {
+		dst = append(dst, '-')
+		n = -n
+	}
+	dst = strconv.AppendInt(dst, n/100, 10)
+	frac := n % 100
+	if frac == 0 {
+		return dst
+	}
+	dst = append(dst, '.')
+	if frac%10 == 0 {
+		return append(dst, byte('0'+frac/10))
+	}
+	return append(dst, byte('0'+frac/10), byte('0'+frac%10))
 }
 
 // appendPoint 将标准二维点坐标零分配追加至目标缓冲
@@ -3577,6 +3655,170 @@ func appendColorFormatted(dst []byte, value Color, part string, format Format, r
 		dst = appendDecimal(dst, component)
 	}
 	return dst, nil
+}
+
+// validateGlyphTextForWrite 单遍校验已去转义字形文本属性的UTF-8、XML字符及XPS换行约束，并返回是否需前导{}转义
+// 入参: text 纯文本, format 输出方言
+// 返回: bool 是否以左花括号开头需前导{}转义, error 编码、XML字符或换行约束错误
+func validateGlyphTextForWrite(text string, format Format) (bool, error) {
+	if text == "" {
+		return false, nil
+	}
+	needsEscape := text[0] == '{'
+	isXPS := format == FormatXPS
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
+				return false, fmt.Errorf("%w: invalid XML text", ErrInvalid)
+			}
+			if isXPS && (b == '\r' || b == '\n') && (needsEscape || i > 0) {
+				return false, fmt.Errorf("%w: XPS UnicodeString cannot contain line breaks after its initial character", ErrInvalid)
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && size == 1 {
+			return false, fmt.Errorf("%w: invalid UnicodeString encoding", ErrInvalid)
+		}
+		if r == 0xfffe || r == 0xffff {
+			return false, fmt.Errorf("%w: invalid XML text", ErrInvalid)
+		}
+		i += size
+	}
+	return needsEscape, nil
+}
+
+// validateUnmappedBMPText 校验无显式簇覆盖的合法UTF-8尾部文本不包含需显式簇映射的补充平面码点
+// 入参: text 已校验合法UTF-8的剩余文本
+// 返回: error 含补充平面码点时返回ErrInvalid
+func validateUnmappedBMPText(text string) error {
+	for i := 0; i < len(text); {
+		if text[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r > 0xffff {
+			return fmt.Errorf("%w: supplementary Unicode character requires an explicit cluster mapping", ErrInvalid)
+		}
+		i += size
+	}
+	return nil
+}
+
+// appendValidatedGlyphIndices 单遍融合校验字形簇与已去转义文本的UTF-16映射并直写Indices属性字节
+// 入参: dst 目标缓冲, values 非空字形簇切片, text 已去转义合法UTF-8文本, depth 所属节点深度, step 工作量计费回调, maxLen 本属性允许最大字节数
+// 返回: []byte 追加后的缓冲, bool 是否包含除分号外的有效内容, error 簇结构、映射、数值或预算错误
+func appendValidatedGlyphIndices(dst []byte, values []GlyphCluster, text string, depth int, step func(int) error, maxLen int64) ([]byte, bool, error) {
+	start := len(dst)
+	remaining := text
+	hasText := text != ""
+	entries := 0
+	hasNonSemicolon := false
+	for i, cluster := range values {
+		if cluster.CodeUnitCount < 1 || len(cluster.Glyphs) == 0 {
+			return nil, false, fmt.Errorf("%w: cluster %d: counts must be positive", ErrInvalid, i)
+		}
+		if !cluster.HasMapping && (cluster.CodeUnitCount != 1 || len(cluster.Glyphs) != 1 || cluster.HasGlyphCount) {
+			return nil, false, fmt.Errorf("%w: cluster %d: missing cluster mapping", ErrInvalid, i)
+		}
+		if !cluster.HasGlyphCount && len(cluster.Glyphs) != 1 {
+			return nil, false, fmt.Errorf("%w: cluster %d: missing explicit glyph count", ErrInvalid, i)
+		}
+		if hasText {
+			scalars := 0
+			for units := cluster.CodeUnitCount; units > 0; {
+				if remaining == "" {
+					return nil, false, fmt.Errorf("%w: cluster %d: exceeds UnicodeString UTF-16 length", ErrInvalid, i)
+				}
+				if remaining[0] < utf8.RuneSelf {
+					units--
+					remaining = remaining[1:]
+					scalars++
+					continue
+				}
+				r, size := utf8.DecodeRuneInString(remaining)
+				width := 1
+				if r > 0xffff {
+					width = 2
+					if !cluster.HasMapping || units < width {
+						return nil, false, fmt.Errorf("%w: cluster %d: surrogate pair requires an unsplit explicit mapping", ErrInvalid, i)
+					}
+				}
+				units -= width
+				remaining = remaining[size:]
+				scalars++
+			}
+			if len(cluster.Glyphs) == 1 && !cluster.Glyphs[0].HasIndex && scalars != 1 {
+				return nil, false, fmt.Errorf("%w: cluster %d: glyph index cannot be inferred", ErrInvalid, i)
+			}
+		}
+		for index, glyph := range cluster.Glyphs {
+			if err := step(depth); err != nil {
+				return nil, false, err
+			}
+			if !glyph.HasIndex && (!hasText || len(cluster.Glyphs) != 1) {
+				return nil, false, fmt.Errorf("%w: cluster %d: glyph index cannot be inferred", ErrInvalid, i)
+			}
+			if glyph.HasAdvanceWidth && (!finite1(glyph.AdvanceWidth) || glyph.AdvanceWidth < 0) || glyph.HasUOffset && !finite1(glyph.UOffset) || glyph.HasVOffset && !finite1(glyph.VOffset) {
+				return nil, false, fmt.Errorf("%w: invalid glyph index metrics", ErrInvalid)
+			}
+			if entries != 0 {
+				dst = append(dst, ';')
+			}
+			entries++
+			if index == 0 && cluster.HasMapping {
+				hasNonSemicolon = true
+				dst = append(dst, '(')
+				dst = strconv.AppendInt(dst, int64(cluster.CodeUnitCount), 10)
+				if cluster.HasGlyphCount {
+					dst = append(dst, ':')
+					dst = strconv.AppendInt(dst, int64(len(cluster.Glyphs)), 10)
+				}
+				dst = append(dst, ')')
+			}
+			if glyph.HasIndex {
+				hasNonSemicolon = true
+				dst = strconv.AppendUint(dst, uint64(glyph.Index), 10)
+			}
+			last := -1
+			if glyph.HasVOffset {
+				last = 2
+			} else if glyph.HasUOffset {
+				last = 1
+			} else if glyph.HasAdvanceWidth {
+				last = 0
+			}
+			if last >= 0 {
+				hasNonSemicolon = true
+				dst = append(dst, ',')
+				if glyph.HasAdvanceWidth {
+					dst = appendNumber(dst, glyph.AdvanceWidth)
+				}
+			}
+			if last >= 1 {
+				dst = append(dst, ',')
+				if glyph.HasUOffset {
+					dst = appendNumber(dst, glyph.UOffset)
+				}
+			}
+			if last >= 2 {
+				dst = append(dst, ',')
+				if glyph.HasVOffset {
+					dst = appendNumber(dst, glyph.VOffset)
+				}
+			}
+			if int64(len(dst)-start) > maxLen {
+				return nil, false, fmt.Errorf("%w: glyph encoding bytes", ErrLimit)
+			}
+		}
+	}
+	if err := validateUnmappedBMPText(remaining); err != nil {
+		return nil, false, err
+	}
+	return dst, hasNonSemicolon, nil
 }
 
 // appendGlyphIndices 将字形簇列表按标准Indices词法零分配追加至目标缓冲
@@ -3774,53 +4016,6 @@ func encodeRect(value Rect) string {
 func encodeMatrix(value Matrix) string {
 	var buf [192]byte
 	return string(appendMatrix(buf[:0], value))
-}
-
-// encodePageNode 写出已校验的生成节点及标量文本，使用调用方提供的命名空间声明
-// 入参: encoder XML编码器, node 当前节点, ctx 取消Context
-// 返回: error 取消或输出错误
-func encodePageNode(encoder *xml.Encoder, node *xmlElement, ctx context.Context) error {
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	start := xml.StartElement{Name: xml.Name{Local: node.Name.Local}}
-	for _, attr := range node.Attr {
-		switch attr.Name.Space {
-		case xmlnsNamespace:
-			if err := xmlNamespaceOutput(attr.Name.Local, attr.Value); err != nil {
-				return err
-			}
-			attr.Name = xml.Name{Local: "xmlns:" + attr.Name.Local}
-		case xmlNamespace:
-			attr.Name = xml.Name{Local: "xml:" + attr.Name.Local}
-		case node.Name.Space + "/resourcedictionary-key":
-			attr.Name = xml.Name{Local: "r:" + attr.Name.Local}
-		case "":
-			if attr.Name.Local == "xmlns" {
-				if err := xmlNamespaceOutput("", attr.Value); err != nil {
-					return err
-				}
-			}
-		}
-		start.Attr = append(start.Attr, attr)
-	}
-	if err := encoder.EncodeToken(start); err != nil {
-		return err
-	}
-	if node.Text != "" {
-		if !xmlTextValid(node.Text) {
-			return fmt.Errorf("%w: invalid generated XML text", ErrInvalid)
-		}
-		if err := encoder.EncodeToken(xml.CharData(node.Text)); err != nil {
-			return err
-		}
-	}
-	for _, child := range node.Children {
-		if err := encodePageNode(encoder, child, ctx); err != nil {
-			return err
-		}
-	}
-	return encoder.EncodeToken(start.End())
 }
 
 // color 按源色彩空间编码颜色分量，sRGB分量校验[0,1]后四舍五入量化为8位，其余保留浮点精度
@@ -4265,7 +4460,7 @@ func (p *pageEncoder) geometryProperty(node *xmlElement, name string, value *Geo
 			if value.FillRule == GeometryNonZero {
 				p.scratch = append(p.scratch, "F1 "...)
 			}
-			p.scratch, err = appendGeometryFigures(p.scratch, value.Figures, depth, p.step, p.limits.MaxPartBytes-p.bytes)
+			p.scratch, err = appendGeometryFigures(p.scratch, value.Figures, depth, p.getStepFn(), p.limits.MaxPartBytes-p.bytes)
 			if err != nil {
 				return err
 			}
@@ -4482,7 +4677,7 @@ func (p *pageEncoder) glyphs(node *xmlElement, value *Glyphs, depth int) error {
 		}
 	}
 	if len(value.Indices) != 0 {
-		p.scratch, err = appendGlyphIndices(p.scratch[:0], value.Indices, depth, p.step, p.limits.MaxPartBytes-p.bytes)
+		p.scratch, err = appendGlyphIndices(p.scratch[:0], value.Indices, depth, p.getStepFn(), p.limits.MaxPartBytes-p.bytes)
 		if err != nil {
 			return err
 		}
@@ -4505,7 +4700,7 @@ func (p *pageEncoder) glyphs(node *xmlElement, value *Glyphs, depth int) error {
 // 返回: string Indices属性, error 簇结构或预算错误
 func (p *pageEncoder) glyphIndices(values []GlyphCluster, depth int) (string, error) {
 	var err error
-	p.scratch, err = appendGlyphIndices(p.scratch[:0], values, depth, p.step, p.limits.MaxPartBytes-p.bytes)
+	p.scratch, err = appendGlyphIndices(p.scratch[:0], values, depth, p.getStepFn(), p.limits.MaxPartBytes-p.bytes)
 	if err != nil {
 		return "", err
 	}
@@ -4552,7 +4747,7 @@ func (p *pageEncoder) geometryWithMode(value *Geometry, depth int, allowAbbrevia
 			return nil, err
 		}
 		if abbreviated {
-			p.scratch, err = appendGeometryFigures(p.scratch[:0], value.Figures, depth, p.step, p.limits.MaxPartBytes-p.bytes)
+			p.scratch, err = appendGeometryFigures(p.scratch[:0], value.Figures, depth, p.getStepFn(), p.limits.MaxPartBytes-p.bytes)
 			if err != nil {
 				return nil, err
 			}

@@ -16,7 +16,6 @@
 package xpsgo
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -29,6 +28,7 @@ import (
 	"time"
 )
 
+// FormatUnknown 等常量表示支持的XPS文档格式枚举
 const (
 	// FormatUnknown 表示未知文档格式
 	FormatUnknown Format = iota
@@ -38,8 +38,18 @@ const (
 	FormatOpenXPS
 )
 
+// readerStateClosedBit 等位常量编码内存只读模式下的在途活跃读计数、关闭态与排空等待标志
+const (
+	readerStateClosedBit int64 = 1 << 62
+	readerStateWaitBit   int64 = 1 << 61
+	readerStateCountMask int64 = readerStateWaitBit - 1
+)
+
 // defaultReaderFontCacheBytes 定义阅读器跨页共享只读字体缓存的默认字节上限
 const defaultReaderFontCacheBytes = 64 << 20
+
+// openPreloadMaxBytes 定义Open打开本地常规文件时预载入只读内存视图的最大字节阈值
+const openPreloadMaxBytes int64 = 64 << 20
 
 // ErrClosed 表示阅读器已经关闭
 var ErrClosed = errors.New("reader is closed")
@@ -158,6 +168,13 @@ type readerImageExtentCache struct {
 // Reader 持有文档结构和封装资源，支持并发读取
 type Reader struct {
 	mu               sync.RWMutex
+	readState        atomic.Int64
+	readDrained      chan struct{}
+	readDrainedOnce  sync.Once
+	releaseMemFn     func()
+	releaseLockFn    func()
+	pkgPtr           atomic.Pointer[packageReader]
+	memOnly          bool
 	pkg              *packageReader
 	closer           io.Closer
 	closed           bool
@@ -264,7 +281,27 @@ func Open(ctx context.Context, path string, options *ReaderOptions) (*Reader, er
 		f.Close()
 		return nil, err
 	}
-	r, err := NewReader(ctx, f, info.Size(), options)
+	size := info.Size()
+	if info.Mode().IsRegular() && size > 0 && size <= openPreloadMaxBytes {
+		limits := DefaultLimits()
+		if options != nil {
+			limits = mergeLimits(limits, options.Limits)
+		}
+		if validateLimits(limits) == nil && size <= min(openPreloadMaxBytes, limits.MaxPackageBytes) {
+			if _, endErr := readPackageZIPEnd(ctx, f, size, limits); endErr == nil {
+				raw, readErr := readFileBytesContext(ctx, f, size)
+				if readErr == nil {
+					_ = f.Close()
+					return newReaderFromBytes(ctx, raw, options)
+				}
+				if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+					f.Close()
+					return nil, readErr
+				}
+			}
+		}
+	}
+	r, err := NewReader(ctx, f, size, options)
 	if err != nil {
 		f.Close()
 		return nil, err
@@ -273,11 +310,79 @@ func Open(ctx context.Context, path string, options *ReaderOptions) (*Reader, er
 	return r, nil
 }
 
+// readFileBytesContext 按固定块顺序将常规文件读入独立切片并在分块间响应Context取消
+// 入参: ctx 取消Context, f 已打开文件句柄, size 预期文件长度
+// 返回: []byte 完整文件字节, error 读取或取消错误
+func readFileBytesContext(ctx context.Context, f *os.File, size int64) ([]byte, error) {
+	buf := make([]byte, int(size))
+	var offset int64
+	const chunkBytes int64 = 1 << 20
+	for offset < size {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		end := min(size, offset+chunkBytes)
+		n, err := f.ReadAt(buf[offset:end], offset)
+		offset += int64(n)
+		if err != nil {
+			if err == io.EOF && offset == size {
+				break
+			}
+			return nil, err
+		}
+		if n == 0 {
+			return nil, io.ErrUnexpectedEOF
+		}
+	}
+	return buf, checkContext(ctx)
+}
+
 // OpenBytes 从内存字节切片打开文档，不额外拷贝原始切片，调用方须保证阅读期间切片不变
 // 入参: ctx 取消Context，nil采用Background, data 完整文档字节切片, options 阅读器选项，nil采用默认值
 // 返回: *Reader 阅读器实例, error 错误信息
 func OpenBytes(ctx context.Context, data []byte, options *ReaderOptions) (*Reader, error) {
-	return NewReader(ctx, bytes.NewReader(data), int64(len(data)), options)
+	return newReaderFromBytes(ctx, data, options)
+}
+
+// newReaderFromBytes 基于只读完整内存字节切片构造无内核锁并发阅读器
+// 入参: ctx 取消Context，nil采用Background, data 完整文档字节切片, options 阅读器选项，nil采用默认值
+// 返回: *Reader 阅读器实例, error 错误信息
+func newReaderFromBytes(ctx context.Context, data []byte, options *ReaderOptions) (*Reader, error) {
+	ctx = normalizeContext(ctx)
+	limits := DefaultLimits()
+	var warning func(Diagnostic)
+	if options != nil {
+		limits = mergeLimits(limits, options.Limits)
+		warning = wrapWarning(options.Warning)
+	}
+	if err := validateLimits(limits); err != nil {
+		return nil, err
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	pkg, err := newPackageReaderWithBytes(ctx, data, limits, warning)
+	if err != nil {
+		return nil, err
+	}
+	r := &Reader{
+		memOnly:          true,
+		readDrained:      make(chan struct{}),
+		pkg:              pkg,
+		limits:           limits,
+		warning:          warning,
+		fontCache:        newReaderFontCache(defaultReaderFontCacheBytes, warning),
+		linkCache:        &readerLinkCache{},
+		imageExtentCache: &readerImageExtentCache{},
+	}
+	r.releaseMemFn = r.releaseMemRead
+	r.releaseLockFn = r.mu.RUnlock
+	r.pkgPtr.Store(pkg)
+	if err := r.readSequenceContext(ctx); err != nil {
+		return nil, err
+	}
+	pkg.emitDiagnostics()
+	return r, nil
 }
 
 // NewReader 从随机读取器打开文档，不接管输入的关闭责任
@@ -313,6 +418,8 @@ func NewReader(ctx context.Context, input io.ReaderAt, size int64, options *Read
 		linkCache:        &readerLinkCache{},
 		imageExtentCache: &readerImageExtentCache{},
 	}
+	r.releaseLockFn = r.mu.RUnlock
+	r.pkgPtr.Store(pkg)
 	if err := r.readSequenceContext(ctx); err != nil {
 		return nil, err
 	}
@@ -332,19 +439,34 @@ func (r *Reader) Close() error {
 		return nil
 	}
 	r.closed = true
+	if r.memOnly && r.readDrained != nil {
+		needWait := false
+		for {
+			old := r.readState.Load()
+			next := old | readerStateClosedBit
+			if old&readerStateCountMask != 0 {
+				next |= readerStateWaitBit
+			}
+			if r.readState.CompareAndSwap(old, next) {
+				needWait = next&readerStateWaitBit != 0
+				break
+			}
+		}
+		if needWait {
+			<-r.readDrained
+		}
+	}
+	r.pkgPtr.Store(nil)
 	r.pkg = nil
 	r.fixedXML = nil
 	if r.fontCache != nil {
 		r.fontCache.clear()
-		r.fontCache = nil
 	}
 	if r.linkCache != nil {
 		r.linkCache.clear()
-		r.linkCache = nil
 	}
 	if r.imageExtentCache != nil {
 		r.imageExtentCache.clear()
-		r.imageExtentCache = nil
 	}
 	closer := r.closer
 	r.closer = nil
@@ -385,10 +507,11 @@ func (r *Reader) PageCount() int {
 // 入参: docIndex 从零开始的文档序号
 // 返回: Document 文档索引, error 错误信息
 func (r *Reader) Document(docIndex int) (Document, error) {
-	if err := r.readLock(); err != nil {
+	_, release, err := r.readAcquire()
+	if err != nil {
 		return Document{}, err
 	}
-	defer r.mu.RUnlock()
+	defer release()
 	if docIndex < 0 || docIndex >= len(r.documents) {
 		return Document{}, fmt.Errorf("%w: document index out of range: %d", ErrInvalid, docIndex)
 	}
@@ -405,14 +528,15 @@ func (r *Reader) Document(docIndex int) (Document, error) {
 // 返回: []byte 部件数据, error 错误信息
 func (r *Reader) ReadPart(ctx context.Context, name string) ([]byte, error) {
 	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
+	pkg, release, err := r.readAcquire()
+	if err != nil {
 		return nil, err
 	}
-	defer r.mu.RUnlock()
+	defer release()
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	return r.pkg.readPartContext(ctx, name)
+	return pkg.readPartContext(ctx, name)
 }
 
 // Relationships 返回指定部件的关系，包级关系使用斜线作为来源
@@ -420,26 +544,27 @@ func (r *Reader) ReadPart(ctx context.Context, name string) ([]byte, error) {
 // 返回: []Relationship 关系列表, error 错误信息
 func (r *Reader) Relationships(ctx context.Context, source string) ([]Relationship, error) {
 	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
+	pkg, release, err := r.readAcquire()
+	if err != nil {
 		return nil, err
 	}
-	defer r.mu.RUnlock()
+	defer release()
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	if source != "/" && r.pkg.warning != nil {
+	if source != "/" && pkg.warning != nil {
 		canonical, err := opcPartName(source)
 		if err != nil {
 			return nil, err
 		}
 		if !opcRelationshipName(canonical) {
 			key := strings.ToLower(canonical)
-			if _, exists := r.pkg.parts[key]; exists && r.pkg.declaredContentType(r.pkg.names[key]) == "" {
-				return nil, &PartError{Part: r.pkg.names[key], Err: fmt.Errorf("%w: no content type", ErrInvalid)}
+			if _, exists := pkg.parts[key]; exists && pkg.declaredContentType(pkg.names[key]) == "" {
+				return nil, &PartError{Part: pkg.names[key], Err: fmt.Errorf("%w: no content type", ErrInvalid)}
 			}
 		}
 	}
-	return r.pkg.relationshipsContext(ctx, source)
+	return pkg.relationshipsContext(ctx, source)
 }
 
 // Deadline 返回主副Context中更早的截止时间
@@ -487,6 +612,51 @@ func (m *mergedContext) Value(key any) any {
 		return value
 	}
 	return m.secondary.Value(key)
+}
+
+// readAcquire 校验阅读器状态并返回当前不可变包视图及配对释放回调，内存只读模式使用无锁活跃读引用计数，外部输入模式回退读锁
+// 返回: *packageReader 有效包视图, func() 配对释放回调, error 空、已关闭或未初始化错误
+func (r *Reader) readAcquire() (*packageReader, func(), error) {
+	if r == nil {
+		return nil, nil, fmt.Errorf("%w: nil reader", ErrInvalid)
+	}
+	if r.memOnly && r.readDrained != nil {
+		if r.readState.Load()&readerStateClosedBit != 0 {
+			return nil, nil, ErrClosed
+		}
+		if r.readState.Add(1)&readerStateClosedBit != 0 {
+			r.releaseMemRead()
+			return nil, nil, ErrClosed
+		}
+		pkg := r.pkgPtr.Load()
+		if pkg == nil {
+			r.releaseMemRead()
+			if r.readState.Load()&readerStateClosedBit != 0 {
+				return nil, nil, ErrClosed
+			}
+			return nil, nil, fmt.Errorf("%w: uninitialized reader", ErrInvalid)
+		}
+		release := r.releaseMemFn
+		if release == nil {
+			release = r.releaseMemRead
+		}
+		return pkg, release, nil
+	}
+	if err := r.readLock(); err != nil {
+		return nil, nil, err
+	}
+	release := r.releaseLockFn
+	if release == nil {
+		release = r.mu.RUnlock
+	}
+	return r.pkg, release, nil
+}
+
+// releaseMemRead 释放一次内存只读活跃读引用，并在关闭等待且引用归零时唤醒Close
+func (r *Reader) releaseMemRead() {
+	if r.readState.Add(-1) == readerStateClosedBit|readerStateWaitBit {
+		r.readDrainedOnce.Do(func() { close(r.readDrained) })
+	}
 }
 
 // readLock 校验阅读器状态并获取读锁，成功返回后调用方须立即通过Defer释放读锁
@@ -785,23 +955,31 @@ func (c *readerFontCache) storeLocked(partKey string, key readerFontKey, src *fo
 	}
 }
 
-// loadUncachedFontSource 在短暂读锁保护下直接读取、解混淆并构造只读字体源
+// loadUncachedFontSource 在无锁只读视图或短暂读锁保护下读取、解混淆并构造只读字体源
 // 入参: ctx 取消Context, canonical 规范化字体部件URI, index 字体集合索引, maxBytes 字节预算上限, warn 持久警告回调, lenient 是否启用宽松cmap解析
 // 返回: *fontSource 只读字体源, bool 是否原为ODTTF混淆格式, error 读取、解析、预算、关闭或取消错误
 func (r *Reader) loadUncachedFontSource(ctx context.Context, canonical string, index uint32, maxBytes int64, warn func(Diagnostic), lenient bool) (*fontSource, bool, error) {
-	if err := r.readLock(); err != nil {
+	pkg, release, err := r.readAcquire()
+	if err != nil {
 		return nil, false, err
 	}
-	defer r.mu.RUnlock()
-	return r.loadUncachedFontSourceLocked(ctx, canonical, index, maxBytes, warn, lenient)
+	defer release()
+	return loadUncachedFontSourceWithPkg(ctx, pkg, canonical, index, maxBytes, warn, lenient)
 }
 
 // loadUncachedFontSourceLocked 在调用方已持读锁时直接读取、解混淆并构造只读字体源
 // 入参: ctx 取消Context, canonical 规范化字体部件URI, index 字体集合索引, maxBytes 字节预算上限, warn 持久警告回调, lenient 是否启用宽松cmap解析
 // 返回: *fontSource 只读字体源, bool 是否原为ODTTF混淆格式, error 读取、解析、预算、关闭或取消错误
 func (r *Reader) loadUncachedFontSourceLocked(ctx context.Context, canonical string, index uint32, maxBytes int64, warn func(Diagnostic), lenient bool) (*fontSource, bool, error) {
+	return loadUncachedFontSourceWithPkg(ctx, r.pkg, canonical, index, maxBytes, warn, lenient)
+}
+
+// loadUncachedFontSourceWithPkg 基于给定包视图直接读取、解混淆并构造只读字体源
+// 入参: ctx 取消Context, pkg 有效包视图, canonical 规范化字体部件URI, index 字体集合索引, maxBytes 字节预算上限, warn 持久警告回调, lenient 是否启用宽松cmap解析
+// 返回: *fontSource 只读字体源, bool 是否原为ODTTF混淆格式, error 读取、解析、预算、关闭或取消错误
+func loadUncachedFontSourceWithPkg(ctx context.Context, pkg *packageReader, canonical string, index uint32, maxBytes int64, warn func(Diagnostic), lenient bool) (*fontSource, bool, error) {
 	if maxBytes >= 0 {
-		size, err := r.pkg.partSize(strings.ToLower(canonical))
+		size, err := pkg.partSize(strings.ToLower(canonical))
 		if err != nil {
 			return nil, false, wrapPartError(canonical, "", err)
 		}
@@ -809,11 +987,11 @@ func (r *Reader) loadUncachedFontSourceLocked(ctx context.Context, canonical str
 			return nil, false, wrapPartError(canonical, "", fmt.Errorf("%w: font byte budget", ErrLimit))
 		}
 	}
-	limit := r.pkg.limits.MaxPartBytes
+	limit := pkg.limits.MaxPartBytes
 	if maxBytes >= 0 {
 		limit = min(limit, maxBytes)
 	}
-	face, obfuscated, err := r.pkg.readFontFaceInfo(ctx, canonical, index, limit)
+	face, obfuscated, err := pkg.readFontFaceInfo(ctx, canonical, index, limit)
 	if err != nil {
 		return nil, false, err
 	}

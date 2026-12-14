@@ -27,6 +27,7 @@ import (
 	"unicode/utf8"
 )
 
+// ReadingPage 等常量表示文档内容的阅读组织顺序
 const (
 	// ReadingPage 表示按固定页面顺序组织文档内容
 	ReadingPage ReadingOrder = iota
@@ -34,6 +35,7 @@ const (
 	ReadingStory
 )
 
+// LineCapFlat 等常量表示路径描边端点及虚线帽样式枚举
 const (
 	// LineCapFlat 表示平头线帽样式
 	LineCapFlat LineCap = "Flat"
@@ -45,6 +47,7 @@ const (
 	LineCapTriangle LineCap = "Triangle"
 )
 
+// LineJoinMiter 等常量表示路径描边折角连接样式枚举
 const (
 	// LineJoinMiter 表示尖角线段连接样式
 	LineJoinMiter LineJoin = "Miter"
@@ -54,11 +57,13 @@ const (
 	LineJoinRound LineJoin = "Round"
 )
 
+// EdgeModeAliased 等常量表示画布渲染边缘对齐模式枚举
 const (
 	// EdgeModeAliased 表示禁用抗锯齿的像素对齐边缘模式
 	EdgeModeAliased EdgeMode = "Aliased"
 )
 
+// StyleSimulationNone 等常量表示字形合成样式模拟选项枚举
 const (
 	// StyleSimulationNone 表示不启用字体样式模拟
 	StyleSimulationNone StyleSimulation = "None"
@@ -70,6 +75,7 @@ const (
 	StyleSimulationBoldItalic StyleSimulation = "BoldItalicSimulation"
 )
 
+// GeometryEvenOdd 等常量表示路径几何填充规则枚举
 const (
 	// GeometryEvenOdd 表示奇偶填充规则
 	GeometryEvenOdd GeometryFillRule = iota
@@ -77,6 +83,7 @@ const (
 	GeometryNonZero
 )
 
+// GeometryLine 等常量表示路径轮廓几何线段类别枚举
 const (
 	// GeometryLine 表示直线段
 	GeometryLine GeometrySegmentKind = iota
@@ -303,6 +310,8 @@ type Glyphs struct {
 	CollectionIndex     uint32
 	HasCollectionIndex  bool
 	IsSideways          bool
+	validated           bool
+	glyphCount          int
 }
 
 // contentRange 表示页面索引中一个元素及其画布子内容的半开范围
@@ -512,15 +521,42 @@ func ParseCaretStops(text, rawUnicodeString string) ([]bool, error) {
 	if err != nil {
 		return nil, err
 	}
+	count, trimmed, err := validateCaretStopsCount(text, unicodeString)
+	if err != nil {
+		return nil, err
+	}
+	stops := make([]bool, count)
+	for i := range stops {
+		if i/4 >= len(trimmed) {
+			stops[i] = true
+		} else {
+			n, _ := caretHexDigit(trimmed[i/4])
+			stops[i] = n&(8>>uint(i%4)) != 0
+		}
+	}
+	return stops, nil
+}
+
+// validateCaretStopsCount 零分配校验已去转义纯文本与CaretStops属性词法，返回光标停靠位数与去空白属性串
+// 入参: text CaretStops属性文本, unicodeString 已去转义纯文本
+// 返回: int 光标位置数, string 去除首尾空白的CaretStops文本, error 词法或长度错误
+func validateCaretStopsCount(text, unicodeString string) (int, string, error) {
 	count := 0
-	for _, r := range unicodeString {
+	for i := 0; i < len(unicodeString); {
+		if unicodeString[i] < utf8.RuneSelf {
+			count++
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(unicodeString[i:])
 		count++
 		if r > 0xffff {
 			count++
 		}
+		i += size
 	}
 	if count == int(^uint(0)>>1) {
-		return nil, fmt.Errorf("%w: caret position count exceeds int range", ErrLimit)
+		return 0, "", fmt.Errorf("%w: caret position count exceeds int range", ErrLimit)
 	}
 	count++
 	text = strings.Trim(text, " \t\r\n")
@@ -529,27 +565,18 @@ func ParseCaretStops(text, rawUnicodeString string) ([]bool, error) {
 		digits++
 	}
 	if len(text) > digits {
-		return nil, fmt.Errorf("%w: CaretStops exceeds UnicodeString UTF-16 length plus one", ErrInvalid)
+		return 0, "", fmt.Errorf("%w: CaretStops exceeds UnicodeString UTF-16 length plus one", ErrInvalid)
 	}
 	for i := range len(text) {
 		n, ok := caretHexDigit(text[i])
 		if !ok {
-			return nil, fmt.Errorf("%w: CaretStops contains a non-hexadecimal byte at %d", ErrInvalid, i)
+			return 0, "", fmt.Errorf("%w: CaretStops contains a non-hexadecimal byte at %d", ErrInvalid, i)
 		}
 		if i == digits-1 && count%4 != 0 && n&byte((1<<uint(4-count%4))-1) != 0 {
-			return nil, fmt.Errorf("%w: CaretStops has nonzero trailing padding bits", ErrInvalid)
+			return 0, "", fmt.Errorf("%w: CaretStops has nonzero trailing padding bits", ErrInvalid)
 		}
 	}
-	stops := make([]bool, count)
-	for i := range stops {
-		if i/4 >= len(text) {
-			stops[i] = true
-		} else {
-			n, _ := caretHexDigit(text[i/4])
-			stops[i] = n&(8>>uint(i%4)) != 0
-		}
-	}
-	return stops, nil
+	return count, text, nil
 }
 
 // Text 按指定阅读顺序连接Glyphs声明的Unicode文字，跳过合法省略UnicodeString的字形元素
@@ -667,45 +694,55 @@ func ValidateGlyphIndices(clusters []GlyphCluster, rawUnicodeString string) erro
 	if err != nil {
 		return err
 	}
+	_, err = validateGlyphIndicesUnescaped(clusters, unicodeString)
+	return err
+}
+
+// validateGlyphIndicesUnescaped 单遍校验字形簇与已去转义纯文本的UTF-16映射并返回输出字形总数
+// 入参: clusters 字形簇切片, unicodeString 已去除前导{}的合法UTF-8文本
+// 返回: int 输出字形总数, error 结构或映射错误
+func validateGlyphIndicesUnescaped(clusters []GlyphCluster, unicodeString string) (int, error) {
 	if unicodeString == "" && len(clusters) == 0 {
-		return fmt.Errorf("%w: neither UnicodeString nor glyph indices are present", ErrInvalid)
+		return 0, fmt.Errorf("%w: neither UnicodeString nor glyph indices are present", ErrInvalid)
 	}
 	remaining := unicodeString
+	count := 0
 	for i, cluster := range clusters {
 		if cluster.CodeUnitCount <= 0 || len(cluster.Glyphs) == 0 {
-			return fmt.Errorf("%w: cluster %d: counts must be positive", ErrInvalid, i)
+			return 0, fmt.Errorf("%w: cluster %d: counts must be positive", ErrInvalid, i)
 		}
 		if !cluster.HasMapping && (cluster.CodeUnitCount != 1 || len(cluster.Glyphs) != 1 || cluster.HasGlyphCount) {
-			return fmt.Errorf("%w: cluster %d: missing cluster mapping", ErrInvalid, i)
+			return 0, fmt.Errorf("%w: cluster %d: missing cluster mapping", ErrInvalid, i)
 		}
 		if !cluster.HasGlyphCount && len(cluster.Glyphs) != 1 {
-			return fmt.Errorf("%w: cluster %d: missing explicit glyph count", ErrInvalid, i)
+			return 0, fmt.Errorf("%w: cluster %d: missing explicit glyph count", ErrInvalid, i)
 		}
 		for _, glyph := range cluster.Glyphs {
 			if !glyph.HasIndex && (unicodeString == "" || len(cluster.Glyphs) != 1) {
-				return fmt.Errorf("%w: cluster %d: glyph index cannot be inferred", ErrInvalid, i)
+				return 0, fmt.Errorf("%w: cluster %d: glyph index cannot be inferred", ErrInvalid, i)
 			}
 			if glyph.HasAdvanceWidth && (!finite1(glyph.AdvanceWidth) || glyph.AdvanceWidth < 0) {
-				return fmt.Errorf("%w: cluster %d: invalid advance width", ErrInvalid, i)
+				return 0, fmt.Errorf("%w: cluster %d: invalid advance width", ErrInvalid, i)
 			}
 			if glyph.HasUOffset && !finite1(glyph.UOffset) || glyph.HasVOffset && !finite1(glyph.VOffset) {
-				return fmt.Errorf("%w: cluster %d: invalid offset", ErrInvalid, i)
+				return 0, fmt.Errorf("%w: cluster %d: invalid offset", ErrInvalid, i)
 			}
 		}
+		count += len(cluster.Glyphs)
 		if unicodeString == "" {
 			continue
 		}
 		scalars := 0
 		for units := cluster.CodeUnitCount; units > 0; {
 			if remaining == "" {
-				return fmt.Errorf("%w: cluster %d: exceeds UnicodeString UTF-16 length", ErrInvalid, i)
+				return 0, fmt.Errorf("%w: cluster %d: exceeds UnicodeString UTF-16 length", ErrInvalid, i)
 			}
 			r, size := utf8.DecodeRuneInString(remaining)
 			width := 1
 			if r > 0xffff {
 				width = 2
 				if !cluster.HasMapping || units < width {
-					return fmt.Errorf("%w: cluster %d: surrogate pair requires an unsplit explicit mapping", ErrInvalid, i)
+					return 0, fmt.Errorf("%w: cluster %d: surrogate pair requires an unsplit explicit mapping", ErrInvalid, i)
 				}
 			}
 			units -= width
@@ -713,15 +750,16 @@ func ValidateGlyphIndices(clusters []GlyphCluster, rawUnicodeString string) erro
 			scalars++
 		}
 		if len(cluster.Glyphs) == 1 && !cluster.Glyphs[0].HasIndex && scalars != 1 {
-			return fmt.Errorf("%w: cluster %d: glyph index cannot be inferred", ErrInvalid, i)
+			return 0, fmt.Errorf("%w: cluster %d: glyph index cannot be inferred", ErrInvalid, i)
 		}
 	}
 	for _, r := range remaining {
 		if r > 0xffff {
-			return fmt.Errorf("%w: supplementary Unicode character requires an explicit cluster mapping", ErrInvalid)
+			return 0, fmt.Errorf("%w: supplementary Unicode character requires an explicit cluster mapping", ErrInvalid)
 		}
+		count++
 	}
-	return nil
+	return count, nil
 }
 
 // String 返回几何填充规则的名称
@@ -1834,42 +1872,132 @@ func parseGlyphIndexValue(text string) (uint16, error) {
 	return uint16(val), nil
 }
 
-// parseGlyphMetricValue 校验并解析单个字形度量数值，纯整数走零误差整数快路径
+// parseGlyphMetricValue 单遍校验字形度量词法并执行Clinger 0-ULP精确快速解析，超界无缝回退strconv.ParseFloat
 // 入参: field 非空度量文本, allowNegative 是否允许负号
 // 返回: float64 有限度量值, error 词法或范围错误
 func parseGlyphMetricValue(field string, allowNegative bool) (float64, error) {
-	if !allowNegative && field[0] == '-' {
+	if field == "" || !allowNegative && field[0] == '-' {
 		return 0, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, field)
 	}
+	n := len(field)
+	i := 0
 	neg := false
-	s := field
-	if s[0] == '+' || s[0] == '-' {
-		neg = s[0] == '-'
-		s = s[1:]
+	if field[i] == '+' || field[i] == '-' {
+		neg = field[i] == '-'
+		i++
 	}
-	if len(s) > 0 && len(s) <= 15 {
-		var iv uint64
-		allDigits := true
-		for i := range len(s) {
-			c := s[i]
-			if c < '0' || c > '9' {
-				allDigits = false
-				break
+	var mant uint64
+	sigDigits := 0
+	exp10 := 0
+	fastOK := true
+	intStart := i
+	for i < n && field[i] >= '0' && field[i] <= '9' {
+		d := uint64(field[i] - '0')
+		if fastOK {
+			if sigDigits == 0 {
+				if d != 0 {
+					mant = d
+					sigDigits = 1
+				}
+			} else if sigDigits < 15 {
+				mant = mant*10 + d
+				sigDigits++
+			} else if d == 0 {
+				exp10++
+			} else {
+				fastOK = false
 			}
-			iv = iv*10 + uint64(c-'0')
 		}
-		if allDigits {
-			v := float64(iv)
+		i++
+	}
+	if i < n && field[i] == '.' {
+		i++
+		fracStart := i
+		for i < n && field[i] >= '0' && field[i] <= '9' {
+			d := uint64(field[i] - '0')
+			if fastOK {
+				if sigDigits == 0 {
+					if d != 0 {
+						mant = d
+						sigDigits = 1
+					}
+					exp10--
+				} else if sigDigits < 15 {
+					mant = mant*10 + d
+					sigDigits++
+					exp10--
+				} else if d != 0 {
+					fastOK = false
+				}
+			}
+			i++
+		}
+		if i == fracStart {
+			return 0, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, field)
+		}
+	} else if i == intStart {
+		return 0, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, field)
+	}
+	if i < n {
+		if field[i] != 'e' && field[i] != 'E' {
+			return 0, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, field)
+		}
+		i++
+		expNeg := false
+		if i < n && (field[i] == '+' || field[i] == '-') {
+			expNeg = field[i] == '-'
+			i++
+		}
+		expStart := i
+		expVal := 0
+		for i < n && field[i] >= '0' && field[i] <= '9' {
+			if expVal < 10000 {
+				expVal = expVal*10 + int(field[i]-'0')
+			}
+			if expVal >= 10000 {
+				fastOK = false
+			}
+			i++
+		}
+		if i == expStart || i != n {
+			return 0, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, field)
+		}
+		if expNeg {
+			exp10 -= expVal
+		} else {
+			exp10 += expVal
+		}
+	}
+	if fastOK {
+		if mant == 0 {
 			if neg {
-				v = -v
+				return math.Copysign(0, -1), nil
+			}
+			return 0, nil
+		}
+		if exp10 == 0 {
+			v := float64(mant)
+			if neg {
+				return -v, nil
+			}
+			return v, nil
+		}
+		if exp10 > 0 && exp10 <= 22 {
+			v := float64(mant) * pow10Exact[exp10]
+			if neg {
+				return -v, nil
+			}
+			return v, nil
+		}
+		if exp10 < 0 && exp10 >= -22 {
+			v := float64(mant) / pow10Exact[-exp10]
+			if neg {
+				return -v, nil
 			}
 			return v, nil
 		}
 	}
-	if !glyphMetricSyntax(field) {
-		return 0, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, field)
-	}
-	value, err := strconv.ParseFloat(field, 64)
+	value, err := parseDecimalFloat64Slow(field)
 	if err != nil || !finite1(value) {
 		return 0, fmt.Errorf("%w: glyph metric out of range %q", ErrInvalid, field)
 	}
@@ -1930,42 +2058,6 @@ func parseGlyphIndex(text string) (GlyphIndex, error) {
 	glyph.VOffset = value
 	glyph.HasVOffset = true
 	return glyph, nil
-}
-
-// glyphMetricSyntax 校验ST_Indices中度量的十进制及指数词法
-// 入参: text 不含空白的度量字段
-// 返回: bool 是否符合带可选符号的度量词法
-func glyphMetricSyntax(text string) bool {
-	if len(text) > 0 && (text[0] == '+' || text[0] == '-') {
-		text = text[1:]
-	}
-	i := 0
-	for i < len(text) && text[i] >= '0' && text[i] <= '9' {
-		i++
-	}
-	if i < len(text) && text[i] == '.' {
-		start := i + 1
-		i = start
-		for i < len(text) && text[i] >= '0' && text[i] <= '9' {
-			i++
-		}
-		if i == start {
-			return false
-		}
-	} else if i == 0 {
-		return false
-	}
-	if i == len(text) {
-		return true
-	}
-	if text[i] != 'e' && text[i] != 'E' {
-		return false
-	}
-	text = text[i+1:]
-	if len(text) > 0 && (text[0] == '+' || text[0] == '-') {
-		text = text[1:]
-	}
-	return linkPageNumber(text)
 }
 
 // geometryExactInverse 精确计算极端量级矩阵的逆，避免中间结果溢出或下溢
@@ -2463,18 +2555,6 @@ func finite6(a, b, c, d, e, f float64) bool {
 	return (a-a)+(b-b)+(c-c)+(d-d)+(e-e)+(f-f) == 0
 }
 
-// geometryFinite 检查有限数值
-// 入参: values 浮点数列表
-// 返回: bool 所有数值均非NaN或无穷时为真
-func geometryFinite(values ...float64) bool {
-	for _, v := range values {
-		if v-v != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 // peek 查看当前字节
 // 返回: byte 当前字节，结束时返回零
 func (p *geometryScanner) peek() byte {
@@ -2543,38 +2623,138 @@ func (p *geometryScanner) flag() byte {
 	return b - '0'
 }
 
-// number 消费规范实数，禁止尾随小数点、十六进制及非数值字面量
+// number 消费规范实数，禁止尾随小数点、十六进制及非数值字面量，单遍执行Clinger 0-ULP精确解析
 // 返回: float64 有限实数，失败时记录错误
 func (p *geometryScanner) number() float64 {
 	if p.err != nil {
 		return 0
 	}
+	text := p.text
+	n := len(text)
 	start := p.pos
-	if p.peek() == '+' || p.peek() == '-' {
-		p.pos++
+	i := start
+	neg := false
+	if i < n && (text[i] == '+' || text[i] == '-') {
+		neg = text[i] == '-'
+		i++
 	}
-	digits := p.digits()
-	if p.peek() == '.' {
-		p.pos++
-		if !p.digits() {
+	var mant uint64
+	sigDigits := 0
+	exp10 := 0
+	fastOK := true
+	intStart := i
+	for i < n && text[i] >= '0' && text[i] <= '9' {
+		d := uint64(text[i] - '0')
+		if fastOK {
+			if sigDigits == 0 {
+				if d != 0 {
+					mant = d
+					sigDigits = 1
+				}
+			} else if sigDigits < 15 {
+				mant = mant*10 + d
+				sigDigits++
+			} else if d == 0 {
+				exp10++
+			} else {
+				fastOK = false
+			}
+		}
+		i++
+	}
+	digits := i > intStart
+	if i < n && text[i] == '.' {
+		i++
+		fracStart := i
+		for i < n && text[i] >= '0' && text[i] <= '9' {
+			d := uint64(text[i] - '0')
+			if fastOK {
+				if sigDigits == 0 {
+					if d != 0 {
+						mant = d
+						sigDigits = 1
+					}
+					exp10--
+				} else if sigDigits < 15 {
+					mant = mant*10 + d
+					sigDigits++
+					exp10--
+				} else if d != 0 {
+					fastOK = false
+				}
+			}
+			i++
+		}
+		if i == fracStart {
+			p.pos = i
 			p.fail("decimal point must be followed by digits")
 			return 0
 		}
 	} else if !digits {
+		p.pos = i
 		p.fail("expected decimal number")
 		return 0
 	}
-	if p.peek() == 'e' || p.peek() == 'E' {
-		p.pos++
-		if p.peek() == '+' || p.peek() == '-' {
-			p.pos++
+	if i < n && (text[i] == 'e' || text[i] == 'E') {
+		i++
+		expNeg := false
+		if i < n && (text[i] == '+' || text[i] == '-') {
+			expNeg = text[i] == '-'
+			i++
 		}
-		if !p.digits() {
+		expStart := i
+		expVal := 0
+		for i < n && text[i] >= '0' && text[i] <= '9' {
+			if expVal < 10000 {
+				expVal = expVal*10 + int(text[i]-'0')
+			}
+			if expVal >= 10000 {
+				fastOK = false
+			}
+			i++
+		}
+		if i == expStart {
+			p.pos = i
 			p.fail("exponent must contain digits")
 			return 0
 		}
+		if expNeg {
+			exp10 -= expVal
+		} else {
+			exp10 += expVal
+		}
 	}
-	v, err := strconv.ParseFloat(p.text[start:p.pos], 64)
+	p.pos = i
+	if fastOK {
+		if mant == 0 {
+			if neg {
+				return math.Copysign(0, -1)
+			}
+			return 0
+		}
+		if exp10 == 0 {
+			v := float64(mant)
+			if neg {
+				return -v
+			}
+			return v
+		}
+		if exp10 > 0 && exp10 <= 22 {
+			v := float64(mant) * pow10Exact[exp10]
+			if neg {
+				return -v
+			}
+			return v
+		}
+		if exp10 < 0 && exp10 >= -22 {
+			v := float64(mant) / pow10Exact[-exp10]
+			if neg {
+				return -v
+			}
+			return v
+		}
+	}
+	v, err := parseDecimalFloat64Slow(text[start:i])
 	if err != nil || !finite1(v) {
 		p.fail("number exceeds finite float64 range")
 	}

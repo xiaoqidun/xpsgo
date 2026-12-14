@@ -37,6 +37,7 @@ import (
 	"github.com/xiaoqidun/jxrgo"
 )
 
+// ImageFormatAuto 等常量表示写侧嵌入Go图像时使用的编码格式枚举
 const (
 	// ImageFormatAuto 表示按源图像色彩模型与质量配置自动选择编码格式
 	ImageFormatAuto ImageEncodeFormat = iota
@@ -50,6 +51,7 @@ const (
 	ImageFormatJXR
 )
 
+// TIFFCompressionNone 等常量表示写侧生成TIFF图像时的压缩算法枚举
 const (
 	// TIFFCompressionNone 表示不压缩TIFF像素数据
 	TIFFCompressionNone TIFFCompression = iota
@@ -210,6 +212,7 @@ type GeometryBuilder struct {
 	stroked           bool
 	transform         *Matrix
 	transformResource string
+	view              Geometry
 	err               error
 }
 
@@ -1049,6 +1052,24 @@ func NewGeometryBuilder(fillRule GeometryFillRule) *GeometryBuilder {
 	return &GeometryBuilder{fillRule: fillRule, current: -1, stroked: true}
 }
 
+// Reset 重置几何构建器状态并复用底层子路径与线段切片容量，供高频循环零分配构建路径
+// 入参: fillRule 几何填充规则
+// 返回: *GeometryBuilder 当前构建器
+func (b *GeometryBuilder) Reset(fillRule GeometryFillRule) *GeometryBuilder {
+	if b == nil {
+		return nil
+	}
+	b.fillRule = fillRule
+	b.figures = b.figures[:0]
+	b.current = -1
+	b.hasCurrent = false
+	b.stroked = true
+	b.transform = nil
+	b.transformResource = ""
+	b.err = nil
+	return b
+}
+
 // MoveTo 开始新的子路径并将当前点移动至指定坐标，新子路径默认填充且未闭合
 // 入参: p 子路径起点坐标
 // 返回: *GeometryBuilder 当前构建器
@@ -1060,7 +1081,14 @@ func (b *GeometryBuilder) MoveTo(p Point) *GeometryBuilder {
 		b.err = fmt.Errorf("%w: non-finite geometry MoveTo point", ErrInvalid)
 		return b
 	}
-	b.figures = append(b.figures, GeometryFigure{StartPoint: p, IsFilled: true})
+	var segs []GeometrySegment
+	if len(b.figures) < cap(b.figures) {
+		slot := b.figures[:len(b.figures)+1][len(b.figures)]
+		if slot.Segments != nil {
+			segs = slot.Segments[:0]
+		}
+	}
+	b.figures = append(b.figures, GeometryFigure{StartPoint: p, Segments: segs, IsFilled: true})
 	b.current = len(b.figures) - 1
 	b.hasCurrent = true
 	return b
@@ -1211,6 +1239,23 @@ func (b *GeometryBuilder) Rect(r Rect) *GeometryBuilder {
 		return b
 	}
 	return b.MoveTo(Point{X: r.X, Y: r.Y}).LineTo(Point{X: r.X + r.Width, Y: r.Y}).LineTo(Point{X: r.X + r.Width, Y: r.Y + r.Height}).LineTo(Point{X: r.X, Y: r.Y + r.Height}).Close()
+}
+
+// View 校验累计状态并返回共享构建器内部切片的只读Geometry视图，零切片拷贝，仅在下一次修改或Reset前有效
+// 推荐配合DirectPageBuilder.WritePathDirect或DirectCanvasOptions.Clip即时消费使用
+// 返回: *Geometry 只读路径几何视图, error 构建过程中记录的参数或填充规则错误
+func (b *GeometryBuilder) View() (*Geometry, error) {
+	if b == nil {
+		return nil, fmt.Errorf("%w: nil geometry builder", ErrInvalid)
+	}
+	if b.err != nil {
+		return nil, b.err
+	}
+	if b.fillRule > GeometryNonZero {
+		return nil, fmt.Errorf("%w: invalid geometry fill rule", ErrInvalid)
+	}
+	b.view = Geometry{FillRule: b.fillRule, Figures: b.figures, Transform: b.transform, TransformResource: b.transformResource}
+	return &b.view, nil
 }
 
 // Build 校验累计状态并返回独立的Geometry路径几何模型

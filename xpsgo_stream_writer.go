@@ -28,16 +28,19 @@ import (
 	"io"
 	"maps"
 	"math"
+	"math/bits"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/xiaoqidun/jxrgo"
 )
 
+// StreamColorUnknown 等常量表示逐行流式图像写入时的像素色彩模型枚举
 const (
 	// StreamColorUnknown 表示未指定逐行流式图像色彩模型
 	StreamColorUnknown StreamImageColorModel = iota
@@ -57,6 +60,9 @@ const (
 
 // streamEarlyAutoPieceBytes 定义EarlyContentTypes且未显式分片的Deflate流式图像自动分片字节数以消除尾条挂起
 const streamEarlyAutoPieceBytes = 64 << 10
+
+// precompBufPool 复用无锁预压缩阶段使用的压缩输出缓冲区，降低并发PreparePage堆分配压力
+var precompBufPool = sync.Pool{New: func() any { return new(compressionBuffer) }}
 
 // StreamImageColorModel 表示逐行流式图像写入时的像素色彩模型
 type StreamImageColorModel uint8
@@ -216,10 +222,25 @@ type streamDeferredFont struct {
 	obfuscate   bool
 	data        []byte
 	usedGlyphs  map[uint32]map[uint16]bool
+	usedBits    map[uint32][]uint64
 	faceMetrics map[uint32]*fontMetrics
 	faceCmaps   map[uint32]*fontCmap
 	subsettable map[uint32]bool
 	flushed     bool
+}
+
+// streamDeferredFontMeta 保存延迟字体不可变度量与cmap只读视图，供并发PreparePage锁外采集字形位图
+type streamDeferredFontMeta struct {
+	faceMetrics map[uint32]*fontMetrics
+	faceCmaps   map[uint32]*fontCmap
+}
+
+// preparedFontFaceGIDs 保存单页在无锁PreparePage阶段采集的单个延迟字体面紧凑GID位图与缺cmap标志
+type preparedFontFaceGIDs struct {
+	partKey     string
+	faceIndex   uint32
+	words       []uint64
+	missingCmap bool
 }
 
 // streamPreparedFont 保存字体许可校验、可选单面提取、去重检查与部件分配后的共享准备结果
@@ -280,6 +301,8 @@ type StreamWriter struct {
 	pendingDicts       map[string]bool
 	openPageRels       map[string]string
 	deferredFonts      map[string]*streamDeferredFont
+	deferredMetaMu     sync.RWMutex
+	deferredMeta       map[string]*streamDeferredFontMeta
 	signatureSpotIDs   map[string]bool
 	activeStreamPart   string
 	discardPart        string
@@ -297,18 +320,23 @@ type StreamWriter struct {
 
 // PreparedPage 保存已完成模型校验、单遍XML直写、元数据收集与可选预压缩的流式页面预备结果，可并发预备后按序写入StreamWriter
 type PreparedPage struct {
-	page            Page
-	encodedPart     string
-	data            []byte
-	precompressed   []byte
-	precompCRC      uint32
-	precompMethod   uint16
-	hasPrecomp      bool
-	pageTargetNames []string
-	pageNavs        []string
-	deps            []streamResourceRef
-	glyphUsages     []encodedGlyphUsage
-	ready           bool
+	page             Page
+	encodedPart      string
+	data             []byte
+	rawLen           int
+	precompressed    []byte
+	precompHolder    *compressionBuffer
+	precompCRC       uint32
+	precompMethod    uint16
+	hasPrecomp       bool
+	pageTargetNames  []string
+	pageNavs         []string
+	deps             []streamResourceRef
+	glyphUsages      []encodedGlyphUsage
+	deferredGIDs     []preparedFontFaceGIDs
+	unresolvedUsages []encodedGlyphUsage
+	directBuilt      bool
+	ready            bool
 }
 
 // String 返回逐行流式图像色彩模型的可读名称
@@ -680,6 +708,15 @@ func (w *StreamWriter) RegisterDeferredFont(ctx context.Context, data []byte, op
 	w.commitNameLocked(prep.pattern, prep.part)
 	w.recordRestrictedFaceIndicesLocked(prep.part, prep.restrictedFaces)
 	w.deferredFonts[depKey] = df
+	w.deferredMetaMu.Lock()
+	if w.deferredMeta == nil {
+		w.deferredMeta = make(map[string]*streamDeferredFontMeta, 4)
+	}
+	w.deferredMeta[depKey] = &streamDeferredFontMeta{
+		faceMetrics: df.faceMetrics,
+		faceCmaps:   df.faceCmaps,
+	}
+	w.deferredMetaMu.Unlock()
 	flush()
 	return prep.uri, nil
 }
@@ -1658,37 +1695,55 @@ func (w *StreamWriter) PreparePage(ctx context.Context, page *Page) (*PreparedPa
 		value.Part = part
 		encodedPart = part
 	}
-	encoded, err := encodePageDirect(ctx, &value, &EncodeOptions{Format: w.format, Limits: w.limits, Compact: w.compact})
+	buf, _, encoded, err := encodePageDirectBuffer(ctx, &value, &EncodeOptions{Format: w.format, Limits: w.limits, Compact: w.compact}, true)
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(encoded.data)) > w.limits.MaxPartBytes {
+	rawLen := buf.Len()
+	if int64(rawLen) > w.limits.MaxPartBytes {
+		releaseEncodeBuffer(buf)
 		return nil, fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
 	}
+	var data []byte
 	var precompressed []byte
+	var precompHolder *compressionBuffer
 	var precompCRC uint32
 	var precompMethod uint16
 	hasPrecomp := false
 	if encodedPart != "" && w.interleaveBytes == 0 && (w.compression == CompressionDeflate || w.compression == CompressionOptimize) {
 		var preErr error
-		precompressed, precompCRC, precompMethod, hasPrecomp, preErr = precompressPagePayload(ctx, encoded.data, w.compression)
+		precompHolder, precompressed, precompCRC, precompMethod, hasPrecomp, preErr = precompressPagePayload(ctx, buf.Bytes(), w.compression)
 		if preErr != nil {
+			releaseEncodeBuffer(buf)
 			return nil, preErr
 		}
+		if hasPrecomp && precompMethod == zip.Store {
+			data = bytes.Clone(buf.Bytes())
+			precompressed = data
+		} else if !hasPrecomp {
+			data = bytes.Clone(buf.Bytes())
+		}
+	} else {
+		data = bytes.Clone(buf.Bytes())
 	}
+	releaseEncodeBuffer(buf)
+	deferredGIDs, unresolved := w.collectPreparedDeferredGIDs(encoded.glyphUsages)
 	return &PreparedPage{
-		page:            value,
-		encodedPart:     encodedPart,
-		data:            encoded.data,
-		precompressed:   precompressed,
-		precompCRC:      precompCRC,
-		precompMethod:   precompMethod,
-		hasPrecomp:      hasPrecomp,
-		pageTargetNames: encoded.pageTargetNames,
-		pageNavs:        encoded.pageNavs,
-		deps:            encoded.deps,
-		glyphUsages:     encoded.glyphUsages,
-		ready:           true,
+		page:             value,
+		encodedPart:      encodedPart,
+		data:             data,
+		rawLen:           rawLen,
+		precompressed:    precompressed,
+		precompHolder:    precompHolder,
+		precompCRC:       precompCRC,
+		precompMethod:    precompMethod,
+		hasPrecomp:       hasPrecomp,
+		pageTargetNames:  encoded.pageTargetNames,
+		pageNavs:         encoded.pageNavs,
+		deps:             encoded.deps,
+		deferredGIDs:     deferredGIDs,
+		unresolvedUsages: unresolved,
+		ready:            true,
 	}, nil
 }
 
@@ -1734,6 +1789,7 @@ func (w *StreamWriter) AddPage(ctx context.Context, page *Page) (string, error) 
 		if err != nil {
 			return "", err
 		}
+		defer prepared.releasePrecomp()
 		return w.AddPreparedPage(ctx, prepared)
 	}
 	if err := w.lock(ctx); err != nil {
@@ -1783,15 +1839,10 @@ func (w *StreamWriter) SetCoreProperties(ctx context.Context, props CoreProperti
 	if err := w.canReserveRelationPartLocked("/"); err != nil {
 		return err
 	}
-	var buf bytes.Buffer
-	encoder := xml.NewEncoder(&buf)
-	if err := props.MarshalXML(encoder, xml.StartElement{}); err != nil {
+	data, err := encodeCorePropertiesBytes(&props)
+	if err != nil {
 		return err
 	}
-	if err := encoder.Flush(); err != nil {
-		return err
-	}
-	data := buf.Bytes()
 	if int64(len(data)) > min(w.limits.MaxPartBytes, w.limits.MaxMetadataBytes) {
 		return fmt.Errorf("%w: core properties byte budget", ErrLimit)
 	}
@@ -2509,6 +2560,199 @@ func (w *StreamWriter) recordDeferredFontGlyphsLocked(sourcePart string, root *x
 	walk(root)
 }
 
+// collectPreparedDeferredGIDs 在无锁PreparePage阶段将已知延迟字体的字形引用编译为紧凑GID位图，未登记字体保留待锁内兜底
+// 入参: usages 本页所有Glyphs元素的字体与字形引用列表
+// 返回: []preparedFontFaceGIDs 已编译位图列表, []encodedGlyphUsage 尚未在deferredMeta中登记的兜底列表
+func (w *StreamWriter) collectPreparedDeferredGIDs(usages []encodedGlyphUsage) ([]preparedFontFaceGIDs, []encodedGlyphUsage) {
+	if len(usages) == 0 {
+		return nil, nil
+	}
+	w.deferredMetaMu.RLock()
+	metaCount := len(w.deferredMeta)
+	if metaCount == 0 {
+		w.deferredMetaMu.RUnlock()
+		return nil, usages
+	}
+	var out []preparedFontFaceGIDs
+	var indexByKey map[fontCacheKey]int
+	var unresolved []encodedGlyphUsage
+	lastPart := ""
+	lastKey := ""
+	var lastMeta *streamDeferredFontMeta
+	maxNodes := max(1, w.limits.MaxXMLNodes)
+	for _, usage := range usages {
+		var partKey string
+		var meta *streamDeferredFontMeta
+		if usage.fontPart == lastPart && lastPart != "" {
+			partKey = lastKey
+			meta = lastMeta
+		} else {
+			partKey = strings.ToLower(usage.fontPart)
+			meta = w.deferredMeta[partKey]
+			lastPart = usage.fontPart
+			lastKey = partKey
+			lastMeta = meta
+		}
+		if meta == nil {
+			unresolved = append(unresolved, usage)
+			continue
+		}
+		metrics := meta.faceMetrics[usage.faceIndex]
+		if metrics == nil {
+			continue
+		}
+		faceKey := fontCacheKey{part: partKey, index: usage.faceIndex}
+		idx, ok := indexByKey[faceKey]
+		if !ok {
+			if indexByKey == nil {
+				indexByKey = make(map[fontCacheKey]int, 4)
+			}
+			idx = len(out)
+			indexByKey[faceKey] = idx
+			entry := preparedFontFaceGIDs{partKey: partKey, faceIndex: usage.faceIndex}
+			setGIDBit(&entry.words, 0)
+			out = append(out, entry)
+		}
+		collectDeferredGlyphBitsFromModel(metrics, meta.faceCmaps[usage.faceIndex], usage.text, usage.indices, maxNodes, &out[idx])
+	}
+	w.deferredMetaMu.RUnlock()
+	return out, unresolved
+}
+
+// mergePreparedDeferredGIDsLocked 持锁将无锁阶段预采集的紧凑GID位图按字体真实numGlyphs裁剪后按位OR合并至延迟字体状态
+// 入参: items 本页预采集的延迟字体位图列表
+func (w *StreamWriter) mergePreparedDeferredGIDsLocked(items []preparedFontFaceGIDs) {
+	if len(w.deferredFonts) == 0 || len(items) == 0 {
+		return
+	}
+	for _, item := range items {
+		df := w.deferredFonts[item.partKey]
+		if df == nil || df.flushed {
+			continue
+		}
+		if item.missingCmap {
+			df.subsettable[item.faceIndex] = false
+		}
+		if len(item.words) == 0 {
+			continue
+		}
+		metrics := df.faceMetrics[item.faceIndex]
+		if metrics == nil || metrics.numGlyphs == 0 {
+			continue
+		}
+		numGlyphs := int(metrics.numGlyphs)
+		maxWords := (numGlyphs + 63) >> 6
+		srcLen := min(len(item.words), maxWords)
+		if srcLen == 0 {
+			continue
+		}
+		if df.usedBits == nil {
+			df.usedBits = make(map[uint32][]uint64, 1)
+		}
+		dst := df.usedBits[item.faceIndex]
+		if len(dst) < srcLen {
+			next := make([]uint64, srcLen)
+			copy(next, dst)
+			dst = next
+		}
+		lastFull := srcLen
+		rem := numGlyphs & 63
+		if rem != 0 && srcLen == maxWords {
+			lastFull = srcLen - 1
+		}
+		for i := range lastFull {
+			dst[i] |= item.words[i]
+		}
+		if lastFull < srcLen {
+			mask := (uint64(1) << uint(rem)) - 1
+			dst[lastFull] |= item.words[lastFull] & mask
+		}
+		df.usedBits[item.faceIndex] = dst
+	}
+}
+
+// setGIDBit 在紧凑uint64位图中置位指定字形编号
+// 入参: words 目标位图切片指针, gid 字形编号
+func setGIDBit(words *[]uint64, gid uint16) {
+	idx := int(gid >> 6)
+	if idx >= len(*words) {
+		next := make([]uint64, idx+1)
+		copy(next, *words)
+		*words = next
+	}
+	(*words)[idx] |= 1 << (gid & 63)
+}
+
+// collectDeferredGlyphBitsFromModel 无闭包将单条Glyphs的引用字形编号写入紧凑uint64位图
+// 入参: metrics 字体度量, cmap 可选字符映射, text 已去转义纯文本, indices 已解析字形簇切片, maxNodes 字形预算上限, dst 输出位图条目
+func collectDeferredGlyphBitsFromModel(metrics *fontMetrics, cmap *fontCmap, text string, indices []GlyphCluster, maxNodes int, dst *preparedFontFaceGIDs) {
+	numGlyphs := metrics.numGlyphs
+	remaining := text
+	hasText := text != ""
+	emitted := 0
+	for _, cluster := range indices {
+		var first rune
+		if hasText {
+			if remaining == "" {
+				hasText = false
+			} else if cluster.CodeUnitCount == 1 && remaining[0] < utf8.RuneSelf {
+				first = rune(remaining[0])
+				remaining = remaining[1:]
+			} else {
+				first, _ = utf8.DecodeRuneInString(remaining)
+				for units := cluster.CodeUnitCount; units > 0 && remaining != ""; {
+					if remaining[0] < utf8.RuneSelf {
+						units--
+						remaining = remaining[1:]
+						continue
+					}
+					r, size := utf8.DecodeRuneInString(remaining)
+					width := 1
+					if r > 0xffff {
+						width = 2
+					}
+					units -= width
+					remaining = remaining[size:]
+				}
+			}
+		}
+		for _, entry := range cluster.Glyphs {
+			emitted++
+			if emitted > maxNodes {
+				break
+			}
+			if entry.HasIndex {
+				if entry.Index < numGlyphs {
+					setGIDBit(&dst.words, entry.Index)
+				}
+				continue
+			}
+			if cmap == nil {
+				dst.missingCmap = true
+				continue
+			}
+			if gid, err := cmap.unicodeGlyph(first); err == nil && gid < numGlyphs {
+				setGIDBit(&dst.words, gid)
+			}
+		}
+	}
+	if len(remaining) > 0 {
+		if cmap == nil {
+			dst.missingCmap = true
+			return
+		}
+		for _, r := range remaining {
+			emitted++
+			if emitted > maxNodes {
+				break
+			}
+			if gid, err := cmap.unicodeGlyph(r); err == nil && gid < numGlyphs {
+				setGIDBit(&dst.words, gid)
+			}
+		}
+	}
+}
+
 // recordDeferredFontGlyphUsagesLocked 直接依据单遍编码收集的Glyphs模型增量记录延迟字体的引用GID，避免解析Indices文本
 // 入参: usages 本页所有Glyphs元素的规范字体部件、面索引、原文与字形簇切片
 func (w *StreamWriter) recordDeferredFontGlyphUsagesLocked(usages []encodedGlyphUsage) {
@@ -2634,15 +2878,7 @@ func (w *StreamWriter) flushDeferredFontsLocked(ctx context.Context, releasedOnl
 		}
 		outBytes := df.data
 		if df.subsettable[0] {
-			glyphSet := df.usedGlyphs[0]
-			glyphs := make([]uint16, 0, max(1, len(glyphSet)))
-			if len(glyphSet) == 0 {
-				glyphs = append(glyphs, 0)
-			} else {
-				for _, gid := range slices.Sorted(maps.Keys(glyphSet)) {
-					glyphs = append(glyphs, gid)
-				}
-			}
+			glyphs := collectDeferredFaceGlyphList(df.usedBits[0], df.usedGlyphs[0])
 			subOpts := &FontSubsetOptions{
 				MaxBytes:         w.limits.MaxPartBytes,
 				AllowMissingCmap: true,
@@ -2730,8 +2966,55 @@ func (w *StreamWriter) flushDeferredFontsLocked(ctx context.Context, releasedOnl
 		df.faceMetrics = nil
 		df.faceCmaps = nil
 		df.usedGlyphs = nil
+		df.usedBits = nil
 	}
+	w.deferredMetaMu.Lock()
+	for _, df := range pending {
+		delete(w.deferredMeta, strings.ToLower(df.part))
+	}
+	w.deferredMetaMu.Unlock()
 	return nil
+}
+
+// collectDeferredFaceGlyphList 合并紧凑GID位图与旧集合并按升序产出唯一字形编号列表（至少包含GID 0）
+// 入参: wordBits 紧凑位图切片, glyphSet 可选兼容集合
+// 返回: []uint16 升序唯一字形编号列表
+func collectDeferredFaceGlyphList(wordBits []uint64, glyphSet map[uint16]bool) []uint16 {
+	if len(glyphSet) == 0 {
+		if len(wordBits) == 0 {
+			return []uint16{0}
+		}
+		total := 0
+		for _, word := range wordBits {
+			total += bits.OnesCount64(word)
+		}
+		if total == 0 {
+			return []uint16{0}
+		}
+		glyphs := make([]uint16, 0, total+1)
+		if wordBits[0]&1 == 0 {
+			glyphs = append(glyphs, 0)
+		}
+		for i, word := range wordBits {
+			base := uint32(i) << 6
+			for word != 0 {
+				tz := bits.TrailingZeros64(word)
+				gid := base + uint32(tz)
+				if gid <= 0xffff {
+					glyphs = append(glyphs, uint16(gid))
+				}
+				word &= word - 1
+			}
+		}
+		return glyphs
+	}
+	merged := make([]uint64, len(wordBits))
+	copy(merged, wordBits)
+	setGIDBit(&merged, 0)
+	for gid := range glyphSet {
+		setGIDBit(&merged, gid)
+	}
+	return collectDeferredFaceGlyphList(merged, nil)
 }
 
 // recordRestrictedFaceIndicesLocked 按预扫描结果登记OS/2带有预览与打印限制标志的面索引
@@ -3297,16 +3580,29 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 	}
 	value.Part = part
 	var data []byte
+	var rawLen int
 	var pageTargetNames []string
 	var pageNavs []string
 	var deps []streamResourceRef
 	var glyphUsages []encodedGlyphUsage
-	if prepared != nil && prepared.encodedPart == part {
+	var deferredGIDs []preparedFontFaceGIDs
+	var unresolvedUsages []encodedGlyphUsage
+	usePrepared := prepared != nil && prepared.encodedPart == part && (len(prepared.data) != 0 || prepared.hasPrecomp && w.interleaveBytes == 0)
+	if prepared != nil && prepared.directBuilt && !usePrepared {
+		return "", fmt.Errorf("%w: direct prepared page part mismatch or incompatible interleave mode", ErrInvalid)
+	}
+	if usePrepared {
 		data = prepared.data
+		rawLen = prepared.rawLen
+		if rawLen == 0 {
+			rawLen = len(data)
+		}
 		pageTargetNames = prepared.pageTargetNames
 		pageNavs = prepared.pageNavs
 		deps = prepared.deps
 		glyphUsages = prepared.glyphUsages
+		deferredGIDs = prepared.deferredGIDs
+		unresolvedUsages = prepared.unresolvedUsages
 	} else {
 		encoded, err := encodePageDirect(ctx, &value, &EncodeOptions{Format: w.format, Limits: w.limits, Compact: w.compact})
 		if err != nil {
@@ -3316,6 +3612,7 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 			return "", fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
 		}
 		data = encoded.data
+		rawLen = len(data)
 		pageTargetNames = encoded.pageTargetNames
 		pageNavs = encoded.pageNavs
 		deps = encoded.deps
@@ -3403,7 +3700,7 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 		if err != nil {
 			return "", err
 		}
-		extraBytes := int64(len(data)) + int64(len(pageContentXML)) + w.pendingReadyPageRelClosingBytesLocked()
+		extraBytes := int64(rawLen) + int64(len(pageContentXML)) + w.pendingReadyPageRelClosingBytesLocked()
 		if implicitDoc {
 			if err := w.validateEarlyContentTypeLocked(docPart, fixedContentType("fixeddocument")); err != nil {
 				return "", err
@@ -3435,7 +3732,7 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 		if extraBytes > w.limits.MaxPackageBytes-w.partBytes {
 			return "", fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
 		}
-	} else if int64(len(data)) > w.limits.MaxPackageBytes-w.partBytes {
+	} else if int64(rawLen) > w.limits.MaxPackageBytes-w.partBytes {
 		return "", fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
 	}
 	if implicitDoc {
@@ -3456,8 +3753,12 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 		}
 	}
 	var writeErr error
-	if prepared != nil && prepared.encodedPart == part && prepared.hasPrecomp && w.interleaveBytes == 0 {
-		writeErr = w.writePrecompressedPartLocked(ctx, part, fixedContentType("fixedpage"), len(data), prepared.precompressed, prepared.precompCRC, prepared.precompMethod)
+	if usePrepared && prepared.hasPrecomp && w.interleaveBytes == 0 {
+		writeErr = w.writePrecompressedPartLocked(ctx, part, fixedContentType("fixedpage"), rawLen, prepared.precompressed, prepared.precompCRC, prepared.precompMethod)
+		if writeErr == nil {
+			prepared.releasePrecomp()
+			prepared.ready = false
+		}
 	} else {
 		writeErr = w.writePartLocked(ctx, part, fixedContentType("fixedpage"), data, true)
 	}
@@ -3468,7 +3769,13 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 		return "", writeErr
 	}
 	w.commitNameLocked(pattern, part)
-	w.recordDeferredFontGlyphUsagesLocked(glyphUsages)
+	w.mergePreparedDeferredGIDsLocked(deferredGIDs)
+	if len(unresolvedUsages) != 0 {
+		w.recordDeferredFontGlyphUsagesLocked(unresolvedUsages)
+	}
+	if len(glyphUsages) != 0 {
+		w.recordDeferredFontGlyphUsagesLocked(glyphUsages)
+	}
 	pageIndex := len(w.allPages)
 	w.allPages = append(w.allPages, part)
 	w.documents[docIdx].Pages = append(w.documents[docIdx].Pages, ref)
@@ -5355,19 +5662,48 @@ func (w *StreamWriter) releasePoolsLocked() {
 	}
 }
 
-// precompressPagePayload 使用池化Deflate写入器无锁预压缩单页数据并计算CRC32，供StreamWriter直接CreateRaw落盘
+// releasePrecomp 幂等归还预备页面持有的池化压缩输出缓冲区
+func (p *PreparedPage) releasePrecomp() {
+	if p == nil || p.precompHolder == nil {
+		return
+	}
+	releasePrecompBuffer(p.precompHolder)
+	p.precompHolder = nil
+	p.precompressed = nil
+}
+
+// acquirePrecompBuffer 从对象池借用并重置预压缩输出缓冲区
+// 入参: limit 允许的最大输出字节数
+// 返回: *compressionBuffer 独立压缩缓冲区
+func acquirePrecompBuffer(limit int) *compressionBuffer {
+	cb := precompBufPool.Get().(*compressionBuffer)
+	cb.reset(limit)
+	return cb
+}
+
+// releasePrecompBuffer 将容量受控的预压缩输出缓冲区归还对象池
+// 入参: cb 待归还压缩缓冲区
+func releasePrecompBuffer(cb *compressionBuffer) {
+	if cb == nil || cb.Cap() > 2<<20 {
+		return
+	}
+	cb.reset(0)
+	precompBufPool.Put(cb)
+}
+
+// precompressPagePayload 使用池化Deflate写入器与压缩缓冲无锁预压缩单页数据并计算CRC32，供StreamWriter直接CreateRaw落盘
 // 入参: ctx 已规范化取消Context, data 未压缩FixedPage字节, mode 压缩策略
-// 返回: []byte 最终ZIP条目载荷, uint32 CRC32校验值, uint16 ZIP压缩方法, bool 是否成功预压缩, error 取消错误
-func precompressPagePayload(ctx context.Context, data []byte, mode Compression) ([]byte, uint32, uint16, bool, error) {
+// 返回: *compressionBuffer 仅在zip.Deflate时持有的池化缓冲, []byte 最终ZIP条目载荷, uint32 CRC32校验值, uint16 ZIP压缩方法, bool 是否成功预压缩, error 取消错误
+func precompressPagePayload(ctx context.Context, data []byte, mode Compression) (*compressionBuffer, []byte, uint32, uint16, bool, error) {
 	if mode != CompressionDeflate && mode != CompressionOptimize {
-		return nil, 0, 0, false, nil
+		return nil, nil, 0, 0, false, nil
 	}
 	if len(data) > compressionBufferLimit {
-		return nil, 0, 0, false, nil
+		return nil, nil, 0, 0, false, nil
 	}
 	crc, err := zipChunkedCRC32(ctx, data, 32<<10)
 	if err != nil {
-		return nil, 0, 0, false, err
+		return nil, nil, 0, 0, false, err
 	}
 	level := flate.DefaultCompression
 	if mode == CompressionOptimize {
@@ -5375,32 +5711,34 @@ func precompressPagePayload(ctx context.Context, data []byte, mode Compression) 
 	}
 	fw, err := acquireFlateWriter(level)
 	if err != nil {
-		return nil, 0, 0, false, nil
+		return nil, nil, 0, 0, false, nil
 	}
 	copyBufHolder := acquireWriteCopyBuf()
-	var out compressionBuffer
 	limit := compressionBufferLimit
 	if mode == CompressionOptimize && len(data) > 0 && len(data)-1 < limit {
 		limit = len(data) - 1
 	}
-	out.reset(limit)
-	fw.Reset(&out)
+	out := acquirePrecompBuffer(limit)
+	fw.Reset(out)
 	writeErr := writeCompressionInput(fw, bytes.NewReader(data), *copyBufHolder, ctx)
 	closeErr := fw.Close()
 	releaseFlateWriter(level, fw)
 	releaseWriteCopyBuf(copyBufHolder)
 	if err := checkContext(ctx); err != nil {
-		return nil, 0, 0, false, err
+		releasePrecompBuffer(out)
+		return nil, nil, 0, 0, false, err
 	}
 	if writeErr != nil || closeErr != nil {
+		releasePrecompBuffer(out)
 		if mode == CompressionOptimize {
-			return data, crc, zip.Store, true, nil
+			return nil, data, crc, zip.Store, true, nil
 		}
-		return nil, 0, 0, false, nil
+		return nil, nil, 0, 0, false, nil
 	}
 	compressed := out.Bytes()
 	if mode == CompressionOptimize && len(compressed) >= len(data) {
-		return data, crc, zip.Store, true, nil
+		releasePrecompBuffer(out)
+		return nil, data, crc, zip.Store, true, nil
 	}
-	return compressed, crc, zip.Deflate, true, nil
+	return out, compressed, crc, zip.Deflate, true, nil
 }

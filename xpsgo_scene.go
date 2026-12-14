@@ -86,6 +86,12 @@ type sceneSolidBrushKey struct {
 	text string
 }
 
+// sceneResolvedPart 保存同页依赖解析缓存中的规范部件名与小写键
+type sceneResolvedPart struct {
+	part  string
+	lower string
+}
+
 // sceneParser 将资源图中的已绑定定义解析为页面绘制数据
 type sceneParser struct {
 	format               Format
@@ -110,6 +116,13 @@ type sceneParser struct {
 	allowUnresolved      bool
 	shareSolid           bool
 	skipPageElementCache bool
+	skipSourceLink       bool
+	fastCollectDeps      bool
+	checkNames           bool
+	seenNames            map[string]struct{}
+	deps                 []requiredResource
+	depSeen              map[reqResKey]struct{}
+	depURICache          map[scenePartURIKey]sceneResolvedPart
 	inDefinition         bool
 }
 
@@ -553,6 +566,67 @@ func (p *sceneParser) allocRGBComponents() []float64 {
 	return slot[:3:3]
 }
 
+// checkElementName 在单遍无字典解析路径中规范化元素Name并校验部件内标识唯一性
+// 入参: node 当前元素, raw 原始Name属性值
+// 返回: string 规范化名称, error 非法或重复名称错误
+func (p *sceneParser) checkElementName(node *xmlElement, raw string) (string, error) {
+	trimmed := strings.Trim(raw, " \t\r\n")
+	if !fixedNamePattern(trimmed) || !xmlNCName(trimmed) {
+		return "", p.elementError(node, fmt.Errorf("%w: invalid or duplicate Name %q on %s", ErrInvalid, raw, node.Name.Local))
+	}
+	if p.seenNames == nil {
+		p.seenNames = make(map[string]struct{}, 8)
+	}
+	if _, dup := p.seenNames[trimmed]; dup {
+		return "", p.elementError(node, fmt.Errorf("%w: invalid or duplicate Name %q on %s", ErrInvalid, raw, node.Name.Local))
+	}
+	p.seenNames[trimmed] = struct{}{}
+	return trimmed, nil
+}
+
+// recordDepResolved 记录已规范化目标部件的必需资源依赖并按类别与小写部件名去重
+// 入参: targetPart 已规范化目标部件URI, kind 资源类别, sourcePart 来源部件URI, elem 元素名, attr 属性名
+func (p *sceneParser) recordDepResolved(targetPart string, kind requiredResourceKind, sourcePart, elem, attr string) {
+	rk := reqResKey{kind: kind, part: strings.ToLower(targetPart)}
+	if p.depSeen == nil {
+		p.depSeen = make(map[reqResKey]struct{}, 8)
+	}
+	if _, dup := p.depSeen[rk]; dup {
+		return
+	}
+	p.depSeen[rk] = struct{}{}
+	p.deps = append(p.deps, requiredResource{Part: targetPart, Kind: kind, SourcePart: sourcePart, Element: elem, Attribute: attr})
+}
+
+// recordDepURI 解析并缓存同页资源相对URI后记录必需资源依赖
+// 入参: sourcePart 来源部件URI, rawURI 原始相对或绝对URI, kind 资源类别, elem 元素名, attr 属性名
+// 返回: error URI解析错误
+func (p *sceneParser) recordDepURI(sourcePart, rawURI string, kind requiredResourceKind, elem, attr string) error {
+	key := scenePartURIKey{source: sourcePart, target: rawURI}
+	resolved, hit := p.depURICache[key]
+	if !hit {
+		part, err := resolvePart(sourcePart, rawURI)
+		if err != nil {
+			return requiredResourceError(requiredResource{Kind: kind, SourcePart: sourcePart, Element: elem, Attribute: attr}, err)
+		}
+		resolved = sceneResolvedPart{part: part, lower: strings.ToLower(part)}
+		if p.depURICache == nil {
+			p.depURICache = make(map[scenePartURIKey]sceneResolvedPart, 8)
+		}
+		p.depURICache[key] = resolved
+	}
+	rk := reqResKey{kind: kind, part: resolved.lower}
+	if p.depSeen == nil {
+		p.depSeen = make(map[reqResKey]struct{}, 8)
+	}
+	if _, dup := p.depSeen[rk]; dup {
+		return nil
+	}
+	p.depSeen[rk] = struct{}{}
+	p.deps = append(p.deps, requiredResource{Part: resolved.part, Kind: kind, SourcePart: sourcePart, Element: elem, Attribute: attr})
+	return nil
+}
+
 // resolveFontURICached 解析并缓存同页高频复用的FontUri与包内目标部件，消除重复URI解析与路径规范化
 // 入参: part 所属源部件URI, raw 原始FontUri属性值
 // 返回: sceneParsedFontURI 已解析的字体部件与集合索引, error URI或部件解析错误
@@ -839,7 +913,10 @@ func (p *sceneParser) parseCanvasElement(node *xmlElement) (*Canvas, error) {
 	ns := p.ns
 	keySpace := p.keySpace
 	value := NewCanvas()
-	value.ElementProperties = ElementProperties{Part: p.resources.partOf(node), Opacity: 1, source: node}
+	value.ElementProperties = ElementProperties{Part: p.resources.partOf(node), Opacity: 1}
+	if !p.skipSourceLink {
+		value.ElementProperties.source = node
+	}
 	var renderTransformText, clipText, opacityMaskText string
 	var hasRenderTransform, hasClip, hasOpacityMask bool
 	for _, attr := range node.Attr {
@@ -871,7 +948,15 @@ func (p *sceneParser) parseCanvasElement(node *xmlElement) (*Canvas, error) {
 		case "OpacityMask":
 			opacityMaskText, hasOpacityMask = attr.Value, true
 		case "Name":
-			value.Name = attr.Value
+			if p.checkNames {
+				name, err := p.checkElementName(node, attr.Value)
+				if err != nil {
+					return nil, err
+				}
+				value.Name = name
+			} else {
+				value.Name = attr.Value
+			}
 		case "FixedPage.NavigateUri":
 			nav := attr.Value
 			value.NavigateURI = &nav
@@ -980,7 +1065,9 @@ func (p *sceneParser) parsePathElement(node *xmlElement) (*Path, error) {
 	keySpace := p.keySpace
 	value := p.allocPath()
 	value.Part = p.resources.partOf(node)
-	value.source = node
+	if !p.skipSourceLink {
+		value.source = node
+	}
 	var renderTransformText, clipText, opacityMaskText, fillText, strokeText, dataText string
 	var hasRenderTransform, hasClip, hasOpacityMask, hasFill, hasStroke, hasData bool
 	for _, attr := range node.Attr {
@@ -1012,7 +1099,15 @@ func (p *sceneParser) parsePathElement(node *xmlElement) (*Path, error) {
 		case "OpacityMask":
 			opacityMaskText, hasOpacityMask = attr.Value, true
 		case "Name":
-			value.Name = attr.Value
+			if p.checkNames {
+				name, err := p.checkElementName(node, attr.Value)
+				if err != nil {
+					return nil, err
+				}
+				value.Name = name
+			} else {
+				value.Name = attr.Value
+			}
 		case "FixedPage.NavigateUri":
 			nav := attr.Value
 			value.NavigateURI = &nav
@@ -1182,7 +1277,9 @@ func (p *sceneParser) parseGlyphElement(node *xmlElement) (*Glyphs, error) {
 	keySpace := p.keySpace
 	value := p.allocGlyphs()
 	value.Part = p.resources.partOf(node)
-	value.source = node
+	if !p.skipSourceLink {
+		value.source = node
+	}
 	var renderTransformText, clipText, opacityMaskText, fillText string
 	var rawUnicode, rawIndices, rawCaretStops string
 	var hasRenderTransform, hasClip, hasOpacityMask, hasFill bool
@@ -1216,7 +1313,15 @@ func (p *sceneParser) parseGlyphElement(node *xmlElement) (*Glyphs, error) {
 		case "OpacityMask":
 			opacityMaskText, hasOpacityMask = attr.Value, true
 		case "Name":
-			value.Name = attr.Value
+			if p.checkNames {
+				name, err := p.checkElementName(node, attr.Value)
+				if err != nil {
+					return nil, err
+				}
+				value.Name = name
+			} else {
+				value.Name = attr.Value
+			}
 		case "FixedPage.NavigateUri":
 			nav := attr.Value
 			value.NavigateURI = &nav
@@ -1229,6 +1334,9 @@ func (p *sceneParser) parseGlyphElement(node *xmlElement) (*Glyphs, error) {
 			value.FontPart = parsedFont.fontPart
 			value.CollectionIndex, value.HasCollectionIndex = parsedFont.collectionIndex, parsedFont.hasCollectionIndex
 			hasFontURI = true
+			if p.fastCollectDeps {
+				p.recordDepResolved(parsedFont.fontPart, requiredFont, value.Part, "Glyphs", "FontUri")
+			}
 		case "FontRenderingEmSize":
 			n, err := xmlNumber(attr.Value)
 			if err != nil || n < 0 {
@@ -1361,9 +1469,11 @@ func (p *sceneParser) parseGlyphElement(node *xmlElement) (*Glyphs, error) {
 			return nil, p.elementError(node, fmt.Errorf("Indices: %w", err))
 		}
 	}
-	if err := ValidateGlyphIndices(value.Indices, rawUnicode); err != nil {
+	glyphCount, err := validateGlyphIndicesUnescaped(value.Indices, value.Text)
+	if err != nil {
 		return nil, p.elementError(node, err)
 	}
+	value.glyphCount = glyphCount
 	if hasCaretStops {
 		if _, err := ParseCaretStops(rawCaretStops, rawUnicode); err != nil {
 			return nil, p.elementError(node, err)
@@ -1386,6 +1496,7 @@ func (p *sceneParser) parseGlyphElement(node *xmlElement) (*Glyphs, error) {
 	if err != nil {
 		return nil, err
 	}
+	value.validated = true
 	return value, nil
 }
 
@@ -1556,6 +1667,11 @@ func (p *sceneParser) brushPropertyValue(node, child *xmlElement, name, text str
 	if err != nil {
 		return nil, p.elementError(node, err)
 	}
+	if p.fastCollectDeps && color.Space == ColorContext {
+		if err := p.recordDepURI(part, color.ProfileURI, requiredProfile, node.Name.Local, name); err != nil {
+			return nil, err
+		}
+	}
 	brush := p.allocSolidBrush()
 	brush.Part = part
 	brush.Color = color
@@ -1677,6 +1793,33 @@ func (p *sceneParser) brush(node *xmlElement, resource bool) (*Brush, error) {
 	}
 	value.Part = p.resources.partOf(node)
 	value.TransformResource = transformResource
+	if p.fastCollectDeps {
+		switch value.Kind {
+		case BrushSolidColor:
+			if value.Color.Space == ColorContext {
+				if err := p.recordDepURI(value.Part, value.Color.ProfileURI, requiredProfile, node.Name.Local, "Color"); err != nil {
+					return nil, err
+				}
+			}
+		case BrushLinearGradient, BrushRadialGradient:
+			for _, stop := range value.Stops {
+				if stop.Color.Space == ColorContext {
+					if err := p.recordDepURI(value.Part, stop.Color.ProfileURI, requiredProfile, "GradientStop", "Color"); err != nil {
+						return nil, err
+					}
+				}
+			}
+		case BrushImage:
+			if err := p.recordDepURI(value.Part, value.ImageSource, requiredImage, "ImageBrush", "ImageSource"); err != nil {
+				return nil, err
+			}
+			if value.ImageProfileURI != "" {
+				if err := p.recordDepURI(value.Part, value.ImageProfileURI, requiredProfile, "ImageBrush", "ImageSource"); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	if value.VisualReference != "" {
 		definition := p.resources.Bindings[node]["Visual"]
 		if definition == nil {
@@ -1690,6 +1833,9 @@ func (p *sceneParser) brush(node *xmlElement, resource bool) (*Brush, error) {
 		}
 	} else if value.visualElement != nil {
 		value.Visual, err = p.elementValue(value.visualElement)
+		if p.skipSourceLink {
+			value.visualElement = nil
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -1783,25 +1929,6 @@ func (p *sceneParser) geometryProperty(node *xmlElement, name string) (*Geometry
 	}
 	text, present := node.attribute(name)
 	return p.geometryPropertyValue(node, nil, name, text, present)
-}
-
-// matrixPropertyKey 读取矩阵属性并同步返回静态资源键，内联或字面量变换时键为空字符串
-// 入参: node 属性所属元素, name 属性名称
-// 返回: *Matrix 仿射矩阵，未指定时为nil, string 静态资源键, error 错误信息
-func (p *sceneParser) matrixPropertyKey(node *xmlElement, name string) (*Matrix, string, error) {
-	inline, err := p.property(node, name)
-	if err != nil {
-		return nil, "", err
-	}
-	if inline != nil {
-		value, err := p.matrix(inline, false)
-		if err != nil {
-			return nil, "", err
-		}
-		return &value, "", nil
-	}
-	text, present := node.attribute(name)
-	return p.matrixPropertyKeyValue(node, nil, name, text, present)
 }
 
 // property 读取单值属性元素并拒绝重复的属性表示

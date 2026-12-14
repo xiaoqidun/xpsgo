@@ -39,6 +39,7 @@ import (
 // fontChecksumBlock 限定每次区间查询的边缘扫描量，必须是四的倍数
 const fontChecksumBlock = 256
 
+// FontEmbeddingUnknown 等常量表示OpenType OS/2表字体嵌入许可等级枚举
 const (
 	// FontEmbeddingUnknown 表示未知字体嵌入许可
 	FontEmbeddingUnknown FontEmbeddingPermission = iota
@@ -55,6 +56,7 @@ const (
 // fontGlyphClusterMax 限制单次字形簇解算允许展开的最大字形数量
 const fontGlyphClusterMax = 1 << 20
 
+// cffMaxDictEntries 等常量限制CFF字体字典条目数与浮点操作数编码长度上限
 const (
 	// cffMaxDictEntries 限制单个CFF字典允许的最大条目数
 	cffMaxDictEntries = 1 << 16
@@ -2358,26 +2360,75 @@ func resolveGlyphRunInto(run *glyphRun, glyphs *Glyphs, metrics *fontMetrics, lo
 		direction = -1
 	}
 	total, compensation := 0.0, 0.0
-	appendGlyph := func(entry GlyphIndex, r rune, start, end, clusterIndex int) error {
+	text := glyphs.Text
+	hasText := text != ""
+	units, clusterIndex := 0, 0
+	for _, cluster := range glyphs.Indices {
+		start, end := -1, -1
+		var first rune
+		if hasText {
+			start = units
+			first, _ = utf8.DecodeRuneInString(text)
+			for remaining := cluster.CodeUnitCount; remaining > 0; {
+				r, size := utf8.DecodeRuneInString(text)
+				width := 1
+				if r > 0xffff {
+					width = 2
+				}
+				remaining -= width
+				units += width
+				text = text[size:]
+			}
+			end = units
+		}
+		for _, entry := range cluster.Glyphs {
+			if step != nil {
+				if err := step(); err != nil {
+					return err
+				}
+			}
+			gid, err := glyphRunIndex(entry, first, metrics.numGlyphs, lookup)
+			if err != nil {
+				return err
+			}
+			position := positionedGlyph{gid: gid, cluster: clusterIndex, clusterStart: start, clusterEnd: end, explicitIndex: entry.HasIndex, explicitAdvance: entry.HasAdvanceWidth}
+			position.nominal = Point{X: glyphs.Origin.X + direction*total, Y: glyphs.Origin.Y}
+			position.origin = position.nominal
+			if entry.HasUOffset {
+				position.origin.X += direction * entry.UOffset * metricScale
+			}
+			if entry.HasVOffset {
+				position.origin.Y -= entry.VOffset * metricScale
+			}
+			if err := run.placeGlyph(&position, entry, metrics, scale, metricScale, yMax); err != nil {
+				return err
+			}
+			adjusted := position.advance - compensation
+			next := total + adjusted
+			compensation = (next - total) - adjusted
+			total = next
+			endX := glyphs.Origin.X + direction*total
+			if !finite6(total, compensation, endX, position.nominal.X, position.origin.X, position.origin.Y) {
+				return fmt.Errorf("%w: glyph run position overflow", ErrInvalid)
+			}
+			run.glyphs = append(run.glyphs, position)
+		}
+		clusterIndex++
+	}
+	for _, r := range text {
 		if step != nil {
 			if err := step(); err != nil {
 				return err
 			}
 		}
-		gid, err := glyphRunIndex(entry, r, metrics.numGlyphs, lookup)
+		gid, err := glyphRunIndex(GlyphIndex{}, r, metrics.numGlyphs, lookup)
 		if err != nil {
 			return err
 		}
-		position := positionedGlyph{gid: gid, cluster: clusterIndex, clusterStart: start, clusterEnd: end, explicitIndex: entry.HasIndex, explicitAdvance: entry.HasAdvanceWidth}
+		position := positionedGlyph{gid: gid, cluster: clusterIndex, clusterStart: units, clusterEnd: units + 1}
 		position.nominal = Point{X: glyphs.Origin.X + direction*total, Y: glyphs.Origin.Y}
 		position.origin = position.nominal
-		if entry.HasUOffset {
-			position.origin.X += direction * entry.UOffset * metricScale
-		}
-		if entry.HasVOffset {
-			position.origin.Y -= entry.VOffset * metricScale
-		}
-		if err := run.placeGlyph(&position, entry, metrics, scale, metricScale, yMax); err != nil {
+		if err := run.placeGlyph(&position, GlyphIndex{}, metrics, scale, metricScale, yMax); err != nil {
 			return err
 		}
 		adjusted := position.advance - compensation
@@ -2389,9 +2440,10 @@ func resolveGlyphRunInto(run *glyphRun, glyphs *Glyphs, metrics *fontMetrics, lo
 			return fmt.Errorf("%w: glyph run position overflow", ErrInvalid)
 		}
 		run.glyphs = append(run.glyphs, position)
-		return nil
+		units++
+		clusterIndex++
 	}
-	return walkGlyphRun(glyphs, appendGlyph)
+	return nil
 }
 
 // walkGlyphRun 遍历已校验的字形簇和剩余文本，统一渲染与字体使用汇总的UTF-16范围
@@ -2454,6 +2506,22 @@ func glyphRunIndex(entry GlyphIndex, character rune, glyphs uint16, lookup func(
 		return 0, fmt.Errorf("%w: glyph index %d exceeds font glyph count", ErrInvalid, gid)
 	}
 	return gid, nil
+}
+
+// glyphRunCountFast 在可信已校验内部Glyphs上直接复用缓存计数，否则执行完整glyphRunCount校验
+// 入参: glyphs 字形元素, limit 最大输出字形数, trusted 是否为内部独占未暴露修改的页面元素
+// 返回: int 输出字形数量, error 结构、代理对或资源错误
+func glyphRunCountFast(glyphs *Glyphs, limit int, trusted bool) (int, error) {
+	if trusted && glyphs != nil && glyphs.validated && glyphs.glyphCount > 0 {
+		if limit <= 0 {
+			return 0, fmt.Errorf("%w: glyph run limit must be positive", ErrLimit)
+		}
+		if glyphs.glyphCount > limit {
+			return 0, fmt.Errorf("%w: glyph run exceeds %d glyphs", ErrLimit, limit)
+		}
+		return glyphs.glyphCount, nil
+	}
+	return glyphRunCount(glyphs, limit)
 }
 
 // glyphRunCount 校验已解码文本及簇结构，在任何字体回调与输出分配之前确定字形数量

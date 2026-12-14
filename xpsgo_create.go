@@ -38,6 +38,7 @@ import (
 	"github.com/xiaoqidun/jxrgo"
 )
 
+// createdNavigationOther 等常量表示新建或编辑包中的固定布局导航部件类别
 const (
 	// createdNavigationOther 表示非固定布局导航部件
 	createdNavigationOther createdNavigationKind = iota
@@ -3247,16 +3248,12 @@ func createdMarkupContent(root *xmlElement, ordered map[*xmlElement][]xmlContent
 	if root.Name.Space == opcTypesNS || root.Name.Space == opcRelsNS {
 		limit = min(limit, limits.MaxMetadataBytes)
 	}
-	var output bytes.Buffer
-	counted := packageOutput{writer: &output, context: ctx, limit: limit}
-	encoder := xml.NewEncoder(&counted)
-	if err := encodePageNode(encoder, root, ctx); err != nil {
+	buf := acquireEncodeBuffer()
+	defer releaseEncodeBuffer(buf)
+	if err := writeXMLNodeToBuffer(ctx, buf, root, limit); err != nil {
 		return nil, err
 	}
-	if err := encoder.Flush(); err != nil {
-		return nil, err
-	}
-	return output.Bytes(), nil
+	return bytes.Clone(buf.Bytes()), nil
 }
 
 // hasPreservedMarkup 检查元素树是否包含需透传的MCE保留元素、保留属性或跨命名空间节点
@@ -3268,6 +3265,12 @@ func hasPreservedMarkup(node *xmlElement, defaultNS string) bool {
 	}
 	if len(node.PreservedElements) != 0 || len(node.PreservedAttributes) != 0 || node.Name.Space != defaultNS {
 		return true
+	}
+	rKeyNS := defaultNS + "/resourcedictionary-key"
+	for _, attr := range node.Attr {
+		if attr.Name.Space != "" && attr.Name.Space != xmlnsNamespace && attr.Name.Space != xmlNamespace && attr.Name.Space != rKeyNS {
+			return true
+		}
 	}
 	for _, child := range node.Children {
 		if hasPreservedMarkup(child, defaultNS) {
@@ -3519,9 +3522,53 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 	if root.Name.Space == opcTypesNS || root.Name.Space == opcRelsNS {
 		limit = min(limit, limits.MaxMetadataBytes)
 	}
-	var output bytes.Buffer
-	counted := packageOutput{writer: &output, context: ctx, limit: limit}
-	encoder := xml.NewEncoder(&counted)
+	buf := acquireEncodeBuffer()
+	defer releaseEncodeBuffer(buf)
+	checkLimit := func() error {
+		if int64(buf.Len()) > limit {
+			return fmt.Errorf("%w: package output byte budget", ErrLimit)
+		}
+		return nil
+	}
+	writeAttr := func(name, value string) error {
+		buf.WriteByte(' ')
+		buf.WriteString(name)
+		buf.WriteString(`="`)
+		writeXMLEscapedString(buf, value, true)
+		buf.WriteByte('"')
+		return checkLimit()
+	}
+	writeToken := func(tok xml.Token) error {
+		switch v := tok.(type) {
+		case xml.CharData:
+			writeXMLEscapedString(buf, string(v), false)
+		case xml.Comment:
+			if bytes.Contains(v, []byte("--")) || len(v) > 0 && v[len(v)-1] == '-' {
+				return fmt.Errorf("%w: invalid XML comment", ErrInvalid)
+			}
+			buf.WriteString("<!--")
+			buf.Write(v)
+			buf.WriteString("-->")
+		case xml.ProcInst:
+			if v.Target == "" || !xmlNCName(v.Target) || bytes.Contains(v.Inst, []byte("?>")) {
+				return fmt.Errorf("%w: invalid XML processing instruction", ErrInvalid)
+			}
+			buf.WriteString("<?")
+			buf.WriteString(v.Target)
+			if len(v.Inst) > 0 {
+				buf.WriteByte(' ')
+				buf.Write(v.Inst)
+			}
+			buf.WriteString("?>")
+		case xml.Directive:
+			buf.WriteString("<!")
+			buf.Write(v)
+			buf.WriteByte('>')
+		default:
+			return fmt.Errorf("%w: unsupported XML token", ErrInvalid)
+		}
+		return checkLimit()
+	}
 	rewritePrefix := func(uri string) string {
 		if uri == xmlNamespace {
 			return "xml"
@@ -3551,13 +3598,19 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 		} else if prefix := prefixes[node.Name.Space]; prefix != "" {
 			localName = prefix + ":" + node.Name.Local
 		}
-		start := xml.StartElement{Name: xml.Name{Local: localName}}
+		buf.WriteByte('<')
+		buf.WriteString(localName)
+		if err := checkLimit(); err != nil {
+			return err
+		}
 		if isRoot {
 			if defaultNS != "" {
 				if err := xmlNamespaceOutput("", defaultNS); err != nil {
 					return err
 				}
-				start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: defaultNS})
+				if err := writeAttr("xmlns", defaultNS); err != nil {
+					return err
+				}
 			}
 			type nsEntry struct {
 				prefix string
@@ -3572,23 +3625,35 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 				if err := xmlNamespaceOutput(entry.prefix, entry.uri); err != nil {
 					return err
 				}
-				start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: "xmlns:" + entry.prefix}, Value: entry.uri})
+				if err := writeAttr("xmlns:"+entry.prefix, entry.uri); err != nil {
+					return err
+				}
 			}
 			if len(ignorable) != 0 {
-				start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: mcPrefix + ":Ignorable"}, Value: strings.Join(slices.Sorted(maps.Keys(ignorable)), " ")})
+				if err := writeAttr(mcPrefix+":Ignorable", strings.Join(slices.Sorted(maps.Keys(ignorable)), " ")); err != nil {
+					return err
+				}
 				if len(preserveElems) != 0 {
-					start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: mcPrefix + ":PreserveElements"}, Value: strings.Join(slices.Sorted(maps.Keys(preserveElems)), " ")})
+					if err := writeAttr(mcPrefix+":PreserveElements", strings.Join(slices.Sorted(maps.Keys(preserveElems)), " ")); err != nil {
+						return err
+					}
 				}
 				if len(preserveAttrs) != 0 {
-					start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: mcPrefix + ":PreserveAttributes"}, Value: strings.Join(slices.Sorted(maps.Keys(preserveAttrs)), " ")})
+					if err := writeAttr(mcPrefix+":PreserveAttributes", strings.Join(slices.Sorted(maps.Keys(preserveAttrs)), " ")); err != nil {
+						return err
+					}
 				}
 			}
 		} else if needEmptyDefault {
-			start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: ""})
+			if err := writeAttr("xmlns", ""); err != nil {
+				return err
+			}
 		} else if needRestoreDefault {
-			start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: defaultNS})
+			if err := writeAttr("xmlns", defaultNS); err != nil {
+				return err
+			}
 		}
-		appendAttr := func(attr xml.Attr) {
+		writeNodeAttr := func(attr xml.Attr) error {
 			if isPreserved {
 				if isMCEPrefixList(node, attr) {
 					words := compatibilityWords(attr.Value)
@@ -3611,29 +3676,35 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 					attr.Value = strings.Join(remapped, " ")
 				}
 			}
+			attrName := attr.Name.Local
 			switch attr.Name.Space {
 			case xmlnsNamespace:
-				return
+				return nil
 			case "":
 				if attr.Name.Local == "xmlns" {
-					return
+					return nil
 				}
 			case xmlNamespace:
-				attr.Name = xml.Name{Local: "xml:" + attr.Name.Local}
+				attrName = "xml:" + attr.Name.Local
 			default:
 				if prefix := prefixes[attr.Name.Space]; prefix != "" {
-					attr.Name = xml.Name{Local: prefix + ":" + attr.Name.Local}
+					attrName = prefix + ":" + attr.Name.Local
 				}
 			}
-			start.Attr = append(start.Attr, attr)
+			return writeAttr(attrName, attr.Value)
 		}
 		for _, attr := range node.Attr {
-			appendAttr(attr)
+			if err := writeNodeAttr(attr); err != nil {
+				return err
+			}
 		}
 		for _, attr := range node.PreservedAttributes {
-			appendAttr(attr)
+			if err := writeNodeAttr(attr); err != nil {
+				return err
+			}
 		}
-		if err := encoder.EncodeToken(start); err != nil {
+		buf.WriteByte('>')
+		if err := checkLimit(); err != nil {
 			return err
 		}
 		childEmptyDefault := emptyDefault
@@ -3672,7 +3743,7 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 						if data, ok := item.token.(xml.CharData); ok && !xmlTextValid(string(data)) {
 							return fmt.Errorf("%w: invalid generated XML text", ErrInvalid)
 						}
-						if err := encoder.EncodeToken(item.token); err != nil {
+						if err := writeToken(item.token); err != nil {
 							return err
 						}
 					}
@@ -3691,11 +3762,15 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 						}
 					}
 				}
-				return encoder.EncodeToken(start.End())
+				buf.WriteString("</")
+				buf.WriteString(localName)
+				buf.WriteByte('>')
+				return checkLimit()
 			}
 		}
 		if node.Text != "" {
-			if err := encoder.EncodeToken(xml.CharData(node.Text)); err != nil {
+			writeXMLEscapedString(buf, node.Text, false)
+			if err := checkLimit(); err != nil {
 				return err
 			}
 		}
@@ -3709,15 +3784,15 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 				return err
 			}
 		}
-		return encoder.EncodeToken(start.End())
+		buf.WriteString("</")
+		buf.WriteString(localName)
+		buf.WriteByte('>')
+		return checkLimit()
 	}
 	if err := encodeNode(root, root.Namespaces, true, false, false); err != nil {
 		return nil, err
 	}
-	if err := encoder.Flush(); err != nil {
-		return nil, err
-	}
-	return output.Bytes(), nil
+	return bytes.Clone(buf.Bytes()), nil
 }
 
 // createdPut 注册已经编码的不可变数据，不修改已有的调用方切片

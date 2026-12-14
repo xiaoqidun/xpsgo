@@ -21,7 +21,9 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // defaultWalkMaxBrushDepth 等常量定义场景遍历器默认深度、分辨率与预算上限
@@ -34,6 +36,7 @@ const (
 	defaultWalkMaxFontBytes  = 64 << 20
 )
 
+// WalkGroupCanvas 等常量表示场景遍历器进入或离开的隔离组类别
 const (
 	// WalkGroupCanvas 表示由Canvas节点开启的隔离渲染组
 	WalkGroupCanvas WalkGroupKind = iota
@@ -43,6 +46,7 @@ const (
 	WalkGroupVisualBrushTile
 )
 
+// FallbackNone 等位掩码常量表示场景遍历事件触发光栅化回退或特殊矢量合成的原因
 const (
 	// FallbackNone 表示无光栅化回退或特殊合成标记
 	FallbackNone FallbackReason = 0
@@ -291,8 +295,11 @@ type sceneWalker struct {
 	activeBrushes       map[*Brush]bool
 	fontData            map[string][]byte
 	fontFaces           map[fontCacheKey]*fontSource
+	rawFontFaces        map[fontCacheKey]*fontSource
+	fontURIs            map[fontCacheKey]string
 	imageExtents        map[string]walkImageExtent
-	glyphRun            glyphRun
+	rawImageExtents     map[string]walkImageExtent
+	glyphPosArena       []GlyphPosition
 	warnCollect         func(Diagnostic)
 	warnFlush           func()
 	ownedPage           bool
@@ -556,11 +563,12 @@ func (r *Reader) ResolveGlyphsOutlines(ctx context.Context, event WalkGlyphsEven
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	if err := r.readLock(); err != nil {
+	_, release, err := r.readAcquire()
+	if err != nil {
 		return nil, err
 	}
+	release()
 	maxPartBytes := r.limits.MaxPartBytes
-	r.mu.RUnlock()
 	if len(event.Glyphs) == 0 {
 		return nil, nil
 	}
@@ -823,26 +831,28 @@ func (r *Reader) walkPageModelWithOwnership(ctx context.Context, page *Page, glo
 	return nil
 }
 
-// checkWalkPrintSideSignatures 在短暂读锁保护下按纸面最低签名策略验证文档签名，回调阶段不持锁
+// checkWalkPrintSideSignatures 在无锁只读视图或短暂读锁保护下按纸面最低签名策略验证文档签名，回调阶段不持锁
 // 入参: ctx 取消Context, limits 本次遍历的资源上限, minimum 纸面要求的最低签名策略, options 可选签名验证参数
 // 返回: error 策略非法、签名拒绝、读取或取消错误
 func (r *Reader) checkWalkPrintSideSignatures(ctx context.Context, limits Limits, minimum PrintSignaturePolicy, options *PrintSignatureOptions) error {
-	if err := r.readLock(); err != nil {
+	pkg, release, err := r.readAcquire()
+	if err != nil {
 		return err
 	}
-	defer r.mu.RUnlock()
-	return r.scopedWalkReader(limits).printSideSignatures(ctx, minimum, options)
+	defer release()
+	return r.scopedWalkReaderWithPkg(pkg, limits).printSideSignatures(ctx, minimum, options)
 }
 
 // walkConfig 合并并校验遍历选项与阅读器默认资源上限
 // 入参: options 可选遍历参数
 // 返回: walkConfiguration 归一化配置, error 非法参数错误
 func (r *Reader) walkConfig(options *WalkOptions) (walkConfiguration, error) {
-	if err := r.readLock(); err != nil {
+	_, release, err := r.readAcquire()
+	if err != nil {
 		return walkConfiguration{}, err
 	}
+	release()
 	baseLimits := r.limits
-	r.mu.RUnlock()
 	config := walkConfiguration{
 		maxBrushDepth: defaultWalkMaxBrushDepth,
 		fallbackDPI:   defaultWalkFallbackDPI,
@@ -893,20 +903,17 @@ func (r *Reader) walkConfig(options *WalkOptions) (walkConfiguration, error) {
 	return config, nil
 }
 
-// loadScenePageByIndex 在读锁保护下按全局页号加载独立页面及其所属文档与文档内页序号
+// loadScenePageByIndex 在无锁只读视图或读锁保护下按全局页号加载独立页面及其所属文档与文档内页序号
 // 入参: ctx 取消Context, index 全局零基页号, limits 有效资源上限
 // 返回: *Page 独立页面, int 文档序号, int 文档内局部页号, error 读取或状态错误
 func (r *Reader) loadScenePageByIndex(ctx context.Context, index int, limits Limits) (*Page, int, int, error) {
-	if err := r.readLock(); err != nil {
-		return nil, -1, -1, err
-	}
-	defer r.mu.RUnlock()
-	scoped := r.scopedWalkReader(limits)
-	page, err := scoped.readPageHeader(index, nil, ctx)
+	pkg, release, err := r.readAcquire()
 	if err != nil {
 		return nil, -1, -1, err
 	}
-	page, err = scoped.readPageSceneContentMode(page, false, true, nil, ctx)
+	defer release()
+	scoped := r.scopedWalkReaderWithPkg(pkg, limits)
+	page, err := scoped.readPageForWalk(ctx, index, "")
 	if err != nil {
 		return nil, -1, -1, err
 	}
@@ -914,20 +921,17 @@ func (r *Reader) loadScenePageByIndex(ctx context.Context, index int, limits Lim
 	return page, docIndex, localIndex, nil
 }
 
-// loadScenePageByPart 在读锁保护下按部件URI加载独立页面及其主索引位置
+// loadScenePageByPart 在无锁只读视图或读锁保护下按部件URI加载独立页面及其主索引位置
 // 入参: ctx 取消Context, part 页面部件URI, limits 有效资源上限
 // 返回: *Page 独立页面, int 全局页号, int 文档序号, int 文档内局部页号, error 读取或状态错误
 func (r *Reader) loadScenePageByPart(ctx context.Context, part string, limits Limits) (*Page, int, int, int, error) {
-	if err := r.readLock(); err != nil {
-		return nil, -1, -1, -1, err
-	}
-	defer r.mu.RUnlock()
-	scoped := r.scopedWalkReader(limits)
-	page, err := scoped.readPagePartHeader(part, nil, ctx)
+	pkg, release, err := r.readAcquire()
 	if err != nil {
 		return nil, -1, -1, -1, err
 	}
-	page, err = scoped.readPageSceneContentMode(page, false, true, nil, ctx)
+	defer release()
+	scoped := r.scopedWalkReaderWithPkg(pkg, limits)
+	page, err := scoped.readPageForWalk(ctx, -1, part)
 	if err != nil {
 		return nil, -1, -1, -1, err
 	}
@@ -935,21 +939,22 @@ func (r *Reader) loadScenePageByPart(ctx context.Context, part string, limits Li
 	return page, globalIndex, docIndex, localIndex, nil
 }
 
-// materializeWalkWatermarkCanvas 短暂持读锁将拼版放置水印物化为独立Canvas后立即释放锁
+// materializeWalkWatermarkCanvas 在无锁只读视图或短暂读锁下将拼版放置水印物化为独立Canvas后立即释放锁
 // 入参: ctx 取消Context, part 页面部件URI, watermark 水印描述, options 水印字体配置, limits 资源上限, warning 非标准恢复警告回调
 // 返回: *Canvas 独立水印画布, PrintWatermarkLayer 叠放层级, error 水印、字体、预算、关闭或取消错误
 func (r *Reader) materializeWalkWatermarkCanvas(ctx context.Context, part string, watermark *PrintWatermark, options *PrintWatermarkOptions, limits Limits, warning func(Diagnostic)) (*Canvas, PrintWatermarkLayer, error) {
-	if err := r.readLock(); err != nil {
+	pkg, release, err := r.readAcquire()
+	if err != nil {
 		return nil, PrintWatermarkLayerUnknown, err
 	}
-	defer r.mu.RUnlock()
+	defer release()
 	settings := defaultSceneRenderOptions()
 	settings.context = ctx
 	settings.elements = min(defaultWalkMaxElements, limits.MaxXMLNodes)
 	settings.glyphs = defaultWalkMaxGlyphs
 	settings.fonts = defaultWalkMaxFonts
 	settings.fontBytes = min(int64(defaultWalkMaxFontBytes), limits.MaxPackageBytes)
-	scoped := r.scopedWalkReader(limits)
+	scoped := r.scopedWalkReaderWithPkg(pkg, limits)
 	scoped.warning = warning
 	view, flush := scoped.bufferedWarningView()
 	renderer := newPrintWatermarkRenderer(view, options, settings)
@@ -961,14 +966,15 @@ func (r *Reader) materializeWalkWatermarkCanvas(ctx context.Context, part string
 	return canvas, layer, nil
 }
 
-// resolveWalkPlacement 在读锁保护下解析纸面放置指向的页面部件及全局、文档、局部页码索引
+// resolveWalkPlacement 在无锁只读视图或读锁保护下解析纸面放置指向的页面部件及全局、文档、局部页码索引
 // 入参: placement 纸面页面放置
 // 返回: string 规范化页面URI, int 全局页号, int 文档序号, int 文档内局部页号, error 状态或索引错误
 func (r *Reader) resolveWalkPlacement(placement PrintPlacement) (string, int, int, int, error) {
-	if err := r.readLock(); err != nil {
+	_, release, err := r.readAcquire()
+	if err != nil {
 		return "", -1, -1, -1, err
 	}
-	defer r.mu.RUnlock()
+	defer release()
 	part, err := r.printPlacementPart(placement)
 	if err != nil {
 		return "", -1, -1, -1, err
@@ -993,13 +999,13 @@ func (r *Reader) resolveWalkPlacement(placement PrintPlacement) (string, int, in
 	return part, placement.Page, docIndex, localIndex, nil
 }
 
-// scopedWalkReader 构造使用独立资源上限的浅拷贝阅读器视图，不改变原阅读器配置
-// 入参: limits 本次遍历的资源上限
+// scopedWalkReaderWithPkg 基于指定有效包视图构造使用独立资源上限的私有阅读器视图，避免访问可变r.pkg字段
+// 入参: basePkg 已验证有效包视图, limits 本次遍历的资源上限
 // 返回: *Reader 临时只读阅读器视图
-func (r *Reader) scopedWalkReader(limits Limits) *Reader {
-	pkg := *r.pkg
+func (r *Reader) scopedWalkReaderWithPkg(basePkg *packageReader, limits Limits) *Reader {
+	pkg := *basePkg
 	pkg.limits = limits
-	return &Reader{
+	view := &Reader{
 		pkg:              &pkg,
 		format:           r.format,
 		limits:           limits,
@@ -1016,6 +1022,8 @@ func (r *Reader) scopedWalkReader(limits Limits) *Reader {
 		linkCache:        r.linkCache,
 		imageExtentCache: r.imageExtentCache,
 	}
+	view.pkgPtr.Store(&pkg)
+	return view
 }
 
 // walkLocationForPart 按OPC等价部件名查找页面在主索引中的全局页号、文档序号与文档内局部页号
@@ -1041,15 +1049,16 @@ func (r *Reader) walkLocationForPart(part string) (int, int, int) {
 	return -1, -1, -1
 }
 
-// readWalkImageInfo 短暂持读锁使用独立资源上限与警告回调读取图像头信息，随后立即释放锁
+// readWalkImageInfo 在无锁只读视图或短暂读锁下读取图像头信息，随后立即释放锁
 // 入参: ctx 取消Context, part 规范化图像部件URI, limits 本次遍历的资源上限, warning 非标准恢复警告回调
 // 返回: *ImageInfo 图像头信息, error 读取、关闭、预算或取消错误
 func (r *Reader) readWalkImageInfo(ctx context.Context, part string, limits Limits, warning func(Diagnostic)) (*ImageInfo, error) {
-	if err := r.readLock(); err != nil {
+	pkg, release, err := r.readAcquire()
+	if err != nil {
 		return nil, err
 	}
-	defer r.mu.RUnlock()
-	scoped := r.scopedWalkReader(limits)
+	defer release()
+	scoped := r.scopedWalkReaderWithPkg(pkg, limits)
 	scoped.warning = warning
 	return scoped.ImageInfo(ctx, part)
 }
@@ -1080,9 +1089,6 @@ func newSceneWalker(r *Reader, visitor *SceneVisitor, config walkConfiguration) 
 		remainingBoldExact: rasterMaxExact,
 		maxFonts:           defaultWalkMaxFonts,
 		maxDepth:           config.limits.MaxXMLDepth,
-		fontData:           make(map[string][]byte),
-		fontFaces:          make(map[fontCacheKey]*fontSource),
-		imageExtents:       make(map[string]walkImageExtent),
 		warnCollect:        warnCollect,
 		warnFlush:          warnFlush,
 	}
@@ -1653,14 +1659,21 @@ func (w *sceneWalker) imagePhysicalExtent(ctx context.Context, imagePart string)
 	if w.reader == nil {
 		return walkImageExtent{}, nil
 	}
+	if cached, ok := w.rawImageExtents[imagePart]; ok {
+		return cached, nil
+	}
 	key := strings.ToLower(imagePart)
 	if cached, ok := w.imageExtents[key]; ok {
+		if w.rawImageExtents == nil {
+			w.rawImageExtents = make(map[string]walkImageExtent, 4)
+		}
+		w.rawImageExtents[imagePart] = cached
 		return cached, nil
 	}
 	useShared := w.reader.imageExtentCache != nil && w.reader.warning == nil && w.config.limits.MaxPartBytes >= w.reader.limits.MaxPartBytes
 	if useShared {
 		if cached, ok := w.reader.imageExtentCache.get(key); ok {
-			w.imageExtents[key] = cached
+			w.storeImageExtent(imagePart, key, cached)
 			return cached, nil
 		}
 	}
@@ -1672,25 +1685,38 @@ func (w *sceneWalker) imagePhysicalExtent(ctx context.Context, imagePart string)
 		if errors.Is(err, ErrClosed) || errors.Is(err, ErrLimit) {
 			return walkImageExtent{}, err
 		}
-		w.imageExtents[key] = walkImageExtent{}
+		w.storeImageExtent(imagePart, key, walkImageExtent{})
 		if useShared {
 			w.reader.imageExtentCache.set(key, walkImageExtent{})
 		}
 		return walkImageExtent{}, nil
 	}
 	if info == nil || info.Width <= 0 || info.Height <= 0 || !finite2(info.DPIX, info.DPIY) || info.DPIX <= 0 || info.DPIY <= 0 {
-		w.imageExtents[key] = walkImageExtent{}
+		w.storeImageExtent(imagePart, key, walkImageExtent{})
 		if useShared {
 			w.reader.imageExtentCache.set(key, walkImageExtent{})
 		}
 		return walkImageExtent{}, nil
 	}
 	extent := walkImageExtent{width: float64(info.Width) * 96 / info.DPIX, height: float64(info.Height) * 96 / info.DPIY, ok: true}
-	w.imageExtents[key] = extent
+	w.storeImageExtent(imagePart, key, extent)
 	if useShared {
 		w.reader.imageExtentCache.set(key, extent)
 	}
 	return extent, nil
+}
+
+// storeImageExtent 将图像物理尺寸写入遍历器私有原始键与小写键双层本地缓存
+// 入参: rawPart 原始部件名, lowerKey 小写键, extent 图像物理尺寸
+func (w *sceneWalker) storeImageExtent(rawPart, lowerKey string, extent walkImageExtent) {
+	if w.imageExtents == nil {
+		w.imageExtents = make(map[string]walkImageExtent, 4)
+	}
+	if w.rawImageExtents == nil {
+		w.rawImageExtents = make(map[string]walkImageExtent, 4)
+	}
+	w.imageExtents[lowerKey] = extent
+	w.rawImageExtents[rawPart] = extent
 }
 
 // emitPathEvent 构造WalkPathEvent并调用Path回调，Data、Fill与Stroke作为只读零拷贝视图透传
@@ -1925,7 +1951,7 @@ func (w *sceneWalker) walkGlyphs(ctx context.Context, glyphs *Glyphs, state Walk
 	}
 	fontURI := fontPart
 	if fontPart != "" && hasCollectionIndex {
-		fontURI = fmt.Sprintf("%s#%d", fontPart, collectionIndex)
+		fontURI = w.cachedFontURI(fontPart, collectionIndex)
 	} else if fontURI == "" {
 		fontURI = glyphs.FontURI
 	}
@@ -1976,11 +2002,44 @@ func (w *sceneWalker) walkGlyphs(ctx context.Context, glyphs *Glyphs, state Walk
 	return w.visitor.Glyphs(ctx, event)
 }
 
-// populateGlyphPositions 复用字形定位和轮廓原语填充Glyphs事件，非致命字体问题通过诊断上报并标记回退
+// cachedFontURI 缓存带集合索引的规范化字体URI，避免每条Glyphs重复格式化字符串
+// 入参: fontPart 规范化字体部件URI, collectionIndex 字体集合索引
+// 返回: string 带#索引后缀的字体URI
+func (w *sceneWalker) cachedFontURI(fontPart string, collectionIndex uint32) string {
+	key := fontCacheKey{part: fontPart, index: collectionIndex}
+	if cached, ok := w.fontURIs[key]; ok {
+		return cached
+	}
+	uri := fontPart + "#" + strconv.FormatUint(uint64(collectionIndex), 10)
+	if w.fontURIs == nil {
+		w.fontURIs = make(map[fontCacheKey]string, 4)
+	}
+	w.fontURIs[key] = uri
+	return uri
+}
+
+// allocGlyphPositions 从页内分块Arena切出容量封顶的GlyphPosition切片，兼顾低分配与防跨事件覆写
+// 入参: n 所需字形位置数量
+// 返回: []GlyphPosition 容量等于长度的独立切片, int 失败回滚点
+func (w *sceneWalker) allocGlyphPositions(n int) ([]GlyphPosition, int) {
+	if cap(w.glyphPosArena)-len(w.glyphPosArena) < n {
+		slabCap := 512
+		if n > slabCap {
+			slabCap = n
+		}
+		w.glyphPosArena = make([]GlyphPosition, 0, slabCap)
+	}
+	start := len(w.glyphPosArena)
+	end := start + n
+	w.glyphPosArena = w.glyphPosArena[:end]
+	return w.glyphPosArena[start:end:end], start
+}
+
+// populateGlyphPositions 单遍无闭包计算字形定位与按需矢量轮廓，非致命字体问题通过诊断上报并标记回退
 // 入参: ctx 取消Context, glyphs 字形元素, fontPart 规范化字体部件URI, collectionIndex 字体集合索引, state 当前有效状态, event 待填充事件
 // 返回: error 取消、关闭或资源上限错误
 func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs, fontPart string, collectionIndex uint32, state WalkState, event *WalkGlyphsEvent) error {
-	count, err := glyphRunCount(glyphs, w.remainingGlyphs)
+	count, err := glyphRunCountFast(glyphs, w.remainingGlyphs, w.ownedPage)
 	if err != nil {
 		if errors.Is(err, ErrLimit) {
 			return wrapPartError(state.PagePart, "Glyphs", err)
@@ -2001,12 +2060,13 @@ func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs
 		event.NeedsRasterFallback = true
 		return nil
 	}
-	event.unitsPerEm = float64(source.metrics.unitsPerEm)
-	event.ascender = float64(source.metrics.hhea.ascender)
-	event.descender = float64(source.metrics.hhea.descender)
-	if event.ascender == 0 && event.descender == 0 && source.metrics.os2 != nil {
-		event.ascender = float64(source.metrics.os2.typoAscender)
-		event.descender = float64(source.metrics.os2.typoDescender)
+	metrics := source.metrics
+	event.unitsPerEm = float64(metrics.unitsPerEm)
+	event.ascender = float64(metrics.hhea.ascender)
+	event.descender = float64(metrics.hhea.descender)
+	if event.ascender == 0 && event.descender == 0 && metrics.os2 != nil {
+		event.ascender = float64(metrics.os2.typoAscender)
+		event.descender = float64(metrics.os2.typoDescender)
 	}
 	bitmapOnly := fontIsBitmapOnly(source.face)
 	yMax := source.glyphYMax
@@ -2028,85 +2088,324 @@ func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs
 			yMax = bitmapYMax
 		}
 	}
-	usedCmap := false
-	lookupGlyph := func(ch rune) (uint16, error) {
-		usedCmap = true
-		return source.glyphIndex(ch)
-	}
-	var stepFn func() error
-	if ctx != nil && ctx.Done() != nil {
-		stepFn = func() error {
-			return checkContext(ctx)
-		}
-	}
-	if err := resolveGlyphRunInto(&w.glyphRun, glyphs, source.metrics, lookupGlyph, yMax, count, stepFn); err != nil {
-		if cerr := walkContextError(ctx, err); cerr != nil {
-			return cerr
-		}
-		if errors.Is(err, ErrLimit) {
-			return err
-		}
-		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: err.Error()})
+	if metrics == nil || metrics.unitsPerEm < 16 || metrics.unitsPerEm > 16384 || metrics.numGlyphs == 0 {
+		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: fmt.Errorf("%w: invalid glyph run font metrics", ErrInvalid).Error()})
 		event.NeedsRasterFallback = true
 		return nil
 	}
-	run := &w.glyphRun
-	if usedCmap {
-		source.replayCmapWarnings(w.warnCollect)
+	rtl, sideways := glyphs.BidiLevel&1 != 0, glyphs.IsSideways
+	var bold, italic bool
+	switch glyphs.StyleSimulations {
+	case "", "None":
+	case "BoldSimulation":
+		bold = true
+	case "ItalicSimulation":
+		italic = true
+	case "BoldItalicSimulation":
+		bold, italic = true, true
+	default:
+		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: fmt.Errorf("%w: unknown glyph style simulation", ErrInvalid).Error()})
+		event.NeedsRasterFallback = true
+		return nil
 	}
-	w.remainingGlyphs -= len(run.glyphs)
-	positions := make([]GlyphPosition, len(run.glyphs))
-	var outlines []*Geometry
-	if w.config.resolveGlyphOutlines {
-		outlines = make([]*Geometry, len(run.glyphs))
-		if bitmapOnly {
-			w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: "bitmap-only font has no scalable outline"})
-		}
+	boldRadius := 0.0
+	if bold {
+		boldRadius = float64(metrics.unitsPerEm) / 100
 	}
-	for i, glyph := range run.glyphs {
+	scale, metricScale := glyphs.FontRenderingEmSize/float64(metrics.unitsPerEm), glyphs.FontRenderingEmSize/100
+	direction := 1.0
+	if rtl {
+		direction = -1
+	}
+	shear := 0.0
+	if italic {
+		shear = math.Tan(math.Pi / 9)
+	}
+	baseA, baseB, baseC, baseD := scale, 0.0, scale*shear, -scale
+	if sideways {
+		baseA, baseB, baseC, baseD = scale*shear, -scale, -scale, 0.0
+	}
+	hasCancel := ctx != nil && ctx.Done() != nil
+	if hasCancel {
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
-		pos, err := contentGlyphPosition(glyph, state.Matrix, run.rtl, run.sideways)
-		if err != nil {
-			return wrapPartError(state.PagePart, "Glyphs", err)
-		}
-		positions[i] = pos
-		if w.config.resolveGlyphOutlines && !bitmapOnly {
-			cachedOutline, outlineErr := source.glyphOutlineCached(glyph.gid)
-			if outlineErr != nil {
-				w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: outlineErr.Error()})
-				event.NeedsRasterFallback = true
-				event.FallbackReasons |= FallbackGlyphOutline
-				continue
+	}
+	positions, arenaStart := w.allocGlyphPositions(count)
+	usedCmap := false
+	total, compensation := 0.0, 0.0
+	text := glyphs.Text
+	hasText := text != ""
+	units, clusterIndex, posIdx := 0, 0, 0
+	transform := state.Matrix
+	needsYMax := sideways && metrics.needsGlyphYMax()
+	for _, cluster := range glyphs.Indices {
+		start, end := -1, -1
+		var first rune
+		if hasText {
+			start = units
+			if cluster.CodeUnitCount == 1 && text[0] < utf8.RuneSelf {
+				first = rune(text[0])
+				units++
+				text = text[1:]
+			} else {
+				first, _ = utf8.DecodeRuneInString(text)
+				for remaining := cluster.CodeUnitCount; remaining > 0; {
+					if text[0] < utf8.RuneSelf {
+						remaining--
+						units++
+						text = text[1:]
+						continue
+					}
+					r, size := utf8.DecodeRuneInString(text)
+					width := 1
+					if r > 0xffff {
+						width = 2
+					}
+					remaining -= width
+					units += width
+					text = text[size:]
+				}
 			}
-			if run.bold && len(cachedOutline.Figures) > 0 {
-				expanded, boldErr := w.walkBoldOutlineCached(ctx, source, glyph.gid, run.boldRadius)
-				if boldErr != nil {
-					if cerr := walkContextError(ctx, boldErr); cerr != nil {
-						return cerr
+			end = units
+		}
+		for _, entry := range cluster.Glyphs {
+			if hasCancel && posIdx&255 == 0 {
+				if err := checkContext(ctx); err != nil {
+					w.glyphPosArena = w.glyphPosArena[:arenaStart]
+					return err
+				}
+			}
+			pos, nextTotal, nextComp, posErr, rangeErr := walkPlaceOneGlyph(source, metrics, yMax, needsYMax, entry, first, start, end, clusterIndex, glyphs.Origin, direction, scale, metricScale, baseA, baseB, baseC, baseD, rtl, sideways, bold, transform, total, compensation, &usedCmap)
+			if posErr != nil {
+				w.glyphPosArena = w.glyphPosArena[:arenaStart]
+				if cerr := walkContextError(ctx, posErr); cerr != nil {
+					return cerr
+				}
+				if errors.Is(posErr, ErrLimit) {
+					return posErr
+				}
+				w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: posErr.Error()})
+				event.NeedsRasterFallback = true
+				return nil
+			}
+			if rangeErr != nil {
+				w.glyphPosArena = w.glyphPosArena[:arenaStart]
+				return wrapPartError(state.PagePart, "Glyphs", rangeErr)
+			}
+			total, compensation = nextTotal, nextComp
+			positions[posIdx] = pos
+			posIdx++
+		}
+		clusterIndex++
+	}
+	for len(text) > 0 {
+		var r rune
+		if text[0] < utf8.RuneSelf {
+			r = rune(text[0])
+			text = text[1:]
+		} else {
+			var size int
+			r, size = utf8.DecodeRuneInString(text)
+			text = text[size:]
+		}
+		if hasCancel && posIdx&255 == 0 {
+			if err := checkContext(ctx); err != nil {
+				w.glyphPosArena = w.glyphPosArena[:arenaStart]
+				return err
+			}
+		}
+		pos, nextTotal, nextComp, posErr, rangeErr := walkPlaceOneGlyph(source, metrics, yMax, needsYMax, GlyphIndex{}, r, units, units+1, clusterIndex, glyphs.Origin, direction, scale, metricScale, baseA, baseB, baseC, baseD, rtl, sideways, bold, transform, total, compensation, &usedCmap)
+		if posErr != nil {
+			w.glyphPosArena = w.glyphPosArena[:arenaStart]
+			if cerr := walkContextError(ctx, posErr); cerr != nil {
+				return cerr
+			}
+			if errors.Is(posErr, ErrLimit) {
+				return posErr
+			}
+			w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: posErr.Error()})
+			event.NeedsRasterFallback = true
+			return nil
+		}
+		if rangeErr != nil {
+			w.glyphPosArena = w.glyphPosArena[:arenaStart]
+			return wrapPartError(state.PagePart, "Glyphs", rangeErr)
+		}
+		total, compensation = nextTotal, nextComp
+		positions[posIdx] = pos
+		posIdx++
+		units++
+		clusterIndex++
+	}
+	if usedCmap {
+		source.replayCmapWarnings(w.warnCollect)
+	}
+	w.remainingGlyphs -= posIdx
+	if w.config.resolveGlyphOutlines {
+		outlines := make([]*Geometry, posIdx)
+		if bitmapOnly {
+			w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: "bitmap-only font has no scalable outline"})
+		} else {
+			for i := range positions {
+				if hasCancel && i&255 == 0 {
+					if err := checkContext(ctx); err != nil {
+						return err
 					}
-					if errors.Is(boldErr, ErrLimit) {
-						return wrapPartError(state.PagePart, "Glyphs", boldErr)
-					}
-					w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: boldErr.Error()})
+				}
+				gid := positions[i].Index
+				cachedOutline, outlineErr := source.glyphOutlineCached(gid)
+				if outlineErr != nil {
+					w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: outlineErr.Error()})
 					event.NeedsRasterFallback = true
 					event.FallbackReasons |= FallbackGlyphOutline
 					continue
 				}
-				cachedOutline = expanded
+				if bold && len(cachedOutline.Figures) > 0 {
+					expanded, boldErr := w.walkBoldOutlineCached(ctx, source, gid, boldRadius)
+					if boldErr != nil {
+						if cerr := walkContextError(ctx, boldErr); cerr != nil {
+							return cerr
+						}
+						if errors.Is(boldErr, ErrLimit) {
+							return wrapPartError(state.PagePart, "Glyphs", boldErr)
+						}
+						w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: boldErr.Error()})
+						event.NeedsRasterFallback = true
+						event.FallbackReasons |= FallbackGlyphOutline
+						continue
+					}
+					cachedOutline = expanded
+				}
+				out := *cachedOutline
+				t := positions[i].Transform
+				out.Transform = &t
+				outlines[i] = &out
 			}
-			out := *cachedOutline
-			transform := pos.Transform
-			out.Transform = &transform
-			outlines[i] = &out
 		}
-	}
-	event.Glyphs = positions
-	if w.config.resolveGlyphOutlines {
 		event.Outlines = outlines
 	}
+	event.Glyphs = positions
 	return nil
+}
+
+// walkPlaceOneGlyph 无闭包单步计算字形编号、排版位置、Kahan累计进位与页面坐标定位
+// 入参: source 字体源, metrics 字体度量, yMax 竖排顶部回调, needsYMax 是否需查顶部, entry 字形条目, r 首码点, start 文本UTF-16起始位置, end 文本UTF-16结束位置, clusterIndex 簇号, runOrigin 起始原点, direction 行进方向, scale 设计单位缩放因子, metricScale 百分之一em缩放因子, baseA 基础矩阵A分量, baseB 基础矩阵B分量, baseC 基础矩阵C分量, baseD 基础矩阵D分量, rtl 是否从右向左, sideways 是否竖排侧置, bold 是否粗体模拟, transform 累计页面变换, total Kahan累计步进, compensation Kahan补偿值, usedCmap 是否触发cmap查询指针
+// 返回: GlyphPosition 页面坐标定位, float64 更新total, float64 更新compensation, error 定位/字体错误, error 页面数值范围错误
+func walkPlaceOneGlyph(source *fontSource, metrics *fontMetrics, yMax func(uint16) (float64, error), needsYMax bool, entry GlyphIndex, r rune, start, end, clusterIndex int, runOrigin Point, direction, scale, metricScale, baseA, baseB, baseC, baseD float64, rtl, sideways, bold bool, transform Matrix, total, compensation float64, usedCmap *bool) (GlyphPosition, float64, float64, error, error) {
+	gid := entry.Index
+	if !entry.HasIndex {
+		*usedCmap = true
+		var err error
+		gid, err = source.glyphIndex(r)
+		if err != nil {
+			return GlyphPosition{}, 0, 0, fmt.Errorf("glyph lookup: %w", err), nil
+		}
+	}
+	if gid >= metrics.numGlyphs {
+		return GlyphPosition{}, 0, 0, fmt.Errorf("%w: glyph index %d exceeds font glyph count", ErrInvalid, gid), nil
+	}
+	nominal := Point{X: runOrigin.X + direction*total, Y: runOrigin.Y}
+	origin := nominal
+	if entry.HasUOffset {
+		origin.X += direction * entry.UOffset * metricScale
+	}
+	if entry.HasVOffset {
+		origin.Y -= entry.VOffset * metricScale
+	}
+	var anchor Point
+	var verticalOriginX, verticalOriginY float64
+	if sideways {
+		var top float64
+		if needsYMax {
+			if yMax == nil {
+				return GlyphPosition{}, 0, 0, fmt.Errorf("%w: sideways glyph bounds are unavailable", ErrUnsupported), nil
+			}
+			var err error
+			top, err = yMax(gid)
+			if err != nil {
+				return GlyphPosition{}, 0, 0, fmt.Errorf("glyph bounds: %w", err), nil
+			}
+		}
+		var err error
+		anchor, err = metrics.verticalOrigin(gid, top)
+		if err != nil {
+			return GlyphPosition{}, 0, 0, err, nil
+		}
+		verticalOriginX, verticalOriginY = anchor.X*scale, anchor.Y*scale
+	} else if rtl {
+		width, _, err := metrics.horizontal(gid)
+		if err != nil {
+			return GlyphPosition{}, 0, 0, err, nil
+		}
+		anchor.X = float64(width)
+	}
+	var advance float64
+	if entry.HasAdvanceWidth {
+		advance = entry.AdvanceWidth * metricScale
+	} else {
+		var rawAdv uint16
+		var err error
+		if sideways {
+			rawAdv, err = metrics.verticalAdvance(gid)
+		} else {
+			rawAdv, _, err = metrics.horizontal(gid)
+		}
+		if err != nil {
+			return GlyphPosition{}, 0, 0, err, nil
+		}
+		advance = float64(rawAdv) * scale
+		if bold {
+			advance += 2 * metricScale
+		}
+	}
+	m := Matrix{A: baseA, B: baseB, C: baseC, D: baseD}
+	m.E = origin.X - (m.A*anchor.X + m.C*anchor.Y)
+	m.F = origin.Y - (m.B*anchor.X + m.D*anchor.Y)
+	if !(finite6(advance, verticalOriginX, verticalOriginY, m.A, m.B, m.C) && finite3(m.D, m.E, m.F)) {
+		return GlyphPosition{}, 0, 0, fmt.Errorf("%w: glyph transform or advance overflow", ErrInvalid), nil
+	}
+	adjusted := advance - compensation
+	nextTotal := total + adjusted
+	nextComp := (nextTotal - total) - adjusted
+	endX := runOrigin.X + direction*nextTotal
+	if !finite6(nextTotal, nextComp, endX, nominal.X, origin.X, origin.Y) {
+		return GlyphPosition{}, 0, 0, fmt.Errorf("%w: glyph run position overflow", ErrInvalid), nil
+	}
+	signedAdvance := advance
+	if rtl {
+		signedAdvance = -advance
+	}
+	pageNominal, err := geometryFillPoint(transform, nominal)
+	if err != nil {
+		return GlyphPosition{}, 0, 0, nil, err
+	}
+	pageOrigin, err := geometryFillPoint(transform, origin)
+	if err != nil {
+		return GlyphPosition{}, 0, 0, nil, err
+	}
+	vOrigin := 0.0
+	if sideways {
+		vOrigin = m.E - origin.X
+	}
+	pos := GlyphPosition{
+		Index:           gid,
+		Cluster:         clusterIndex,
+		TextStart:       start,
+		TextEnd:         end,
+		ExplicitIndex:   entry.HasIndex,
+		ExplicitAdvance: entry.HasAdvanceWidth,
+		Nominal:         pageNominal,
+		Origin:          pageOrigin,
+		LocalOrigin:     origin,
+		VerticalOrigin:  vOrigin,
+		Advance:         Point{X: transform.A * signedAdvance, Y: transform.B * signedAdvance},
+		Transform:       strokePathCompose(transform, m),
+	}
+	if !(finite6(pos.Nominal.X, pos.Nominal.Y, pos.Origin.X, pos.Origin.Y, pos.LocalOrigin.X, pos.LocalOrigin.Y) && finite3(pos.VerticalOrigin, pos.Advance.X, pos.Advance.Y)) || !geometryFillMatrixFinite(pos.Transform) {
+		return GlyphPosition{}, 0, 0, nil, fmt.Errorf("%w: content glyph position range", ErrLimit)
+	}
+	return pos, nextTotal, nextComp, nil, nil
 }
 
 // bitmapGlyphYMax 为竖排纯位图字体提供基于EBLC/EBDT位图度量的顶部高度查询回调
@@ -2218,12 +2517,20 @@ func (w *sceneWalker) loadFont(ctx context.Context, fontPart string, collectionI
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
+	rawKey := fontCacheKey{part: fontPart, index: collectionIndex}
+	if source := w.rawFontFaces[rawKey]; source != nil {
+		return source, nil
+	}
 	part, err := opcPartName(fontPart)
 	if err != nil {
 		return nil, err
 	}
 	key := fontCacheKey{part: strings.ToLower(part), index: collectionIndex}
 	if source := w.fontFaces[key]; source != nil {
+		if w.rawFontFaces == nil {
+			w.rawFontFaces = make(map[fontCacheKey]*fontSource, 4)
+		}
+		w.rawFontFaces[rawKey] = source
 		return source, nil
 	}
 	if len(w.fontFaces) >= w.maxFonts {
@@ -2240,9 +2547,19 @@ func (w *sceneWalker) loadFont(ctx context.Context, fontPart string, collectionI
 	}
 	if !charged {
 		w.remainingFontBytes -= int64(len(source.face.data))
+		if w.fontData == nil {
+			w.fontData = make(map[string][]byte, 4)
+		}
 		w.fontData[key.part] = source.face.data
 	}
+	if w.fontFaces == nil {
+		w.fontFaces = make(map[fontCacheKey]*fontSource, 4)
+	}
+	if w.rawFontFaces == nil {
+		w.rawFontFaces = make(map[fontCacheKey]*fontSource, 4)
+	}
 	w.fontFaces[key] = source
+	w.rawFontFaces[rawKey] = source
 	return source, nil
 }
 

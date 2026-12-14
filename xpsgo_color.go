@@ -27,13 +27,13 @@ import (
 	"math/big"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 )
 
+// ColorUnknown 等常量表示XPS文档元素的源色彩空间枚举
 const (
 	// ColorUnknown 表示未知源色彩空间
 	ColorUnknown ColorSpace = iota
@@ -92,6 +92,7 @@ const (
 	cicpHLGC        = 0.5599107295295620
 )
 
+// iccMaxTags 等常量限制ICC配置文件标签数量与曲线采样点上限
 const (
 	// iccMaxTags 限制ICC配置文件允许的最大标签数量
 	iccMaxTags = 4096
@@ -102,6 +103,7 @@ const (
 // iccMetadataCacheEntries 定义ICC配置元数据缓存容量上限
 const iccMetadataCacheEntries = 4096
 
+// cicpBradford 等变量缓存CICP与BT.2446色彩转换所需的色度适应矩阵与常数
 var (
 	// cicpBradford 保存Bradford色度适应变换矩阵
 	cicpBradford = [9]float64{0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296}
@@ -943,7 +945,7 @@ func isColorDecimal(token string) bool {
 	return i == len(token) && fracDigits > 0
 }
 
-// colorComponents 解析受数量限制的十进制颜色分量，拒绝指数和前导加号
+// colorComponents 解析受数量限制的十进制颜色分量，拒绝指数和前导加号，优先命中Clinger 0-ULP精确快速解析
 // 入参: text 逗号分隔文本, minimum 最少数量, maximum 最多数量
 // 返回: []float64 有限分量, error 词法错误
 func colorComponents(text string, minimum, maximum int) ([]float64, error) {
@@ -959,9 +961,13 @@ func colorComponents(text string, minimum, maximum int) ([]float64, error) {
 		if !isColorDecimal(token) {
 			return nil, fmt.Errorf("%w: invalid color decimal %q", ErrInvalid, token)
 		}
-		value, err := strconv.ParseFloat(token, 64)
-		if err != nil || !finite1(value) {
-			return nil, fmt.Errorf("%w: non-finite color component %q", ErrInvalid, token)
+		value, ok := parseDecimalFloat64Fast(token)
+		if !ok {
+			var err error
+			value, err = parseDecimalFloat64Slow(token)
+			if err != nil || !finite1(value) {
+				return nil, fmt.Errorf("%w: non-finite color component %q", ErrInvalid, token)
+			}
 		}
 		values = append(values, value)
 		if !hasMore {

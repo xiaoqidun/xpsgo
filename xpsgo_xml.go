@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -61,6 +62,9 @@ var emptyXMLAttrs = []xml.Attr{}
 // fastXMLScratchPool 池化快速UTF-8 XML解析器的临时栈帧、属性暂存与实体解码缓冲
 var fastXMLScratchPool sync.Pool
 
+// fastXMLArenaPool 池化短生命周期快速UTF-8 XML解析器的节点与属性块Arena
+var fastXMLArenaPool sync.Pool
+
 // xmlCommentPrefix 等只读字节字面量供快速UTF-8 XML扫描器零分配匹配标记定界符
 var (
 	xmlCommentPrefix   = []byte("<!--")
@@ -70,10 +74,338 @@ var (
 	xmlPISuffix        = []byte("?>")
 )
 
+// pow10Exact 保存IEEE-754双精度浮点可精确无舍入表示的10^0至10^22静态表，支撑Clinger定理0-ULP快速浮点解析
+var pow10Exact = [23]float64{
+	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7,
+	1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+	1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+}
+
+// xmlFourthEditionNameStart 定义W3C XML 1.0第四版附录B非ASCII合法NCName起始字符区间表
+var xmlFourthEditionNameStart = &unicode.RangeTable{
+	R16: []unicode.Range16{
+		{0x00C0, 0x00D6, 1},
+		{0x00D8, 0x00F6, 1},
+		{0x00F8, 0x00FF, 1},
+		{0x0100, 0x0131, 1},
+		{0x0134, 0x013E, 1},
+		{0x0141, 0x0148, 1},
+		{0x014A, 0x017E, 1},
+		{0x0180, 0x01C3, 1},
+		{0x01CD, 0x01F0, 1},
+		{0x01F4, 0x01F5, 1},
+		{0x01FA, 0x0217, 1},
+		{0x0250, 0x02A8, 1},
+		{0x02BB, 0x02C1, 1},
+		{0x0386, 0x0386, 1},
+		{0x0388, 0x038A, 1},
+		{0x038C, 0x038C, 1},
+		{0x038E, 0x03A1, 1},
+		{0x03A3, 0x03CE, 1},
+		{0x03D0, 0x03D6, 1},
+		{0x03DA, 0x03E0, 2},
+		{0x03E2, 0x03F3, 1},
+		{0x0401, 0x040C, 1},
+		{0x040E, 0x044F, 1},
+		{0x0451, 0x045C, 1},
+		{0x045E, 0x0481, 1},
+		{0x0490, 0x04C4, 1},
+		{0x04C7, 0x04C8, 1},
+		{0x04CB, 0x04CC, 1},
+		{0x04D0, 0x04EB, 1},
+		{0x04EE, 0x04F5, 1},
+		{0x04F8, 0x04F9, 1},
+		{0x0531, 0x0556, 1},
+		{0x0559, 0x0559, 1},
+		{0x0561, 0x0586, 1},
+		{0x05D0, 0x05EA, 1},
+		{0x05F0, 0x05F2, 1},
+		{0x0621, 0x063A, 1},
+		{0x0641, 0x064A, 1},
+		{0x0671, 0x06B7, 1},
+		{0x06BA, 0x06BE, 1},
+		{0x06C0, 0x06CE, 1},
+		{0x06D0, 0x06D3, 1},
+		{0x06D5, 0x06D5, 1},
+		{0x06E5, 0x06E6, 1},
+		{0x0905, 0x0939, 1},
+		{0x093D, 0x093D, 1},
+		{0x0958, 0x0961, 1},
+		{0x0985, 0x098C, 1},
+		{0x098F, 0x0990, 1},
+		{0x0993, 0x09A8, 1},
+		{0x09AA, 0x09B0, 1},
+		{0x09B2, 0x09B2, 1},
+		{0x09B6, 0x09B9, 1},
+		{0x09DC, 0x09DD, 1},
+		{0x09DF, 0x09E1, 1},
+		{0x09F0, 0x09F1, 1},
+		{0x0A05, 0x0A0A, 1},
+		{0x0A0F, 0x0A10, 1},
+		{0x0A13, 0x0A28, 1},
+		{0x0A2A, 0x0A30, 1},
+		{0x0A32, 0x0A33, 1},
+		{0x0A35, 0x0A36, 1},
+		{0x0A38, 0x0A39, 1},
+		{0x0A59, 0x0A5C, 1},
+		{0x0A5E, 0x0A5E, 1},
+		{0x0A72, 0x0A74, 1},
+		{0x0A85, 0x0A8B, 1},
+		{0x0A8D, 0x0A8D, 1},
+		{0x0A8F, 0x0A91, 1},
+		{0x0A93, 0x0AA8, 1},
+		{0x0AAA, 0x0AB0, 1},
+		{0x0AB2, 0x0AB3, 1},
+		{0x0AB5, 0x0AB9, 1},
+		{0x0ABD, 0x0AE0, 0x23},
+		{0x0B05, 0x0B0C, 1},
+		{0x0B0F, 0x0B10, 1},
+		{0x0B13, 0x0B28, 1},
+		{0x0B2A, 0x0B30, 1},
+		{0x0B32, 0x0B33, 1},
+		{0x0B36, 0x0B39, 1},
+		{0x0B3D, 0x0B3D, 1},
+		{0x0B5C, 0x0B5D, 1},
+		{0x0B5F, 0x0B61, 1},
+		{0x0B85, 0x0B8A, 1},
+		{0x0B8E, 0x0B90, 1},
+		{0x0B92, 0x0B95, 1},
+		{0x0B99, 0x0B9A, 1},
+		{0x0B9C, 0x0B9C, 1},
+		{0x0B9E, 0x0B9F, 1},
+		{0x0BA3, 0x0BA4, 1},
+		{0x0BA8, 0x0BAA, 1},
+		{0x0BAE, 0x0BB5, 1},
+		{0x0BB7, 0x0BB9, 1},
+		{0x0C05, 0x0C0C, 1},
+		{0x0C0E, 0x0C10, 1},
+		{0x0C12, 0x0C28, 1},
+		{0x0C2A, 0x0C33, 1},
+		{0x0C35, 0x0C39, 1},
+		{0x0C60, 0x0C61, 1},
+		{0x0C85, 0x0C8C, 1},
+		{0x0C8E, 0x0C90, 1},
+		{0x0C92, 0x0CA8, 1},
+		{0x0CAA, 0x0CB3, 1},
+		{0x0CB5, 0x0CB9, 1},
+		{0x0CDE, 0x0CDE, 1},
+		{0x0CE0, 0x0CE1, 1},
+		{0x0D05, 0x0D0C, 1},
+		{0x0D0E, 0x0D10, 1},
+		{0x0D12, 0x0D28, 1},
+		{0x0D2A, 0x0D39, 1},
+		{0x0D60, 0x0D61, 1},
+		{0x0E01, 0x0E2E, 1},
+		{0x0E30, 0x0E30, 1},
+		{0x0E32, 0x0E33, 1},
+		{0x0E40, 0x0E45, 1},
+		{0x0E81, 0x0E82, 1},
+		{0x0E84, 0x0E84, 1},
+		{0x0E87, 0x0E88, 1},
+		{0x0E8A, 0x0E8D, 3},
+		{0x0E94, 0x0E97, 1},
+		{0x0E99, 0x0E9F, 1},
+		{0x0EA1, 0x0EA3, 1},
+		{0x0EA5, 0x0EA7, 2},
+		{0x0EAA, 0x0EAB, 1},
+		{0x0EAD, 0x0EAE, 1},
+		{0x0EB0, 0x0EB0, 1},
+		{0x0EB2, 0x0EB3, 1},
+		{0x0EBD, 0x0EBD, 1},
+		{0x0EC0, 0x0EC4, 1},
+		{0x0F40, 0x0F47, 1},
+		{0x0F49, 0x0F69, 1},
+		{0x10A0, 0x10C5, 1},
+		{0x10D0, 0x10F6, 1},
+		{0x1100, 0x1100, 1},
+		{0x1102, 0x1103, 1},
+		{0x1105, 0x1107, 1},
+		{0x1109, 0x1109, 1},
+		{0x110B, 0x110C, 1},
+		{0x110E, 0x1112, 1},
+		{0x113C, 0x1140, 2},
+		{0x114C, 0x1150, 2},
+		{0x1154, 0x1155, 1},
+		{0x1159, 0x1159, 1},
+		{0x115F, 0x1161, 1},
+		{0x1163, 0x1169, 2},
+		{0x116D, 0x116E, 1},
+		{0x1172, 0x1173, 1},
+		{0x1175, 0x119E, 0x119E - 0x1175},
+		{0x11A8, 0x11AB, 0x11AB - 0x11A8},
+		{0x11AE, 0x11AF, 1},
+		{0x11B7, 0x11B8, 1},
+		{0x11BA, 0x11BA, 1},
+		{0x11BC, 0x11C2, 1},
+		{0x11EB, 0x11F0, 0x11F0 - 0x11EB},
+		{0x11F9, 0x11F9, 1},
+		{0x1E00, 0x1E9B, 1},
+		{0x1EA0, 0x1EF9, 1},
+		{0x1F00, 0x1F15, 1},
+		{0x1F18, 0x1F1D, 1},
+		{0x1F20, 0x1F45, 1},
+		{0x1F48, 0x1F4D, 1},
+		{0x1F50, 0x1F57, 1},
+		{0x1F59, 0x1F5B, 0x1F5B - 0x1F59},
+		{0x1F5D, 0x1F5D, 1},
+		{0x1F5F, 0x1F7D, 1},
+		{0x1F80, 0x1FB4, 1},
+		{0x1FB6, 0x1FBC, 1},
+		{0x1FBE, 0x1FBE, 1},
+		{0x1FC2, 0x1FC4, 1},
+		{0x1FC6, 0x1FCC, 1},
+		{0x1FD0, 0x1FD3, 1},
+		{0x1FD6, 0x1FDB, 1},
+		{0x1FE0, 0x1FEC, 1},
+		{0x1FF2, 0x1FF4, 1},
+		{0x1FF6, 0x1FFC, 1},
+		{0x2126, 0x2126, 1},
+		{0x212A, 0x212B, 1},
+		{0x212E, 0x212E, 1},
+		{0x2180, 0x2182, 1},
+		{0x3007, 0x3007, 1},
+		{0x3021, 0x3029, 1},
+		{0x3041, 0x3094, 1},
+		{0x30A1, 0x30FA, 1},
+		{0x3105, 0x312C, 1},
+		{0x4E00, 0x9FA5, 1},
+		{0xAC00, 0xD7A3, 1},
+	},
+}
+
+// xmlFourthEditionNameExtra 定义W3C XML 1.0第四版附录B非ASCII合法NCName后续扩展字符区间表
+var xmlFourthEditionNameExtra = &unicode.RangeTable{
+	R16: []unicode.Range16{
+		{0x00B7, 0x00B7, 1},
+		{0x02D0, 0x02D1, 1},
+		{0x0300, 0x0345, 1},
+		{0x0360, 0x0361, 1},
+		{0x0387, 0x0387, 1},
+		{0x0483, 0x0486, 1},
+		{0x0591, 0x05A1, 1},
+		{0x05A3, 0x05B9, 1},
+		{0x05BB, 0x05BD, 1},
+		{0x05BF, 0x05BF, 1},
+		{0x05C1, 0x05C2, 1},
+		{0x05C4, 0x0640, 0x0640 - 0x05C4},
+		{0x064B, 0x0652, 1},
+		{0x0660, 0x0669, 1},
+		{0x0670, 0x0670, 1},
+		{0x06D6, 0x06DC, 1},
+		{0x06DD, 0x06DF, 1},
+		{0x06E0, 0x06E4, 1},
+		{0x06E7, 0x06E8, 1},
+		{0x06EA, 0x06ED, 1},
+		{0x06F0, 0x06F9, 1},
+		{0x0901, 0x0903, 1},
+		{0x093C, 0x093C, 1},
+		{0x093E, 0x094C, 1},
+		{0x094D, 0x094D, 1},
+		{0x0951, 0x0954, 1},
+		{0x0962, 0x0963, 1},
+		{0x0966, 0x096F, 1},
+		{0x0981, 0x0983, 1},
+		{0x09BC, 0x09BC, 1},
+		{0x09BE, 0x09BF, 1},
+		{0x09C0, 0x09C4, 1},
+		{0x09C7, 0x09C8, 1},
+		{0x09CB, 0x09CD, 1},
+		{0x09D7, 0x09D7, 1},
+		{0x09E2, 0x09E3, 1},
+		{0x09E6, 0x09EF, 1},
+		{0x0A02, 0x0A3C, 0x3A},
+		{0x0A3E, 0x0A3F, 1},
+		{0x0A40, 0x0A42, 1},
+		{0x0A47, 0x0A48, 1},
+		{0x0A4B, 0x0A4D, 1},
+		{0x0A66, 0x0A6F, 1},
+		{0x0A70, 0x0A71, 1},
+		{0x0A81, 0x0A83, 1},
+		{0x0ABC, 0x0ABC, 1},
+		{0x0ABE, 0x0AC5, 1},
+		{0x0AC7, 0x0AC9, 1},
+		{0x0ACB, 0x0ACD, 1},
+		{0x0AE6, 0x0AEF, 1},
+		{0x0B01, 0x0B03, 1},
+		{0x0B3C, 0x0B3C, 1},
+		{0x0B3E, 0x0B43, 1},
+		{0x0B47, 0x0B48, 1},
+		{0x0B4B, 0x0B4D, 1},
+		{0x0B56, 0x0B57, 1},
+		{0x0B66, 0x0B6F, 1},
+		{0x0B82, 0x0B83, 1},
+		{0x0BBE, 0x0BC2, 1},
+		{0x0BC6, 0x0BC8, 1},
+		{0x0BCA, 0x0BCD, 1},
+		{0x0BD7, 0x0BD7, 1},
+		{0x0BE7, 0x0BEF, 1},
+		{0x0C01, 0x0C03, 1},
+		{0x0C3E, 0x0C44, 1},
+		{0x0C46, 0x0C48, 1},
+		{0x0C4A, 0x0C4D, 1},
+		{0x0C55, 0x0C56, 1},
+		{0x0C66, 0x0C6F, 1},
+		{0x0C82, 0x0C83, 1},
+		{0x0CBE, 0x0CC4, 1},
+		{0x0CC6, 0x0CC8, 1},
+		{0x0CCA, 0x0CCD, 1},
+		{0x0CD5, 0x0CD6, 1},
+		{0x0CE6, 0x0CEF, 1},
+		{0x0D02, 0x0D03, 1},
+		{0x0D3E, 0x0D43, 1},
+		{0x0D46, 0x0D48, 1},
+		{0x0D4A, 0x0D4D, 1},
+		{0x0D57, 0x0D57, 1},
+		{0x0D66, 0x0D6F, 1},
+		{0x0E31, 0x0E31, 1},
+		{0x0E34, 0x0E3A, 1},
+		{0x0E46, 0x0E46, 1},
+		{0x0E47, 0x0E4E, 1},
+		{0x0E50, 0x0E59, 1},
+		{0x0EB1, 0x0EB1, 1},
+		{0x0EB4, 0x0EB9, 1},
+		{0x0EBB, 0x0EBC, 1},
+		{0x0EC6, 0x0EC6, 1},
+		{0x0EC8, 0x0ECD, 1},
+		{0x0ED0, 0x0ED9, 1},
+		{0x0F18, 0x0F19, 1},
+		{0x0F20, 0x0F29, 1},
+		{0x0F35, 0x0F39, 2},
+		{0x0F3E, 0x0F3F, 1},
+		{0x0F71, 0x0F84, 1},
+		{0x0F86, 0x0F8B, 1},
+		{0x0F90, 0x0F95, 1},
+		{0x0F97, 0x0F97, 1},
+		{0x0F99, 0x0FAD, 1},
+		{0x0FB1, 0x0FB7, 1},
+		{0x0FB9, 0x0FB9, 1},
+		{0x20D0, 0x20DC, 1},
+		{0x20E1, 0x3005, 0x3005 - 0x20E1},
+		{0x302A, 0x302F, 1},
+		{0x3031, 0x3035, 1},
+		{0x3099, 0x309A, 1},
+		{0x309D, 0x309E, 1},
+		{0x30FC, 0x30FE, 1},
+	},
+}
+
 // xmlDecodedMeta 保存单棵已解码XML树的根节点元信息，避免在每个子节点常驻占用空间
 type xmlDecodedMeta struct {
-	hasMCE     bool
-	namespaces []string
+	hasMCE       bool
+	hasResources bool
+	hasNames     bool
+	hasNonWSText bool
+	namespaces   []string
+}
+
+// fastXMLArena 保存单页短生命周期XML解析可复用的节点与属性分块缓冲，消费完成后须清零并归还对象池
+type fastXMLArena struct {
+	nodeChunks [][]xmlElement
+	attrChunks [][]xml.Attr
+	nodeChunk  int
+	nodeOff    int
+	attrChunk  int
+	attrOff    int
 }
 
 // xmlStackFrame 保存XML树解析期间的当前元素、原始限定名与分段文本拼接缓冲
@@ -475,6 +807,130 @@ func decodeXMLVisit(data []byte, limits Limits, visit xmlTokenVisitor) (*xmlElem
 		return decodeXMLVisitSpan(data, limits, nil)
 	}
 	return decodeXMLVisitSpan(data, limits, func(token xml.Token, node *xmlElement, _, _ int64) error { return visit(token, node) })
+}
+
+// decodeXMLContextArena 在取消检查下解码内存XML字节并借用可回收节点属性Arena，调用方须在丢弃XML树后归还Arena
+// 入参: data 原始XML字节, limits 资源上限, ctx 取消Context
+// 返回: *xmlElement 根元素, *fastXMLArena 可回收Arena句柄（回退路径为nil）, error 编码、XML、预算或取消错误
+func decodeXMLContextArena(data []byte, limits Limits, ctx context.Context) (*xmlElement, *fastXMLArena, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, nil, err
+	}
+	decoded, encoding, err := xmlDecodedUTF8WithLimit(data, limits.MaxPartBytes)
+	if err != nil {
+		return nil, nil, err
+	}
+	arena := acquireFastXMLArena()
+	if root, ok, ferr := parseFastUTF8XMLArena(decoded, encoding, limits, ctx, arena); ok || ferr != nil {
+		if ferr != nil {
+			releaseFastXMLArena(arena)
+			return nil, nil, ferr
+		}
+		if err := checkContext(ctx); err != nil {
+			releaseFastXMLArena(arena)
+			return nil, nil, err
+		}
+		return root, arena, nil
+	}
+	releaseFastXMLArena(arena)
+	var visit xmlTokenSpanVisitor
+	if ctx != nil && ctx.Done() != nil {
+		visit = func(_ xml.Token, _ *xmlElement, _, _ int64) error {
+			return checkContext(ctx)
+		}
+	}
+	root, err := parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(decoded), data: decoded}, encoding, limits, visit, true)
+	return root, nil, err
+}
+
+// acquireFastXMLArena 从对象池借用快速XML节点与属性分块Arena
+// 返回: *fastXMLArena 已重置的Arena实例
+func acquireFastXMLArena() *fastXMLArena {
+	if pooled := fastXMLArenaPool.Get(); pooled != nil {
+		return pooled.(*fastXMLArena)
+	}
+	return &fastXMLArena{}
+}
+
+// releaseFastXMLArena 清空已使用节点与属性块中的全部引用指针后安全归还对象池，避免超大页长期占池
+// 入参: arena 待归还的Arena句柄，nil时忽略
+func releaseFastXMLArena(arena *fastXMLArena) {
+	if arena == nil {
+		return
+	}
+	const maxPooledNodeChunks = 16
+	const maxPooledAttrChunks = 32
+	if len(arena.nodeChunks) > maxPooledNodeChunks || len(arena.attrChunks) > maxPooledAttrChunks {
+		return
+	}
+	for i := 0; i <= arena.nodeChunk && i < len(arena.nodeChunks); i++ {
+		limit := len(arena.nodeChunks[i])
+		if i == arena.nodeChunk {
+			limit = arena.nodeOff
+		}
+		clear(arena.nodeChunks[i][:limit])
+	}
+	for i := 0; i <= arena.attrChunk && i < len(arena.attrChunks); i++ {
+		limit := len(arena.attrChunks[i])
+		if i == arena.attrChunk {
+			limit = arena.attrOff
+		}
+		clear(arena.attrChunks[i][:limit])
+	}
+	arena.nodeChunk = 0
+	arena.nodeOff = 0
+	arena.attrChunk = 0
+	arena.attrOff = 0
+	fastXMLArenaPool.Put(arena)
+}
+
+// allocNode 从池化分块Arena按块递增分配一个零值xmlElement节点
+// 入参: initCap 首块建议容量
+// 返回: *xmlElement 新分配的节点指针
+func (a *fastXMLArena) allocNode(initCap int) *xmlElement {
+	if len(a.nodeChunks) == 0 {
+		a.nodeChunks = append(a.nodeChunks, make([]xmlElement, initCap))
+		a.nodeChunk = 0
+		a.nodeOff = 0
+	}
+	chunk := a.nodeChunks[a.nodeChunk]
+	if a.nodeOff == len(chunk) {
+		a.nodeChunk++
+		a.nodeOff = 0
+		if a.nodeChunk >= len(a.nodeChunks) {
+			nextCap := min(max(len(chunk)*2, 64), 256)
+			a.nodeChunks = append(a.nodeChunks, make([]xmlElement, nextCap))
+		}
+		chunk = a.nodeChunks[a.nodeChunk]
+	}
+	node := &chunk[a.nodeOff]
+	a.nodeOff++
+	return node
+}
+
+// allocAttrs 从池化分块Arena分配指定数量的连续xml.Attr切片
+// 入参: need 所需属性槽位数, initCap 首块建议容量
+// 返回: []xml.Attr 精确容量属性切片
+func (a *fastXMLArena) allocAttrs(need, initCap int) []xml.Attr {
+	if len(a.attrChunks) == 0 {
+		a.attrChunks = append(a.attrChunks, make([]xml.Attr, max(initCap, need)))
+		a.attrChunk = 0
+		a.attrOff = 0
+	}
+	for {
+		chunk := a.attrChunks[a.attrChunk]
+		if a.attrOff+need <= len(chunk) {
+			base := a.attrOff
+			a.attrOff += need
+			return chunk[base : base+need : base+need]
+		}
+		a.attrChunk++
+		a.attrOff = 0
+		if a.attrChunk >= len(a.attrChunks) {
+			nextCap := max(need, min(max(len(chunk)*2, 128), 512))
+			a.attrChunks = append(a.attrChunks, make([]xml.Attr, nextCap))
+		}
+	}
 }
 
 // decodeXMLContext 在取消检查下解码内存XML字节，优先使用零反射快速UTF-8扫描与块Arena
@@ -1229,6 +1685,13 @@ func scanFastXMLQNameBytes(data []byte, pos int) ([]byte, []byte, int, bool, err
 // 入参: decoded 已去除BOM并校验合法XML字符的UTF-8字节, encoding 原始编码名, limits 深度/节点/命名空间上限, ctx 可选取消Context
 // 返回: *xmlElement 完整XML树, bool 是否由快速路径处理完成, error XML或资源预算错误
 func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx context.Context) (*xmlElement, bool, error) {
+	return parseFastUTF8XMLArena(decoded, encoding, limits, ctx, nil)
+}
+
+// parseFastUTF8XMLArena 使用零反射单遍字节扫描、字符串驻留与可选池化块Arena快速解析已校验UTF-8 XML，同步记录资源字典、命名与非空白文本元数据
+// 入参: decoded 已去除BOM并校验合法XML字符的UTF-8字节, encoding 原始编码名, limits 深度/节点/命名空间上限, ctx 可选取消Context, arena 可选池化节点属性Arena
+// 返回: *xmlElement 完整XML树, bool 是否由快速路径处理完成, error XML或资源预算错误
+func parseFastUTF8XMLArena(decoded []byte, encoding string, limits Limits, ctx context.Context, arena *fastXMLArena) (*xmlElement, bool, error) {
 	namespaceLimit := limits.MaxXMLBindings
 	if namespaceLimit == 0 {
 		namespaceLimit = DefaultLimits().MaxXMLBindings
@@ -1242,6 +1705,9 @@ func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 	var root *xmlElement
 	var decodedNS []string
 	decodedHasMCE := false
+	decodedHasResources := false
+	decodedHasNames := false
+	decodedHasNonWSText := false
 	recordNS := func(space string) {
 		if space == mcNamespace {
 			decodedHasMCE = true
@@ -1261,8 +1727,14 @@ func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 	defer releaseFastXMLScratch(scratch)
 	var localIntern [128]string
 	nodeChunkCap := min(max(16, n/160), 256)
-	nodeArena := make([]xmlElement, 0, nodeChunkCap)
+	var nodeArena []xmlElement
+	if arena == nil {
+		nodeArena = make([]xmlElement, 0, nodeChunkCap)
+	}
 	allocNode := func() *xmlElement {
+		if arena != nil {
+			return arena.allocNode(nodeChunkCap)
+		}
 		if len(nodeArena) == cap(nodeArena) {
 			nextCap := min(cap(nodeArena)*2, 256)
 			nodeArena = make([]xmlElement, 0, nextCap)
@@ -1272,7 +1744,10 @@ func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 		return &nodeArena[idx]
 	}
 	attrChunkCap := min(max(32, n/64), 512)
-	attrArena := make([]xml.Attr, 0, attrChunkCap)
+	var attrArena []xml.Attr
+	if arena == nil {
+		attrArena = make([]xml.Attr, 0, attrChunkCap)
+	}
 	count := 0
 	started := false
 	nextCheck := 0
@@ -1302,6 +1777,9 @@ func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 				if err != nil {
 					return nil, true, err
 				}
+				if !decodedHasNonWSText && !xmlWhitespaceBytes(decodedBytes) {
+					decodedHasNonWSText = true
+				}
 				frame := &scratch.stack[len(scratch.stack)-1]
 				if !frame.hasText {
 					frame.node.Text = internFastXMLText(decodedBytes, &localIntern)
@@ -1328,8 +1806,8 @@ func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 					return nil, true, fmt.Errorf("%w: unclosed XML comment", ErrInvalid)
 				}
 				body := decoded[pos+4 : pos+4+end]
-				if bytes.Contains(body, xmlCommentDashDash) || len(body) > 0 && body[len(body)-1] == '-' {
-					return nil, true, fmt.Errorf("%w: invalid -- in XML comment", ErrInvalid)
+				if bytes.Contains(body, xmlCommentDashDash) || len(body) > 0 && body[len(body)-1] == '-' || !xmlValidBytes(body) {
+					return nil, true, fmt.Errorf("%w: invalid XML comment", ErrInvalid)
 				}
 				pos += 4 + end + 3
 				started = true
@@ -1346,6 +1824,9 @@ func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 			}
 			piRaw := decoded[pos : pos+2+end+2]
 			inner := decoded[pos+2 : pos+2+end]
+			if !xmlValidBytes(inner) {
+				return nil, true, fmt.Errorf("%w: invalid XML processing instruction", ErrInvalid)
+			}
 			tEnd := 0
 			for tEnd < len(inner) && !xmlSpace(inner[tEnd]) {
 				tEnd++
@@ -1422,6 +1903,9 @@ func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 		if len(rawSp) > 0 {
 			rawName.Space = internFastXMLName(rawSp, &localIntern)
 		}
+		if !decodedHasResources && (rawName.Local == "ResourceDictionary" || rawName.Local == "FixedPage.Resources" || rawName.Local == "Canvas.Resources" || strings.HasSuffix(rawName.Local, ".Resources")) {
+			decodedHasResources = true
+		}
 		pos = nextPos
 		scratch.attrScratch = scratch.attrScratch[:0]
 		selfClosing := false
@@ -1487,6 +1971,16 @@ func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 			if valErr != nil {
 				return nil, true, valErr
 			}
+			if !decodedHasNames && attrName.Local == "Name" && attrName.Space == "" {
+				decodedHasNames = true
+			}
+			if !decodedHasResources {
+				if attrName.Local == "Key" || attrName.Local == "Visual" || attrName.Local == "OpacityMask" {
+					decodedHasResources = true
+				} else if len(val) >= 15 && strings.HasPrefix(strings.TrimLeft(val, " \t\r\n"), "{StaticResource") {
+					decodedHasResources = true
+				}
+			}
 			scratch.attrScratch = append(scratch.attrScratch, xml.Attr{Name: attrName, Value: val})
 		}
 		count++
@@ -1496,14 +1990,20 @@ func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 		node := allocNode()
 		if len(scratch.attrScratch) > 0 {
 			need := len(scratch.attrScratch)
-			if len(attrArena)+need > cap(attrArena) {
-				nextCap := max(need, min(cap(attrArena)*2, 512))
-				attrArena = make([]xml.Attr, 0, nextCap)
+			if arena != nil {
+				slot := arena.allocAttrs(need, attrChunkCap)
+				copy(slot, scratch.attrScratch)
+				node.Attr = slot
+			} else {
+				if len(attrArena)+need > cap(attrArena) {
+					nextCap := max(need, min(cap(attrArena)*2, 512))
+					attrArena = make([]xml.Attr, 0, nextCap)
+				}
+				base := len(attrArena)
+				attrArena = attrArena[:base+need]
+				copy(attrArena[base:], scratch.attrScratch)
+				node.Attr = attrArena[base : base+need : base+need]
 			}
-			base := len(attrArena)
-			attrArena = attrArena[:base+need]
-			copy(attrArena[base:], scratch.attrScratch)
-			node.Attr = attrArena[base : base+need : base+need]
 		} else {
 			node.Attr = emptyXMLAttrs
 		}
@@ -1633,7 +2133,13 @@ func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 	if len(scratch.stack) != 0 {
 		return nil, true, fmt.Errorf("%w: unclosed XML element", ErrInvalid)
 	}
-	root.decoded = &xmlDecodedMeta{hasMCE: decodedHasMCE, namespaces: decodedNS}
+	root.decoded = &xmlDecodedMeta{
+		hasMCE:       decodedHasMCE,
+		hasResources: decodedHasResources,
+		hasNames:     decodedHasNames,
+		hasNonWSText: decodedHasNonWSText,
+		namespaces:   decodedNS,
+	}
 	return root, true, nil
 }
 
@@ -1700,6 +2206,9 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 	var stack []xmlStackFrame
 	var decodedNS []string
 	decodedHasMCE := false
+	decodedHasResources := false
+	decodedHasNames := false
+	decodedHasNonWSText := false
 	recordNS := func(space string) {
 		if space == mcNamespace {
 			decodedHasMCE = true
@@ -1822,6 +2331,9 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 				return nil, err
 			}
 			recordNS(node.Name.Space)
+			if !decodedHasResources && (node.Name.Local == "FixedPage.Resources" || node.Name.Local == "Canvas.Resources" || node.Name.Local == "ResourceDictionary" || strings.HasSuffix(node.Name.Local, ".Resources")) {
+				decodedHasResources = true
+			}
 			if useMap {
 				clear(seen)
 			}
@@ -1854,6 +2366,16 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 					}
 				}
 				node.Attr[i].Name = name
+				if !decodedHasNames && name.Space == "" && name.Local == "Name" {
+					decodedHasNames = true
+				}
+				if !decodedHasResources {
+					if name.Local == "Key" || name.Local == "Visual" || name.Local == "OpacityMask" {
+						decodedHasResources = true
+					} else if len(attr.Value) >= 15 && strings.HasPrefix(strings.TrimLeft(attr.Value, " \t\r\n"), "{StaticResource") {
+						decodedHasResources = true
+					}
+				}
 				if name.Space != "" {
 					recordNS(name.Space)
 				}
@@ -1880,6 +2402,9 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 			} else if tree {
 				top := &stack[len(stack)-1]
 				top.textBuf = append(top.textBuf, token...)
+				if !decodedHasNonWSText && !xmlWhitespaceBytes(token) {
+					decodedHasNonWSText = true
+				}
 			}
 		case xml.Directive:
 			return nil, fmt.Errorf("%w: XML document type declarations are forbidden", ErrInvalid)
@@ -1916,7 +2441,13 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 		return nil, fmt.Errorf("%w: unclosed XML element", ErrInvalid)
 	}
 	if tree {
-		root.decoded = &xmlDecodedMeta{hasMCE: decodedHasMCE, namespaces: decodedNS}
+		root.decoded = &xmlDecodedMeta{
+			hasMCE:       decodedHasMCE,
+			hasResources: decodedHasResources,
+			hasNames:     decodedHasNames,
+			hasNonWSText: decodedHasNonWSText,
+			namespaces:   decodedNS,
+		}
 	}
 	return root, nil
 }
@@ -2298,28 +2829,303 @@ func matchSignatureDefinitionsContentType(format Format, media string) bool {
 	return matchStandardContentType(format, media, signatureDefinitionsContentType(format))
 }
 
-// xmlNumber 解析XML Schema实数词法，支持尾随小数点，不接受无数字小数点、非有限值或Go专用数值语法
+// parseDecimalFloat64Fast 按Clinger(1990)定理对已通过词法检查的十进制实数执行单遍0-ULP精确快速解析，超界时返回false供回退strconv.ParseFloat
+// 入参: s 不含首尾空白且符合标准十进制实数词法的字符串
+// 返回: float64 精确0-ULP双精度浮点值, bool 是否命中快速精确路径
+func parseDecimalFloat64Fast(s string) (float64, bool) {
+	n := len(s)
+	if n == 0 {
+		return 0, false
+	}
+	i := 0
+	neg := false
+	if s[i] == '+' || s[i] == '-' {
+		neg = s[i] == '-'
+		i++
+	}
+	var mant uint64
+	sigDigits := 0
+	exp10 := 0
+	hasDigits := false
+	for i < n {
+		c := s[i]
+		if c < '0' || c > '9' {
+			break
+		}
+		hasDigits = true
+		d := uint64(c - '0')
+		if sigDigits == 0 {
+			if d != 0 {
+				mant = d
+				sigDigits = 1
+			}
+		} else if sigDigits < 15 {
+			mant = mant*10 + d
+			sigDigits++
+		} else if d == 0 {
+			exp10++
+		} else {
+			return 0, false
+		}
+		i++
+	}
+	if i < n && s[i] == '.' {
+		i++
+		for i < n {
+			c := s[i]
+			if c < '0' || c > '9' {
+				break
+			}
+			hasDigits = true
+			d := uint64(c - '0')
+			if sigDigits == 0 {
+				if d != 0 {
+					mant = d
+					sigDigits = 1
+				}
+				exp10--
+			} else if sigDigits < 15 {
+				mant = mant*10 + d
+				sigDigits++
+				exp10--
+			} else if d != 0 {
+				return 0, false
+			}
+			i++
+		}
+	}
+	if !hasDigits {
+		return 0, false
+	}
+	if i < n && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		expNeg := false
+		if i < n && (s[i] == '+' || s[i] == '-') {
+			expNeg = s[i] == '-'
+			i++
+		}
+		expStart := i
+		expVal := 0
+		for i < n {
+			c := s[i]
+			if c < '0' || c > '9' {
+				break
+			}
+			expVal = expVal*10 + int(c-'0')
+			if expVal >= 10000 {
+				return 0, false
+			}
+			i++
+		}
+		if i == expStart {
+			return 0, false
+		}
+		if expNeg {
+			exp10 -= expVal
+		} else {
+			exp10 += expVal
+		}
+	}
+	if i != n {
+		return 0, false
+	}
+	if mant == 0 {
+		if neg {
+			return math.Copysign(0, -1), true
+		}
+		return 0, true
+	}
+	if exp10 == 0 {
+		v := float64(mant)
+		if neg {
+			return -v, true
+		}
+		return v, true
+	}
+	if exp10 > 0 && exp10 <= 22 {
+		v := float64(mant) * pow10Exact[exp10]
+		if neg {
+			return -v, true
+		}
+		return v, true
+	}
+	if exp10 < 0 && exp10 >= -22 {
+		v := float64(mant) / pow10Exact[-exp10]
+		if neg {
+			return -v, true
+		}
+		return v, true
+	}
+	return 0, false
+}
+
+// parseDecimalFloat64Slow 在快速路径未命中时解析已通过词法校验的十进制实数，对超长输入归一化指数以避免strconv.ParseFloat的10000指数截断
+// 入参: s 不含首尾空白且已通过十进制实数词法校验的字符串
+// 返回: float64 精确0-ULP双精度浮点值, error 溢出等解析错误
+func parseDecimalFloat64Slow(s string) (float64, error) {
+	if len(s) <= 800 {
+		return strconv.ParseFloat(s, 64)
+	}
+	const maxExpCap int64 = 1 << 50
+	n := len(s)
+	i := 0
+	neg := false
+	if i < n && (s[i] == '+' || s[i] == '-') {
+		neg = s[i] == '-'
+		i++
+	}
+	var sig [801]byte
+	sigLen := 0
+	hasNonZero := false
+	sticky := false
+	var sciExp int64
+	for i < n && s[i] >= '0' && s[i] <= '9' {
+		c := s[i]
+		if !hasNonZero {
+			if c != '0' {
+				hasNonZero = true
+				sig[0] = c
+				sigLen = 1
+			}
+		} else {
+			sciExp++
+			if sigLen < 800 {
+				sig[sigLen] = c
+				sigLen++
+			} else if c != '0' {
+				sticky = true
+			}
+		}
+		i++
+	}
+	if i < n && s[i] == '.' {
+		i++
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			c := s[i]
+			if !hasNonZero {
+				sciExp--
+				if c != '0' {
+					hasNonZero = true
+					sig[0] = c
+					sigLen = 1
+				}
+			} else if sigLen < 800 {
+				sig[sigLen] = c
+				sigLen++
+			} else if c != '0' {
+				sticky = true
+			}
+			i++
+		}
+	}
+	if i < n && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		expNeg := false
+		if i < n && (s[i] == '+' || s[i] == '-') {
+			expNeg = s[i] == '-'
+			i++
+		}
+		var expVal int64
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			if expVal < maxExpCap {
+				expVal = expVal*10 + int64(s[i]-'0')
+			}
+			i++
+		}
+		if expNeg {
+			sciExp -= expVal
+		} else {
+			sciExp += expVal
+		}
+	}
+	if !hasNonZero || sciExp < -325 {
+		if neg {
+			return math.Copysign(0, -1), nil
+		}
+		return 0, nil
+	}
+	if sciExp > 309 {
+		if neg {
+			return math.Inf(-1), strconv.ErrRange
+		}
+		return math.Inf(1), strconv.ErrRange
+	}
+	if sticky {
+		sig[sigLen] = '1'
+		sigLen++
+	}
+	var buf [832]byte
+	out := buf[:0]
+	if neg {
+		out = append(out, '-')
+	}
+	out = append(out, sig[:sigLen]...)
+	out = append(out, 'e')
+	out = strconv.AppendInt(out, sciExp-int64(sigLen-1), 10)
+	return strconv.ParseFloat(string(out), 64)
+}
+
+// xmlNumber 解析XML Schema实数词法，支持尾随小数点，单遍完成词法校验与Clinger 0-ULP精确解析
 // 入参: text 属性文本
 // 返回: float64 数值, error 错误信息
 func xmlNumber(text string) (float64, error) {
 	text = strings.Trim(text, " \t\r\n")
-	if text == "" {
+	n := len(text)
+	if n == 0 {
 		return 0, fmt.Errorf("%w: empty number", ErrInvalid)
 	}
 	i := 0
+	neg := false
 	if text[i] == '+' || text[i] == '-' {
+		neg = text[i] == '-'
 		i++
 	}
+	var mant uint64
+	sigDigits := 0
+	exp10 := 0
+	fastOK := true
 	intStart := i
-	for i < len(text) && text[i] >= '0' && text[i] <= '9' {
+	for i < n && text[i] >= '0' && text[i] <= '9' {
+		d := uint64(text[i] - '0')
+		if fastOK {
+			if sigDigits == 0 {
+				if d != 0 {
+					mant = d
+					sigDigits = 1
+				}
+			} else if sigDigits < 15 {
+				mant = mant*10 + d
+				sigDigits++
+			} else if d == 0 {
+				exp10++
+			} else {
+				fastOK = false
+			}
+		}
 		i++
 	}
 	intDigits := i - intStart
 	fracDigits := 0
-	if i < len(text) && text[i] == '.' {
+	if i < n && text[i] == '.' {
 		i++
 		fracStart := i
-		for i < len(text) && text[i] >= '0' && text[i] <= '9' {
+		for i < n && text[i] >= '0' && text[i] <= '9' {
+			d := uint64(text[i] - '0')
+			if fastOK {
+				if sigDigits == 0 {
+					if d != 0 {
+						mant = d
+						sigDigits = 1
+					}
+					exp10--
+				} else if sigDigits < 15 {
+					mant = mant*10 + d
+					sigDigits++
+					exp10--
+				} else if d != 0 {
+					fastOK = false
+				}
+			}
 			i++
 		}
 		fracDigits = i - fracStart
@@ -2327,30 +3133,73 @@ func xmlNumber(text string) (float64, error) {
 	if intDigits == 0 && fracDigits == 0 {
 		return 0, fmt.Errorf("%w: invalid number %q", ErrInvalid, text)
 	}
-	if i < len(text) && (text[i] == 'e' || text[i] == 'E') {
+	if i < n && (text[i] == 'e' || text[i] == 'E') {
 		i++
-		if i < len(text) && (text[i] == '+' || text[i] == '-') {
+		expNeg := false
+		if i < n && (text[i] == '+' || text[i] == '-') {
+			expNeg = text[i] == '-'
 			i++
 		}
 		expStart := i
-		for i < len(text) && text[i] >= '0' && text[i] <= '9' {
+		expVal := 0
+		for i < n && text[i] >= '0' && text[i] <= '9' {
+			if expVal < 10000 {
+				expVal = expVal*10 + int(text[i]-'0')
+			}
+			if expVal >= 10000 {
+				fastOK = false
+			}
 			i++
 		}
 		if i == expStart {
 			return 0, fmt.Errorf("%w: invalid exponent in %q", ErrInvalid, text)
 		}
+		if expNeg {
+			exp10 -= expVal
+		} else {
+			exp10 += expVal
+		}
 	}
-	if i != len(text) {
+	if i != n {
 		return 0, fmt.Errorf("%w: invalid number %q", ErrInvalid, text)
 	}
-	value, err := strconv.ParseFloat(text, 64)
+	if fastOK {
+		if mant == 0 {
+			if neg {
+				return math.Copysign(0, -1), nil
+			}
+			return 0, nil
+		}
+		if exp10 == 0 {
+			v := float64(mant)
+			if neg {
+				return -v, nil
+			}
+			return v, nil
+		}
+		if exp10 > 0 && exp10 <= 22 {
+			v := float64(mant) * pow10Exact[exp10]
+			if neg {
+				return -v, nil
+			}
+			return v, nil
+		}
+		if exp10 < 0 && exp10 >= -22 {
+			v := float64(mant) / pow10Exact[-exp10]
+			if neg {
+				return -v, nil
+			}
+			return v, nil
+		}
+	}
+	value, err := parseDecimalFloat64Slow(text)
 	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
 		return 0, fmt.Errorf("%w: invalid number %q", ErrInvalid, text)
 	}
 	return value, nil
 }
 
-// xmlNCName 校验XML 1.0第四版NCName，不执行空白规范化
+// xmlNCName 校验XML 1.0第四版NCName，纯ASCII走字节快路，非ASCII走零分配Unicode区间表校验，不执行空白规范化
 // 入参: value 待校验名称
 // 返回: bool 是否为合法名称
 func xmlNCName(value string) bool {
@@ -2362,7 +3211,7 @@ func xmlNCName(value string) bool {
 		c := value[i]
 		if c >= 0x80 {
 			ascii = false
-			continue
+			break
 		}
 		start := c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
 		if !start && (i == 0 || !(c == '-' || c == '.' || c >= '0' && c <= '9')) {
@@ -2372,25 +3221,27 @@ func xmlNCName(value string) bool {
 	if ascii {
 		return true
 	}
-	d := xml.NewDecoder(io.MultiReader(strings.NewReader("<"), strings.NewReader(value), strings.NewReader("/>")))
-	token, err := d.RawToken()
-	if err != nil {
-		return false
+	for i := 0; i < len(value); {
+		r, size := utf8.DecodeRuneInString(value[i:])
+		if r == utf8.RuneError && size == 1 {
+			return false
+		}
+		if r < utf8.RuneSelf {
+			c := byte(r)
+			start := c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+			if !start && (i == 0 || !(c == '-' || c == '.' || c >= '0' && c <= '9')) {
+				return false
+			}
+		} else if i == 0 {
+			if !unicode.Is(xmlFourthEditionNameStart, r) {
+				return false
+			}
+		} else if !unicode.Is(xmlFourthEditionNameStart, r) && !unicode.Is(xmlFourthEditionNameExtra, r) {
+			return false
+		}
+		i += size
 	}
-	start, ok := token.(xml.StartElement)
-	if !ok || start.Name != (xml.Name{Local: value}) || len(start.Attr) != 0 {
-		return false
-	}
-	token, err = d.RawToken()
-	if err != nil {
-		return false
-	}
-	end, ok := token.(xml.EndElement)
-	if !ok || end.Name != start.Name {
-		return false
-	}
-	token, err = d.RawToken()
-	return token == nil && err == io.EOF
+	return true
 }
 
 // xmlTextValid 检查XML1.0允许的字符，不让标准库转义函数静默替换非法输入
@@ -2404,6 +3255,28 @@ func xmlTextValid(value string) bool {
 		if character < 0x20 && character != '\t' && character != '\r' && character != '\n' || character == 0xfffe || character == 0xffff {
 			return false
 		}
+	}
+	return true
+}
+
+// xmlValidBytes 零分配检查字节切片是否为有效UTF-8且全部码点均属于XML1.0允许字符范围
+// 入参: data 待校验字节切片
+// 返回: bool 是否为合法UTF-8及XML1.0字符序列
+func xmlValidBytes(data []byte) bool {
+	for i := 0; i < len(data); {
+		b := data[i]
+		if b < utf8.RuneSelf {
+			if b < 0x20 && b != '\t' && b != '\r' && b != '\n' {
+				return false
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(data[i:])
+		if r == utf8.RuneError && size == 1 || r == 0xfffe || r == 0xffff {
+			return false
+		}
+		i += size
 	}
 	return true
 }

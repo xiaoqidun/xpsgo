@@ -28,6 +28,7 @@ import (
 	"unicode"
 )
 
+// FragmentUnknown 等常量表示页面故事片段的类型枚举
 const (
 	// FragmentUnknown 表示未知的故事片段类型
 	FragmentUnknown FragmentType = iota
@@ -39,6 +40,7 @@ const (
 	FragmentFooter
 )
 
+// StructureUnknown 等常量表示文档语义结构节点的类型枚举
 const (
 	// StructureUnknown 表示未知语义结构节点类型
 	StructureUnknown StructureKind = iota
@@ -702,6 +704,84 @@ func (p *CoreProperties) MarshalXML(encoder *xml.Encoder, start xml.StartElement
 	return encoder.EncodeToken(start.End())
 }
 
+// encodeCorePropertiesBytes 按OPC 2006核心属性模式零反射直写UTF-8 XML字节，与CoreProperties.MarshalXML输出等价
+// 入参: p 核心属性模型
+// 返回: []byte UTF-8 XML字节, error 属性校验错误
+func encodeCorePropertiesBytes(p *CoreProperties) ([]byte, error) {
+	if p == nil {
+		return nil, fmt.Errorf("%w: nil core properties", ErrInvalid)
+	}
+	if err := corePropertyEncodeLanguages(p); err != nil {
+		return nil, err
+	}
+	combinedKeywords, hasKeywordValues, err := corePropertyEncodeKeywords(p)
+	if err != nil {
+		return nil, err
+	}
+	buf := acquireEncodeBuffer()
+	defer releaseEncodeBuffer(buf)
+	buf.WriteString(`<coreProperties xmlns="`)
+	buf.WriteString(opcCoreNS)
+	buf.WriteString(`" xmlns:dc="`)
+	buf.WriteString(dcNamespace)
+	buf.WriteString(`" xmlns:t="`)
+	buf.WriteString(dcTermsNS)
+	buf.WriteString(`" xmlns:xsi="`)
+	buf.WriteString(xsiNamespace)
+	buf.WriteString(`">`)
+	for _, name := range corePropertyNames {
+		var value string
+		if name == (xml.Name{Space: opcCoreNS, Local: "keywords"}) && hasKeywordValues {
+			value = combinedKeywords
+		} else {
+			field := corePropertyField(p, name)
+			if field == nil || *field == nil {
+				continue
+			}
+			value = **field
+			if !xmlTextValid(value) {
+				return nil, fmt.Errorf("%w: core property %s XML text", ErrInvalid, name.Local)
+			}
+			date := name.Space == dcTermsNS && (name.Local == "created" || name.Local == "modified")
+			printed := name == (xml.Name{Space: opcCoreNS, Local: "lastPrinted"})
+			if date || printed {
+				value = strings.Trim(value, " \t\r\n")
+				if !xmlDateValue(value, printed) {
+					return nil, fmt.Errorf("%w: core property %s date declaration", ErrInvalid, name.Local)
+				}
+			}
+		}
+		buf.WriteByte('<')
+		switch name.Space {
+		case dcNamespace:
+			buf.WriteString("dc:")
+			buf.WriteString(name.Local)
+			buf.WriteByte('>')
+			writeXMLEscapedString(buf, value, false)
+			buf.WriteString("</dc:")
+			buf.WriteString(name.Local)
+			buf.WriteByte('>')
+		case dcTermsNS:
+			buf.WriteString("t:")
+			buf.WriteString(name.Local)
+			buf.WriteString(` xsi:type="t:W3CDTF">`)
+			writeXMLEscapedString(buf, value, false)
+			buf.WriteString("</t:")
+			buf.WriteString(name.Local)
+			buf.WriteByte('>')
+		default:
+			buf.WriteString(name.Local)
+			buf.WriteByte('>')
+			writeXMLEscapedString(buf, value, false)
+			buf.WriteString("</")
+			buf.WriteString(name.Local)
+			buf.WriteByte('>')
+		}
+	}
+	buf.WriteString("</coreProperties>")
+	return bytes.Clone(buf.Bytes()), nil
+}
+
 // SetCoreProperties 编码并写入包级OPC核心属性，复用已有或分配/docProps/core.xml并保留其他根关系
 // 入参: props 核心属性数据，nil字段表示省略
 // 返回: error 属性校验、编辑许可、关系或预算错误，失败时不改变包
@@ -710,15 +790,10 @@ func (p *Package) SetCoreProperties(props CoreProperties) error {
 		return err
 	}
 	defer p.mu.Unlock()
-	var output bytes.Buffer
-	encoder := xml.NewEncoder(&output)
-	if err := props.MarshalXML(encoder, xml.StartElement{}); err != nil {
+	data, err := encodeCorePropertiesBytes(&props)
+	if err != nil {
 		return err
 	}
-	if err := encoder.Flush(); err != nil {
-		return err
-	}
-	data := output.Bytes()
 	if int64(len(data)) > min(p.limits.MaxPartBytes, p.limits.MaxMetadataBytes) {
 		return fmt.Errorf("%w: core properties byte budget", ErrLimit)
 	}
@@ -1327,19 +1402,227 @@ func (r *Reader) readPagePartHeader(part string, load xmlPartLoader, ctx context
 	return parsePageHeader(root, part, r.format)
 }
 
-// readPageSceneContent 复用已校验的页面树绑定资源并构建可独立修改的场景，不重复读取页面部件
-// 入参: page 私有页面头及源树, retainVisuals 是否保留视觉索引, dictionaries 字典读取器, ctx 取消Context
-// 返回: *Page 完整页面, error 资源、场景或取消错误
-func (r *Reader) readPageSceneContent(page *Page, retainVisuals bool, dictionaries resourceLoader, ctx context.Context) (*Page, error) {
-	return r.readPageSceneContentMode(page, retainVisuals, false, dictionaries, ctx)
+// xmlNamespacesUnderstood 检查解码收集的命名空间是否全部属于允许的页面与资源键命名空间集合
+// 入参: namespaces 树中出现的命名空间列表, ns 固定布局命名空间, keyNS 资源字典键命名空间
+// 返回: bool 是否全部受理解
+func xmlNamespacesUnderstood(namespaces []string, ns, keyNS string) bool {
+	for _, item := range namespaces {
+		if item != ns && item != keyNS {
+			return false
+		}
+	}
+	return true
+}
+
+// validateFixedPageRootFast 仅校验无字典FixedPage根元素自身属性白名单、重复性与必需字段，子元素校验融入单遍场景解析
+// 入参: root 已完成UTF-8解码的FixedPage根节点, ns 期望固定布局命名空间
+// 返回: error 结构或属性错误
+func validateFixedPageRootFast(root *xmlElement, ns string) error {
+	if root == nil || root.Name.Space != ns || root.Name.Local != "FixedPage" {
+		return fmt.Errorf("%w: invalid fixed structure namespace", ErrInvalid)
+	}
+	if !xmlWhitespace(root.Text) {
+		return fmt.Errorf("%w: unexpected text in FixedPage", ErrInvalid)
+	}
+	var seenMask uint8
+	for _, attr := range root.Attr {
+		if attr.Name.Space == xmlnsNamespace || attr.Name == (xml.Name{Local: "xmlns"}) {
+			continue
+		}
+		if attr.Name == (xml.Name{Space: xmlNamespace, Local: "lang"}) {
+			if seenMask&1 != 0 {
+				return fmt.Errorf("%w: duplicate attribute {%s}%s on FixedPage", ErrInvalid, attr.Name.Space, attr.Name.Local)
+			}
+			seenMask |= 1
+			if !fixedLanguageTag(attr.Value) {
+				return fmt.Errorf("%w: invalid xml:lang on FixedPage", ErrInvalid)
+			}
+			continue
+		}
+		if attr.Name.Space != "" {
+			return fmt.Errorf("%w: unexpected attribute {%s}%s on FixedPage", ErrInvalid, attr.Name.Space, attr.Name.Local)
+		}
+		var bit uint8
+		switch attr.Name.Local {
+		case "Width":
+			bit = 2
+		case "Height":
+			bit = 4
+		case "ContentBox":
+			bit = 8
+		case "BleedBox":
+			bit = 16
+		case "Name":
+			bit = 32
+		default:
+			return fmt.Errorf("%w: unexpected attribute {%s}%s on FixedPage", ErrInvalid, attr.Name.Space, attr.Name.Local)
+		}
+		if seenMask&bit != 0 {
+			return fmt.Errorf("%w: duplicate attribute {%s}%s on FixedPage", ErrInvalid, attr.Name.Space, attr.Name.Local)
+		}
+		seenMask |= bit
+	}
+	if seenMask&2 == 0 {
+		return fmt.Errorf("%w: missing Width on FixedPage", ErrInvalid)
+	}
+	if seenMask&4 == 0 {
+		return fmt.Errorf("%w: missing Height on FixedPage", ErrInvalid)
+	}
+	if seenMask&1 == 0 {
+		return fmt.Errorf("%w: missing xml:lang on FixedPage", ErrInvalid)
+	}
+	for _, child := range root.Children {
+		if child == nil || child.Name.Space != ns {
+			return fmt.Errorf("%w: invalid child namespace in FixedPage", ErrInvalid)
+		}
+		switch child.Name.Local {
+		case "Path", "Glyphs", "Canvas":
+		default:
+			return fmt.Errorf("%w: unexpected child %s in FixedPage", ErrInvalid, child.Name.Local)
+		}
+	}
+	return nil
+}
+
+// readPageForWalk 为Walk独占场景遍历加载单页，采用池化XML块Arena与无字典2遍融合解析并在返回前立即归还XML树
+// 入参: ctx 取消Context, index 全局零基页号（负值表示按part加载）, part 可选页面部件URI
+// 返回: *Page 独占只读页面场景（不持有XML树引用）, error 读取、结构、资源、预算或取消错误
+func (r *Reader) readPageForWalk(ctx context.Context, index int, part string) (*Page, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if r.closed {
+		return nil, ErrClosed
+	}
+	if r.pkg == nil {
+		return nil, fmt.Errorf("%w: uninitialized reader", ErrInvalid)
+	}
+	if index >= 0 {
+		if index >= len(r.pages) {
+			return nil, fmt.Errorf("%w: page index out of range: %d", ErrInvalid, index)
+		}
+		part = r.pages[index].Part
+	}
+	if r.fixedXML != nil {
+		var page *Page
+		var err error
+		if index >= 0 {
+			page, err = r.readPageHeader(index, nil, ctx)
+		} else {
+			page, err = r.readPagePartHeader(part, nil, ctx)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return r.readPageSceneContentModeWithOptions(page, false, true, true, nil, ctx)
+	}
+	canonical, err := opcPartName(part)
+	if err != nil {
+		return nil, err
+	}
+	typeName, err := r.pkg.contentType(canonical)
+	if err != nil {
+		return nil, &PartError{Part: canonical, Err: err}
+	}
+	if !matchStandardContentType(r.format, typeName, fixedContentType("fixedpage")) {
+		return nil, &PartError{Part: canonical, Err: fmt.Errorf("%w: unexpected content type %q", ErrInvalid, typeName)}
+	}
+	root, arena, err := r.pkg.readXMLPartArena(canonical, ctx, r.limits)
+	if err != nil {
+		return nil, &PartError{Part: canonical, Err: err}
+	}
+	defer releaseFastXMLArena(arena)
+	ns := formatNamespace(r.format)
+	keyNS := formatKeyNamespace(r.format)
+	if root.decoded != nil && !root.decoded.hasMCE && !root.decoded.hasResources && !root.decoded.hasNonWSText && root.Name.Space == ns && root.Name.Local == "FixedPage" && xmlNamespacesUnderstood(root.decoded.namespaces, ns, keyNS) {
+		if err := validateFixedPageRootFast(root, ns); err != nil {
+			return nil, &PartError{Part: canonical, Element: root.Name.Local, Err: err}
+		}
+		page, err := parsePageHeader(root, canonical, r.format)
+		if err != nil {
+			return nil, err
+		}
+		parser := newSceneParser(r.format, &resourceGraph{PagePart: canonical})
+		parser.skipPageElementCache = true
+		parser.shareSolid = true
+		parser.skipSourceLink = true
+		parser.fastCollectDeps = true
+		parser.checkNames = root.decoded.hasNames
+		if parser.checkNames {
+			if rawName, hasName := root.attribute("Name"); hasName {
+				checkedName, nameErr := parser.checkElementName(root, rawName)
+				if nameErr != nil {
+					return nil, nameErr
+				}
+				page.Name = checkedName
+			}
+		}
+		page.Elements, err = parser.parseContext(ctx, root)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := r.validateRequiredResourcesList(ctx, page.Part, parser.deps); err != nil {
+			return nil, err
+		}
+		page.root = nil
+		page.resources = nil
+		return page, checkContext(ctx)
+	}
+	root, err = preprocessXMLContext(root, []string{ns, keyNS}, ctx)
+	if err != nil {
+		return nil, &PartError{Part: canonical, Err: err}
+	}
+	if root.Name.Space != ns || root.Name.Local != "FixedPage" {
+		return nil, &PartError{Part: canonical, Element: root.Name.Local, Err: fmt.Errorf("%w: unexpected root {%s}%s", ErrInvalid, root.Name.Space, root.Name.Local)}
+	}
+	if err := validateFixedStructure(root, r.format); err != nil {
+		return nil, &PartError{Part: canonical, Element: root.Name.Local, Err: err}
+	}
+	if err := validateFixedNames(root, r.format); err != nil {
+		return nil, &PartError{Part: canonical, Element: root.Name.Local, Err: err}
+	}
+	page, err := parsePageHeader(root, canonical, r.format)
+	if err != nil {
+		return nil, err
+	}
+	page, err = r.readPageSceneContentModeWithOptions(page, false, true, true, nil, ctx)
+	if err != nil {
+		return nil, err
+	}
+	page.root = nil
+	page.resources = nil
+	return page, nil
 }
 
 // readPageSceneContentMode 复用已校验的页面树绑定资源并构建场景，支持只读消费复用纯色画刷
 // 入参: page 私有页面头及源树, retainVisuals 是否保留视觉索引, readOnly 是否允许复用只读纯色画刷, dictionaries 字典读取器, ctx 取消Context
 // 返回: *Page 完整页面, error 资源、场景或取消错误
 func (r *Reader) readPageSceneContentMode(page *Page, retainVisuals, readOnly bool, dictionaries resourceLoader, ctx context.Context) (*Page, error) {
+	return r.readPageSceneContentModeWithOptions(page, retainVisuals, readOnly, false, dictionaries, ctx)
+}
+
+// readPageSceneContentModeWithOptions 复用已校验的页面树绑定资源并构建场景，无字典单页优先走单遍融合依赖收集
+// 入参: page 私有页面头及源树, retainVisuals 是否保留视觉索引, readOnly 是否允许复用只读纯色画刷, skipSourceLink 是否解除元素对XML节点引用, dictionaries 字典读取器, ctx 取消Context
+// 返回: *Page 完整页面, error 资源、场景或取消错误
+func (r *Reader) readPageSceneContentModeWithOptions(page *Page, retainVisuals, readOnly, skipSourceLink bool, dictionaries resourceLoader, ctx context.Context) (*Page, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
+	}
+	if !retainVisuals && readOnly && skipSourceLink && dictionaries == nil && page.root != nil && page.root.decoded != nil && !page.root.decoded.hasMCE && !page.root.decoded.hasResources && !page.root.decoded.hasNonWSText {
+		parser := newSceneParser(r.format, &resourceGraph{PagePart: page.Part})
+		parser.skipPageElementCache = true
+		parser.shareSolid = readOnly
+		parser.skipSourceLink = skipSourceLink
+		parser.fastCollectDeps = true
+		var err error
+		page.Elements, err = parser.parseContext(ctx, page.root)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := r.validateRequiredResourcesList(ctx, page.Part, parser.deps); err != nil {
+			return nil, err
+		}
+		return page, checkContext(ctx)
 	}
 	if dictionaries == nil {
 		dictionaries = func(part string) (*xmlElement, error) {
@@ -1357,6 +1640,7 @@ func (r *Reader) readPageSceneContentMode(page *Page, retainVisuals, readOnly bo
 	parser := newSceneParser(r.format, page.resources)
 	parser.skipPageElementCache = !retainVisuals
 	parser.shareSolid = readOnly
+	parser.skipSourceLink = skipSourceLink
 	page.Elements, err = parser.parseContext(ctx, page.root)
 	if err != nil {
 		return nil, err
@@ -1924,7 +2208,7 @@ func (r *Reader) readStructurePartContext(ctx context.Context, source, kind, roo
 		return "", nil, nil, &PartError{Part: part, Err: err}
 	}
 	relax := r.warning != nil
-	root, err := decodeXMLVisit(data, r.limits, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
+	root, err := decodeXMLContext(data, r.limits, ctx)
 	if err == nil {
 		root, err = preprocessXMLContext(root, structureNamespaces(r.format, relax), ctx)
 	}
