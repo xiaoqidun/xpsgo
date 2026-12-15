@@ -76,6 +76,7 @@ type streamPageView struct {
 	context           context.Context
 	pageMu            sync.Mutex
 	parsedPage        *Page
+	parsedPageArena   *sceneArena
 	parsedPageShared  bool
 	parsedHeader      *PageHeader
 }
@@ -353,7 +354,7 @@ func (p *StreamPage) Page(ctx context.Context) (*Page, error) {
 	}
 	defer release()
 	p.view.pageMu.Lock()
-	if p.view.parsedPage != nil && !p.view.parsedPageShared {
+	if p.view.parsedPage != nil && !p.view.parsedPageShared && p.view.parsedPageArena == nil {
 		cached := p.view.parsedPage
 		if p.view.parsedHeader == nil {
 			p.view.parsedHeader = pageHeaderFromPage(cached)
@@ -381,6 +382,7 @@ func (p *StreamPage) PrintTicketHierarchy(ctx context.Context) ([]PrintTicket, e
 
 // Walk 在前向读取回调期间按严格绘制顺序遍历当前临时页面场景
 // 回调期间不持有阅读器读锁，允许回调安全调用Font或Image读取已到达资源；回调完成后返回ErrClosed
+// 回调交付的所有事件指针、切片及底层数据仅在当前回调返回前只读有效，不得修改且不得在回调返回后保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 // 入参: ctx 取消Context，nil沿用流读取Context, visitor 事件回调集合, options 遍历选项，nil采用默认值
 // 返回: error 页面读取、参数、资源上限、取消、关闭或回调返回的错误
 func (p *StreamPage) Walk(ctx context.Context, visitor *SceneVisitor, options *WalkOptions) error {
@@ -1185,6 +1187,7 @@ func (s *StreamPrintSheet) Progress() StreamProgress {
 }
 
 // WalkPrintSide 在OnSheet回调期间遍历指定拼版纸面场景，回调期间不持有读锁，回调完成后返回ErrClosed
+// 回调交付的所有事件指针、切片及底层数据仅在当前回调返回前只读有效，不得修改且不得在回调返回后保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 // 入参: ctx 取消Context，nil沿用流读取Context, side 纸面布局（通常为&Sheet.Front或Sheet.Back）, visitor 事件回调集合, options 遍历选项，nil采用默认值
 // 返回: error 纸面布局、页面读取、签名、预算、取消、关闭或回调返回的错误
 func (s *StreamPrintSheet) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *SceneVisitor, options *WalkOptions) error {
@@ -1664,6 +1667,8 @@ func (v *streamPageView) close() {
 	v.closed = true
 	v.pageMu.Lock()
 	v.parsedPage = nil
+	releaseSceneArena(v.parsedPageArena)
+	v.parsedPageArena = nil
 	v.parsedPageShared = false
 	v.parsedHeader = nil
 	v.pageMu.Unlock()
@@ -2158,8 +2163,10 @@ func (p *streamPackage) emitReadyPages(name string) error {
 				return nil
 			}
 			p.pageWait = make(map[string]bool)
-			parsed, err := p.index.Page(p.context, p.pages)
+			arena := acquireSceneArena()
+			parsed, err := p.index.readPageForStreamArena(p.context, p.pages, arena)
 			if err != nil {
+				releaseSceneArena(arena)
 				if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, fs.ErrNotExist) {
 					if len(p.pageWait) == 0 {
 						p.pageHold = true
@@ -2175,17 +2182,23 @@ func (p *streamPackage) emitReadyPages(name string) error {
 			p.pageWait = nil
 			p.pageMissing = nil
 			p.pageValidated = true
+			releaseSceneArena(p.pageArena)
 			p.pageParsed = parsed
+			p.pageArena = arena
 			p.pageResources = streamCollectResourceParts(parsed.resources, p.index.format, p.index.pkg.names)
 		}
 		waits, hold, err := p.streamPageTicketsReady(p.pages)
 		if err != nil {
 			p.pageParsed = nil
+			releaseSceneArena(p.pageArena)
+			p.pageArena = nil
 			return err
 		}
 		if hold {
 			p.pageHold = true
 			p.pageParsed = nil
+			releaseSceneArena(p.pageArena)
+			p.pageArena = nil
 			return nil
 		}
 		if len(waits) != 0 {
@@ -2196,8 +2209,10 @@ func (p *streamPackage) emitReadyPages(name string) error {
 			return nil
 		}
 		parsed := p.pageParsed
+		arena := p.pageArena
 		p.pageParsed = nil
-		if err := p.notifyPage(p.index, p.pages, parsed); err != nil {
+		p.pageArena = nil
+		if err := p.notifyPage(p.index, p.pages, parsed, arena); err != nil {
 			return err
 		}
 		p.pages++
@@ -2213,18 +2228,20 @@ func (p *streamPackage) emitReadyPages(name string) error {
 }
 
 // notifyPage 创建仅供本次回调使用的页面视图，记录交付状态并在纯前向消费模式下回收已消费页面存储
-// 入参: source 当前文档索引, index 页面序号, parsed 可选已解析页面，用于复用资源清单与页面模型
+// 入参: source 当前文档索引, index 页面序号, parsed 可选已解析页面，用于复用资源清单与页面模型, parsedArena 与parsed关联的可选池化场景Arena
 // 返回: error 回调或取消错误
-func (p *streamPackage) notifyPage(source *Reader, index int, parsed *Page) error {
+func (p *streamPackage) notifyPage(source *Reader, index int, parsed *Page, parsedArena *sceneArena) error {
 	p.pageWait = nil
 	if err := p.advanceDocumentEvents(source, false); err != nil {
+		releaseSceneArena(parsedArena)
 		return err
 	}
 	if err := p.startDiscard(source, index); err != nil {
+		releaseSceneArena(parsedArena)
 		return err
 	}
 	view := &Reader{pkg: source.pkg, limits: source.limits, warning: source.warning, format: source.format, sequence: source.sequence, documents: source.documents, pages: source.pages, fixedXML: source.fixedXML}
-	pageView := &streamPageView{reader: view, owner: p, format: source.format, index: index, streamIncomplete: source == p.index && (!p.centralVerified || p.reclaimed), context: p.context, parsedPage: parsed, parsedHeader: pageHeaderFromPage(parsed)}
+	pageView := &streamPageView{reader: view, owner: p, format: source.format, index: index, streamIncomplete: source == p.index && (!p.centralVerified || p.reclaimed), context: p.context, parsedPage: parsed, parsedPageArena: parsedArena, parsedHeader: pageHeaderFromPage(parsed)}
 	defer func() {
 		pageView.close()
 		view.Close()
@@ -2402,11 +2419,13 @@ func (p *streamPackage) finishPages(r *Reader) error {
 			}
 			continue
 		}
-		parsed, err := r.Page(p.context, index)
+		arena := acquireSceneArena()
+		parsed, err := r.readPageForStreamArena(p.context, index, arena)
 		if err != nil {
+			releaseSceneArena(arena)
 			return err
 		}
-		if err := p.notifyPage(r, index, parsed); err != nil {
+		if err := p.notifyPage(r, index, parsed, arena); err != nil {
 			return err
 		}
 		p.pages++

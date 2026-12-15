@@ -49,6 +49,7 @@ const streamXMLBatchSize = 128
 // streamRetainedPageTickets 规定无DiscardControl覆盖时为兼容相邻共享而保留的最近单引用紧凑票据窗口上限
 const streamRetainedPageTickets = 16
 
+// StreamTicketsStrict 等常量表示前向流交付页面前对打印票据的等待策略
 const (
 	// StreamTicketsStrict 严格等待所有潜在关系及打印票据部件到达后再交付页面
 	StreamTicketsStrict StreamTicketPolicy = iota
@@ -209,6 +210,7 @@ type streamPackage struct {
 	pages                int
 	pageValidated        bool
 	pageParsed           *Page
+	pageArena            *sceneArena
 	pageWait             map[string]bool
 	pageMissing          map[string]bool
 	pageResources        []string
@@ -4131,11 +4133,13 @@ func (p *streamPackage) finishConsume() error {
 			if err := checkContext(p.context); err != nil {
 				return err
 			}
-			parsed, err := p.index.Page(p.context, p.pages)
+			arena := acquireSceneArena()
+			parsed, err := p.index.readPageForStreamArena(p.context, p.pages, arena)
 			if err != nil {
+				releaseSceneArena(arena)
 				return err
 			}
-			if err := p.notifyPage(p.index, p.pages, parsed); err != nil {
+			if err := p.notifyPage(p.index, p.pages, parsed, arena); err != nil {
 				return err
 			}
 			p.pages++
@@ -4835,6 +4839,9 @@ func (p *streamPackage) closeXML() {
 	}
 	p.xmlActive = 0
 	p.xmlQueue = nil
+	releaseSceneArena(p.pageArena)
+	p.pageArena = nil
+	p.pageParsed = nil
 }
 
 // finishXML 对延迟部件完整解析，已交付前缀只做重新校验，不重复调用词元回调

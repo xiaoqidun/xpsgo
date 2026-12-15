@@ -17,7 +17,6 @@ package xpsgo
 import (
 	"archive/zip"
 	"bytes"
-	"compress/flate"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -37,6 +36,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/jxrgo"
 )
 
@@ -279,6 +279,7 @@ type StreamWriter struct {
 	allPages           []string
 	parts              map[string]streamWrittenPart
 	registry           partNameRegistry
+	reservedParts      map[string]bool
 	allocated          map[string]int
 	hashes             map[[32]byte][]streamHashEntry
 	relations          map[string][]Relationship
@@ -311,8 +312,8 @@ type StreamWriter struct {
 	closed             bool
 	closeErr           error
 	failed             error
-	optimizer          *flate.Writer
-	deflater           *flate.Writer
+	optimizer          *gfxgo.FlateWriter
+	deflater           *gfxgo.FlateWriter
 	candidate          compressionBuffer
 	copyBuf            []byte
 	copyBufHolder      *[]byte
@@ -323,6 +324,7 @@ type PreparedPage struct {
 	page             Page
 	encodedPart      string
 	data             []byte
+	rawBufHolder     *bytes.Buffer
 	rawLen           int
 	precompressed    []byte
 	precompHolder    *compressionBuffer
@@ -459,12 +461,7 @@ func NewStreamWriter(ctx context.Context, w io.Writer, format Format, options *S
 	sw.copyBufHolder = acquireWriteCopyBuf()
 	sw.copyBuf = *sw.copyBufHolder
 	if cfg.Compression == CompressionOptimize {
-		opt, err := acquireFlateWriter(flate.BestCompression)
-		if err != nil {
-			sw.releasePoolsLocked()
-			return nil, err
-		}
-		sw.optimizer = opt
+		sw.optimizer = gfxgo.AcquireFlateWriter(io.Discard, gfxgo.FlateBestCompression)
 	}
 	sw.counted = packageOutput{writer: w, context: ctx, limit: cfg.Limits.MaxPackageBytes}
 	sw.archive = newZIPMetadataWriter(&sw.counted, ctx)
@@ -1705,6 +1702,7 @@ func (w *StreamWriter) PreparePage(ctx context.Context, page *Page) (*PreparedPa
 		return nil, fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
 	}
 	var data []byte
+	var rawBufHolder *bytes.Buffer
 	var precompressed []byte
 	var precompHolder *compressionBuffer
 	var precompCRC uint32
@@ -1718,20 +1716,25 @@ func (w *StreamWriter) PreparePage(ctx context.Context, page *Page) (*PreparedPa
 			return nil, preErr
 		}
 		if hasPrecomp && precompMethod == zip.Store {
-			data = bytes.Clone(buf.Bytes())
+			data = buf.Bytes()
+			rawBufHolder = buf
 			precompressed = data
 		} else if !hasPrecomp {
-			data = bytes.Clone(buf.Bytes())
+			data = buf.Bytes()
+			rawBufHolder = buf
+		} else {
+			releaseEncodeBuffer(buf)
 		}
 	} else {
-		data = bytes.Clone(buf.Bytes())
+		data = buf.Bytes()
+		rawBufHolder = buf
 	}
-	releaseEncodeBuffer(buf)
 	deferredGIDs, unresolved := w.collectPreparedDeferredGIDs(encoded.glyphUsages)
 	return &PreparedPage{
 		page:             value,
 		encodedPart:      encodedPart,
 		data:             data,
+		rawBufHolder:     rawBufHolder,
 		rawLen:           rawLen,
 		precompressed:    precompressed,
 		precompHolder:    precompHolder,
@@ -1795,7 +1798,60 @@ func (w *StreamWriter) AddPage(ctx context.Context, page *Page) (string, error) 
 	if err := w.lock(ctx); err != nil {
 		return "", err
 	}
+	if len(w.allPages) >= w.limits.MaxPageCount {
+		w.mu.Unlock()
+		return "", fmt.Errorf("%w: stream page count", ErrLimit)
+	}
+	startDoc := w.currentDoc
+	var docPart string
+	if startDoc < 0 {
+		var err error
+		docPart, err = w.newNameLocked("/Documents/%d/FixedDoc.fdoc", ctx)
+		if err != nil {
+			w.mu.Unlock()
+			return "", err
+		}
+	} else {
+		docPart = w.documents[startDoc].Part
+	}
+	pattern := docPart[:strings.LastIndexByte(docPart, '/')+1] + "Pages/%d.fpage"
+	part, err := w.newNameLocked(pattern, ctx)
+	if err != nil {
+		w.mu.Unlock()
+		return "", err
+	}
+	reservedKey := strings.ToLower(part)
+	if w.reservedParts == nil {
+		w.reservedParts = make(map[string]bool, 4)
+	}
+	w.reservedParts[reservedKey] = true
+	w.mu.Unlock()
+	pageCopy := *page
+	pageCopy.Part = part
+	prepared, err := w.PreparePage(ctx, &pageCopy)
+	if err != nil {
+		w.mu.Lock()
+		delete(w.reservedParts, reservedKey)
+		w.mu.Unlock()
+		return "", err
+	}
+	defer prepared.releasePrecomp()
+	if err := w.lock(ctx); err != nil {
+		w.mu.Lock()
+		delete(w.reservedParts, reservedKey)
+		w.mu.Unlock()
+		return "", err
+	}
 	defer w.mu.Unlock()
+	delete(w.reservedParts, reservedKey)
+	docStable := startDoc >= 0 && w.currentDoc == startDoc || startDoc < 0 && (w.currentDoc < 0 || w.documents[w.currentDoc].Part == docPart)
+	if docStable && w.availableLocked(part) == nil {
+		writtenPart, addErr := w.addPageCoreLocked(ctx, prepared.page, prepared)
+		if addErr == nil {
+			w.commitNameLocked(pattern, writtenPart)
+		}
+		return writtenPart, addErr
+	}
 	return w.addPageCoreLocked(ctx, *page, nil)
 }
 
@@ -3761,6 +3817,10 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 		}
 	} else {
 		writeErr = w.writePartLocked(ctx, part, fixedContentType("fixedpage"), data, true)
+		if writeErr == nil && usePrepared {
+			prepared.releasePrecomp()
+			prepared.ready = false
+		}
 	}
 	if writeErr != nil {
 		if implicitDoc || w.earlyContentTypes {
@@ -4458,15 +4518,11 @@ func (w *StreamWriter) writeZIPPayloadLocked(ctx context.Context, entryName stri
 	precompressed := isPrecompressedMediaEntry(entryName)
 	if w.earlyContentTypes && w.compression == CompressionDeflate && !precompressed && len(data) <= compressionBufferLimit {
 		if w.deflater == nil {
-			fw, err := acquireFlateWriter(flate.DefaultCompression)
-			if err != nil {
-				return err
-			}
-			w.deflater = fw
+			w.deflater = gfxgo.AcquireFlateWriter(io.Discard, zipFlateDefaultLevel)
 		}
 		w.candidate.reset(compressionBufferLimit)
 		w.deflater.Reset(&w.candidate)
-		copyErr := writeCompressionInput(w.deflater, bytes.NewReader(data), w.copyBuf, ctx)
+		copyErr := writeCompressionBytes(w.deflater, data, len(w.copyBuf), ctx)
 		closeErr := w.deflater.Close()
 		if err := checkContext(ctx); err != nil {
 			return err
@@ -4493,7 +4549,7 @@ func (w *StreamWriter) writeZIPPayloadLocked(ctx context.Context, entryName stri
 			if err != nil {
 				return err
 			}
-			return writeCompressionInput(writer, bytes.NewReader(payload), w.copyBuf, ctx)
+			return writeCompressionBytes(writer, payload, len(w.copyBuf), ctx)
 		}
 	}
 	return writeZIPBufferEntry(ctx, w.archive, header, data, w.compression, w.optimizer, &w.candidate, w.copyBuf)
@@ -5630,7 +5686,7 @@ func (w *StreamWriter) newNameLocked(pattern string, ctx context.Context) (strin
 		}
 		index++
 		part := prefix + strconv.Itoa(index) + suffix
-		if w.availableLocked(part) == nil {
+		if w.availableLocked(part) == nil && !w.reservedParts[strings.ToLower(part)] {
 			return part, nil
 		}
 	}
@@ -5648,11 +5704,11 @@ func (w *StreamWriter) commitNameLocked(pattern, part string) {
 // releasePoolsLocked 幂等归还流式写出器借用的flate压缩器与写入缓冲区，调用方须持有写出器锁
 func (w *StreamWriter) releasePoolsLocked() {
 	if w.optimizer != nil {
-		releaseFlateWriter(flate.BestCompression, w.optimizer)
+		gfxgo.ReleaseFlateWriter(w.optimizer)
 		w.optimizer = nil
 	}
 	if w.deflater != nil {
-		releaseFlateWriter(flate.DefaultCompression, w.deflater)
+		gfxgo.ReleaseFlateWriter(w.deflater)
 		w.deflater = nil
 	}
 	if w.copyBufHolder != nil {
@@ -5662,14 +5718,22 @@ func (w *StreamWriter) releasePoolsLocked() {
 	}
 }
 
-// releasePrecomp 幂等归还预备页面持有的池化压缩输出缓冲区
+// releasePrecomp 幂等归还预备页面持有的池化压缩输出与原始编码缓冲区
 func (p *PreparedPage) releasePrecomp() {
-	if p == nil || p.precompHolder == nil {
+	if p == nil {
 		return
 	}
-	releasePrecompBuffer(p.precompHolder)
-	p.precompHolder = nil
-	p.precompressed = nil
+	if p.precompHolder != nil {
+		releasePrecompBuffer(p.precompHolder)
+		p.precompHolder = nil
+		p.precompressed = nil
+	}
+	if p.rawBufHolder != nil {
+		releaseEncodeBuffer(p.rawBufHolder)
+		p.rawBufHolder = nil
+		p.data = nil
+		p.precompressed = nil
+	}
 }
 
 // acquirePrecompBuffer 从对象池借用并重置预压缩输出缓冲区
@@ -5691,7 +5755,7 @@ func releasePrecompBuffer(cb *compressionBuffer) {
 	precompBufPool.Put(cb)
 }
 
-// precompressPagePayload 使用池化Deflate写入器与压缩缓冲无锁预压缩单页数据并计算CRC32，供StreamWriter直接CreateRaw落盘
+// precompressPagePayload 使用池化高速Deflate写入器与压缩缓冲无锁预压缩单页数据并计算CRC32，供StreamWriter直接CreateRaw落盘
 // 入参: ctx 已规范化取消Context, data 未压缩FixedPage字节, mode 压缩策略
 // 返回: *compressionBuffer 仅在zip.Deflate时持有的池化缓冲, []byte 最终ZIP条目载荷, uint32 CRC32校验值, uint16 ZIP压缩方法, bool 是否成功预压缩, error 取消错误
 func precompressPagePayload(ctx context.Context, data []byte, mode Compression) (*compressionBuffer, []byte, uint32, uint16, bool, error) {
@@ -5705,25 +5769,19 @@ func precompressPagePayload(ctx context.Context, data []byte, mode Compression) 
 	if err != nil {
 		return nil, nil, 0, 0, false, err
 	}
-	level := flate.DefaultCompression
+	level := zipFlateDefaultLevel
 	if mode == CompressionOptimize {
-		level = flate.BestCompression
+		level = gfxgo.FlateBestCompression
 	}
-	fw, err := acquireFlateWriter(level)
-	if err != nil {
-		return nil, nil, 0, 0, false, nil
-	}
-	copyBufHolder := acquireWriteCopyBuf()
 	limit := compressionBufferLimit
 	if mode == CompressionOptimize && len(data) > 0 && len(data)-1 < limit {
 		limit = len(data) - 1
 	}
 	out := acquirePrecompBuffer(limit)
-	fw.Reset(out)
-	writeErr := writeCompressionInput(fw, bytes.NewReader(data), *copyBufHolder, ctx)
+	fw := gfxgo.AcquireFlateWriter(out, level)
+	writeErr := writeCompressionBytes(fw, data, 32<<10, ctx)
 	closeErr := fw.Close()
-	releaseFlateWriter(level, fw)
-	releaseWriteCopyBuf(copyBufHolder)
+	gfxgo.ReleaseFlateWriter(fw)
 	if err := checkContext(ctx); err != nil {
 		releasePrecompBuffer(out)
 		return nil, nil, 0, 0, false, err

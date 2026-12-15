@@ -1229,28 +1229,128 @@ func (r *Reader) readDocumentReferences() ([]string, error) {
 // 入参: ctx 取消Context
 // 返回: []string 唯一文档URI, error 序列、引用、取消或读取错误
 func (r *Reader) readDocumentReferencesContext(ctx context.Context) ([]string, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if r.fixedXML == nil {
+		typeName, err := r.pkg.contentType(r.sequence)
+		if err != nil {
+			return nil, &PartError{Part: r.sequence, Err: err}
+		}
+		if !matchStandardContentType(r.format, typeName, fixedContentType("fixeddocumentsequence")) {
+			return nil, &PartError{Part: r.sequence, Err: fmt.Errorf("%w: unexpected content type %q", ErrInvalid, typeName)}
+		}
+		doc, root, err := r.pkg.readXMLPartFlat(r.sequence, ctx, r.limits)
+		if err != nil {
+			return nil, &PartError{Part: r.sequence, Err: err}
+		}
+		if doc != nil {
+			nsID := formatFlatNSID(r.format)
+			keyNSID := formatFlatKeyNSID(r.format)
+			if !doc.hasMCE && !doc.hasNonWSText && doc.root >= 0 && doc.namespacesUnderstood(nsID, keyNSID) {
+				parts, ok, ferr := parseDocumentReferencesFlat(ctx, doc, r.sequence, nsID)
+				if ok {
+					releaseFlatXMLDoc(doc)
+					return parts, ferr
+				}
+			}
+			root, err = doc.toXMLElement(ctx)
+			releaseFlatXMLDoc(doc)
+			if err != nil {
+				return nil, &PartError{Part: r.sequence, Err: err}
+			}
+		}
+		root, err = r.validateFixedRoot(r.sequence, "FixedDocumentSequence", root, ctx)
+		if err != nil {
+			return nil, err
+		}
+		return extractDocumentReferences(ctx, r.sequence, root)
+	}
 	root, err := r.readFixedPartLoader(r.sequence, "fixeddocumentsequence", "FixedDocumentSequence", nil, ctx)
 	if err != nil {
 		return nil, err
 	}
-	var parts []string
-	seenDocuments := make(map[string]bool)
+	return extractDocumentReferences(ctx, r.sequence, root)
+}
+
+// extractDocumentReferences 从已校验的FixedDocumentSequence树提取唯一文档部件列表
+// 入参: ctx 取消Context, sequence 文档序列部件URI, root 根节点
+// 返回: []string 唯一文档URI, error 引用或取消错误
+func extractDocumentReferences(ctx context.Context, sequence string, root *xmlElement) ([]string, error) {
+	parts := make([]string, 0, len(root.Children))
+	seenDocuments := make(map[string]bool, len(root.Children))
 	for _, child := range root.Children {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		part, err := referencePart(r.sequence, child)
+		part, err := referencePart(sequence, child)
 		if err != nil {
 			return nil, err
 		}
 		key := strings.ToLower(part)
 		if seenDocuments[key] {
-			return nil, &PartError{Part: r.sequence, Element: child.Name.Local, Err: fmt.Errorf("%w: duplicate document reference %s", ErrInvalid, part)}
+			return nil, &PartError{Part: sequence, Element: child.Name.Local, Err: fmt.Errorf("%w: duplicate document reference %s", ErrInvalid, part)}
 		}
 		seenDocuments[key] = true
 		parts = append(parts, part)
 	}
 	return parts, nil
+}
+
+// parseDocumentReferencesFlat 直接从无指针扁平XML表校验并提取FixedDocumentSequence文档引用，遇结构异常回退标准校验报错
+// 入参: ctx 取消Context, doc 无指针扁平文档, sequence 序列部件URI, nsID 方言命名空间编号
+// 返回: []string 唯一文档URI, bool 是否由快速路径处理, error 引用或取消错误
+func parseDocumentReferencesFlat(ctx context.Context, doc *flatXMLDoc, sequence string, nsID uint16) ([]string, bool, error) {
+	rn := &doc.nodes[doc.root]
+	if rn.spaceID != nsID || rn.localID != flatNameFixedDocumentSequence || rn.childCount == 0 {
+		return nil, false, nil
+	}
+	for i := rn.firstAttr; i < rn.firstAttr+rn.attrCount; i++ {
+		if doc.attrs[i].flags&flatAttrIsXMLNS == 0 {
+			return nil, false, nil
+		}
+	}
+	parts := make([]string, 0, rn.childCount)
+	seenDocuments := make(map[string]bool, rn.childCount)
+	for c := rn.firstChild; c >= 0; c = doc.nodes[c].nextSib {
+		if err := checkContext(ctx); err != nil {
+			return nil, true, err
+		}
+		cn := &doc.nodes[c]
+		if cn.spaceID != nsID || cn.localID != flatNameDocumentReference || cn.childCount != 0 {
+			return nil, false, nil
+		}
+		var srcAttr flatXMLAttr
+		hasSrc := false
+		for i := cn.firstAttr; i < cn.firstAttr+cn.attrCount; i++ {
+			a := doc.attrs[i]
+			if a.flags&flatAttrIsXMLNS != 0 {
+				continue
+			}
+			if a.spaceID != flatNSEmpty || a.localID != flatNameSource || hasSrc {
+				return nil, false, nil
+			}
+			srcAttr, hasSrc = a, true
+		}
+		if !hasSrc {
+			return nil, false, nil
+		}
+		target := doc.attrString(srcAttr)
+		if target == "" {
+			return nil, true, &PartError{Part: sequence, Element: "DocumentReference", Err: fmt.Errorf("%w: missing Source", ErrInvalid)}
+		}
+		part, err := resolvePart(sequence, target)
+		if err != nil {
+			return nil, true, &PartError{Part: sequence, Element: "DocumentReference", Err: err}
+		}
+		key := strings.ToLower(part)
+		if seenDocuments[key] {
+			return nil, true, &PartError{Part: sequence, Element: "DocumentReference", Err: fmt.Errorf("%w: duplicate document reference %s", ErrInvalid, part)}
+		}
+		seenDocuments[key] = true
+		parts = append(parts, part)
+	}
+	return parts, true, nil
 }
 
 // readDocument 读取单个固定文档并收集页面索引
@@ -1264,10 +1364,63 @@ func (r *Reader) readDocument(part string, seenPages map[string]bool) (Document,
 // 入参: ctx 取消Context, part 文档部件, seenPages 已引用页面
 // 返回: Document 文档索引, error 错误信息
 func (r *Reader) readDocumentContext(ctx context.Context, part string, seenPages map[string]bool) (Document, error) {
+	if err := checkContext(ctx); err != nil {
+		return Document{}, err
+	}
+	if r.fixedXML == nil {
+		typeName, err := r.pkg.contentType(part)
+		if err != nil {
+			return Document{}, &PartError{Part: part, Err: err}
+		}
+		if !matchStandardContentType(r.format, typeName, fixedContentType("fixeddocument")) {
+			return Document{}, &PartError{Part: part, Err: fmt.Errorf("%w: unexpected content type %q", ErrInvalid, typeName)}
+		}
+		docXML, root, err := r.pkg.readXMLPartFlat(part, ctx, r.limits)
+		if err != nil {
+			return Document{}, &PartError{Part: part, Err: err}
+		}
+		if docXML != nil {
+			nsID := formatFlatNSID(r.format)
+			keyNSID := formatFlatKeyNSID(r.format)
+			if !docXML.hasMCE && !docXML.hasNonWSText && docXML.root >= 0 && docXML.namespacesUnderstood(nsID, keyNSID) {
+				pages, ok, ferr := parseDocumentPagesFlat(ctx, docXML, part, r.format, nsID)
+				if ok {
+					releaseFlatXMLDoc(docXML)
+					if ferr != nil {
+						return Document{Part: part}, ferr
+					}
+					doc := Document{Part: part, Pages: make([]PageReference, 0, len(pages))}
+					for _, page := range pages {
+						if err := r.appendDocumentPage(&doc, page, seenPages); err != nil {
+							return doc, err
+						}
+					}
+					return doc, nil
+				}
+			}
+			root, err = docXML.toXMLElement(ctx)
+			releaseFlatXMLDoc(docXML)
+			if err != nil {
+				return Document{}, &PartError{Part: part, Err: err}
+			}
+		}
+		root, err = r.validateFixedRoot(part, "FixedDocument", root, ctx)
+		if err != nil {
+			return Document{}, err
+		}
+		return r.extractDocumentPages(ctx, part, root, seenPages)
+	}
 	root, err := r.readFixedPartLoader(part, "fixeddocument", "FixedDocument", nil, ctx)
 	if err != nil {
 		return Document{}, err
 	}
+	return r.extractDocumentPages(ctx, part, root, seenPages)
+}
+
+// extractDocumentPages 从已校验的FixedDocument树提取并追加页面引用索引
+// 入参: ctx 取消Context, part 文档部件URI, root 根节点, seenPages 已引用页面集合
+// 返回: Document 文档索引, error 页面引用或预算错误
+func (r *Reader) extractDocumentPages(ctx context.Context, part string, root *xmlElement, seenPages map[string]bool) (Document, error) {
 	doc := Document{Part: part}
 	for _, child := range root.Children {
 		if err := checkContext(ctx); err != nil {
@@ -1282,6 +1435,172 @@ func (r *Reader) readDocumentContext(ctx context.Context, part string, seenPages
 		}
 	}
 	return doc, nil
+}
+
+// parseDocumentPagesFlat 直接从无指针扁平XML表校验并提取FixedDocument页面引用与链接目标，遇结构异常回退标准校验报错
+// 入参: ctx 取消Context, doc 无指针扁平文档, source 文档部件URI, format 文档格式, nsID 方言命名空间编号
+// 返回: []PageReference 页面引用列表, bool 是否由快速路径处理, error 属性、名称或取消错误
+func parseDocumentPagesFlat(ctx context.Context, doc *flatXMLDoc, source string, format Format, nsID uint16) ([]PageReference, bool, error) {
+	rn := &doc.nodes[doc.root]
+	if rn.spaceID != nsID || rn.localID != flatNameFixedDocument || rn.childCount == 0 {
+		return nil, false, nil
+	}
+	for i := rn.firstAttr; i < rn.firstAttr+rn.attrCount; i++ {
+		if doc.attrs[i].flags&flatAttrIsXMLNS == 0 {
+			return nil, false, nil
+		}
+	}
+	pages := make([]PageReference, 0, rn.childCount)
+	var seenNames map[string]struct{}
+	for c := rn.firstChild; c >= 0; c = doc.nodes[c].nextSib {
+		if err := checkContext(ctx); err != nil {
+			return nil, true, err
+		}
+		cn := &doc.nodes[c]
+		if cn.spaceID != nsID || cn.localID != flatNamePageContent || cn.childCount > 1 {
+			return nil, false, nil
+		}
+		var srcAttr, widthAttr, heightAttr flatXMLAttr
+		var hasSrc, hasWidth, hasHeight bool
+		for i := cn.firstAttr; i < cn.firstAttr+cn.attrCount; i++ {
+			a := doc.attrs[i]
+			if a.flags&flatAttrIsXMLNS != 0 {
+				continue
+			}
+			if a.spaceID != flatNSEmpty {
+				return nil, false, nil
+			}
+			switch a.localID {
+			case flatNameSource:
+				if hasSrc {
+					return nil, false, nil
+				}
+				srcAttr, hasSrc = a, true
+			case flatNameWidth:
+				if hasWidth {
+					return nil, false, nil
+				}
+				widthAttr, hasWidth = a, true
+			case flatNameHeight:
+				if hasHeight {
+					return nil, false, nil
+				}
+				heightAttr, hasHeight = a, true
+			default:
+				return nil, false, nil
+			}
+		}
+		if !hasSrc {
+			return nil, false, nil
+		}
+		var linkTargets []string
+		if cn.childCount == 1 {
+			ltContainer := &doc.nodes[cn.firstChild]
+			if ltContainer.spaceID != nsID || ltContainer.localID != flatNamePageContentLinkTargets || ltContainer.childCount == 0 {
+				return nil, false, nil
+			}
+			for i := ltContainer.firstAttr; i < ltContainer.firstAttr+ltContainer.attrCount; i++ {
+				if doc.attrs[i].flags&flatAttrIsXMLNS == 0 {
+					return nil, false, nil
+				}
+			}
+			linkTargets = make([]string, 0, ltContainer.childCount)
+			for t := ltContainer.firstChild; t >= 0; t = doc.nodes[t].nextSib {
+				tn := &doc.nodes[t]
+				if tn.spaceID != nsID || tn.localID != flatNameLinkTarget || tn.childCount != 0 {
+					return nil, false, nil
+				}
+				var nameAttr flatXMLAttr
+				hasName := false
+				for i := tn.firstAttr; i < tn.firstAttr+tn.attrCount; i++ {
+					a := doc.attrs[i]
+					if a.flags&flatAttrIsXMLNS != 0 {
+						continue
+					}
+					if a.spaceID != flatNSEmpty || a.localID != flatNameName || hasName {
+						return nil, false, nil
+					}
+					nameAttr, hasName = a, true
+				}
+				if !hasName {
+					return nil, false, nil
+				}
+				identifier := format != FormatOpenXPS
+				rawBytes := doc.attrBytes(nameAttr)
+				valBytes := rawBytes
+				if identifier {
+					valBytes = bytes.Trim(rawBytes, " \t\r\n")
+				}
+				valView := bytesViewString(valBytes)
+				if !fixedNamePattern(valView) || identifier && !xmlNCName(valView) {
+					return nil, true, &PartError{Part: source, Element: "FixedDocument", Err: fmt.Errorf("%w: invalid or duplicate Name %q on LinkTarget", ErrInvalid, string(rawBytes))}
+				}
+				if identifier {
+					if seenNames == nil {
+						seenNames = make(map[string]struct{}, ltContainer.childCount)
+					}
+					if _, dup := seenNames[valView]; dup {
+						return nil, true, &PartError{Part: source, Element: "FixedDocument", Err: fmt.Errorf("%w: invalid or duplicate Name %q on LinkTarget", ErrInvalid, string(rawBytes))}
+					}
+					nameCopy := string(valBytes)
+					seenNames[nameCopy] = struct{}{}
+					linkTargets = append(linkTargets, nameCopy)
+				} else {
+					linkTargets = append(linkTargets, string(valBytes))
+				}
+			}
+		}
+		target := doc.attrString(srcAttr)
+		if target == "" {
+			return nil, true, &PartError{Part: source, Element: "PageContent", Err: fmt.Errorf("%w: missing Source", ErrInvalid)}
+		}
+		part, err := resolvePart(source, target)
+		if err != nil {
+			return nil, true, &PartError{Part: source, Element: "PageContent", Err: err}
+		}
+		page := PageReference{Part: part, LinkTargets: linkTargets}
+		if hasWidth {
+			value, err := xmlNumber(doc.attrView(widthAttr))
+			if err != nil || value < 1 {
+				return nil, true, &PartError{Part: source, Element: "PageContent", Err: fmt.Errorf("%w: invalid Width", ErrInvalid)}
+			}
+			page.Width = value
+		}
+		if hasHeight {
+			value, err := xmlNumber(doc.attrView(heightAttr))
+			if err != nil || value < 1 {
+				return nil, true, &PartError{Part: source, Element: "PageContent", Err: fmt.Errorf("%w: invalid Height", ErrInvalid)}
+			}
+			page.Height = value
+		}
+		pages = append(pages, page)
+	}
+	return pages, true, nil
+}
+
+// validateFixedRoot 对已解码的固定布局XML树执行MCE预处理、根名称、结构与名称校验
+// 入参: part 部件URI, rootName 预期根本地名, root 原始根节点, ctx 取消Context
+// 返回: *xmlElement 预处理后的根节点, error 预处理、结构、名称或取消错误
+func (r *Reader) validateFixedRoot(part, rootName string, root *xmlElement, ctx context.Context) (*xmlElement, error) {
+	namespace := formatNamespace(r.format)
+	var err error
+	root, err = preprocessXMLContext(root, []string{namespace, formatKeyNamespace(r.format)}, ctx)
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	if root.Name.Space != namespace || root.Name.Local != rootName {
+		return nil, &PartError{Part: part, Element: root.Name.Local, Err: fmt.Errorf("%w: unexpected root {%s}%s", ErrInvalid, root.Name.Space, root.Name.Local)}
+	}
+	if err := validateFixedStructure(root, r.format); err != nil {
+		return nil, &PartError{Part: part, Element: root.Name.Local, Err: err}
+	}
+	if err := validateFixedNames(root, r.format); err != nil {
+		return nil, &PartError{Part: part, Element: root.Name.Local, Err: err}
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	return root, nil
 }
 
 // appendDocumentPage 将已校验引用加入文档及全局索引，限制总页数并排除跨文档重复页面
@@ -1402,63 +1721,56 @@ func (r *Reader) readPagePartHeader(part string, load xmlPartLoader, ctx context
 	return parsePageHeader(root, part, r.format)
 }
 
-// xmlNamespacesUnderstood 检查解码收集的命名空间是否全部属于允许的页面与资源键命名空间集合
-// 入参: namespaces 树中出现的命名空间列表, ns 固定布局命名空间, keyNS 资源字典键命名空间
-// 返回: bool 是否全部受理解
-func xmlNamespacesUnderstood(namespaces []string, ns, keyNS string) bool {
-	for _, item := range namespaces {
-		if item != ns && item != keyNS {
-			return false
-		}
-	}
-	return true
-}
-
-// validateFixedPageRootFast 仅校验无字典FixedPage根元素自身属性白名单、重复性与必需字段，子元素校验融入单遍场景解析
-// 入参: root 已完成UTF-8解码的FixedPage根节点, ns 期望固定布局命名空间
+// validateFixedPageRootFlat 校验无指针扁平表中的FixedPage根属性白名单、重复性、必需字段与直接子元素
+// 入参: doc 无指针扁平XML文档, nsID 期望固定布局命名空间编号
 // 返回: error 结构或属性错误
-func validateFixedPageRootFast(root *xmlElement, ns string) error {
-	if root == nil || root.Name.Space != ns || root.Name.Local != "FixedPage" {
+func validateFixedPageRootFlat(doc *flatXMLDoc, nsID uint16) error {
+	if doc == nil || doc.root < 0 {
 		return fmt.Errorf("%w: invalid fixed structure namespace", ErrInvalid)
 	}
-	if !xmlWhitespace(root.Text) {
+	rn := &doc.nodes[doc.root]
+	if rn.spaceID != nsID || rn.localID != flatNameFixedPage {
+		return fmt.Errorf("%w: invalid fixed structure namespace", ErrInvalid)
+	}
+	if rn.textLen > 0 && !xmlWhitespaceBytes(doc.nodeTextBytes(rn)) {
 		return fmt.Errorf("%w: unexpected text in FixedPage", ErrInvalid)
 	}
 	var seenMask uint8
-	for _, attr := range root.Attr {
-		if attr.Name.Space == xmlnsNamespace || attr.Name == (xml.Name{Local: "xmlns"}) {
+	for i := rn.firstAttr; i < rn.firstAttr+rn.attrCount; i++ {
+		a := doc.attrs[i]
+		if a.flags&flatAttrIsXMLNS != 0 {
 			continue
 		}
-		if attr.Name == (xml.Name{Space: xmlNamespace, Local: "lang"}) {
+		if a.spaceID == flatNSXML && a.localID == flatNameLang {
 			if seenMask&1 != 0 {
-				return fmt.Errorf("%w: duplicate attribute {%s}%s on FixedPage", ErrInvalid, attr.Name.Space, attr.Name.Local)
+				return fmt.Errorf("%w: duplicate attribute {%s}lang on FixedPage", ErrInvalid, xmlNamespace)
 			}
 			seenMask |= 1
-			if !fixedLanguageTag(attr.Value) {
+			if !fixedLanguageTag(doc.attrView(a)) {
 				return fmt.Errorf("%w: invalid xml:lang on FixedPage", ErrInvalid)
 			}
 			continue
 		}
-		if attr.Name.Space != "" {
-			return fmt.Errorf("%w: unexpected attribute {%s}%s on FixedPage", ErrInvalid, attr.Name.Space, attr.Name.Local)
+		if a.spaceID != flatNSEmpty {
+			return fmt.Errorf("%w: unexpected attribute {%s}%s on FixedPage", ErrInvalid, doc.nsString(a.spaceID), doc.nameString(a.localID))
 		}
 		var bit uint8
-		switch attr.Name.Local {
-		case "Width":
+		switch a.localID {
+		case flatNameWidth:
 			bit = 2
-		case "Height":
+		case flatNameHeight:
 			bit = 4
-		case "ContentBox":
+		case flatNameContentBox:
 			bit = 8
-		case "BleedBox":
+		case flatNameBleedBox:
 			bit = 16
-		case "Name":
+		case flatNameName:
 			bit = 32
 		default:
-			return fmt.Errorf("%w: unexpected attribute {%s}%s on FixedPage", ErrInvalid, attr.Name.Space, attr.Name.Local)
+			return fmt.Errorf("%w: unexpected attribute {%s}%s on FixedPage", ErrInvalid, doc.nsString(a.spaceID), doc.nameString(a.localID))
 		}
 		if seenMask&bit != 0 {
-			return fmt.Errorf("%w: duplicate attribute {%s}%s on FixedPage", ErrInvalid, attr.Name.Space, attr.Name.Local)
+			return fmt.Errorf("%w: duplicate attribute {%s}%s on FixedPage", ErrInvalid, doc.nsString(a.spaceID), doc.nameString(a.localID))
 		}
 		seenMask |= bit
 	}
@@ -1471,35 +1783,112 @@ func validateFixedPageRootFast(root *xmlElement, ns string) error {
 	if seenMask&1 == 0 {
 		return fmt.Errorf("%w: missing xml:lang on FixedPage", ErrInvalid)
 	}
-	for _, child := range root.Children {
-		if child == nil || child.Name.Space != ns {
+	for c := rn.firstChild; c >= 0; c = doc.nodes[c].nextSib {
+		cn := &doc.nodes[c]
+		if cn.spaceID != nsID {
 			return fmt.Errorf("%w: invalid child namespace in FixedPage", ErrInvalid)
 		}
-		switch child.Name.Local {
-		case "Path", "Glyphs", "Canvas":
+		switch cn.localID {
+		case flatNamePath, flatNameGlyphs, flatNameCanvas:
 		default:
-			return fmt.Errorf("%w: unexpected child %s in FixedPage", ErrInvalid, child.Name.Local)
+			return fmt.Errorf("%w: unexpected child %s in FixedPage", ErrInvalid, doc.nameString(cn.localID))
 		}
 	}
 	return nil
 }
 
-// readPageForWalk 为Walk独占场景遍历加载单页，采用池化XML块Arena与无字典2遍融合解析并在返回前立即归还XML树
+// parsePageHeaderFlat 从无指针扁平FixedPage根节点零拷贝解析页面尺寸、语言、名称与内容/出血区域
+// 入参: doc 无指针扁平文档, part 页面URI, format 文档格式
+// 返回: *Page 页面头信息, error 数值、区域词法或尺寸错误
+func parsePageHeaderFlat(doc *flatXMLDoc, part string, format Format) (*Page, error) {
+	rn := &doc.nodes[doc.root]
+	page := &Page{Format: format, Part: part}
+	var contentBoxAttr, bleedBoxAttr flatXMLAttr
+	var hasWidth, hasHeight, hasContentBox, hasBleedBox bool
+	for i := rn.firstAttr; i < rn.firstAttr+rn.attrCount; i++ {
+		a := doc.attrs[i]
+		if a.flags&flatAttrIsXMLNS != 0 {
+			continue
+		}
+		if a.spaceID == flatNSXML && a.localID == flatNameLang {
+			page.Language = internFlatAttrConst(bytes.Trim(doc.attrBytes(a), " \t\r\n"))
+			continue
+		}
+		if a.spaceID != flatNSEmpty {
+			continue
+		}
+		switch a.localID {
+		case flatNameWidth:
+			value, err := xmlNumber(doc.attrView(a))
+			if err != nil || value < 1 {
+				return nil, &PartError{Part: part, Element: "FixedPage", Err: fmt.Errorf("%w: invalid Width", ErrInvalid)}
+			}
+			page.Width, hasWidth = value, true
+		case flatNameHeight:
+			value, err := xmlNumber(doc.attrView(a))
+			if err != nil || value < 1 {
+				return nil, &PartError{Part: part, Element: "FixedPage", Err: fmt.Errorf("%w: invalid Height", ErrInvalid)}
+			}
+			page.Height, hasHeight = value, true
+		case flatNameName:
+			page.Name = doc.attrString(a)
+		case flatNameContentBox:
+			contentBoxAttr, hasContentBox = a, true
+		case flatNameBleedBox:
+			bleedBoxAttr, hasBleedBox = a, true
+		}
+	}
+	if !hasWidth {
+		return nil, &PartError{Part: part, Element: "FixedPage", Err: fmt.Errorf("%w: invalid Width", ErrInvalid)}
+	}
+	if !hasHeight {
+		return nil, &PartError{Part: part, Element: "FixedPage", Err: fmt.Errorf("%w: invalid Height", ErrInvalid)}
+	}
+	page.ContentBox = Rect{Width: page.Width, Height: page.Height}
+	page.BleedBox = page.ContentBox
+	if hasContentBox {
+		box, err := parsePageBox(doc.attrView(contentBoxAttr), false)
+		if err != nil {
+			return nil, &PartError{Part: part, Element: "FixedPage", Err: fmt.Errorf("ContentBox: %w", err)}
+		}
+		if box.X >= 0 && box.Y >= 0 && box.X < page.Width && box.Y < page.Height && box.Width <= page.Width-box.X && box.Height <= page.Height-box.Y {
+			page.ContentBox = box
+			page.HasContentBox = true
+		} else {
+			page.Diagnostics = append(page.Diagnostics, Diagnostic{Part: part, Element: "FixedPage", Attribute: "ContentBox", Message: "invalid page box; page bounds used"})
+		}
+	}
+	if hasBleedBox {
+		box, err := parsePageBox(doc.attrView(bleedBoxAttr), true)
+		if err != nil {
+			return nil, &PartError{Part: part, Element: "FixedPage", Err: fmt.Errorf("BleedBox: %w", err)}
+		}
+		if box.X <= 0 && box.Y <= 0 && box.Width >= page.Width-box.X && box.Height >= page.Height-box.Y {
+			page.BleedBox = box
+			page.HasBleedBox = true
+		} else {
+			page.Diagnostics = append(page.Diagnostics, Diagnostic{Part: part, Element: "FixedPage", Attribute: "BleedBox", Message: "invalid page box; page bounds used"})
+		}
+	}
+	return page, nil
+}
+
+// readPageHeaderFlatOrXML 优先用无指针扁平XML表读取并校验FixedPage页头，含MCE或资源字典时按需转xmlElement回退
 // 入参: ctx 取消Context, index 全局零基页号（负值表示按part加载）, part 可选页面部件URI
-// 返回: *Page 独占只读页面场景（不持有XML树引用）, error 读取、结构、资源、预算或取消错误
-func (r *Reader) readPageForWalk(ctx context.Context, index int, part string) (*Page, error) {
+// 返回: *Page 已校验页面头, *flatXMLDoc 扁平XML句柄（非nil时调用方须归还）, error 状态、读取、结构或取消错误
+func (r *Reader) readPageHeaderFlatOrXML(ctx context.Context, index int, part string) (*Page, *flatXMLDoc, error) {
 	if err := checkContext(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if r.closed {
-		return nil, ErrClosed
+		return nil, nil, ErrClosed
 	}
 	if r.pkg == nil {
-		return nil, fmt.Errorf("%w: uninitialized reader", ErrInvalid)
+		return nil, nil, fmt.Errorf("%w: uninitialized reader", ErrInvalid)
 	}
 	if index >= 0 {
 		if index >= len(r.pages) {
-			return nil, fmt.Errorf("%w: page index out of range: %d", ErrInvalid, index)
+			return nil, nil, fmt.Errorf("%w: page index out of range: %d", ErrInvalid, index)
 		}
 		part = r.pages[index].Part
 	}
@@ -1511,81 +1900,103 @@ func (r *Reader) readPageForWalk(ctx context.Context, index int, part string) (*
 		} else {
 			page, err = r.readPagePartHeader(part, nil, ctx)
 		}
-		if err != nil {
-			return nil, err
-		}
-		return r.readPageSceneContentModeWithOptions(page, false, true, true, nil, ctx)
+		return page, nil, err
 	}
 	canonical, err := opcPartName(part)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	typeName, err := r.pkg.contentType(canonical)
 	if err != nil {
-		return nil, &PartError{Part: canonical, Err: err}
+		return nil, nil, &PartError{Part: canonical, Err: err}
 	}
 	if !matchStandardContentType(r.format, typeName, fixedContentType("fixedpage")) {
-		return nil, &PartError{Part: canonical, Err: fmt.Errorf("%w: unexpected content type %q", ErrInvalid, typeName)}
+		return nil, nil, &PartError{Part: canonical, Err: fmt.Errorf("%w: unexpected content type %q", ErrInvalid, typeName)}
 	}
-	root, arena, err := r.pkg.readXMLPartArena(canonical, ctx, r.limits)
+	doc, root, err := r.pkg.readXMLPartFlat(canonical, ctx, r.limits)
 	if err != nil {
-		return nil, &PartError{Part: canonical, Err: err}
+		return nil, nil, &PartError{Part: canonical, Err: err}
 	}
-	defer releaseFastXMLArena(arena)
-	ns := formatNamespace(r.format)
-	keyNS := formatKeyNamespace(r.format)
-	if root.decoded != nil && !root.decoded.hasMCE && !root.decoded.hasResources && !root.decoded.hasNonWSText && root.Name.Space == ns && root.Name.Local == "FixedPage" && xmlNamespacesUnderstood(root.decoded.namespaces, ns, keyNS) {
-		if err := validateFixedPageRootFast(root, ns); err != nil {
-			return nil, &PartError{Part: canonical, Element: root.Name.Local, Err: err}
-		}
-		page, err := parsePageHeader(root, canonical, r.format)
-		if err != nil {
-			return nil, err
-		}
-		parser := newSceneParser(r.format, &resourceGraph{PagePart: canonical})
-		parser.skipPageElementCache = true
-		parser.shareSolid = true
-		parser.skipSourceLink = true
-		parser.fastCollectDeps = true
-		parser.checkNames = root.decoded.hasNames
-		if parser.checkNames {
-			if rawName, hasName := root.attribute("Name"); hasName {
-				checkedName, nameErr := parser.checkElementName(root, rawName)
-				if nameErr != nil {
-					return nil, nameErr
-				}
-				page.Name = checkedName
+	if doc != nil {
+		nsID := formatFlatNSID(r.format)
+		keyNSID := formatFlatKeyNSID(r.format)
+		if !doc.hasMCE && !doc.hasResources && !doc.hasNonWSText && doc.root >= 0 && doc.nodes[doc.root].spaceID == nsID && doc.nodes[doc.root].localID == flatNameFixedPage && doc.namespacesUnderstood(nsID, keyNSID) {
+			if err := validateFixedPageRootFlat(doc, nsID); err != nil {
+				releaseFlatXMLDoc(doc)
+				return nil, nil, &PartError{Part: canonical, Element: "FixedPage", Err: err}
 			}
+			page, err := parsePageHeaderFlat(doc, canonical, r.format)
+			if err != nil {
+				releaseFlatXMLDoc(doc)
+				return nil, nil, err
+			}
+			return page, doc, nil
 		}
-		page.Elements, err = parser.parseContext(ctx, root)
+		root, err = doc.toXMLElement(ctx)
+		releaseFlatXMLDoc(doc)
 		if err != nil {
-			return nil, err
+			return nil, nil, &PartError{Part: canonical, Err: err}
 		}
-		if _, err := r.validateRequiredResourcesList(ctx, page.Part, parser.deps); err != nil {
-			return nil, err
-		}
-		page.root = nil
-		page.resources = nil
-		return page, checkContext(ctx)
 	}
-	root, err = preprocessXMLContext(root, []string{ns, keyNS}, ctx)
+	root, err = r.validateFixedRoot(canonical, "FixedPage", root, ctx)
 	if err != nil {
-		return nil, &PartError{Part: canonical, Err: err}
-	}
-	if root.Name.Space != ns || root.Name.Local != "FixedPage" {
-		return nil, &PartError{Part: canonical, Element: root.Name.Local, Err: fmt.Errorf("%w: unexpected root {%s}%s", ErrInvalid, root.Name.Space, root.Name.Local)}
-	}
-	if err := validateFixedStructure(root, r.format); err != nil {
-		return nil, &PartError{Part: canonical, Element: root.Name.Local, Err: err}
-	}
-	if err := validateFixedNames(root, r.format); err != nil {
-		return nil, &PartError{Part: canonical, Element: root.Name.Local, Err: err}
+		return nil, nil, err
 	}
 	page, err := parsePageHeader(root, canonical, r.format)
 	if err != nil {
+		return nil, nil, err
+	}
+	return page, nil, nil
+}
+
+// completeFlatPageScene 从无指针扁平XML文档单遍物化页面场景并校验必需资源依赖，全程零xmlElement分配
+// 入参: ctx 取消Context, page 已校验页头, doc 无指针扁平文档, readOnly 是否允许复用只读纯色画刷, skipSourceLink 是否解除源节点链接, sceneArena 可选页级场景Arena
+// 返回: *Page 完整页面场景, error 名称、资源、场景或取消错误
+func (r *Reader) completeFlatPageScene(ctx context.Context, page *Page, doc *flatXMLDoc, readOnly, skipSourceLink bool, sceneArena *sceneArena) (*Page, error) {
+	parser := newSceneParser(r.format, &resourceGraph{PagePart: page.Part})
+	parser.attachArena(sceneArena)
+	parser.skipPageElementCache = true
+	parser.shareSolid = readOnly
+	parser.skipSourceLink = skipSourceLink
+	parser.fastCollectDeps = true
+	parser.checkNames = doc.hasNames
+	if parser.checkNames {
+		if nameAttr, hasName := doc.findAttr(doc.root, flatNSEmpty, flatNameName); hasName {
+			checkedName, nameErr := parser.checkElementNameFlat(page.Part, "FixedPage", doc.attrBytes(nameAttr))
+			if nameErr != nil {
+				parser.syncArena()
+				return nil, nameErr
+			}
+			page.Name = checkedName
+		}
+	}
+	var err error
+	page.Elements, err = parser.parseFlatContext(ctx, doc)
+	parser.syncArena()
+	if err != nil {
 		return nil, err
 	}
-	page, err = r.readPageSceneContentModeWithOptions(page, false, true, true, nil, ctx)
+	if _, err := r.validateRequiredResourcesList(ctx, page.Part, parser.deps); err != nil {
+		return nil, err
+	}
+	page.root = nil
+	page.resources = nil
+	return page, checkContext(ctx)
+}
+
+// readPageForWalkArena 为Walk独占场景遍历加载单页并将场景结构直接落入可选页级池化sceneArena
+// 入参: ctx 取消Context, index 全局零基页号（负值表示按part加载）, part 可选页面部件URI, sceneArena 可选页级池化场景Arena
+// 返回: *Page 独占只读页面场景（不持有XML树引用）, error 读取、结构、资源、预算或取消错误
+func (r *Reader) readPageForWalkArena(ctx context.Context, index int, part string, sceneArena *sceneArena) (*Page, error) {
+	page, doc, err := r.readPageHeaderFlatOrXML(ctx, index, part)
+	if err != nil {
+		return nil, err
+	}
+	if doc != nil {
+		defer releaseFlatXMLDoc(doc)
+		return r.completeFlatPageScene(ctx, page, doc, true, true, sceneArena)
+	}
+	page, err = r.readPageSceneContentModeWithArena(page, false, true, true, nil, sceneArena, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1594,28 +2005,47 @@ func (r *Reader) readPageForWalk(ctx context.Context, index int, part string) (*
 	return page, nil
 }
 
+// readPageForStreamArena 在流式页面交付准备阶段借用页级sceneArena构建只读页面并保留资源图元数据
+// 入参: ctx 取消Context, pageIndex 零基全局页号, arena 页级池化场景Arena
+// 返回: *Page 只读页面, error 读取、解析、预算或取消错误
+func (r *Reader) readPageForStreamArena(ctx context.Context, pageIndex int, arena *sceneArena) (*Page, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	page, err := r.readPageHeader(pageIndex, nil, ctx)
+	if err != nil {
+		return nil, err
+	}
+	page.LinkTargets = slices.Clone(r.pages[pageIndex].LinkTargets)
+	return r.readPageSceneContentModeWithArena(page, false, true, false, nil, arena, ctx)
+}
+
 // readPageSceneContentMode 复用已校验的页面树绑定资源并构建场景，支持只读消费复用纯色画刷
 // 入参: page 私有页面头及源树, retainVisuals 是否保留视觉索引, readOnly 是否允许复用只读纯色画刷, dictionaries 字典读取器, ctx 取消Context
 // 返回: *Page 完整页面, error 资源、场景或取消错误
 func (r *Reader) readPageSceneContentMode(page *Page, retainVisuals, readOnly bool, dictionaries resourceLoader, ctx context.Context) (*Page, error) {
-	return r.readPageSceneContentModeWithOptions(page, retainVisuals, readOnly, false, dictionaries, ctx)
+	return r.readPageSceneContentModeWithArena(page, retainVisuals, readOnly, false, dictionaries, nil, ctx)
 }
 
-// readPageSceneContentModeWithOptions 复用已校验的页面树绑定资源并构建场景，无字典单页优先走单遍融合依赖收集
-// 入参: page 私有页面头及源树, retainVisuals 是否保留视觉索引, readOnly 是否允许复用只读纯色画刷, skipSourceLink 是否解除元素对XML节点引用, dictionaries 字典读取器, ctx 取消Context
+// readPageSceneContentModeWithArena 复用已校验的页面树绑定资源并在可选页级池化sceneArena中构建场景
+// 入参: page 私有页面头及源树, retainVisuals 是否保留视觉索引, readOnly 是否允许复用只读纯色画刷, skipSourceLink 是否解除元素对XML节点引用, dictionaries 字典读取器, sceneArena 可选页级场景Arena, ctx 取消Context
 // 返回: *Page 完整页面, error 资源、场景或取消错误
-func (r *Reader) readPageSceneContentModeWithOptions(page *Page, retainVisuals, readOnly, skipSourceLink bool, dictionaries resourceLoader, ctx context.Context) (*Page, error) {
+func (r *Reader) readPageSceneContentModeWithArena(page *Page, retainVisuals, readOnly, skipSourceLink bool, dictionaries resourceLoader, sceneArena *sceneArena, ctx context.Context) (*Page, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
 	if !retainVisuals && readOnly && skipSourceLink && dictionaries == nil && page.root != nil && page.root.decoded != nil && !page.root.decoded.hasMCE && !page.root.decoded.hasResources && !page.root.decoded.hasNonWSText {
 		parser := newSceneParser(r.format, &resourceGraph{PagePart: page.Part})
+		parser.attachArena(sceneArena)
 		parser.skipPageElementCache = true
 		parser.shareSolid = readOnly
 		parser.skipSourceLink = skipSourceLink
 		parser.fastCollectDeps = true
 		var err error
 		page.Elements, err = parser.parseContext(ctx, page.root)
+		parser.syncArena()
 		if err != nil {
 			return nil, err
 		}
@@ -1638,10 +2068,12 @@ func (r *Reader) readPageSceneContentModeWithOptions(page *Page, retainVisuals, 
 		return nil, err
 	}
 	parser := newSceneParser(r.format, page.resources)
+	parser.attachArena(sceneArena)
 	parser.skipPageElementCache = !retainVisuals
 	parser.shareSolid = readOnly
 	parser.skipSourceLink = skipSourceLink
 	page.Elements, err = parser.parseContext(ctx, page.root)
+	parser.syncArena()
 	if err != nil {
 		return nil, err
 	}
@@ -2849,7 +3281,17 @@ func (r *Reader) loadNamedLinkPage(ctx context.Context, pageIndex int) (*namedLi
 				close(call.done)
 				cache.mu.Unlock()
 			}()
-			page, err := r.readPageSceneLoaders(pageIndex, false, nil, nil, ctx)
+			page, doc, err := r.readPageHeaderFlatOrXML(ctx, pageIndex, "")
+			if err != nil {
+				loadErr = err
+				return
+			}
+			if doc != nil {
+				page, err = r.completeFlatPageScene(ctx, page, doc, false, true, nil)
+				releaseFlatXMLDoc(doc)
+			} else {
+				page, err = r.readPageSceneContentMode(page, false, false, nil, ctx)
+			}
 			if err != nil {
 				loadErr = err
 				return

@@ -19,12 +19,14 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
 	"math"
+	"math/bits"
 	"regexp"
 	"slices"
 	"strconv"
@@ -33,6 +35,7 @@ import (
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // xpsNamespace 等常量定义XPS、OpenXPS、XML及标记兼容性命名空间与专用媒体类型
@@ -45,6 +48,163 @@ const (
 	xmlnsNamespace              = "http://www.w3.org/2000/xmlns/"
 	mcNamespace                 = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 	xpsSignatureDefinitionsType = "application/xml"
+	xmlSWARLo01                 = uint64(0x0101010101010101)
+	xmlSWARLo20                 = uint64(0x2020202020202020)
+	xmlSWARHi80                 = uint64(0x8080808080808080)
+	flatXMLMaxPoolBytes         = 8 << 20
+	flatAttrInDecodeBuf         = uint32(1 << 0)
+	flatAttrIsXMLNS             = uint32(1 << 1)
+	flatAttrDefaultXMLNS        = uint32(1 << 2)
+	flatNodeHasText             = uint32(1 << 0)
+	flatNodeTextInDecodeBuf     = uint32(1 << 1)
+)
+
+// flatNSEmpty 等常量定义无指针扁平XML表的编译期静态命名空间URI编号
+const (
+	flatNSEmpty uint16 = iota
+	flatNSXPS
+	flatNSOpenXPS
+	flatNSXPSKey
+	flatNSOpenXPSKey
+	flatNSXML
+	flatNSXMLNS
+	flatNSMC
+	flatNSOPCRels
+	flatNSOPCTypes
+	flatNSDynamicBase
+)
+
+// flatNameEmpty 等常量定义无指针扁平XML表的编译期高频元素名与属性名编号
+const (
+	flatNameEmpty uint16 = iota
+	flatNameFixedPage
+	flatNameCanvas
+	flatNamePath
+	flatNameGlyphs
+	flatNameSolidColorBrush
+	flatNameImageBrush
+	flatNameLinearGradientBrush
+	flatNameRadialGradientBrush
+	flatNameVisualBrush
+	flatNameGradientStop
+	flatNameMatrixTransform
+	flatNamePathGeometry
+	flatNamePathFigure
+	flatNamePolyLineSegment
+	flatNamePolyBezierSegment
+	flatNamePolyQuadraticBezierSegment
+	flatNameArcSegment
+	flatNameResourceDictionary
+	flatNameFixedPageResources
+	flatNameCanvasResources
+	flatNameCanvasRenderTransform
+	flatNameCanvasClip
+	flatNameCanvasOpacityMask
+	flatNamePathData
+	flatNamePathFill
+	flatNamePathStroke
+	flatNamePathClip
+	flatNamePathRenderTransform
+	flatNamePathOpacityMask
+	flatNameGlyphsFill
+	flatNameGlyphsClip
+	flatNameGlyphsRenderTransform
+	flatNameGlyphsOpacityMask
+	flatNameFixedDocumentSequence
+	flatNameDocumentReference
+	flatNameFixedDocument
+	flatNamePageContent
+	flatNamePageContentLinkTargets
+	flatNameLinkTarget
+	flatNameRelationships
+	flatNameRelationship
+	flatNameTypes
+	flatNameDefault
+	flatNameOverride
+	flatNameFontUri
+	flatNameFontRenderingEmSize
+	flatNameOriginX
+	flatNameOriginY
+	flatNameUnicodeString
+	flatNameIndices
+	flatNameFill
+	flatNameStroke
+	flatNameStrokeThickness
+	flatNameStrokeDashArray
+	flatNameStrokeDashOffset
+	flatNameStrokeDashCap
+	flatNameStrokeStartLineCap
+	flatNameStrokeEndLineCap
+	flatNameStrokeLineJoin
+	flatNameStrokeMiterLimit
+	flatNameData
+	flatNameClip
+	flatNameRenderTransform
+	flatNameOpacity
+	flatNameOpacityMask
+	flatNameName
+	flatNameBidiLevel
+	flatNameIsSideways
+	flatNameStyleSimulations
+	flatNameCaretStops
+	flatNameDeviceFontName
+	flatNameWidth
+	flatNameHeight
+	flatNameContentBox
+	flatNameBleedBox
+	flatNameColor
+	flatNameOffset
+	flatNameImageSource
+	flatNameViewbox
+	flatNameViewport
+	flatNameViewboxUnits
+	flatNameViewportUnits
+	flatNameTileMode
+	flatNameTransform
+	flatNameMatrix
+	flatNameStartPoint
+	flatNameEndPoint
+	flatNamePoints
+	flatNamePoint
+	flatNameSize
+	flatNameRotationAngle
+	flatNameIsLargeArc
+	flatNameSweepDirection
+	flatNameIsClosed
+	flatNameIsFilled
+	flatNameIsStroked
+	flatNameFigures
+	flatNameFillRule
+	flatNameKey
+	flatNameSource
+	flatNameTarget
+	flatNameTargetMode
+	flatNameType
+	flatNameId
+	flatNameExtension
+	flatNamePartName
+	flatNameContentType
+	flatNameXML
+	flatNameXMLNS
+	flatNameLang
+	flatNameX
+	flatNameR
+	flatNameMC
+	flatNameIgnorable
+	flatNameFixedPageNavigateUri
+	flatNameRenderOptionsEdgeMode
+	flatNameAutomationPropertiesName
+	flatNameAutomationPropertiesHelpText
+	flatNameSnapsToDevicePixels
+	flatNameColorInterpolationMode
+	flatNameSpreadMethod
+	flatNameCenter
+	flatNameGradientOrigin
+	flatNameRadiusX
+	flatNameRadiusY
+	flatNameMappingMode
+	flatNameVisual
+	flatNameDynamicBase
 )
 
 // xmlDateTimePattern 匹配XML Schema dateTime词法结构，数值范围由xmlDateValue校验
@@ -62,8 +222,160 @@ var emptyXMLAttrs = []xml.Attr{}
 // fastXMLScratchPool 池化快速UTF-8 XML解析器的临时栈帧、属性暂存与实体解码缓冲
 var fastXMLScratchPool sync.Pool
 
-// fastXMLArenaPool 池化短生命周期快速UTF-8 XML解析器的节点与属性块Arena
-var fastXMLArenaPool sync.Pool
+// flatXMLDocPool 池化全标量无指针扁平XML文档表，Reset仅截断切片长度零clear
+var flatXMLDocPool sync.Pool
+
+// flatStaticResourcePrefix 等字节字面量供无指针扁平XML解析器零分配检测资源引用与属性后缀
+var (
+	flatStaticResourcePrefix = []byte("{StaticResource")
+	flatResourcesSuffix      = []byte(".Resources")
+)
+
+// flatStaticNSNames 将静态命名空间编号直接映射为编译期常量字符串
+var flatStaticNSNames = [flatNSDynamicBase]string{
+	flatNSEmpty:      "",
+	flatNSXPS:        xpsNamespace,
+	flatNSOpenXPS:    openXPSNamespace,
+	flatNSXPSKey:     xpsKeyNamespace,
+	flatNSOpenXPSKey: openXPSKeyNamespace,
+	flatNSXML:        xmlNamespace,
+	flatNSXMLNS:      xmlnsNamespace,
+	flatNSMC:         mcNamespace,
+	flatNSOPCRels:    opcRelsNS,
+	flatNSOPCTypes:   opcTypesNS,
+}
+
+// flatStaticNameStrings 将静态名称编号直接映射为编译期常量字符串
+var flatStaticNameStrings = [flatNameDynamicBase]string{
+	flatNameEmpty:                        "",
+	flatNameFixedPage:                    "FixedPage",
+	flatNameCanvas:                       "Canvas",
+	flatNamePath:                         "Path",
+	flatNameGlyphs:                       "Glyphs",
+	flatNameSolidColorBrush:              "SolidColorBrush",
+	flatNameImageBrush:                   "ImageBrush",
+	flatNameLinearGradientBrush:          "LinearGradientBrush",
+	flatNameRadialGradientBrush:          "RadialGradientBrush",
+	flatNameVisualBrush:                  "VisualBrush",
+	flatNameGradientStop:                 "GradientStop",
+	flatNameMatrixTransform:              "MatrixTransform",
+	flatNamePathGeometry:                 "PathGeometry",
+	flatNamePathFigure:                   "PathFigure",
+	flatNamePolyLineSegment:              "PolyLineSegment",
+	flatNamePolyBezierSegment:            "PolyBezierSegment",
+	flatNamePolyQuadraticBezierSegment:   "PolyQuadraticBezierSegment",
+	flatNameArcSegment:                   "ArcSegment",
+	flatNameResourceDictionary:           "ResourceDictionary",
+	flatNameFixedPageResources:           "FixedPage.Resources",
+	flatNameCanvasResources:              "Canvas.Resources",
+	flatNameCanvasRenderTransform:        "Canvas.RenderTransform",
+	flatNameCanvasClip:                   "Canvas.Clip",
+	flatNameCanvasOpacityMask:            "Canvas.OpacityMask",
+	flatNamePathData:                     "Path.Data",
+	flatNamePathFill:                     "Path.Fill",
+	flatNamePathStroke:                   "Path.Stroke",
+	flatNamePathClip:                     "Path.Clip",
+	flatNamePathRenderTransform:          "Path.RenderTransform",
+	flatNamePathOpacityMask:              "Path.OpacityMask",
+	flatNameGlyphsFill:                   "Glyphs.Fill",
+	flatNameGlyphsClip:                   "Glyphs.Clip",
+	flatNameGlyphsRenderTransform:        "Glyphs.RenderTransform",
+	flatNameGlyphsOpacityMask:            "Glyphs.OpacityMask",
+	flatNameFixedDocumentSequence:        "FixedDocumentSequence",
+	flatNameDocumentReference:            "DocumentReference",
+	flatNameFixedDocument:                "FixedDocument",
+	flatNamePageContent:                  "PageContent",
+	flatNamePageContentLinkTargets:       "PageContent.LinkTargets",
+	flatNameLinkTarget:                   "LinkTarget",
+	flatNameRelationships:                "Relationships",
+	flatNameRelationship:                 "Relationship",
+	flatNameTypes:                        "Types",
+	flatNameDefault:                      "Default",
+	flatNameOverride:                     "Override",
+	flatNameFontUri:                      "FontUri",
+	flatNameFontRenderingEmSize:          "FontRenderingEmSize",
+	flatNameOriginX:                      "OriginX",
+	flatNameOriginY:                      "OriginY",
+	flatNameUnicodeString:                "UnicodeString",
+	flatNameIndices:                      "Indices",
+	flatNameFill:                         "Fill",
+	flatNameStroke:                       "Stroke",
+	flatNameStrokeThickness:              "StrokeThickness",
+	flatNameStrokeDashArray:              "StrokeDashArray",
+	flatNameStrokeDashOffset:             "StrokeDashOffset",
+	flatNameStrokeDashCap:                "StrokeDashCap",
+	flatNameStrokeStartLineCap:           "StrokeStartLineCap",
+	flatNameStrokeEndLineCap:             "StrokeEndLineCap",
+	flatNameStrokeLineJoin:               "StrokeLineJoin",
+	flatNameStrokeMiterLimit:             "StrokeMiterLimit",
+	flatNameData:                         "Data",
+	flatNameClip:                         "Clip",
+	flatNameRenderTransform:              "RenderTransform",
+	flatNameOpacity:                      "Opacity",
+	flatNameOpacityMask:                  "OpacityMask",
+	flatNameName:                         "Name",
+	flatNameBidiLevel:                    "BidiLevel",
+	flatNameIsSideways:                   "IsSideways",
+	flatNameStyleSimulations:             "StyleSimulations",
+	flatNameCaretStops:                   "CaretStops",
+	flatNameDeviceFontName:               "DeviceFontName",
+	flatNameWidth:                        "Width",
+	flatNameHeight:                       "Height",
+	flatNameContentBox:                   "ContentBox",
+	flatNameBleedBox:                     "BleedBox",
+	flatNameColor:                        "Color",
+	flatNameOffset:                       "Offset",
+	flatNameImageSource:                  "ImageSource",
+	flatNameViewbox:                      "Viewbox",
+	flatNameViewport:                     "Viewport",
+	flatNameViewboxUnits:                 "ViewboxUnits",
+	flatNameViewportUnits:                "ViewportUnits",
+	flatNameTileMode:                     "TileMode",
+	flatNameTransform:                    "Transform",
+	flatNameMatrix:                       "Matrix",
+	flatNameStartPoint:                   "StartPoint",
+	flatNameEndPoint:                     "EndPoint",
+	flatNamePoints:                       "Points",
+	flatNamePoint:                        "Point",
+	flatNameSize:                         "Size",
+	flatNameRotationAngle:                "RotationAngle",
+	flatNameIsLargeArc:                   "IsLargeArc",
+	flatNameSweepDirection:               "SweepDirection",
+	flatNameIsClosed:                     "IsClosed",
+	flatNameIsFilled:                     "IsFilled",
+	flatNameIsStroked:                    "IsStroked",
+	flatNameFigures:                      "Figures",
+	flatNameFillRule:                     "FillRule",
+	flatNameKey:                          "Key",
+	flatNameSource:                       "Source",
+	flatNameTarget:                       "Target",
+	flatNameTargetMode:                   "TargetMode",
+	flatNameType:                         "Type",
+	flatNameId:                           "Id",
+	flatNameExtension:                    "Extension",
+	flatNamePartName:                     "PartName",
+	flatNameContentType:                  "ContentType",
+	flatNameXML:                          "xml",
+	flatNameXMLNS:                        "xmlns",
+	flatNameLang:                         "lang",
+	flatNameX:                            "x",
+	flatNameR:                            "r",
+	flatNameMC:                           "mc",
+	flatNameIgnorable:                    "Ignorable",
+	flatNameFixedPageNavigateUri:         "FixedPage.NavigateUri",
+	flatNameRenderOptionsEdgeMode:        "RenderOptions.EdgeMode",
+	flatNameAutomationPropertiesName:     "AutomationProperties.Name",
+	flatNameAutomationPropertiesHelpText: "AutomationProperties.HelpText",
+	flatNameSnapsToDevicePixels:          "SnapsToDevicePixels",
+	flatNameColorInterpolationMode:       "ColorInterpolationMode",
+	flatNameSpreadMethod:                 "SpreadMethod",
+	flatNameCenter:                       "Center",
+	flatNameGradientOrigin:               "GradientOrigin",
+	flatNameRadiusX:                      "RadiusX",
+	flatNameRadiusY:                      "RadiusY",
+	flatNameMappingMode:                  "MappingMode",
+	flatNameVisual:                       "Visual",
+}
 
 // xmlCommentPrefix 等只读字节字面量供快速UTF-8 XML扫描器零分配匹配标记定界符
 var (
@@ -398,14 +710,76 @@ type xmlDecodedMeta struct {
 	namespaces   []string
 }
 
-// fastXMLArena 保存单页短生命周期XML解析可复用的节点与属性分块缓冲，消费完成后须清零并归还对象池
-type fastXMLArena struct {
-	nodeChunks [][]xmlElement
-	attrChunks [][]xml.Attr
-	nodeChunk  int
-	nodeOff    int
-	attrChunk  int
-	attrOff    int
+// flatXMLNode 为纯整数40字节无指针XML节点，采用左孩子右兄弟链表消除Children切片分配
+type flatXMLNode struct {
+	spaceID    uint16
+	localID    uint16
+	flags      uint32
+	firstAttr  uint32
+	attrCount  uint32
+	firstChild int32
+	nextSib    int32
+	childCount uint32
+	textOff    uint32
+	textLen    uint32
+	nsScope    int32
+}
+
+// flatXMLAttr 为纯整数16字节无指针XML属性，通过偏移与标志位零拷贝指向源UTF-8或解码缓冲
+type flatXMLAttr struct {
+	spaceID uint16
+	localID uint16
+	flags   uint32
+	valOff  uint32
+	valLen  uint32
+}
+
+// flatXMLSpan 为纯整数8字节无指针字节区间描述符
+type flatXMLSpan struct {
+	off uint32
+	len uint32
+}
+
+// flatXMLNSBinding 为纯整数8字节无指针命名空间作用域链节点，免除逐层复制map
+type flatXMLNSBinding struct {
+	prev     int32
+	prefixID uint16
+	nsID     uint16
+}
+
+// flatXMLStackFrame 为纯整数无指针XML解析栈帧，记录当前节点、末孩子与分段文本位置
+type flatXMLStackFrame struct {
+	nodeIdx    int32
+	lastChild  int32
+	rawSpaceID uint16
+	rawLocalID uint16
+	scopeSize  uint16
+	_          uint16
+	textStart  uint32
+	textLen    uint32
+	flags      uint32
+}
+
+// flatXMLDoc 保存单份只读XML文档的全部无指针扁平表、解码缓冲与元数据标志，池化Reset仅[:0]零clear
+type flatXMLDoc struct {
+	src          []byte
+	zipBufHolder *[]byte
+	nodes        []flatXMLNode
+	attrs        []flatXMLAttr
+	decodeBuf    []byte
+	nsBindings   []flatXMLNSBinding
+	dynNameBuf   []byte
+	dynNames     []flatXMLSpan
+	dynNSBuf     []byte
+	dynNS        []flatXMLSpan
+	seenNS       []uint16
+	stack        []flatXMLStackFrame
+	attrSeen     []uint32
+	root         int32
+	hasMCE       bool
+	hasResources bool
+	hasNames     bool
+	hasNonWSText bool
 }
 
 // xmlStackFrame 保存XML树解析期间的当前元素、原始限定名与分段文本拼接缓冲
@@ -665,6 +1039,61 @@ func (s *xmlUTF8Stream) Read(output []byte) (int, error) {
 			}
 			peeked, _ := s.reader.Peek(take)
 			validLen := 0
+			for validLen+8 <= len(peeked) {
+				w := binary.LittleEndian.Uint64(peeked[validLen:])
+				if mask := (w | (w - xmlSWARLo20)) & xmlSWARHi80; mask == 0 {
+					validLen += 8
+					continue
+				} else {
+					validLen += bits.TrailingZeros64(mask) >> 3
+				}
+				b := peeked[validLen]
+				if b < utf8.RuneSelf {
+					if b != '\t' && b != '\r' && b != '\n' {
+						if validLen > 0 {
+							copy(output[written:], peeked[:validLen])
+							_, _ = s.reader.Discard(validLen)
+							s.consumed += int64(validLen)
+							return written + validLen, nil
+						}
+						if written > 0 {
+							return written, nil
+						}
+						return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, b)
+					}
+					validLen++
+					continue
+				}
+				if !utf8.FullRune(peeked[validLen:]) {
+					break
+				}
+				c, size := utf8.DecodeRune(peeked[validLen:])
+				if c == utf8.RuneError && size == 1 {
+					if validLen > 0 {
+						copy(output[written:], peeked[:validLen])
+						_, _ = s.reader.Discard(validLen)
+						s.consumed += int64(validLen)
+						return written + validLen, nil
+					}
+					if written > 0 {
+						return written, nil
+					}
+					return 0, fmt.Errorf("%w: invalid UTF-8", ErrInvalid)
+				}
+				if c == 0xfffe || c == 0xffff {
+					if validLen > 0 {
+						copy(output[written:], peeked[:validLen])
+						_, _ = s.reader.Discard(validLen)
+						s.consumed += int64(validLen)
+						return written + validLen, nil
+					}
+					if written > 0 {
+						return written, nil
+					}
+					return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, c)
+				}
+				validLen += size
+			}
 			for validLen < len(peeked) {
 				b := peeked[validLen]
 				if b < utf8.RuneSelf {
@@ -807,130 +1236,6 @@ func decodeXMLVisit(data []byte, limits Limits, visit xmlTokenVisitor) (*xmlElem
 		return decodeXMLVisitSpan(data, limits, nil)
 	}
 	return decodeXMLVisitSpan(data, limits, func(token xml.Token, node *xmlElement, _, _ int64) error { return visit(token, node) })
-}
-
-// decodeXMLContextArena 在取消检查下解码内存XML字节并借用可回收节点属性Arena，调用方须在丢弃XML树后归还Arena
-// 入参: data 原始XML字节, limits 资源上限, ctx 取消Context
-// 返回: *xmlElement 根元素, *fastXMLArena 可回收Arena句柄（回退路径为nil）, error 编码、XML、预算或取消错误
-func decodeXMLContextArena(data []byte, limits Limits, ctx context.Context) (*xmlElement, *fastXMLArena, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, nil, err
-	}
-	decoded, encoding, err := xmlDecodedUTF8WithLimit(data, limits.MaxPartBytes)
-	if err != nil {
-		return nil, nil, err
-	}
-	arena := acquireFastXMLArena()
-	if root, ok, ferr := parseFastUTF8XMLArena(decoded, encoding, limits, ctx, arena); ok || ferr != nil {
-		if ferr != nil {
-			releaseFastXMLArena(arena)
-			return nil, nil, ferr
-		}
-		if err := checkContext(ctx); err != nil {
-			releaseFastXMLArena(arena)
-			return nil, nil, err
-		}
-		return root, arena, nil
-	}
-	releaseFastXMLArena(arena)
-	var visit xmlTokenSpanVisitor
-	if ctx != nil && ctx.Done() != nil {
-		visit = func(_ xml.Token, _ *xmlElement, _, _ int64) error {
-			return checkContext(ctx)
-		}
-	}
-	root, err := parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(decoded), data: decoded}, encoding, limits, visit, true)
-	return root, nil, err
-}
-
-// acquireFastXMLArena 从对象池借用快速XML节点与属性分块Arena
-// 返回: *fastXMLArena 已重置的Arena实例
-func acquireFastXMLArena() *fastXMLArena {
-	if pooled := fastXMLArenaPool.Get(); pooled != nil {
-		return pooled.(*fastXMLArena)
-	}
-	return &fastXMLArena{}
-}
-
-// releaseFastXMLArena 清空已使用节点与属性块中的全部引用指针后安全归还对象池，避免超大页长期占池
-// 入参: arena 待归还的Arena句柄，nil时忽略
-func releaseFastXMLArena(arena *fastXMLArena) {
-	if arena == nil {
-		return
-	}
-	const maxPooledNodeChunks = 16
-	const maxPooledAttrChunks = 32
-	if len(arena.nodeChunks) > maxPooledNodeChunks || len(arena.attrChunks) > maxPooledAttrChunks {
-		return
-	}
-	for i := 0; i <= arena.nodeChunk && i < len(arena.nodeChunks); i++ {
-		limit := len(arena.nodeChunks[i])
-		if i == arena.nodeChunk {
-			limit = arena.nodeOff
-		}
-		clear(arena.nodeChunks[i][:limit])
-	}
-	for i := 0; i <= arena.attrChunk && i < len(arena.attrChunks); i++ {
-		limit := len(arena.attrChunks[i])
-		if i == arena.attrChunk {
-			limit = arena.attrOff
-		}
-		clear(arena.attrChunks[i][:limit])
-	}
-	arena.nodeChunk = 0
-	arena.nodeOff = 0
-	arena.attrChunk = 0
-	arena.attrOff = 0
-	fastXMLArenaPool.Put(arena)
-}
-
-// allocNode 从池化分块Arena按块递增分配一个零值xmlElement节点
-// 入参: initCap 首块建议容量
-// 返回: *xmlElement 新分配的节点指针
-func (a *fastXMLArena) allocNode(initCap int) *xmlElement {
-	if len(a.nodeChunks) == 0 {
-		a.nodeChunks = append(a.nodeChunks, make([]xmlElement, initCap))
-		a.nodeChunk = 0
-		a.nodeOff = 0
-	}
-	chunk := a.nodeChunks[a.nodeChunk]
-	if a.nodeOff == len(chunk) {
-		a.nodeChunk++
-		a.nodeOff = 0
-		if a.nodeChunk >= len(a.nodeChunks) {
-			nextCap := min(max(len(chunk)*2, 64), 256)
-			a.nodeChunks = append(a.nodeChunks, make([]xmlElement, nextCap))
-		}
-		chunk = a.nodeChunks[a.nodeChunk]
-	}
-	node := &chunk[a.nodeOff]
-	a.nodeOff++
-	return node
-}
-
-// allocAttrs 从池化分块Arena分配指定数量的连续xml.Attr切片
-// 入参: need 所需属性槽位数, initCap 首块建议容量
-// 返回: []xml.Attr 精确容量属性切片
-func (a *fastXMLArena) allocAttrs(need, initCap int) []xml.Attr {
-	if len(a.attrChunks) == 0 {
-		a.attrChunks = append(a.attrChunks, make([]xml.Attr, max(initCap, need)))
-		a.attrChunk = 0
-		a.attrOff = 0
-	}
-	for {
-		chunk := a.attrChunks[a.attrChunk]
-		if a.attrOff+need <= len(chunk) {
-			base := a.attrOff
-			a.attrOff += need
-			return chunk[base : base+need : base+need]
-		}
-		a.attrChunk++
-		a.attrOff = 0
-		if a.attrChunk >= len(a.attrChunks) {
-			nextCap := max(need, min(max(len(chunk)*2, 128), 512))
-			a.attrChunks = append(a.attrChunks, make([]xml.Attr, nextCap))
-		}
-	}
 }
 
 // decodeXMLContext 在取消检查下解码内存XML字节，优先使用零反射快速UTF-8扫描与块Arena
@@ -1685,13 +1990,6 @@ func scanFastXMLQNameBytes(data []byte, pos int) ([]byte, []byte, int, bool, err
 // 入参: decoded 已去除BOM并校验合法XML字符的UTF-8字节, encoding 原始编码名, limits 深度/节点/命名空间上限, ctx 可选取消Context
 // 返回: *xmlElement 完整XML树, bool 是否由快速路径处理完成, error XML或资源预算错误
 func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx context.Context) (*xmlElement, bool, error) {
-	return parseFastUTF8XMLArena(decoded, encoding, limits, ctx, nil)
-}
-
-// parseFastUTF8XMLArena 使用零反射单遍字节扫描、字符串驻留与可选池化块Arena快速解析已校验UTF-8 XML，同步记录资源字典、命名与非空白文本元数据
-// 入参: decoded 已去除BOM并校验合法XML字符的UTF-8字节, encoding 原始编码名, limits 深度/节点/命名空间上限, ctx 可选取消Context, arena 可选池化节点属性Arena
-// 返回: *xmlElement 完整XML树, bool 是否由快速路径处理完成, error XML或资源预算错误
-func parseFastUTF8XMLArena(decoded []byte, encoding string, limits Limits, ctx context.Context, arena *fastXMLArena) (*xmlElement, bool, error) {
 	namespaceLimit := limits.MaxXMLBindings
 	if namespaceLimit == 0 {
 		namespaceLimit = DefaultLimits().MaxXMLBindings
@@ -1727,14 +2025,8 @@ func parseFastUTF8XMLArena(decoded []byte, encoding string, limits Limits, ctx c
 	defer releaseFastXMLScratch(scratch)
 	var localIntern [128]string
 	nodeChunkCap := min(max(16, n/160), 256)
-	var nodeArena []xmlElement
-	if arena == nil {
-		nodeArena = make([]xmlElement, 0, nodeChunkCap)
-	}
+	nodeArena := make([]xmlElement, 0, nodeChunkCap)
 	allocNode := func() *xmlElement {
-		if arena != nil {
-			return arena.allocNode(nodeChunkCap)
-		}
 		if len(nodeArena) == cap(nodeArena) {
 			nextCap := min(cap(nodeArena)*2, 256)
 			nodeArena = make([]xmlElement, 0, nextCap)
@@ -1744,10 +2036,7 @@ func parseFastUTF8XMLArena(decoded []byte, encoding string, limits Limits, ctx c
 		return &nodeArena[idx]
 	}
 	attrChunkCap := min(max(32, n/64), 512)
-	var attrArena []xml.Attr
-	if arena == nil {
-		attrArena = make([]xml.Attr, 0, attrChunkCap)
-	}
+	attrArena := make([]xml.Attr, 0, attrChunkCap)
 	count := 0
 	started := false
 	nextCheck := 0
@@ -1990,20 +2279,14 @@ func parseFastUTF8XMLArena(decoded []byte, encoding string, limits Limits, ctx c
 		node := allocNode()
 		if len(scratch.attrScratch) > 0 {
 			need := len(scratch.attrScratch)
-			if arena != nil {
-				slot := arena.allocAttrs(need, attrChunkCap)
-				copy(slot, scratch.attrScratch)
-				node.Attr = slot
-			} else {
-				if len(attrArena)+need > cap(attrArena) {
-					nextCap := max(need, min(cap(attrArena)*2, 512))
-					attrArena = make([]xml.Attr, 0, nextCap)
-				}
-				base := len(attrArena)
-				attrArena = attrArena[:base+need]
-				copy(attrArena[base:], scratch.attrScratch)
-				node.Attr = attrArena[base : base+need : base+need]
+			if len(attrArena)+need > cap(attrArena) {
+				nextCap := max(need, min(cap(attrArena)*2, 512))
+				attrArena = make([]xml.Attr, 0, nextCap)
 			}
+			base := len(attrArena)
+			attrArena = attrArena[:base+need]
+			copy(attrArena[base:], scratch.attrScratch)
+			node.Attr = attrArena[base : base+need : base+need]
 		} else {
 			node.Attr = emptyXMLAttrs
 		}
@@ -2150,34 +2433,59 @@ func xmlDecodedUTF8(data []byte) ([]byte, string, error) {
 	return xmlDecodedUTF8WithLimit(data, 0)
 }
 
-// xmlDecodedUTF8WithLimit 在可选字节上限约束下校验输入编码并转换为合法XML字符的UTF-8字节
+// xmlDecodedUTF8WithLimit 在可选字节上限约束下校验输入编码并单遍转换为合法XML字符的UTF-8字节
 // 入参: data 原始XML数据, maxBytes 转换后UTF-8字节上限，零表示不限制
 // 返回: []byte UTF-8数据, string 编码名称, error 编码、非法字符或资源上限错误
 func xmlDecodedUTF8WithLimit(data []byte, maxBytes int64) ([]byte, string, error) {
 	encoding, bom := xmlInputEncoding(data)
-	if encoding != "utf-8" && bom == 0 {
+	if encoding == "utf-8" {
+		decoded := data[bom:]
+		if maxBytes > 0 && int64(len(decoded)) > maxBytes {
+			return nil, "", fmt.Errorf("%w: decoded XML exceeds MaxPartBytes", ErrLimit)
+		}
+		if err := validateUTF8XMLBytes(decoded); err != nil {
+			return nil, "", err
+		}
+		return decoded, encoding, nil
+	}
+	if bom == 0 {
 		return nil, "", fmt.Errorf("%w: UTF-16 requires a byte order mark", ErrInvalid)
 	}
-	decoded, err := xmlUTF8WithLimit(data, maxBytes)
-	if err != nil {
-		return nil, "", err
+	if (len(data)-bom)%2 != 0 {
+		return nil, "", fmt.Errorf("%w: truncated UTF-16", ErrInvalid)
 	}
-	for i := 0; i < len(decoded); {
-		b := decoded[i]
-		if b < utf8.RuneSelf {
-			if b < 0x20 && b != '\t' && b != '\r' && b != '\n' {
-				return nil, "", fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, b)
+	little := encoding == "utf-16le"
+	output := make([]byte, 0, len(data))
+	var high rune
+	for i := bom; i < len(data); i += 2 {
+		value := rune(data[i])<<8 | rune(data[i+1])
+		if little {
+			value = rune(data[i+1])<<8 | rune(data[i])
+		}
+		if high != 0 {
+			if value < 0xdc00 || value > 0xdfff {
+				return nil, "", fmt.Errorf("%w: invalid UTF-16 surrogate", ErrInvalid)
 			}
-			i++
+			value = 0x10000 + (high-0xd800)*0x400 + value - 0xdc00
+			high = 0
+		} else if value >= 0xd800 && value <= 0xdbff {
+			high = value
 			continue
+		} else if value >= 0xdc00 && value <= 0xdfff {
+			return nil, "", fmt.Errorf("%w: invalid UTF-16 surrogate", ErrInvalid)
 		}
-		c, size := utf8.DecodeRune(decoded[i:])
-		if c == 0xfffe || c == 0xffff {
-			return nil, "", fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, c)
+		if value < 0x20 && value != '\t' && value != '\r' && value != '\n' || value == 0xfffe || value == 0xffff {
+			return nil, "", fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, value)
 		}
-		i += size
+		output = utf8.AppendRune(output, value)
+		if maxBytes > 0 && int64(len(output)) > maxBytes {
+			return nil, "", fmt.Errorf("%w: decoded XML exceeds MaxPartBytes", ErrLimit)
+		}
 	}
-	return decoded, encoding, nil
+	if high != 0 {
+		return nil, "", fmt.Errorf("%w: incomplete UTF-16 surrogate", ErrInvalid)
+	}
+	return output, encoding, nil
 }
 
 // parseXMLTokens 共用完整及前向输入的词元、命名空间、属性规范化和复杂度校验
@@ -3244,26 +3552,82 @@ func xmlNCName(value string) bool {
 	return true
 }
 
-// xmlTextValid 检查XML1.0允许的字符，不让标准库转义函数静默替换非法输入
+// xmlTextValid 单遍64位SWAR校验UTF-8合法性及XML 1.0允许字符集合，不让转义函数静默替换非法输入
 // 入参: value 待编码文字
 // 返回: bool 是否为合法UTF-8及XML文字
 func xmlTextValid(value string) bool {
-	if !utf8.ValidString(value) {
-		return false
-	}
-	for _, character := range value {
-		if character < 0x20 && character != '\t' && character != '\r' && character != '\n' || character == 0xfffe || character == 0xffff {
+	n := len(value)
+	i := 0
+	for i+8 <= n {
+		w := uint64(value[i]) | uint64(value[i+1])<<8 | uint64(value[i+2])<<16 | uint64(value[i+3])<<24 |
+			uint64(value[i+4])<<32 | uint64(value[i+5])<<40 | uint64(value[i+6])<<48 | uint64(value[i+7])<<56
+		if mask := (w | (w - xmlSWARLo20)) & xmlSWARHi80; mask == 0 {
+			i += 8
+			continue
+		} else {
+			i += bits.TrailingZeros64(mask) >> 3
+		}
+		b := value[i]
+		if b < utf8.RuneSelf {
+			if b != '\t' && b != '\r' && b != '\n' {
+				return false
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(value[i:])
+		if r == utf8.RuneError && size == 1 || r == 0xfffe || r == 0xffff {
 			return false
 		}
+		i += size
+	}
+	for i < n {
+		b := value[i]
+		if b < utf8.RuneSelf {
+			if b < 0x20 && b != '\t' && b != '\r' && b != '\n' {
+				return false
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(value[i:])
+		if r == utf8.RuneError && size == 1 || r == 0xfffe || r == 0xffff {
+			return false
+		}
+		i += size
 	}
 	return true
 }
 
-// xmlValidBytes 零分配检查字节切片是否为有效UTF-8且全部码点均属于XML1.0允许字符范围
+// xmlValidBytes 单遍64位SWAR零分配检查字节切片是否为有效UTF-8且全部码点均属于XML 1.0允许字符范围
 // 入参: data 待校验字节切片
-// 返回: bool 是否为合法UTF-8及XML1.0字符序列
+// 返回: bool 是否为合法UTF-8及XML 1.0字符序列
 func xmlValidBytes(data []byte) bool {
-	for i := 0; i < len(data); {
+	n := len(data)
+	i := 0
+	for i+8 <= n {
+		w := binary.LittleEndian.Uint64(data[i:])
+		if mask := (w | (w - xmlSWARLo20)) & xmlSWARHi80; mask == 0 {
+			i += 8
+			continue
+		} else {
+			i += bits.TrailingZeros64(mask) >> 3
+		}
+		b := data[i]
+		if b < utf8.RuneSelf {
+			if b != '\t' && b != '\r' && b != '\n' {
+				return false
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(data[i:])
+		if r == utf8.RuneError && size == 1 || r == 0xfffe || r == 0xffff {
+			return false
+		}
+		i += size
+	}
+	for i < n {
 		b := data[i]
 		if b < utf8.RuneSelf {
 			if b < 0x20 && b != '\t' && b != '\r' && b != '\n' {
@@ -3730,11 +4094,38 @@ func decodeXMLInput(input io.Reader, limits Limits, ctx context.Context, visit x
 	return root, nil
 }
 
-// validateUTF8XMLBytes 单遍校验UTF-8合法性及XML 1.0禁止控制字符与非字符码点
+// validateUTF8XMLBytes 单遍64位SWAR校验UTF-8合法性及XML 1.0禁止控制字符与非字符码点
 // 入参: data 待校验UTF-8字节切片
 // 返回: error 非法UTF-8或禁止XML字符错误
 func validateUTF8XMLBytes(data []byte) error {
-	for i := 0; i < len(data); {
+	n := len(data)
+	i := 0
+	for i+8 <= n {
+		w := binary.LittleEndian.Uint64(data[i:])
+		if mask := (w | (w - xmlSWARLo20)) & xmlSWARHi80; mask == 0 {
+			i += 8
+			continue
+		} else {
+			i += bits.TrailingZeros64(mask) >> 3
+		}
+		b := data[i]
+		if b < utf8.RuneSelf {
+			if b != '\t' && b != '\r' && b != '\n' {
+				return fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, b)
+			}
+			i++
+			continue
+		}
+		c, size := utf8.DecodeRune(data[i:])
+		if c == utf8.RuneError && size == 1 {
+			return fmt.Errorf("%w: invalid UTF-8", ErrInvalid)
+		}
+		if c == 0xfffe || c == 0xffff {
+			return fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, c)
+		}
+		i += size
+	}
+	for i < n {
 		b := data[i]
 		if b < utf8.RuneSelf {
 			if b < 0x20 && b != '\t' && b != '\r' && b != '\n' {
@@ -5184,4 +5575,1353 @@ func (w *canonicalWriter) misc(value string) error {
 func (w *canonicalWriter) write(value string) error {
 	_, err := io.WriteString(&w.output, value)
 	return err
+}
+
+// bytesViewString 返回仅限当前函数瞬时只读解析的零拷贝string视图，严禁逃逸至长期结构或返回值
+// 入参: b 源字节切片
+// 返回: string 零拷贝只读视图
+func bytesViewString(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
+// formatFlatNSID 返回文档格式对应的静态页面命名空间编号
+// 入参: format 文档格式
+// 返回: uint16 静态命名空间编号
+func formatFlatNSID(format Format) uint16 {
+	switch format {
+	case FormatXPS:
+		return flatNSXPS
+	case FormatOpenXPS:
+		return flatNSOpenXPS
+	default:
+		return flatNSEmpty
+	}
+}
+
+// formatFlatKeyNSID 返回文档格式对应的静态资源字典键命名空间编号
+// 入参: format 文档格式
+// 返回: uint16 静态命名空间编号
+func formatFlatKeyNSID(format Format) uint16 {
+	switch format {
+	case FormatXPS:
+		return flatNSXPSKey
+	case FormatOpenXPS:
+		return flatNSOpenXPSKey
+	default:
+		return flatNSEmpty
+	}
+}
+
+// flatStaticNSID 将高频标准命名空间URI零分配映射为静态编号，未命中返回0
+// 入参: b 命名空间URI字节切片
+// 返回: uint16 静态命名空间编号，未命中返回flatNSEmpty
+func flatStaticNSID(b []byte) uint16 {
+	switch string(b) {
+	case xpsNamespace:
+		return flatNSXPS
+	case openXPSNamespace:
+		return flatNSOpenXPS
+	case xpsKeyNamespace:
+		return flatNSXPSKey
+	case openXPSKeyNamespace:
+		return flatNSOpenXPSKey
+	case xmlNamespace:
+		return flatNSXML
+	case xmlnsNamespace:
+		return flatNSXMLNS
+	case mcNamespace:
+		return flatNSMC
+	case opcRelsNS:
+		return flatNSOPCRels
+	case opcTypesNS:
+		return flatNSOPCTypes
+	}
+	return flatNSEmpty
+}
+
+// flatStaticNameID 将XPS、OpenXPS、OPC及XML高频标准名称零分配映射为静态编号，未命中返回0
+// 入参: b 名称字节切片
+// 返回: uint16 静态名称编号，未命中返回flatNameEmpty
+func flatStaticNameID(b []byte) uint16 {
+	switch string(b) {
+	case "FixedPage":
+		return flatNameFixedPage
+	case "Canvas":
+		return flatNameCanvas
+	case "Path":
+		return flatNamePath
+	case "Glyphs":
+		return flatNameGlyphs
+	case "SolidColorBrush":
+		return flatNameSolidColorBrush
+	case "ImageBrush":
+		return flatNameImageBrush
+	case "LinearGradientBrush":
+		return flatNameLinearGradientBrush
+	case "RadialGradientBrush":
+		return flatNameRadialGradientBrush
+	case "VisualBrush":
+		return flatNameVisualBrush
+	case "GradientStop":
+		return flatNameGradientStop
+	case "MatrixTransform":
+		return flatNameMatrixTransform
+	case "PathGeometry":
+		return flatNamePathGeometry
+	case "PathFigure":
+		return flatNamePathFigure
+	case "PolyLineSegment":
+		return flatNamePolyLineSegment
+	case "PolyBezierSegment":
+		return flatNamePolyBezierSegment
+	case "PolyQuadraticBezierSegment":
+		return flatNamePolyQuadraticBezierSegment
+	case "ArcSegment":
+		return flatNameArcSegment
+	case "ResourceDictionary":
+		return flatNameResourceDictionary
+	case "FixedPage.Resources":
+		return flatNameFixedPageResources
+	case "Canvas.Resources":
+		return flatNameCanvasResources
+	case "Canvas.RenderTransform":
+		return flatNameCanvasRenderTransform
+	case "Canvas.Clip":
+		return flatNameCanvasClip
+	case "Canvas.OpacityMask":
+		return flatNameCanvasOpacityMask
+	case "Path.Data":
+		return flatNamePathData
+	case "Path.Fill":
+		return flatNamePathFill
+	case "Path.Stroke":
+		return flatNamePathStroke
+	case "Path.Clip":
+		return flatNamePathClip
+	case "Path.RenderTransform":
+		return flatNamePathRenderTransform
+	case "Path.OpacityMask":
+		return flatNamePathOpacityMask
+	case "Glyphs.Fill":
+		return flatNameGlyphsFill
+	case "Glyphs.Clip":
+		return flatNameGlyphsClip
+	case "Glyphs.RenderTransform":
+		return flatNameGlyphsRenderTransform
+	case "Glyphs.OpacityMask":
+		return flatNameGlyphsOpacityMask
+	case "FixedDocumentSequence":
+		return flatNameFixedDocumentSequence
+	case "DocumentReference":
+		return flatNameDocumentReference
+	case "FixedDocument":
+		return flatNameFixedDocument
+	case "PageContent":
+		return flatNamePageContent
+	case "PageContent.LinkTargets":
+		return flatNamePageContentLinkTargets
+	case "LinkTarget":
+		return flatNameLinkTarget
+	case "Relationships":
+		return flatNameRelationships
+	case "Relationship":
+		return flatNameRelationship
+	case "Types":
+		return flatNameTypes
+	case "Default":
+		return flatNameDefault
+	case "Override":
+		return flatNameOverride
+	case "FontUri":
+		return flatNameFontUri
+	case "FontRenderingEmSize":
+		return flatNameFontRenderingEmSize
+	case "OriginX":
+		return flatNameOriginX
+	case "OriginY":
+		return flatNameOriginY
+	case "UnicodeString":
+		return flatNameUnicodeString
+	case "Indices":
+		return flatNameIndices
+	case "Fill":
+		return flatNameFill
+	case "Stroke":
+		return flatNameStroke
+	case "StrokeThickness":
+		return flatNameStrokeThickness
+	case "StrokeDashArray":
+		return flatNameStrokeDashArray
+	case "StrokeDashOffset":
+		return flatNameStrokeDashOffset
+	case "StrokeDashCap":
+		return flatNameStrokeDashCap
+	case "StrokeStartLineCap":
+		return flatNameStrokeStartLineCap
+	case "StrokeEndLineCap":
+		return flatNameStrokeEndLineCap
+	case "StrokeLineJoin":
+		return flatNameStrokeLineJoin
+	case "StrokeMiterLimit":
+		return flatNameStrokeMiterLimit
+	case "Data":
+		return flatNameData
+	case "Clip":
+		return flatNameClip
+	case "RenderTransform":
+		return flatNameRenderTransform
+	case "Opacity":
+		return flatNameOpacity
+	case "OpacityMask":
+		return flatNameOpacityMask
+	case "Name":
+		return flatNameName
+	case "BidiLevel":
+		return flatNameBidiLevel
+	case "IsSideways":
+		return flatNameIsSideways
+	case "StyleSimulations":
+		return flatNameStyleSimulations
+	case "CaretStops":
+		return flatNameCaretStops
+	case "DeviceFontName":
+		return flatNameDeviceFontName
+	case "Width":
+		return flatNameWidth
+	case "Height":
+		return flatNameHeight
+	case "ContentBox":
+		return flatNameContentBox
+	case "BleedBox":
+		return flatNameBleedBox
+	case "Color":
+		return flatNameColor
+	case "Offset":
+		return flatNameOffset
+	case "ImageSource":
+		return flatNameImageSource
+	case "Viewbox":
+		return flatNameViewbox
+	case "Viewport":
+		return flatNameViewport
+	case "ViewboxUnits":
+		return flatNameViewboxUnits
+	case "ViewportUnits":
+		return flatNameViewportUnits
+	case "TileMode":
+		return flatNameTileMode
+	case "Transform":
+		return flatNameTransform
+	case "Matrix":
+		return flatNameMatrix
+	case "StartPoint":
+		return flatNameStartPoint
+	case "EndPoint":
+		return flatNameEndPoint
+	case "Points":
+		return flatNamePoints
+	case "Point":
+		return flatNamePoint
+	case "Size":
+		return flatNameSize
+	case "RotationAngle":
+		return flatNameRotationAngle
+	case "IsLargeArc":
+		return flatNameIsLargeArc
+	case "SweepDirection":
+		return flatNameSweepDirection
+	case "IsClosed":
+		return flatNameIsClosed
+	case "IsFilled":
+		return flatNameIsFilled
+	case "IsStroked":
+		return flatNameIsStroked
+	case "Figures":
+		return flatNameFigures
+	case "FillRule":
+		return flatNameFillRule
+	case "Key":
+		return flatNameKey
+	case "Source":
+		return flatNameSource
+	case "Target":
+		return flatNameTarget
+	case "TargetMode":
+		return flatNameTargetMode
+	case "Type":
+		return flatNameType
+	case "Id":
+		return flatNameId
+	case "Extension":
+		return flatNameExtension
+	case "PartName":
+		return flatNamePartName
+	case "ContentType":
+		return flatNameContentType
+	case "xml":
+		return flatNameXML
+	case "xmlns":
+		return flatNameXMLNS
+	case "lang":
+		return flatNameLang
+	case "x":
+		return flatNameX
+	case "r":
+		return flatNameR
+	case "mc":
+		return flatNameMC
+	case "Ignorable":
+		return flatNameIgnorable
+	case "FixedPage.NavigateUri":
+		return flatNameFixedPageNavigateUri
+	case "RenderOptions.EdgeMode":
+		return flatNameRenderOptionsEdgeMode
+	case "AutomationProperties.Name":
+		return flatNameAutomationPropertiesName
+	case "AutomationProperties.HelpText":
+		return flatNameAutomationPropertiesHelpText
+	case "SnapsToDevicePixels":
+		return flatNameSnapsToDevicePixels
+	case "ColorInterpolationMode":
+		return flatNameColorInterpolationMode
+	case "SpreadMethod":
+		return flatNameSpreadMethod
+	case "Center":
+		return flatNameCenter
+	case "GradientOrigin":
+		return flatNameGradientOrigin
+	case "RadiusX":
+		return flatNameRadiusX
+	case "RadiusY":
+		return flatNameRadiusY
+	case "MappingMode":
+		return flatNameMappingMode
+	case "Visual":
+		return flatNameVisual
+	}
+	return flatNameEmpty
+}
+
+// internFlatAttrConst 将高频固定布局属性值与标准命名空间零分配匹配为编译期常量，未命中返回独立string拷贝
+// 入参: b 属性值字节切片
+// 返回: string 独立安全字符串
+func internFlatAttrConst(b []byte) string {
+	switch string(b) {
+	case "":
+		return ""
+	case "0":
+		return "0"
+	case "1":
+		return "1"
+	case "true":
+		return "true"
+	case "false":
+		return "false"
+	case "#FF000000":
+		return "#FF000000"
+	case "#ff000000":
+		return "#ff000000"
+	case "#000000":
+		return "#000000"
+	case "#FFFFFF":
+		return "#FFFFFF"
+	case "#FFFFFFFF":
+		return "#FFFFFFFF"
+	case "#ffffffff":
+		return "#ffffffff"
+	case "Absolute":
+		return "Absolute"
+	case "None":
+		return "None"
+	case "Tile":
+		return "Tile"
+	case "Flat":
+		return "Flat"
+	case "Round":
+		return "Round"
+	case "Square":
+		return "Square"
+	case "Triangle":
+		return "Triangle"
+	case "Miter":
+		return "Miter"
+	case "Bevel":
+		return "Bevel"
+	case "EvenOdd":
+		return "EvenOdd"
+	case "NonZero":
+		return "NonZero"
+	case "BoldSimulation":
+		return "BoldSimulation"
+	case "ItalicSimulation":
+		return "ItalicSimulation"
+	case "BoldItalicSimulation":
+		return "BoldItalicSimulation"
+	case "Aliased":
+		return "Aliased"
+	case "Pad":
+		return "Pad"
+	case "Reflect":
+		return "Reflect"
+	case "Repeat":
+		return "Repeat"
+	case "SRgbLinearInterpolation":
+		return "SRgbLinearInterpolation"
+	case "ScRgbLinearInterpolation":
+		return "ScRgbLinearInterpolation"
+	case "en-US":
+		return "en-US"
+	case "en":
+		return "en"
+	case "zh-CN":
+		return "zh-CN"
+	case "und":
+		return "und"
+	case xpsNamespace:
+		return xpsNamespace
+	case openXPSNamespace:
+		return openXPSNamespace
+	case xpsKeyNamespace:
+		return xpsKeyNamespace
+	case openXPSKeyNamespace:
+		return openXPSKeyNamespace
+	case xmlNamespace:
+		return xmlNamespace
+	case mcNamespace:
+		return mcNamespace
+	}
+	return string(b)
+}
+
+// acquireFlatXMLDoc 从对象池借用已重置的无指针扁平XML文档表
+// 返回: *flatXMLDoc 可用扁平文档实例
+func acquireFlatXMLDoc() *flatXMLDoc {
+	if pooled := flatXMLDocPool.Get(); pooled != nil {
+		return pooled.(*flatXMLDoc)
+	}
+	return &flatXMLDoc{root: -1}
+}
+
+// releaseFlatXMLDoc 释放关联ZIP读取缓冲并按8MB上限决定归还池化，无指针切片仅[:0]零clear
+// 入参: doc 待归还扁平文档句柄，nil时忽略
+func releaseFlatXMLDoc(doc *flatXMLDoc) {
+	if doc == nil {
+		return
+	}
+	if doc.zipBufHolder != nil {
+		releasePackageZIPReadBuf(doc.zipBufHolder)
+		doc.zipBufHolder = nil
+	}
+	doc.src = nil
+	totalBytes := cap(doc.nodes)*40 + cap(doc.attrs)*16 + cap(doc.decodeBuf) +
+		cap(doc.nsBindings)*8 + cap(doc.dynNameBuf) + cap(doc.dynNames)*8 +
+		cap(doc.dynNSBuf) + cap(doc.dynNS)*8 + cap(doc.seenNS)*2 +
+		cap(doc.stack)*28 + cap(doc.attrSeen)*4
+	if totalBytes > flatXMLMaxPoolBytes {
+		return
+	}
+	doc.nodes = doc.nodes[:0]
+	doc.attrs = doc.attrs[:0]
+	doc.decodeBuf = doc.decodeBuf[:0]
+	doc.nsBindings = doc.nsBindings[:0]
+	doc.dynNameBuf = doc.dynNameBuf[:0]
+	doc.dynNames = doc.dynNames[:0]
+	doc.dynNSBuf = doc.dynNSBuf[:0]
+	doc.dynNS = doc.dynNS[:0]
+	doc.seenNS = doc.seenNS[:0]
+	doc.stack = doc.stack[:0]
+	doc.attrSeen = doc.attrSeen[:0]
+	doc.root = -1
+	doc.hasMCE = false
+	doc.hasResources = false
+	doc.hasNames = false
+	doc.hasNonWSText = false
+	flatXMLDocPool.Put(doc)
+}
+
+// internName 将元素或属性名字节映射为静态或文档内动态编号，动态编号超16位上限时返回false触发回退
+// 入参: b 名称字节切片
+// 返回: uint16 名称编号, bool 是否在16位编号容量内
+func (d *flatXMLDoc) internName(b []byte) (uint16, bool) {
+	if len(b) == 0 {
+		return flatNameEmpty, true
+	}
+	if id := flatStaticNameID(b); id != flatNameEmpty {
+		return id, true
+	}
+	for i, sp := range d.dynNames {
+		if int(sp.len) == len(b) && bytes.Equal(d.dynNameBuf[sp.off:sp.off+sp.len], b) {
+			return flatNameDynamicBase + uint16(i), true
+		}
+	}
+	idx := int(flatNameDynamicBase) + len(d.dynNames)
+	if idx >= 0xffff || len(d.dynNameBuf)+len(b) > math.MaxInt32 {
+		return 0, false
+	}
+	off := uint32(len(d.dynNameBuf))
+	d.dynNameBuf = append(d.dynNameBuf, b...)
+	d.dynNames = append(d.dynNames, flatXMLSpan{off: off, len: uint32(len(b))})
+	return uint16(idx), true
+}
+
+// internNS 将命名空间URI字节映射为静态或文档内动态编号，动态编号超16位上限时返回false触发回退
+// 入参: b 命名空间URI字节切片
+// 返回: uint16 命名空间编号, bool 是否在16位编号容量内
+func (d *flatXMLDoc) internNS(b []byte) (uint16, bool) {
+	if len(b) == 0 {
+		return flatNSEmpty, true
+	}
+	if id := flatStaticNSID(b); id != flatNSEmpty {
+		return id, true
+	}
+	for i, sp := range d.dynNS {
+		if int(sp.len) == len(b) && bytes.Equal(d.dynNSBuf[sp.off:sp.off+sp.len], b) {
+			return flatNSDynamicBase + uint16(i), true
+		}
+	}
+	idx := int(flatNSDynamicBase) + len(d.dynNS)
+	if idx >= 0xffff || len(d.dynNSBuf)+len(b) > math.MaxInt32 {
+		return 0, false
+	}
+	off := uint32(len(d.dynNSBuf))
+	d.dynNSBuf = append(d.dynNSBuf, b...)
+	d.dynNS = append(d.dynNS, flatXMLSpan{off: off, len: uint32(len(b))})
+	return uint16(idx), true
+}
+
+// nameString 将名称编号还原为独立安全的字符串
+// 入参: id 名称编号
+// 返回: string 名称字符串
+func (d *flatXMLDoc) nameString(id uint16) string {
+	if id < flatNameDynamicBase {
+		return flatStaticNameStrings[id]
+	}
+	sp := d.dynNames[id-flatNameDynamicBase]
+	return string(d.dynNameBuf[sp.off : sp.off+sp.len])
+}
+
+// nsString 将命名空间编号还原为独立安全的URI字符串
+// 入参: id 命名空间编号
+// 返回: string 命名空间URI字符串
+func (d *flatXMLDoc) nsString(id uint16) string {
+	if id < flatNSDynamicBase {
+		return flatStaticNSNames[id]
+	}
+	sp := d.dynNS[id-flatNSDynamicBase]
+	return string(d.dynNSBuf[sp.off : sp.off+sp.len])
+}
+
+// attrBytes 零拷贝返回属性规范化解码后的只读字节视图
+// 入参: a 扁平属性记录
+// 返回: []byte 属性值字节切片
+func (d *flatXMLDoc) attrBytes(a flatXMLAttr) []byte {
+	if a.valLen == 0 {
+		return nil
+	}
+	if a.flags&flatAttrInDecodeBuf != 0 {
+		return d.decodeBuf[a.valOff : a.valOff+a.valLen]
+	}
+	return d.src[a.valOff : a.valOff+a.valLen]
+}
+
+// attrView 返回仅限当前函数瞬时只读解析的非逃逸属性值string视图
+// 入参: a 扁平属性记录
+// 返回: string 非逃逸只读视图
+func (d *flatXMLDoc) attrView(a flatXMLAttr) string {
+	return bytesViewString(d.attrBytes(a))
+}
+
+// attrString 返回可安全逃逸存储的独立属性值字符串，高频固定布局常量零分配返回
+// 入参: a 扁平属性记录
+// 返回: string 独立属性值字符串
+func (d *flatXMLDoc) attrString(a flatXMLAttr) string {
+	return internFlatAttrConst(d.attrBytes(a))
+}
+
+// nodeTextBytes 零拷贝返回节点解码后的文本字节切片
+// 入参: n 扁平节点指针
+// 返回: []byte 文本字节切片
+func (d *flatXMLDoc) nodeTextBytes(n *flatXMLNode) []byte {
+	if n.textLen == 0 {
+		return nil
+	}
+	if n.flags&flatNodeTextInDecodeBuf != 0 {
+		return d.decodeBuf[n.textOff : n.textOff+n.textLen]
+	}
+	return d.src[n.textOff : n.textOff+n.textLen]
+}
+
+// findAttr 按展开后的静态命名空间编号与名称编号查找节点属性
+// 入参: nodeIdx 节点索引, spaceID 命名空间编号, localID 本地名编号
+// 返回: flatXMLAttr 匹配属性, bool 是否存在
+func (d *flatXMLDoc) findAttr(nodeIdx int32, spaceID, localID uint16) (flatXMLAttr, bool) {
+	node := &d.nodes[nodeIdx]
+	end := node.firstAttr + node.attrCount
+	for i := node.firstAttr; i < end; i++ {
+		a := d.attrs[i]
+		if a.spaceID == spaceID && a.localID == localID {
+			return a, true
+		}
+	}
+	return flatXMLAttr{}, false
+}
+
+// recordNS 记录文档中出现的命名空间并标记是否包含MCE扩展命名空间
+// 入参: nsID 命名空间编号
+func (d *flatXMLDoc) recordNS(nsID uint16) {
+	if nsID == flatNSMC {
+		d.hasMCE = true
+		return
+	}
+	if nsID == flatNSXML {
+		return
+	}
+	for _, existing := range d.seenNS {
+		if existing == nsID {
+			return
+		}
+	}
+	d.seenNS = append(d.seenNS, nsID)
+}
+
+// namespacesUnderstood 检查文档出现的全部命名空间编号是否均属于给定的一至两个允许命名空间
+// 入参: ns1 主命名空间编号, ns2 辅助命名空间编号（无辅助时传与ns1相同值）
+// 返回: bool 是否全部受理解
+func (d *flatXMLDoc) namespacesUnderstood(ns1, ns2 uint16) bool {
+	for _, item := range d.seenNS {
+		if item != ns1 && item != ns2 {
+			return false
+		}
+	}
+	return true
+}
+
+// lookupNS 沿无指针命名空间作用域链查找前缀对应的命名空间URI编号
+// 入参: scope 作用域链头索引, prefixID 前缀名称编号（0表示默认命名空间）
+// 返回: uint16 命名空间编号, bool 是否已声明
+func (d *flatXMLDoc) lookupNS(scope int32, prefixID uint16) (uint16, bool) {
+	for cur := scope; cur >= 0; cur = d.nsBindings[cur].prev {
+		b := d.nsBindings[cur]
+		if b.prefixID == prefixID {
+			return b.nsID, true
+		}
+	}
+	return flatNSEmpty, false
+}
+
+// decodeXMLFlatContext 使用单遍SWAR编码校验与全标量无指针扁平表解码只读内存XML，遇非ASCII名称或CDATA时返回ok=false供回退
+// 入参: data 原始XML字节, limits 资源上限, ctx 取消Context
+// 返回: *flatXMLDoc 池化扁平XML文档, bool 是否命中快速扁平路径, error 编码、XML、预算或取消错误
+func decodeXMLFlatContext(data []byte, limits Limits, ctx context.Context) (*flatXMLDoc, bool, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, true, err
+	}
+	decoded, encoding, err := xmlDecodedUTF8WithLimit(data, limits.MaxPartBytes)
+	if err != nil {
+		return nil, true, err
+	}
+	doc := acquireFlatXMLDoc()
+	ok, ferr := parseFlatUTF8XML(decoded, encoding, limits, ctx, doc)
+	if !ok {
+		releaseFlatXMLDoc(doc)
+		return nil, false, nil
+	}
+	if ferr != nil {
+		releaseFlatXMLDoc(doc)
+		return nil, true, ferr
+	}
+	if err := checkContext(ctx); err != nil {
+		releaseFlatXMLDoc(doc)
+		return nil, true, err
+	}
+	return doc, true, nil
+}
+
+// parseFlatUTF8XML 将已校验UTF-8 XML单遍解析至全标量无指针flatXMLDoc，严格执行XML 1.0命名空间、属性唯一性、实体解码与空白规范化
+// 入参: decoded 已去BOM并校验合法XML字符的UTF-8字节, encoding 原编码名, limits 深度/节点/命名空间上限, ctx 可选取消Context, doc 目标扁平文档
+// 返回: bool 是否由扁平解析器处理完成（false表示须回退通用解码器）, error XML或资源预算错误
+func parseFlatUTF8XML(decoded []byte, encoding string, limits Limits, ctx context.Context, doc *flatXMLDoc) (bool, error) {
+	if len(decoded) > math.MaxInt32 {
+		return false, nil
+	}
+	namespaceLimit := limits.MaxXMLBindings
+	if namespaceLimit == 0 {
+		namespaceLimit = DefaultLimits().MaxXMLBindings
+	}
+	if namespaceLimit < 1 {
+		return true, fmt.Errorf("%w: XML namespace binding limit", ErrInvalid)
+	}
+	doc.src = decoded
+	doc.root = -1
+	n := len(decoded)
+	pos := 0
+	namespaceWork := 0
+	count := 0
+	started := false
+	nextCheck := 0
+	for pos < n {
+		if ctx != nil && pos >= nextCheck {
+			nextCheck = pos + 4096
+			if err := checkContext(ctx); err != nil {
+				return true, err
+			}
+		}
+		if decoded[pos] != '<' {
+			textStart := pos
+			lt := bytes.IndexByte(decoded[pos:], '<')
+			if lt < 0 {
+				pos = n
+			} else {
+				pos += lt
+			}
+			chunk := decoded[textStart:pos]
+			if len(doc.stack) == 0 {
+				if !xmlWhitespaceBytes(chunk) {
+					return true, fmt.Errorf("%w: text outside XML root", ErrInvalid)
+				}
+			} else {
+				needDecode := false
+				for i, c := range chunk {
+					if c == '&' || c == '\r' {
+						needDecode = true
+					} else if c == ']' && i+2 < len(chunk) && chunk[i+1] == ']' && chunk[i+2] == '>' {
+						return true, fmt.Errorf("%w: forbidden ]]> in XML character data", ErrInvalid)
+					}
+				}
+				frame := &doc.stack[len(doc.stack)-1]
+				if frame.flags&flatNodeHasText == 0 {
+					if !needDecode {
+						if !doc.hasNonWSText && !xmlWhitespaceBytes(chunk) {
+							doc.hasNonWSText = true
+						}
+						frame.textStart = uint32(textStart)
+						frame.textLen = uint32(len(chunk))
+						frame.flags |= flatNodeHasText
+					} else {
+						decOff := len(doc.decodeBuf)
+						for i := 0; i < len(chunk); {
+							c := chunk[i]
+							switch c {
+							case '&':
+								r, next, err := parseFastXMLEntityBytes(chunk, i)
+								if err != nil {
+									return true, err
+								}
+								doc.decodeBuf = utf8.AppendRune(doc.decodeBuf, r)
+								i = next
+							case '\r':
+								if i+1 < len(chunk) && chunk[i+1] == '\n' {
+									i++
+								}
+								doc.decodeBuf = append(doc.decodeBuf, '\n')
+								i++
+							default:
+								doc.decodeBuf = append(doc.decodeBuf, c)
+								i++
+							}
+						}
+						if len(doc.decodeBuf) > math.MaxInt32 {
+							return false, nil
+						}
+						if !doc.hasNonWSText && !xmlWhitespaceBytes(doc.decodeBuf[decOff:]) {
+							doc.hasNonWSText = true
+						}
+						frame.textStart = uint32(decOff)
+						frame.textLen = uint32(len(doc.decodeBuf) - decOff)
+						frame.flags |= flatNodeHasText | flatNodeTextInDecodeBuf
+					}
+				} else {
+					if frame.flags&flatNodeTextInDecodeBuf == 0 {
+						newOff := len(doc.decodeBuf)
+						doc.decodeBuf = append(doc.decodeBuf, decoded[frame.textStart:frame.textStart+frame.textLen]...)
+						frame.textStart = uint32(newOff)
+						frame.flags |= flatNodeTextInDecodeBuf
+					} else if int(frame.textStart+frame.textLen) != len(doc.decodeBuf) {
+						newOff := len(doc.decodeBuf)
+						doc.decodeBuf = append(doc.decodeBuf, doc.decodeBuf[frame.textStart:frame.textStart+frame.textLen]...)
+						frame.textStart = uint32(newOff)
+					}
+					addOff := len(doc.decodeBuf)
+					if !needDecode {
+						doc.decodeBuf = append(doc.decodeBuf, chunk...)
+					} else {
+						for i := 0; i < len(chunk); {
+							c := chunk[i]
+							switch c {
+							case '&':
+								r, next, err := parseFastXMLEntityBytes(chunk, i)
+								if err != nil {
+									return true, err
+								}
+								doc.decodeBuf = utf8.AppendRune(doc.decodeBuf, r)
+								i = next
+							case '\r':
+								if i+1 < len(chunk) && chunk[i+1] == '\n' {
+									i++
+								}
+								doc.decodeBuf = append(doc.decodeBuf, '\n')
+								i++
+							default:
+								doc.decodeBuf = append(doc.decodeBuf, c)
+								i++
+							}
+						}
+					}
+					if len(doc.decodeBuf) > math.MaxInt32 {
+						return false, nil
+					}
+					if !doc.hasNonWSText && !xmlWhitespaceBytes(doc.decodeBuf[addOff:]) {
+						doc.hasNonWSText = true
+					}
+					frame.textLen = uint32(len(doc.decodeBuf)) - frame.textStart
+				}
+			}
+			started = true
+			continue
+		}
+		if pos+1 >= n {
+			return true, fmt.Errorf("%w: unexpected EOF after <", ErrInvalid)
+		}
+		switch decoded[pos+1] {
+		case '!':
+			if bytes.HasPrefix(decoded[pos:], xmlCommentPrefix) {
+				end := bytes.Index(decoded[pos+4:], xmlCommentSuffix)
+				if end < 0 {
+					return true, fmt.Errorf("%w: unclosed XML comment", ErrInvalid)
+				}
+				body := decoded[pos+4 : pos+4+end]
+				if bytes.Contains(body, xmlCommentDashDash) || len(body) > 0 && body[len(body)-1] == '-' || !xmlValidBytes(body) {
+					return true, fmt.Errorf("%w: invalid XML comment", ErrInvalid)
+				}
+				pos += 4 + end + 3
+				started = true
+				continue
+			}
+			if bytes.HasPrefix(decoded[pos:], xmlCDATAPrefix) {
+				return false, nil
+			}
+			return true, fmt.Errorf("%w: XML document type declarations are forbidden", ErrInvalid)
+		case '?':
+			end := bytes.Index(decoded[pos+2:], xmlPISuffix)
+			if end < 0 {
+				return true, fmt.Errorf("%w: unclosed XML processing instruction", ErrInvalid)
+			}
+			piRaw := decoded[pos : pos+2+end+2]
+			inner := decoded[pos+2 : pos+2+end]
+			if !xmlValidBytes(inner) {
+				return true, fmt.Errorf("%w: invalid XML processing instruction", ErrInvalid)
+			}
+			tEnd := 0
+			for tEnd < len(inner) && !xmlSpace(inner[tEnd]) {
+				tEnd++
+			}
+			target := string(inner[:tEnd])
+			if !xmlNCName(target) {
+				return true, fmt.Errorf("%w: invalid XML processing instruction", ErrInvalid)
+			}
+			sep := 2 + len(target)
+			if sep >= len(piRaw) || !xmlSpace(piRaw[sep]) && !bytes.Equal(piRaw[sep:], xmlPISuffix) {
+				return true, fmt.Errorf("%w: invalid XML processing instruction", ErrInvalid)
+			}
+			if strings.EqualFold(target, "xml") {
+				if started || target != "xml" {
+					return true, fmt.Errorf("%w: misplaced XML declaration", ErrInvalid)
+				}
+				inst := bytes.TrimLeft(inner[tEnd:], " \t\r\n")
+				if err := xmlDeclaration(inst, encoding); err != nil {
+					return true, err
+				}
+			}
+			pos += 2 + end + 2
+			started = true
+			continue
+		case '/':
+			pos += 2
+			endSp, endLoc, nextPos, fallback, err := scanFastXMLQNameBytes(decoded, pos)
+			if fallback {
+				return false, nil
+			}
+			if err != nil {
+				return true, err
+			}
+			pos = nextPos
+			for pos < n && xmlSpace(decoded[pos]) {
+				pos++
+			}
+			if pos >= n || decoded[pos] != '>' {
+				return true, fmt.Errorf("%w: unclosed XML end tag", ErrInvalid)
+			}
+			pos++
+			if len(doc.stack) == 0 {
+				return true, fmt.Errorf("%w: mismatched XML end element", ErrInvalid)
+			}
+			topIdx := len(doc.stack) - 1
+			top := doc.stack[topIdx]
+			endSpID, okSp := doc.internName(endSp)
+			endLocID, okLoc := doc.internName(endLoc)
+			if !okSp || !okLoc {
+				return false, nil
+			}
+			if top.rawSpaceID != endSpID || top.rawLocalID != endLocID {
+				return true, fmt.Errorf("%w: mismatched XML end element", ErrInvalid)
+			}
+			if top.flags&flatNodeHasText != 0 {
+				nd := &doc.nodes[top.nodeIdx]
+				nd.textOff = top.textStart
+				nd.textLen = top.textLen
+				nd.flags = top.flags
+			}
+			doc.stack = doc.stack[:topIdx]
+			started = true
+			continue
+		}
+		pos++
+		rawSp, rawLoc, nextPos, fallback, err := scanFastXMLQNameBytes(decoded, pos)
+		if fallback {
+			return false, nil
+		}
+		if err != nil {
+			return true, err
+		}
+		rawLocID, okLoc := doc.internName(rawLoc)
+		rawSpID, okSp := doc.internName(rawSp)
+		if !okLoc || !okSp {
+			return false, nil
+		}
+		if !doc.hasResources && (rawLocID == flatNameResourceDictionary || rawLocID == flatNameFixedPageResources || rawLocID == flatNameCanvasResources || bytes.HasSuffix(rawLoc, flatResourcesSuffix)) {
+			doc.hasResources = true
+		}
+		pos = nextPos
+		firstAttr := uint32(len(doc.attrs))
+		selfClosing := false
+		for {
+			wsStart := pos
+			for pos < n && xmlSpace(decoded[pos]) {
+				pos++
+			}
+			if pos >= n {
+				return true, fmt.Errorf("%w: incomplete start tag", ErrInvalid)
+			}
+			if decoded[pos] == '>' {
+				pos++
+				break
+			}
+			if decoded[pos] == '/' {
+				if pos+1 >= n || decoded[pos+1] != '>' {
+					return true, fmt.Errorf("%w: malformed empty XML element", ErrInvalid)
+				}
+				selfClosing = true
+				pos += 2
+				break
+			}
+			if pos == wsStart {
+				return true, fmt.Errorf("%w: missing whitespace between XML attributes", ErrInvalid)
+			}
+			attrSp, attrLoc, afterName, attrFallback, attrErr := scanFastXMLQNameBytes(decoded, pos)
+			if attrFallback {
+				return false, nil
+			}
+			if attrErr != nil {
+				return true, attrErr
+			}
+			attrLocID, okALoc := doc.internName(attrLoc)
+			attrSpID, okASp := doc.internName(attrSp)
+			if !okALoc || !okASp {
+				return false, nil
+			}
+			pos = afterName
+			for pos < n && xmlSpace(decoded[pos]) {
+				pos++
+			}
+			if pos >= n || decoded[pos] != '=' {
+				return true, fmt.Errorf("%w: missing XML attribute assignment", ErrInvalid)
+			}
+			pos++
+			for pos < n && xmlSpace(decoded[pos]) {
+				pos++
+			}
+			if pos >= n || decoded[pos] != '"' && decoded[pos] != '\'' {
+				return true, fmt.Errorf("%w: unquoted XML attribute", ErrInvalid)
+			}
+			quote := decoded[pos]
+			pos++
+			valStart := pos
+			qIdx := bytes.IndexByte(decoded[pos:], quote)
+			if qIdx < 0 {
+				return true, fmt.Errorf("%w: incomplete XML attribute", ErrInvalid)
+			}
+			valEnd := pos + qIdx
+			pos = valEnd + 1
+			rawVal := decoded[valStart:valEnd]
+			needDecode := false
+			for _, c := range rawVal {
+				if c == '<' {
+					return true, fmt.Errorf("%w: unescaped < in XML attribute", ErrInvalid)
+				}
+				if c == '&' || c == '\t' || c == '\r' || c == '\n' {
+					needDecode = true
+				}
+			}
+			var valOff, valLen, attrFlags uint32
+			var valBytes []byte
+			if !needDecode {
+				valOff = uint32(valStart)
+				valLen = uint32(valEnd - valStart)
+				valBytes = rawVal
+			} else {
+				decStart := len(doc.decodeBuf)
+				for i := 0; i < len(rawVal); {
+					c := rawVal[i]
+					switch c {
+					case '&':
+						r, next, eErr := parseFastXMLEntityBytes(rawVal, i)
+						if eErr != nil {
+							return true, eErr
+						}
+						doc.decodeBuf = utf8.AppendRune(doc.decodeBuf, r)
+						i = next
+					case '\r':
+						if i+1 < len(rawVal) && rawVal[i+1] == '\n' {
+							i++
+						}
+						doc.decodeBuf = append(doc.decodeBuf, ' ')
+						i++
+					case '\t', '\n':
+						doc.decodeBuf = append(doc.decodeBuf, ' ')
+						i++
+					default:
+						doc.decodeBuf = append(doc.decodeBuf, c)
+						i++
+					}
+				}
+				if len(doc.decodeBuf) > math.MaxInt32 {
+					return false, nil
+				}
+				valOff = uint32(decStart)
+				valLen = uint32(len(doc.decodeBuf) - decStart)
+				attrFlags = flatAttrInDecodeBuf
+				valBytes = doc.decodeBuf[decStart:]
+			}
+			if !doc.hasNames && attrLocID == flatNameName && attrSpID == flatNameEmpty {
+				doc.hasNames = true
+			}
+			if !doc.hasResources {
+				if attrLocID == flatNameKey || attrLocID == flatNameVisual || attrLocID == flatNameOpacityMask {
+					doc.hasResources = true
+				} else if len(valBytes) >= 15 && bytes.HasPrefix(bytes.TrimLeft(valBytes, " \t\r\n"), flatStaticResourcePrefix) {
+					doc.hasResources = true
+				}
+			}
+			doc.attrs = append(doc.attrs, flatXMLAttr{
+				spaceID: attrSpID,
+				localID: attrLocID,
+				flags:   attrFlags,
+				valOff:  valOff,
+				valLen:  valLen,
+			})
+		}
+		count++
+		if count > limits.MaxXMLNodes || len(doc.stack) >= limits.MaxXMLDepth {
+			return true, fmt.Errorf("%w: XML complexity", ErrLimit)
+		}
+		attrCount := uint32(len(doc.attrs)) - firstAttr
+		var curScope int32
+		var scopeSize int
+		if len(doc.stack) > 0 {
+			parentFrame := &doc.stack[len(doc.stack)-1]
+			curScope = doc.nodes[parentFrame.nodeIdx].nsScope
+			scopeSize = int(parentFrame.scopeSize)
+		} else if doc.root >= 0 {
+			return true, fmt.Errorf("%w: multiple XML roots", ErrInvalid)
+		} else {
+			doc.nsBindings = append(doc.nsBindings, flatXMLNSBinding{prev: -1, prefixID: flatNameXML, nsID: flatNSXML})
+			curScope = int32(len(doc.nsBindings) - 1)
+			scopeSize = 1
+			namespaceWork++
+		}
+		nodeAttrs := doc.attrs[firstAttr : firstAttr+attrCount]
+		useSortSeen := attrCount > 12
+		if useSortSeen {
+			doc.attrSeen = doc.attrSeen[:0]
+			for _, a := range nodeAttrs {
+				doc.attrSeen = append(doc.attrSeen, uint32(a.spaceID)<<16|uint32(a.localID))
+			}
+			slices.Sort(doc.attrSeen)
+			for i := 1; i < len(doc.attrSeen); i++ {
+				if doc.attrSeen[i] == doc.attrSeen[i-1] {
+					dupLoc := uint16(doc.attrSeen[i])
+					return true, fmt.Errorf("%w: duplicate XML attribute %s", ErrInvalid, doc.nameString(dupLoc))
+				}
+			}
+		}
+		declarations := false
+		for i := range nodeAttrs {
+			a := nodeAttrs[i]
+			if !useSortSeen {
+				for j := range i {
+					if nodeAttrs[j].spaceID == a.spaceID && nodeAttrs[j].localID == a.localID {
+						return true, fmt.Errorf("%w: duplicate XML attribute %s", ErrInvalid, doc.nameString(a.localID))
+					}
+				}
+			}
+			if a.spaceID == flatNameXMLNS || a.spaceID == flatNameEmpty && a.localID == flatNameXMLNS {
+				if !declarations && len(doc.stack) > 0 {
+					if scopeSize > namespaceLimit-namespaceWork {
+						return true, fmt.Errorf("%w: XML namespace copy budget", ErrLimit)
+					}
+					namespaceWork += scopeSize
+				}
+				declarations = true
+				prefixID := a.localID
+				if a.spaceID == flatNameEmpty {
+					prefixID = flatNameEmpty
+				}
+				nsBytes := doc.attrBytes(a)
+				nsID, okNS := doc.internNS(nsBytes)
+				if !okNS {
+					return false, nil
+				}
+				if prefixID == flatNameXMLNS || nsID == flatNSXMLNS || prefixID == flatNameXML && nsID != flatNSXML || prefixID != flatNameXML && nsID == flatNSXML || prefixID != flatNameEmpty && nsID == flatNSEmpty {
+					return true, fmt.Errorf("%w: illegal namespace binding %q", ErrInvalid, doc.nameString(prefixID))
+				}
+				if _, exists := doc.lookupNS(curScope, prefixID); !exists {
+					if namespaceWork == namespaceLimit {
+						return true, fmt.Errorf("%w: XML namespace binding budget", ErrLimit)
+					}
+					namespaceWork++
+					scopeSize++
+				}
+				doc.nsBindings = append(doc.nsBindings, flatXMLNSBinding{prev: curScope, prefixID: prefixID, nsID: nsID})
+				curScope = int32(len(doc.nsBindings) - 1)
+				if nsID != flatNSEmpty {
+					doc.recordNS(nsID)
+				}
+			}
+		}
+		var elemSpaceID uint16
+		if rawSpID != flatNameEmpty {
+			nsID, found := doc.lookupNS(curScope, rawSpID)
+			if !found || rawSpID == flatNameXMLNS {
+				return true, fmt.Errorf("%w: undeclared namespace prefix %q", ErrInvalid, doc.nameString(rawSpID))
+			}
+			elemSpaceID = nsID
+		} else {
+			elemSpaceID, _ = doc.lookupNS(curScope, flatNameEmpty)
+		}
+		doc.recordNS(elemSpaceID)
+		if useSortSeen {
+			doc.attrSeen = doc.attrSeen[:0]
+		}
+		for i := range nodeAttrs {
+			a := &nodeAttrs[i]
+			if a.spaceID == flatNameXMLNS {
+				a.spaceID = flatNSXMLNS
+				a.flags |= flatAttrIsXMLNS
+				continue
+			}
+			if a.spaceID == flatNameEmpty && a.localID == flatNameXMLNS {
+				a.flags |= flatAttrIsXMLNS | flatAttrDefaultXMLNS
+				continue
+			}
+			var expSpaceID uint16
+			if a.spaceID != flatNameEmpty {
+				nsID, found := doc.lookupNS(curScope, a.spaceID)
+				if !found || a.spaceID == flatNameXMLNS {
+					return true, fmt.Errorf("%w: undeclared namespace prefix %q", ErrInvalid, doc.nameString(a.spaceID))
+				}
+				expSpaceID = nsID
+			}
+			a.spaceID = expSpaceID
+			if useSortSeen {
+				doc.attrSeen = append(doc.attrSeen, uint32(expSpaceID)<<16|uint32(a.localID))
+			} else {
+				for j := range i {
+					prev := nodeAttrs[j]
+					if prev.flags&flatAttrIsXMLNS != 0 {
+						continue
+					}
+					if prev.spaceID == expSpaceID && prev.localID == a.localID {
+						return true, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, doc.nameString(a.localID))
+					}
+				}
+			}
+			if expSpaceID != flatNSEmpty {
+				doc.recordNS(expSpaceID)
+			}
+		}
+		if useSortSeen && len(doc.attrSeen) > 1 {
+			slices.Sort(doc.attrSeen)
+			for i := 1; i < len(doc.attrSeen); i++ {
+				if doc.attrSeen[i] == doc.attrSeen[i-1] {
+					dupLoc := uint16(doc.attrSeen[i])
+					return true, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, doc.nameString(dupLoc))
+				}
+			}
+		}
+		nodeIdx := int32(len(doc.nodes))
+		doc.nodes = append(doc.nodes, flatXMLNode{
+			spaceID:    elemSpaceID,
+			localID:    rawLocID,
+			firstAttr:  firstAttr,
+			attrCount:  attrCount,
+			firstChild: -1,
+			nextSib:    -1,
+			nsScope:    curScope,
+		})
+		if len(doc.stack) > 0 {
+			parentFrame := &doc.stack[len(doc.stack)-1]
+			parentNode := &doc.nodes[parentFrame.nodeIdx]
+			if parentFrame.lastChild < 0 {
+				parentNode.firstChild = nodeIdx
+			} else {
+				doc.nodes[parentFrame.lastChild].nextSib = nodeIdx
+			}
+			parentFrame.lastChild = nodeIdx
+			parentNode.childCount++
+		} else {
+			doc.root = nodeIdx
+		}
+		if !selfClosing {
+			if scopeSize > math.MaxUint16 {
+				return false, nil
+			}
+			doc.stack = append(doc.stack, flatXMLStackFrame{
+				nodeIdx:    nodeIdx,
+				lastChild:  -1,
+				rawSpaceID: rawSpID,
+				rawLocalID: rawLocID,
+				scopeSize:  uint16(scopeSize),
+			})
+		}
+		started = true
+	}
+	if doc.root < 0 {
+		return true, fmt.Errorf("%w: empty XML", ErrInvalid)
+	}
+	if len(doc.stack) != 0 {
+		return true, fmt.Errorf("%w: unclosed XML element", ErrInvalid)
+	}
+	return true, nil
+}
+
+// buildScopeMap 从无指针命名空间作用域链还原Go字符串映射，供按需转换为xmlElement树时复用
+// 入参: scope 作用域链头索引
+// 返回: map[string]string 前缀到URI的命名空间作用域映射
+func (d *flatXMLDoc) buildScopeMap(scope int32) map[string]string {
+	m := make(map[string]string, 4)
+	for cur := scope; cur >= 0; cur = d.nsBindings[cur].prev {
+		b := d.nsBindings[cur]
+		prefix := d.nameString(b.prefixID)
+		if _, exists := m[prefix]; !exists {
+			m[prefix] = d.nsString(b.nsID)
+		}
+	}
+	return m
+}
+
+// toXMLElement 按需将已解析的无指针扁平XML文档转换为完整xmlElement树，供含MCE或资源字典路径复用而无需重扫字节
+// 入参: ctx 取消Context
+// 返回: *xmlElement 完整XML树根节点, error 取消错误
+func (d *flatXMLDoc) toXMLElement(ctx context.Context) (*xmlElement, error) {
+	if d.root < 0 {
+		return nil, fmt.Errorf("%w: empty XML", ErrInvalid)
+	}
+	scopes := make(map[int32]*xmlElement, 4)
+	var convert func(idx int32, parent *xmlElement) (*xmlElement, error)
+	convert = func(idx int32, parent *xmlElement) (*xmlElement, error) {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		fn := &d.nodes[idx]
+		node := &xmlElement{
+			Name: xml.Name{Space: d.nsString(fn.spaceID), Local: d.nameString(fn.localID)},
+		}
+		if fn.attrCount > 0 {
+			attrs := make([]xml.Attr, fn.attrCount)
+			for i := range fn.attrCount {
+				a := d.attrs[fn.firstAttr+i]
+				attrs[i] = xml.Attr{
+					Name:  xml.Name{Space: d.nsString(a.spaceID), Local: d.nameString(a.localID)},
+					Value: d.attrString(a),
+				}
+			}
+			node.Attr = attrs
+		} else {
+			node.Attr = emptyXMLAttrs
+		}
+		if fn.textLen > 0 {
+			node.Text = string(d.nodeTextBytes(fn))
+		}
+		if owner := scopes[fn.nsScope]; owner != nil {
+			node.Namespaces = owner.Namespaces
+			node.namespaceOwner = owner
+		} else {
+			node.Namespaces = d.buildScopeMap(fn.nsScope)
+			node.namespaceOwner = node
+			scopes[fn.nsScope] = node
+		}
+		if fn.childCount > 0 {
+			node.Children = make([]*xmlElement, 0, fn.childCount)
+			for c := fn.firstChild; c >= 0; c = d.nodes[c].nextSib {
+				childElem, err := convert(c, node)
+				if err != nil {
+					return nil, err
+				}
+				node.Children = append(node.Children, childElem)
+			}
+		}
+		return node, nil
+	}
+	root, err := convert(d.root, nil)
+	if err != nil {
+		return nil, err
+	}
+	nsList := make([]string, len(d.seenNS))
+	for i, id := range d.seenNS {
+		nsList[i] = d.nsString(id)
+	}
+	root.decoded = &xmlDecodedMeta{
+		hasMCE:       d.hasMCE,
+		hasResources: d.hasResources,
+		hasNames:     d.hasNames,
+		hasNonWSText: d.hasNonWSText,
+		namespaces:   nsList,
+	}
+	return root, nil
+}
+
+// nodeToXMLElement 将无指针扁平文档中的单个局部子树转换为xmlElement，供复杂内联画刷或几何元素复用标准解析器
+// 入参: idx 子树根节点索引
+// 返回: *xmlElement 独立局部子树
+func (d *flatXMLDoc) nodeToXMLElement(idx int32) *xmlElement {
+	fn := &d.nodes[idx]
+	node := &xmlElement{
+		Name: xml.Name{Space: d.nsString(fn.spaceID), Local: d.nameString(fn.localID)},
+	}
+	if fn.attrCount > 0 {
+		attrs := make([]xml.Attr, fn.attrCount)
+		for i := range fn.attrCount {
+			a := d.attrs[fn.firstAttr+i]
+			attrs[i] = xml.Attr{
+				Name:  xml.Name{Space: d.nsString(a.spaceID), Local: d.nameString(a.localID)},
+				Value: d.attrString(a),
+			}
+		}
+		node.Attr = attrs
+	} else {
+		node.Attr = emptyXMLAttrs
+	}
+	if fn.textLen > 0 {
+		node.Text = string(d.nodeTextBytes(fn))
+	}
+	if fn.childCount > 0 {
+		node.Children = make([]*xmlElement, 0, fn.childCount)
+		for c := fn.firstChild; c >= 0; c = d.nodes[c].nextSib {
+			node.Children = append(node.Children, d.nodeToXMLElement(c))
+		}
+	}
+	return node
 }

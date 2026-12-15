@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -622,8 +623,7 @@ func (r *Reader) Text(ctx context.Context, docIndex int, options *ContentOptions
 	return text.String(), nil
 }
 
-// ParseGlyphIndices 解析Indices字形索引与度量属性，不执行字体查询或排版
-// CodeUnitCount按UTF-16单元计数，省略的索引和字宽需由字体补齐，省略的偏移默认为零
+// ParseGlyphIndices 解析Indices字形索引与度量属性，返回连续紧凑分配的字形簇与字形切片
 // 入参: text XML解码后的属性值
 // 返回: []GlyphCluster 字形簇切片，空属性返回nil, error 语法、范围或簇结构错误
 func ParseGlyphIndices(text string) ([]GlyphCluster, error) {
@@ -634,6 +634,56 @@ func ParseGlyphIndices(text string) ([]GlyphCluster, error) {
 	entries := strings.Count(text, ";") + 1
 	clusters := make([]GlyphCluster, 0, entries)
 	flat := make([]GlyphIndex, 0, entries)
+	return parseGlyphIndicesCore(text, entries, clusters, flat)
+}
+
+// parseGlyphIndicesInto 解析Indices字形索引与度量属性并紧凑写入调用方提供的连续Cluster与无指针GlyphIndex切片
+// 入参: text XML解码后的属性值, clusters 目标簇切片指针，nil表示独立分配, glyphs 目标字形切片指针，nil表示独立分配
+// 返回: []GlyphCluster 字形簇切片，空属性返回nil, error 语法、范围或簇结构错误
+func parseGlyphIndicesInto(text string, clusters *[]GlyphCluster, glyphs *[]GlyphIndex) ([]GlyphCluster, error) {
+	if clusters == nil || glyphs == nil {
+		return ParseGlyphIndices(text)
+	}
+	text = strings.Trim(text, " \t\r\n")
+	if text == "" {
+		return nil, nil
+	}
+	entries := strings.Count(text, ";") + 1
+	cStart := len(*clusters)
+	gStart := len(*glyphs)
+	if cap(*clusters)-cStart < entries {
+		*clusters = slices.Grow(*clusters, entries)
+	}
+	if cap(*glyphs)-gStart < entries {
+		*glyphs = slices.Grow(*glyphs, entries)
+	}
+	cSlice, gSlice, err := parseGlyphIndicesAppend(text, entries, *clusters, *glyphs)
+	if err != nil {
+		clear(cSlice[cStart:])
+		*clusters = cSlice[:cStart]
+		*glyphs = gSlice[:gStart]
+		return nil, err
+	}
+	*clusters = cSlice
+	*glyphs = gSlice
+	return cSlice[cStart:len(cSlice):len(cSlice)], nil
+}
+
+// parseGlyphIndicesCore 在独立预分配切片上解析字形簇并直接返回结果切片
+// 入参: text 已去首尾空白的Indices文本, entries 分号分隔条目总数, clusters 预分配簇切片, flat 预分配无指针字形切片
+// 返回: []GlyphCluster 字形簇切片, error 语法、范围或簇结构错误
+func parseGlyphIndicesCore(text string, entries int, clusters []GlyphCluster, flat []GlyphIndex) ([]GlyphCluster, error) {
+	cSlice, _, err := parseGlyphIndicesAppend(text, entries, clusters, flat)
+	if err != nil {
+		return nil, err
+	}
+	return cSlice, nil
+}
+
+// parseGlyphIndicesAppend 将已校验条数的Indices文本解析并追加至已预留足够容量的簇与无指针字形切片
+// 入参: text 已去首尾空白的Indices文本, entries 条目总数, clusters 已有足够剩余容量的簇切片, flat 已有足够剩余容量的字形切片
+// 返回: []GlyphCluster 更新后的簇切片, []GlyphIndex 更新后的字形切片, error 语法、范围或簇结构错误
+func parseGlyphIndicesAppend(text string, entries int, clusters []GlyphCluster, flat []GlyphIndex) ([]GlyphCluster, []GlyphIndex, error) {
 	for i := 0; i < entries; {
 		entry, remaining, _ := strings.Cut(text, ";")
 		text = remaining
@@ -642,18 +692,18 @@ func ParseGlyphIndices(text string) ([]GlyphCluster, error) {
 		if strings.HasPrefix(entry, "(") {
 			end := strings.IndexByte(entry, ')')
 			if end < 0 {
-				return nil, fmt.Errorf("%w: glyph entry %d: unclosed cluster mapping", ErrInvalid, i)
+				return clusters, flat, fmt.Errorf("%w: glyph entry %d: unclosed cluster mapping", ErrInvalid, i)
 			}
-			units, glyphs, hasCount := strings.Cut(entry[1:end], ":")
+			units, glyphCountText, hasCount := strings.Cut(entry[1:end], ":")
 			var err error
 			cluster.CodeUnitCount, err = parseGlyphClusterCount(units)
 			if err != nil {
-				return nil, fmt.Errorf("glyph entry %d: code unit count: %w", i, err)
+				return clusters, flat, fmt.Errorf("glyph entry %d: code unit count: %w", i, err)
 			}
 			if hasCount {
-				count, err = parseGlyphClusterCount(glyphs)
+				count, err = parseGlyphClusterCount(glyphCountText)
 				if err != nil {
-					return nil, fmt.Errorf("glyph entry %d: glyph count: %w", i, err)
+					return clusters, flat, fmt.Errorf("glyph entry %d: glyph count: %w", i, err)
 				}
 			}
 			cluster.HasMapping = true
@@ -661,7 +711,7 @@ func ParseGlyphIndices(text string) ([]GlyphCluster, error) {
 			entry = entry[end+1:]
 		}
 		if count > entries-i {
-			return nil, fmt.Errorf("%w: glyph entry %d: incomplete cluster of %d glyphs", ErrInvalid, i, count)
+			return clusters, flat, fmt.Errorf("%w: glyph entry %d: incomplete cluster of %d glyphs", ErrInvalid, i, count)
 		}
 		start := len(flat)
 		for j := 0; j < count; j++ {
@@ -671,10 +721,10 @@ func ParseGlyphIndices(text string) ([]GlyphCluster, error) {
 			}
 			glyph, err := parseGlyphIndex(entry)
 			if err != nil {
-				return nil, fmt.Errorf("glyph entry %d: %w", i+j, err)
+				return clusters, flat, fmt.Errorf("glyph entry %d: %w", i+j, err)
 			}
 			if !glyph.HasIndex && count > 1 {
-				return nil, fmt.Errorf("%w: glyph entry %d: explicit cluster requires a glyph index", ErrInvalid, i+j)
+				return clusters, flat, fmt.Errorf("%w: glyph entry %d: explicit cluster requires a glyph index", ErrInvalid, i+j)
 			}
 			flat = append(flat, glyph)
 		}
@@ -682,7 +732,7 @@ func ParseGlyphIndices(text string) ([]GlyphCluster, error) {
 		clusters = append(clusters, cluster)
 		i += count
 	}
-	return clusters, nil
+	return clusters, flat, nil
 }
 
 // ValidateGlyphIndices 校验字形簇与原始UnicodeString属性的UTF-16映射，要求传入尚未去除{}转义的原文
@@ -2090,20 +2140,49 @@ func geometryExactInverse(m Matrix) (Matrix, error) {
 // 入参: s 几何缩写, charge 新子路径及语义段计费回调，nil表示不额外限制
 // 返回: *Geometry 绝对坐标几何, error 语法、预算或取消错误
 func parseGeometryLimited(s string, charge func(int, int) error) (*Geometry, error) {
+	return parseGeometryInto(s, charge, nil, nil, nil)
+}
+
+// parseGeometryInto 将固定布局路径缩写语法解析并追加至调用方连续Geometry、Figure与无指针Segment切片，闭合Figure时一次切出零倍增扩容
+// 入参: s 几何缩写, charge 新子路径及语义段计费回调，nil表示不额外限制, geoms/figs/segs 目标连续缓冲指针，任意为nil时独立分配
+// 返回: *Geometry 绝对坐标几何, error 语法、预算或取消错误
+func parseGeometryInto(s string, charge func(int, int) error, geoms *[]Geometry, figs *[]GeometryFigure, segs *[]GeometrySegment) (*Geometry, error) {
+	pooled := geoms != nil && figs != nil && segs != nil
+	var fSlice []GeometryFigure
+	var sSlice []GeometrySegment
+	geomStart, figStart, segStart := 0, 0, 0
+	if pooled {
+		geomStart = len(*geoms)
+		figStart = len(*figs)
+		segStart = len(*segs)
+		fSlice = *figs
+		sSlice = *segs
+	}
+	rollback := func(err error) (*Geometry, error) {
+		if pooled {
+			*geoms = (*geoms)[:geomStart]
+			clear(fSlice[figStart:])
+			*figs = fSlice[:figStart]
+			*segs = sSlice[:segStart]
+		}
+		return nil, err
+	}
 	p := geometryScanner{text: s}
-	g := &Geometry{}
+	var fillRule GeometryFillRule
 	p.space()
 	if p.peek() == 'F' {
 		p.pos++
 		p.space()
-		g.FillRule = GeometryFillRule(p.flag())
+		fillRule = GeometryFillRule(p.flag())
 		p.space()
 	}
 	if p.peek() != 'M' && p.peek() != 'm' {
 		p.fail("geometry must begin with M or m after optional F0/F1")
 	}
 	var current Point
-	var figure *GeometryFigure
+	figOpen := false
+	curFigIdx := -1
+	curSegStart := segStart
 	for p.err == nil && p.pos < len(s) {
 		cmd := p.peek()
 		p.pos++
@@ -2123,10 +2202,14 @@ func parseGeometryLimited(s string, charge func(int, int) error) (*Geometry, err
 		case 'A':
 			layout = ",    ,"
 		case 'Z':
-			if figure != nil {
-				figure.IsClosed = true
-				current = figure.StartPoint
-				figure = nil
+			if figOpen {
+				curSegEnd := len(sSlice)
+				if curSegEnd > curSegStart {
+					fSlice[curFigIdx].Segments = sSlice[curSegStart:curSegEnd:curSegEnd]
+				}
+				fSlice[curFigIdx].IsClosed = true
+				current = fSlice[curFigIdx].StartPoint
+				figOpen = false
 			}
 			p.space()
 			continue
@@ -2154,24 +2237,35 @@ func parseGeometryLimited(s string, charge func(int, int) error) (*Geometry, err
 			relative := cmd >= 'a' && cmd <= 'z'
 			end := geometryPoint(v[0], v[1], current, relative)
 			segment := GeometrySegment{Kind: GeometryLine, Point: end, IsStroked: true}
-			if upper != 'M' && figure == nil {
+			if upper != 'M' && !figOpen {
 				if charge != nil {
 					if err := charge(1, 0); err != nil {
-						return nil, err
+						return rollback(err)
 					}
 				}
-				g.Figures = append(g.Figures, GeometryFigure{StartPoint: current, IsFilled: true})
-				figure = &g.Figures[len(g.Figures)-1]
+				curSegStart = len(sSlice)
+				curFigIdx = len(fSlice)
+				fSlice = append(fSlice, GeometryFigure{StartPoint: current, IsFilled: true})
+				figOpen = true
 			}
 			switch upper {
 			case 'M':
+				if figOpen {
+					curSegEnd := len(sSlice)
+					if curSegEnd > curSegStart {
+						fSlice[curFigIdx].Segments = sSlice[curSegStart:curSegEnd:curSegEnd]
+					}
+					figOpen = false
+				}
 				if charge != nil {
 					if err := charge(1, 0); err != nil {
-						return nil, err
+						return rollback(err)
 					}
 				}
-				g.Figures = append(g.Figures, GeometryFigure{StartPoint: end, IsFilled: true})
-				figure = &g.Figures[len(g.Figures)-1]
+				curSegStart = len(sSlice)
+				curFigIdx = len(fSlice)
+				fSlice = append(fSlice, GeometryFigure{StartPoint: end, IsFilled: true})
+				figOpen = true
 			case 'H':
 				segment.Point = Point{end.X, current.Y}
 			case 'V':
@@ -2189,8 +2283,8 @@ func parseGeometryLimited(s string, charge func(int, int) error) (*Geometry, err
 					segment.Kind = GeometryCubic
 					segment.Control2 = end
 					segment.Control1 = current
-					if n := len(figure.Segments); n > 0 && figure.Segments[n-1].Kind == GeometryCubic {
-						last := figure.Segments[n-1].Control2
+					if curSegEnd := len(sSlice); curSegEnd > curSegStart && sSlice[curSegEnd-1].Kind == GeometryCubic {
+						last := sSlice[curSegEnd-1].Control2
 						segment.Control1 = Point{current.X + (current.X - last.X), current.Y + (current.Y - last.Y)}
 					}
 				}
@@ -2212,10 +2306,10 @@ func parseGeometryLimited(s string, charge func(int, int) error) (*Geometry, err
 			if upper != 'M' {
 				if charge != nil {
 					if err := charge(0, 1); err != nil {
-						return nil, err
+						return rollback(err)
 					}
 				}
-				figure.Segments = append(figure.Segments, segment)
+				sSlice = append(sSlice, segment)
 			}
 			space := p.space()
 			next := p.peek()
@@ -2230,9 +2324,25 @@ func parseGeometryLimited(s string, charge func(int, int) error) (*Geometry, err
 		}
 	}
 	if p.err != nil {
-		return nil, p.err
+		return rollback(p.err)
 	}
-	return g, nil
+	if figOpen {
+		curSegEnd := len(sSlice)
+		if curSegEnd > curSegStart {
+			fSlice[curFigIdx].Segments = sSlice[curSegStart:curSegEnd:curSegEnd]
+		}
+	}
+	var figures []GeometryFigure
+	if figEnd := len(fSlice); figEnd > figStart {
+		figures = fSlice[figStart:figEnd:figEnd]
+	}
+	if pooled {
+		*figs = fSlice
+		*segs = sSlice
+		*geoms = append(*geoms, Geometry{FillRule: fillRule, Figures: figures})
+		return &(*geoms)[geomStart], nil
+	}
+	return &Geometry{FillRule: fillRule, Figures: figures}, nil
 }
 
 // geometryArcExtremaInto 由椭圆弧端点参数方程求解轴向极值候选点并写入调用方缓冲

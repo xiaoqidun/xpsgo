@@ -33,6 +33,7 @@ import (
 	"sync/atomic"
 )
 
+// IntentDefault 等常量表示页面渲染使用的ICC渲染意图枚举
 const (
 	// IntentDefault 表示采用当前入口默认的ICC渲染意图
 	IntentDefault RenderingIntent = iota
@@ -49,6 +50,7 @@ const (
 // renderSurfacePoolMax 定义标准渲染表面复用池的单缓冲区像素上限
 const renderSurfacePoolMax = 32 * 8 * 32 * 8
 
+// rasterMaxDimension 等常量规定扫描线光栅化的尺寸、边数、工作量与数值容差上限
 const (
 	// rasterMaxDimension 限制光栅化单边最大像素尺寸
 	rasterMaxDimension = 1 << 20
@@ -338,9 +340,7 @@ func (r *Reader) Render(ctx context.Context, pageIndex int, options *RenderOptio
 	}
 	defer r.mu.RUnlock()
 	view, flush := r.bufferedWarningView()
-	img, err := view.renderSelectedPage(ctx, options, func(ctx context.Context) (*Page, error) {
-		return view.readPageHeader(pageIndex, nil, ctx)
-	}, nil)
+	img, err := view.renderSelectedPage(ctx, options, pageIndex, "", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -359,9 +359,7 @@ func (r *Reader) RenderPart(ctx context.Context, part string, options *RenderOpt
 	}
 	defer r.mu.RUnlock()
 	view, flush := r.bufferedWarningView()
-	img, err := view.renderSelectedPage(ctx, options, func(ctx context.Context) (*Page, error) {
-		return view.readPagePartHeader(part, nil, ctx)
-	}, nil)
+	img, err := view.renderSelectedPage(ctx, options, -1, part, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -385,9 +383,7 @@ func (r *Reader) RenderDevice(ctx context.Context, pageIndex int, device *Device
 		return nil, err
 	}
 	view, flush := r.bufferedWarningView()
-	_, err = view.renderSelectedPage(ctx, &configuration, func(ctx context.Context) (*Page, error) {
-		return view.readPageHeader(pageIndex, nil, ctx)
-	}, state)
+	_, err = view.renderSelectedPage(ctx, &configuration, pageIndex, "", state)
 	result, err := state.output(err)
 	if err != nil {
 		return nil, err
@@ -411,9 +407,7 @@ func (r *Reader) RenderPartDevice(ctx context.Context, part string, device *Devi
 		return nil, err
 	}
 	view, flush := r.bufferedWarningView()
-	_, err = view.renderSelectedPage(ctx, &configuration, func(ctx context.Context) (*Page, error) {
-		return view.readPagePartHeader(part, nil, ctx)
-	}, state)
+	_, err = view.renderSelectedPage(ctx, &configuration, -1, part, state)
 	result, err := state.output(err)
 	if err != nil {
 		return nil, err
@@ -422,10 +416,10 @@ func (r *Reader) RenderPartDevice(ctx context.Context, part string, device *Devi
 	return result, nil
 }
 
-// renderSelectedPage 在分配像素前验证页面头和输出范围，索引与部件入口共用绘制流程
-// 入参: ctx 取消Context, options 公开绘制参数, load 页面头读取器, device 可选设备输出状态
+// renderSelectedPage 在分配像素前验证页面头和输出范围，优先借用无指针扁平XML表与页级sceneArena共用绘制流程
+// 入参: ctx 取消Context, options 公开绘制参数, pageIndex 全局零基页号（负值按part加载）, part 可选页面部件URI, device 可选设备输出状态
 // 返回: *image.NRGBA 独立图像，失败为nil, error 参数、读取、预算、绘制或取消错误
-func (r *Reader) renderSelectedPage(ctx context.Context, options *RenderOptions, load func(context.Context) (*Page, error), device *deviceRenderState) (*image.NRGBA, error) {
+func (r *Reader) renderSelectedPage(ctx context.Context, options *RenderOptions, pageIndex int, part string, device *deviceRenderState) (*image.NRGBA, error) {
 	if r.closed {
 		return nil, ErrClosed
 	}
@@ -445,10 +439,13 @@ func (r *Reader) renderSelectedPage(ctx context.Context, options *RenderOptions,
 			return nil, err
 		}
 	}
-	page, err := load(settings.context)
+	page, doc, err := r.readPageHeaderFlatOrXML(settings.context, pageIndex, part)
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		releaseFlatXMLDoc(doc)
+	}()
 	var bounds image.Rectangle
 	if configuration.Region != nil {
 		bounds = *configuration.Region
@@ -464,7 +461,15 @@ func (r *Reader) renderSelectedPage(ctx context.Context, options *RenderOptions,
 	if configuration.Limits.MaxWork == 0 {
 		settings.work = defaultScaledSceneWork(bounds, settings.samples, settings.work)
 	}
-	page, err = r.readPageSceneContentMode(page, false, true, nil, settings.context)
+	sceneArena := acquireSceneArena()
+	defer releaseSceneArena(sceneArena)
+	if doc != nil {
+		page, err = r.completeFlatPageScene(settings.context, page, doc, true, true, sceneArena)
+		releaseFlatXMLDoc(doc)
+		doc = nil
+	} else {
+		page, err = r.readPageSceneContentModeWithArena(page, false, true, true, nil, sceneArena, settings.context)
+	}
 	if err != nil {
 		return nil, err
 	}

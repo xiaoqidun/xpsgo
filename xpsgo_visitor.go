@@ -111,7 +111,7 @@ type WalkClip struct {
 // PageWidth、PageHeight、PageContentBox与PageBleedBox保存当前源页面96DPI尺寸与盒子元数据
 // Opacity为扁平累计不透明度，EdgeMode自祖先Canvas向下继承，按EnterGroup/LeaveGroup构建隔离组应使用LocalOpacity避免双重乘算
 // PrintColor、PrintColorPlan、Negative与SignaturePolicy在WalkPrintSide中透传自当前纸面与放置，普通单页遍历保持零值
-// Clip内Geometry指针、OpacityMask指针与PrintColorPlan指针均为只读零拷贝视图，回调期间及返回后不得修改
+// Clip切片、Geometry指针、OpacityMask指针、PrintColorPlan指针及底层数据均为只读零拷贝视图，仅在当前回调返回前有效，不得修改且回调返回后不得保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 type WalkState struct {
 	PagePart        string
 	PageWidth       float64
@@ -138,6 +138,7 @@ type WalkState struct {
 }
 
 // WalkPlacementEvent 保存拼版纸面进入或离开单个源页放置时的序号、放置描述、初始状态及放置级回退原因
+// State内所有指针、切片及底层数据均为只读零拷贝视图，仅在当前回调返回前有效，不得修改且回调返回后不得保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 type WalkPlacementEvent struct {
 	PlacementIndex      int
 	Placement           PrintPlacement
@@ -148,7 +149,7 @@ type WalkPlacementEvent struct {
 
 // WalkPathEvent 保存规范化后的路径绘制事件及精细化回退原因位掩码
 // State.Opacity为扁平累计不透明度，LocalOpacity为当前路径自身不透明度，供配合隔离组回调使用
-// Data、Fill、Stroke及State内指针字段均为只读零拷贝视图，回调期间及返回后不得修改所指向内容
+// Data、Fill、Stroke、StrokeDashArray、SnapsToDevicePixels、Element返回值及State内所有指针、切片与底层数据均为只读零拷贝视图，仅在当前回调返回前有效，不得修改且回调返回后不得保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 type WalkPathEvent struct {
 	State               WalkState
 	LocalOpacity        float64
@@ -174,7 +175,7 @@ type WalkPathEvent struct {
 
 // WalkGlyphsEvent 保存规范化字形序列、定位结果与按需提取的矢量轮廓，State.Opacity为累计不透明度，LocalOpacity为自身不透明度
 // FontURI为包根绝对URI（含可选#CollectionIndex），Outlines按Glyphs顺序保存字体设计单位轮廓（含粗体扩张）及最终Transform
-// Fill、Outlines元素及State内指针字段均为只读零拷贝视图，回调期间及返回后不得修改
+// Fill、Indices、Glyphs、Outlines及其元素、Element返回值与State内所有指针、切片及底层数据均为只读零拷贝视图，仅在当前回调返回前有效，不得修改且回调返回后不得保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 type WalkGlyphsEvent struct {
 	State               WalkState
 	LocalOpacity        float64
@@ -206,7 +207,7 @@ type WalkGlyphsEvent struct {
 // WalkImageEvent 保存ImageBrush驱动的图像绘制事件；默认及拆分派发场景下State.Opacity已计入Brush.Opacity，LocalOpacity为宿主路径与Brush.Opacity局部乘积，Element()已清除Stroke并将有效ImageBrush.Opacity归一为1
 // 若未注册Path回调且宿主路径同时含Stroke而触发整路径回退，则State.Opacity与LocalOpacity保持宿主路径不透明度，Element()保留完整Fill、Stroke与原始ImageBrush.Opacity
 // ImageTransform已包含State.Matrix并将96DPI源图像映射至页面或纸面坐标，ImageExtent为源图像96DPI物理尺寸，Bounds与ClipPath保持元素局部坐标
-// Brush、ClipPath、Element返回值及State内指针字段均为只读视图，回调期间及返回后不得修改
+// Brush、ClipPath、Element返回值及State内所有指针、切片与底层数据均为只读零拷贝视图，仅在当前回调返回前有效，不得修改且回调返回后不得保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 type WalkImageEvent struct {
 	State               WalkState
 	LocalOpacity        float64
@@ -226,7 +227,7 @@ type WalkImageEvent struct {
 
 // WalkGroupEvent 保存进入或离开Canvas与VisualBrush隔离组时的图形状态信息
 // State.Opacity为扁平累计不透明度，LocalOpacity为本层隔离组不透明度，HostData与HostMatrix在VisualBrush组中提供宿主轮廓与变换
-// Brush、HostData及State内指针字段均为只读零拷贝视图，回调期间及返回后不得修改所指向内容
+// Brush、HostData、Element返回值及State内所有指针、切片与底层数据均为只读零拷贝视图，仅在当前回调返回前有效，不得修改且回调返回后不得保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 type WalkGroupEvent struct {
 	State               WalkState
 	Kind                WalkGroupKind
@@ -244,6 +245,7 @@ type WalkGroupEvent struct {
 }
 
 // SceneVisitor 定义按绘制顺序接收页面与拼版场景事件的可选回调集合
+// 各回调交付的所有事件指针、切片及底层数据仅在当前回调返回前只读有效，不得修改且不得在回调返回后保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 type SceneVisitor struct {
 	EnterPlacement func(WalkPlacementEvent) error
 	LeavePlacement func(WalkPlacementEvent) error
@@ -356,7 +358,7 @@ func (r FallbackReason) String() string {
 	return strings.Join(names, "|")
 }
 
-// Element 返回当前隔离组对应的只读*Canvas元素，非WalkGroupCanvas组别返回nil
+// Element 返回当前隔离组对应的只读*Canvas元素，非WalkGroupCanvas组别返回nil，仅在当前回调返回前有效且不得保留引用
 // 返回: Element 只读*Canvas元素或nil
 func (e WalkGroupEvent) Element() Element {
 	if e.Kind != WalkGroupCanvas || e.element == nil {
@@ -365,7 +367,7 @@ func (e WalkGroupEvent) Element() Element {
 	return e.element
 }
 
-// Element 返回当前路径事件对应的规范化只读*Path元素，拆分派发场景已清除未归属的Fill或Stroke
+// Element 返回当前路径事件对应的规范化只读*Path元素，拆分派发场景已清除未归属的Fill或Stroke，仅在当前回调返回前有效且不得保留引用
 // 返回: Element 规范化只读*Path元素或nil
 func (e WalkPathEvent) Element() Element {
 	if e.element == nil {
@@ -407,7 +409,7 @@ func (e WalkPathEvent) Bounds() (Rect, bool) {
 	return box, true
 }
 
-// Element 返回当前图像事件对应的规范化只读*Path元素，可直接传给RenderElementMapped进行光栅回退
+// Element 返回当前图像事件对应的规范化只读*Path元素，可直接传给RenderElementMapped进行光栅回退，仅在当前回调返回前有效且不得保留引用
 // 拆分派发场景已清除重复Stroke并将有效ImageBrush.Opacity归一为1，避免与State.Opacity二次相乘
 // 返回: Element 规范化只读*Path元素或nil
 func (e WalkImageEvent) Element() Element {
@@ -417,7 +419,7 @@ func (e WalkImageEvent) Element() Element {
 	return e.element
 }
 
-// Element 返回当前字形事件对应的只读*Glyphs元素
+// Element 返回当前字形事件对应的只读*Glyphs元素，仅在当前回调返回前有效且不得保留引用
 // 返回: Element 只读*Glyphs元素或nil
 func (e WalkGlyphsEvent) Element() Element {
 	if e.element == nil {
@@ -518,6 +520,7 @@ func DefaultWalkOptions() WalkOptions {
 
 // Walk 按严格绘制顺序遍历指定页面的矢量、文字与图像场景
 // 调用回调期间不持有阅读器读锁，允许回调安全调用Font、Image或ResolveLink等只读方法
+// 回调交付的所有事件指针、切片及底层数据仅在当前回调返回前只读有效，不得修改且不得在回调返回后保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 // 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的全局页号, visitor 事件回调集合, options 遍历选项，nil采用默认值
 // 返回: error 页面读取、参数、资源上限、取消或回调返回的错误
 func (r *Reader) Walk(ctx context.Context, pageIndex int, visitor *SceneVisitor, options *WalkOptions) error {
@@ -529,7 +532,9 @@ func (r *Reader) Walk(ctx context.Context, pageIndex int, visitor *SceneVisitor,
 	if err != nil {
 		return err
 	}
-	page, docIndex, localIndex, err := r.loadScenePageByIndex(ctx, pageIndex, config.limits)
+	arena := acquireSceneArena()
+	defer releaseSceneArena(arena)
+	page, docIndex, localIndex, err := r.loadScenePageByIndex(ctx, pageIndex, config.limits, arena)
 	if err != nil {
 		return err
 	}
@@ -537,6 +542,7 @@ func (r *Reader) Walk(ctx context.Context, pageIndex int, visitor *SceneVisitor,
 }
 
 // WalkPart 按页面部件URI遍历固定页面场景，支持未列入主索引的辅助页面
+// 回调交付的所有事件指针、切片及底层数据仅在当前回调返回前只读有效，不得修改且不得在回调返回后保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 // 入参: ctx 取消Context，nil采用Background, part 页面部件包根URI, visitor 事件回调集合, options 遍历选项，nil采用默认值
 // 返回: error 页面读取、参数、资源上限、取消或回调返回的错误
 func (r *Reader) WalkPart(ctx context.Context, part string, visitor *SceneVisitor, options *WalkOptions) error {
@@ -548,7 +554,9 @@ func (r *Reader) WalkPart(ctx context.Context, part string, visitor *SceneVisito
 	if err != nil {
 		return err
 	}
-	page, globalIndex, docIndex, localIndex, err := r.loadScenePageByPart(ctx, part, config.limits)
+	arena := acquireSceneArena()
+	defer releaseSceneArena(arena)
+	page, globalIndex, docIndex, localIndex, err := r.loadScenePageByPart(ctx, part, config.limits, arena)
 	if err != nil {
 		return err
 	}
@@ -641,6 +649,7 @@ func (r *Reader) ResolveGlyphsOutlines(ctx context.Context, event WalkGlyphsEven
 
 // WalkPrintSide 按拼版纸面放置顺序遍历物理纸面场景并注入每页变换与裁切，同纸面重复源页仅解析一次
 // 回调期间不持有阅读器读锁，可通过WalkOptions.Transform左乘PrintSheet.BackFlipTransform()完成背面翻转遍历
+// 回调交付的所有事件指针、切片及底层数据仅在当前回调返回前只读有效，不得修改且不得在回调返回后保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 // 入参: ctx 取消Context，nil采用Background, side 拼版纸面模型, visitor 事件回调集合, options 遍历选项，nil采用默认值
 // 返回: error 纸面布局、页面读取、资源上限、取消或回调返回的错误
 func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *SceneVisitor, options *WalkOptions) error {
@@ -679,6 +688,12 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 		walker.reportDiagnostic(Diagnostic{Element: "PrintColor", Message: "print side uses grayscale or monochrome output color mode"})
 	}
 	pageCache := make(map[string]*Page)
+	var pageArenas []*sceneArena
+	defer func() {
+		for _, a := range pageArenas {
+			releaseSceneArena(a)
+		}
+	}()
 	for placementIndex, placement := range side.Pages {
 		if err := checkContext(ctx); err != nil {
 			return err
@@ -701,10 +716,13 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 		key := strings.ToLower(part)
 		page, cached := pageCache[key]
 		if !cached {
-			page, _, _, _, err = r.loadScenePageByPart(ctx, part, config.limits)
+			arena := acquireSceneArena()
+			page, _, _, _, err = r.loadScenePageByPart(ctx, part, config.limits, arena)
 			if err != nil {
+				releaseSceneArena(arena)
 				return err
 			}
+			pageArenas = append(pageArenas, arena)
 			pageCache[key] = page
 		}
 		placementReasons := sideReasons
@@ -904,16 +922,16 @@ func (r *Reader) walkConfig(options *WalkOptions) (walkConfiguration, error) {
 }
 
 // loadScenePageByIndex 在无锁只读视图或读锁保护下按全局页号加载独立页面及其所属文档与文档内页序号
-// 入参: ctx 取消Context, index 全局零基页号, limits 有效资源上限
+// 入参: ctx 取消Context, index 全局零基页号, limits 有效资源上限, arena 可选页级池化场景Arena
 // 返回: *Page 独立页面, int 文档序号, int 文档内局部页号, error 读取或状态错误
-func (r *Reader) loadScenePageByIndex(ctx context.Context, index int, limits Limits) (*Page, int, int, error) {
+func (r *Reader) loadScenePageByIndex(ctx context.Context, index int, limits Limits, arena *sceneArena) (*Page, int, int, error) {
 	pkg, release, err := r.readAcquire()
 	if err != nil {
 		return nil, -1, -1, err
 	}
 	defer release()
 	scoped := r.scopedWalkReaderWithPkg(pkg, limits)
-	page, err := scoped.readPageForWalk(ctx, index, "")
+	page, err := scoped.readPageForWalkArena(ctx, index, "", arena)
 	if err != nil {
 		return nil, -1, -1, err
 	}
@@ -922,16 +940,16 @@ func (r *Reader) loadScenePageByIndex(ctx context.Context, index int, limits Lim
 }
 
 // loadScenePageByPart 在无锁只读视图或读锁保护下按部件URI加载独立页面及其主索引位置
-// 入参: ctx 取消Context, part 页面部件URI, limits 有效资源上限
+// 入参: ctx 取消Context, part 页面部件URI, limits 有效资源上限, arena 可选页级池化场景Arena
 // 返回: *Page 独立页面, int 全局页号, int 文档序号, int 文档内局部页号, error 读取或状态错误
-func (r *Reader) loadScenePageByPart(ctx context.Context, part string, limits Limits) (*Page, int, int, int, error) {
+func (r *Reader) loadScenePageByPart(ctx context.Context, part string, limits Limits, arena *sceneArena) (*Page, int, int, int, error) {
 	pkg, release, err := r.readAcquire()
 	if err != nil {
 		return nil, -1, -1, -1, err
 	}
 	defer release()
 	scoped := r.scopedWalkReaderWithPkg(pkg, limits)
-	page, err := scoped.readPageForWalk(ctx, -1, part)
+	page, err := scoped.readPageForWalkArena(ctx, -1, part, arena)
 	if err != nil {
 		return nil, -1, -1, -1, err
 	}

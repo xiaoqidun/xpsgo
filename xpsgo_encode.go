@@ -17,7 +17,6 @@ package xpsgo
 import (
 	"archive/zip"
 	"bytes"
-	"compress/flate"
 	"context"
 	"encoding/binary"
 	"encoding/xml"
@@ -27,12 +26,15 @@ import (
 	"io"
 	"maps"
 	"math"
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // hexUpperDigits 定义大写十六进制颜色查表字符
@@ -56,6 +58,9 @@ const compressionBufferLimit = 8 << 20
 // interleaveActiveParts 定义交错写出时同时活跃的逻辑部件并发窗口大小
 const interleaveActiveParts = 16
 
+// zipFlateDefaultLevel 定义ZIP标准Deflate条目的默认无损压缩级别
+const zipFlateDefaultLevel = 6
+
 // encodeBufPool 复用页面与XML直写字节缓冲区以降低频繁小对象分配
 var encodeBufPool = sync.Pool{New: func() any { return bytes.NewBuffer(make([]byte, 0, 4096)) }}
 
@@ -69,11 +74,8 @@ var directPageEncoderPool = sync.Pool{New: func() any {
 // errCompressionBuffer 表示候选压缩载荷达到内存预算，调用方回退采用原始载荷
 var errCompressionBuffer = errors.New("compression buffer limit exceeded")
 
-// flateDefaultWriterPool 池化默认压缩级别flate.Writer，供流式与包写出器复用
-var flateDefaultWriterPool sync.Pool
-
-// flateBestWriterPool 池化最优压缩级别flate.Writer，供压缩优化写出路径复用
-var flateBestWriterPool sync.Pool
+// zipFlateWriterPool 池化ZIP条目自定义DEFLATE压缩器适配外壳，消除每次CreateHeader堆分配
+var zipFlateWriterPool = sync.Pool{New: func() any { return new(zipFlateWriter) }}
 
 // writeCopyBufPool 池化32KiB写入拷贝缓冲区，减少写出与预压缩临时堆分配
 var writeCopyBufPool sync.Pool
@@ -244,6 +246,11 @@ type zipMetadataWriter struct {
 	context context.Context
 }
 
+// zipFlateWriter 适配gfxgo.FlateWriter为archive/zip自定义压缩器并在Close时自动归还压缩器与自身外壳
+type zipFlateWriter struct {
+	fw *gfxgo.FlateWriter
+}
+
 // partNameRegistry 维护已占用部件名称及祖先路径引用计数，统一执行OPC M1.11派生路径冲突检测与回滚
 type partNameRegistry struct {
 	names   map[string]bool
@@ -353,15 +360,11 @@ func (r *Reader) Write(ctx context.Context, output io.Writer, options *WriteOpti
 	if err := archive.SetComment(r.pkg.comment); err != nil {
 		return 0, err
 	}
-	var optimizer *flate.Writer
+	var optimizer *gfxgo.FlateWriter
 	var candidate compressionBuffer
 	if configuration.Compression == CompressionOptimize {
-		var err error
-		optimizer, err = acquireFlateWriter(flate.BestCompression)
-		if err != nil {
-			return 0, err
-		}
-		defer releaseFlateWriter(flate.BestCompression, optimizer)
+		optimizer = gfxgo.AcquireFlateWriter(io.Discard, gfxgo.FlateBestCompression)
+		defer gfxgo.ReleaseFlateWriter(optimizer)
 	}
 	for _, file := range r.pkg.files {
 		if err := checkContext(ctx); err != nil {
@@ -483,6 +486,35 @@ func (w *zipMetadataWriter) CreateRaw(header *zip.FileHeader) (io.Writer, error)
 	}
 	w.headers = append(w.headers, header)
 	return output, nil
+}
+
+// Write 将未压缩字节委托给底层高速DEFLATE压缩器
+// 入参: p 待压缩字节切片
+// 返回: int 已写入字节数, error 写入错误
+func (w *zipFlateWriter) Write(p []byte) (int, error) {
+	return w.fw.Write(p)
+}
+
+// Close 完成当前ZIP条目DEFLATE终结块并幂等归还底层FlateWriter与外壳至复用池
+// 返回: error 关闭写入错误
+func (w *zipFlateWriter) Close() error {
+	if w.fw == nil {
+		return nil
+	}
+	err := w.fw.Close()
+	gfxgo.ReleaseFlateWriter(w.fw)
+	w.fw = nil
+	zipFlateWriterPool.Put(w)
+	return err
+}
+
+// acquireZIPFlateWriter 从复用池借用ZIP条目高速无损DEFLATE压缩器（级别6）
+// 入参: out ZIP底层压缩载荷输出流
+// 返回: *zipFlateWriter 压缩写入器
+func acquireZIPFlateWriter(out io.Writer) *zipFlateWriter {
+	w := zipFlateWriterPool.Get().(*zipFlateWriter)
+	w.fw = gfxgo.AcquireFlateWriter(out, zipFlateDefaultLevel)
+	return w
 }
 
 // Close 完成标准库目录写出并复核最终条目头元数据长度，越界时返回错误
@@ -900,10 +932,11 @@ func writeXMLNodeToBuffer(ctx context.Context, buf *bytes.Buffer, node *xmlEleme
 	}
 	buf.WriteByte('>')
 	if node.Text != "" {
-		if !xmlTextValid(node.Text) {
+		savedLen := buf.Len()
+		if !writeXMLValidEscapedString(buf, node.Text, false) {
+			buf.Truncate(savedLen)
 			return fmt.Errorf("%w: invalid generated XML text", ErrInvalid)
 		}
-		writeXMLEscapedString(buf, node.Text, false)
 	}
 	if int64(buf.Len()) > maxBytes {
 		return fmt.Errorf("%w: package output byte budget", ErrLimit)
@@ -922,11 +955,109 @@ func writeXMLNodeToBuffer(ctx context.Context, buf *bytes.Buffer, node *xmlEleme
 	return nil
 }
 
-// writeXMLEscapedString 按XML 1.0规范直接将转义后的字符串写入缓冲区，与encoding/xml逐字节等价
-// 入参: buf 目标缓冲区, src 待转义文本, escapeAttr 是否按属性值规则额外转义制表符与换行符
-func writeXMLEscapedString(buf *bytes.Buffer, src string, escapeAttr bool) {
+// xmlSWAREscapeMask 计算8字节块中控制字符、非ASCII字节或XML特殊字符(& < > " ')的最高位掩码
+// 入参: w 小端加载的8字节字
+// 返回: uint64 非安全字节位置对应bit7置位的掩码
+func xmlSWAREscapeMask(w uint64) uint64 {
+	x1 := w ^ 0x2222222222222222
+	x2 := w ^ 0x2626262626262626
+	x3 := w ^ 0x2727272727272727
+	x4 := w ^ 0x3C3C3C3C3C3C3C3C
+	x5 := w ^ 0x3E3E3E3E3E3E3E3E
+	return (w | (w - xmlSWARLo20) |
+		((x1 - xmlSWARLo01) & ^x1) |
+		((x2 - xmlSWARLo01) & ^x2) |
+		((x3 - xmlSWARLo01) & ^x3) |
+		((x4 - xmlSWARLo01) & ^x4) |
+		((x5 - xmlSWARLo01) & ^x5)) & xmlSWARHi80
+}
+
+// writeXMLValidEscapedString 单遍64位SWAR融合校验XML 1.0合法性与转义写出，遇非法字符立即返回false供调用方回滚
+// 入参: buf 目标缓冲区, src 待校验转义文本, escapeAttr 是否按属性值规则额外转义换行符
+// 返回: bool 是否为合法UTF-8及XML 1.0文本并完成写出
+func writeXMLValidEscapedString(buf *bytes.Buffer, src string, escapeAttr bool) bool {
+	n := len(src)
 	last := 0
-	for i := range len(src) {
+	i := 0
+	for i < n {
+		if i+8 <= n {
+			w := uint64(src[i]) | uint64(src[i+1])<<8 | uint64(src[i+2])<<16 | uint64(src[i+3])<<24 |
+				uint64(src[i+4])<<32 | uint64(src[i+5])<<40 | uint64(src[i+6])<<48 | uint64(src[i+7])<<56
+			if mask := xmlSWAREscapeMask(w); mask == 0 {
+				i += 8
+				continue
+			} else {
+				i += bits.TrailingZeros64(mask) >> 3
+			}
+		}
+		c := src[i]
+		if c >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(src[i:])
+			if r == utf8.RuneError && size == 1 || r == 0xfffe || r == 0xffff {
+				return false
+			}
+			i += size
+			continue
+		}
+		var esc string
+		switch c {
+		case '"':
+			esc = "&#34;"
+		case '\'':
+			esc = "&#39;"
+		case '&':
+			esc = "&amp;"
+		case '<':
+			esc = "&lt;"
+		case '>':
+			esc = "&gt;"
+		case '\r':
+			esc = "&#xD;"
+		case '\t':
+			esc = "&#x9;"
+		case '\n':
+			if !escapeAttr {
+				i++
+				continue
+			}
+			esc = "&#xA;"
+		default:
+			if c < 0x20 {
+				return false
+			}
+			i++
+			continue
+		}
+		if last < i {
+			buf.WriteString(src[last:i])
+		}
+		buf.WriteString(esc)
+		i++
+		last = i
+	}
+	if last < n {
+		buf.WriteString(src[last:])
+	}
+	return true
+}
+
+// writeXMLEscapedString 使用64位SWAR快扫按XML 1.0规范直接将转义后的字符串写入缓冲区，与encoding/xml逐字节等价
+// 入参: buf 目标缓冲区, src 已校验待转义文本, escapeAttr 是否按属性值规则额外转义制表符与换行符
+func writeXMLEscapedString(buf *bytes.Buffer, src string, escapeAttr bool) {
+	n := len(src)
+	last := 0
+	i := 0
+	for i < n {
+		if i+8 <= n {
+			w := uint64(src[i]) | uint64(src[i+1])<<8 | uint64(src[i+2])<<16 | uint64(src[i+3])<<24 |
+				uint64(src[i+4])<<32 | uint64(src[i+5])<<40 | uint64(src[i+6])<<48 | uint64(src[i+7])<<56
+			if mask := xmlSWAREscapeMask(w); mask == 0 {
+				i += 8
+				continue
+			} else {
+				i += bits.TrailingZeros64(mask) >> 3
+			}
+		}
 		var esc string
 		switch src[i] {
 		case '"':
@@ -945,19 +1076,22 @@ func writeXMLEscapedString(buf *bytes.Buffer, src string, escapeAttr bool) {
 			esc = "&#x9;"
 		case '\n':
 			if !escapeAttr {
+				i++
 				continue
 			}
 			esc = "&#xA;"
 		default:
+			i++
 			continue
 		}
 		if last < i {
 			buf.WriteString(src[last:i])
 		}
 		buf.WriteString(esc)
-		last = i + 1
+		i++
+		last = i
 	}
-	if last < len(src) {
+	if last < n {
 		buf.WriteString(src[last:])
 	}
 }
@@ -1291,17 +1425,18 @@ func (d *directPageEncoder) writeAttrGlyphString(name, value string, needsEscape
 	return d.checkBudget()
 }
 
-// writeAttrString 校验XML文本合法性后直写转义属性值并检查字节预算
+// writeAttrString 单遍融合校验XML文本合法性与转义写出属性值并检查字节预算，遇非法字符回滚缓冲
 // 入参: name 属性名（可含xml:或r:前缀）, value 属性文本
 // 返回: error 非法字符或字节预算错误
 func (d *directPageEncoder) writeAttrString(name, value string) error {
-	if !xmlTextValid(value) {
-		return fmt.Errorf("%w: invalid XML text in %s", ErrInvalid, name)
-	}
+	savedLen := d.buf.Len()
 	d.buf.WriteByte(' ')
 	d.buf.WriteString(name)
 	d.buf.WriteString(`="`)
-	writeXMLEscapedString(d.buf, value, true)
+	if !writeXMLValidEscapedString(d.buf, value, true) {
+		d.buf.Truncate(savedLen)
+		return fmt.Errorf("%w: invalid XML text in %s", ErrInvalid, name)
+	}
 	d.buf.WriteByte('"')
 	return d.checkBudget()
 }
@@ -5165,7 +5300,7 @@ func (b *compressionBuffer) reset(limit int) {
 // optimizeWriteEntry 尝试最佳级别Deflate，仅在压缩载荷更小且未超缓冲上限时替换原载荷，已压缩媒体直接Store存储
 // 入参: archive 输出ZIP, file 输入条目, buffer 读取缓冲区, ctx 取消Context, compressor 本次写出独占的压缩器, candidate 本次写出复用的候选缓冲
 // 返回: error 读取、取消或写出错误
-func optimizeWriteEntry(archive zipEntryWriter, file *zip.File, buffer []byte, ctx context.Context, compressor *flate.Writer, candidate *compressionBuffer) error {
+func optimizeWriteEntry(archive zipEntryWriter, file *zip.File, buffer []byte, ctx context.Context, compressor *gfxgo.FlateWriter, candidate *compressionBuffer) error {
 	if isPrecompressedMediaEntry(file.Name) {
 		if file.Method == zip.Store {
 			return copyWriteEntry(archive, file, buffer)
@@ -5251,6 +5386,29 @@ func writeCompressionInput(output io.Writer, input io.Reader, buffer []byte, ctx
 	}
 }
 
+// writeCompressionBytes 分块直写内存字节切片并检查取消，免去bytes.Reader与拷贝缓冲中转
+// 入参: output 目标写入器, data 待写字节切片, chunk 分块检查取消的字节步长, ctx 取消Context
+// 返回: error 短写、取消或写入错误
+func writeCompressionBytes(output io.Writer, data []byte, chunk int, ctx context.Context) error {
+	if chunk <= 0 {
+		chunk = 32 << 10
+	}
+	for start := 0; start < len(data); start += chunk {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		part := data[start:min(start+chunk, len(data))]
+		written, err := output.Write(part)
+		if err != nil {
+			return err
+		}
+		if written != len(part) {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
 // writeInterleaved 校验输入与分片计划后按有界窗口交错写出分片，复用首条目元数据与首片增长提示
 // 入参: ctx 取消Context, output 输出流, options 已校验分片参数
 // 返回: int64 实际写出字节数, error 输入、计划、压缩、取消或输出错误
@@ -5280,13 +5438,10 @@ func (r *Reader) writeInterleaved(ctx context.Context, output io.Writer, options
 	if err := archive.SetComment(r.pkg.comment); err != nil {
 		return 0, err
 	}
-	var compressor *flate.Writer
+	var compressor *gfxgo.FlateWriter
 	if options.Compression == CompressionOptimize {
-		compressor, err = acquireFlateWriter(flate.BestCompression)
-		if err != nil {
-			return 0, err
-		}
-		defer releaseFlateWriter(flate.BestCompression, compressor)
+		compressor = gfxgo.AcquireFlateWriter(io.Discard, gfxgo.FlateBestCompression)
+		defer gfxgo.ReleaseFlateWriter(compressor)
 	}
 	defer func() {
 		for _, part := range plan {
@@ -5526,15 +5681,11 @@ func (r *Reader) writeMemory(ctx context.Context, output io.Writer, options Writ
 	copyBufHolder := acquireWriteCopyBuf()
 	defer releaseWriteCopyBuf(copyBufHolder)
 	buffer := *copyBufHolder
-	var optimizer *flate.Writer
+	var optimizer *gfxgo.FlateWriter
 	var candidate compressionBuffer
 	if options.Compression == CompressionOptimize {
-		var err error
-		optimizer, err = acquireFlateWriter(flate.BestCompression)
-		if err != nil {
-			return 0, err
-		}
-		defer releaseFlateWriter(flate.BestCompression, optimizer)
+		optimizer = gfxgo.AcquireFlateWriter(io.Discard, gfxgo.FlateBestCompression)
+		defer gfxgo.ReleaseFlateWriter(optimizer)
 	}
 	for _, item := range planned {
 		if err := checkContext(ctx); err != nil {
@@ -5565,42 +5716,6 @@ func (p *packageReader) memoryItems(key string) []packageItem {
 	return []packageItem{{header: header, end: len(data)}}
 }
 
-// acquireFlateWriter 从对应压缩级别的对象池借用flate.Writer，池空时按需创建
-// 入参: level flate压缩级别
-// 返回: *flate.Writer 可复用压缩写入器, error 级别非法错误
-func acquireFlateWriter(level int) (*flate.Writer, error) {
-	var pool *sync.Pool
-	switch level {
-	case flate.DefaultCompression:
-		pool = &flateDefaultWriterPool
-	case flate.BestCompression:
-		pool = &flateBestWriterPool
-	}
-	if pool != nil {
-		if pooled := pool.Get(); pooled != nil {
-			return pooled.(*flate.Writer), nil
-		}
-	}
-	return flate.NewWriter(io.Discard, level)
-}
-
-// releaseFlateWriter 解除底层输出引用并将flate.Writer安全归还对应对象池
-// 入参: level flate压缩级别, fw 待归还写入器，nil时忽略
-func releaseFlateWriter(level int, fw *flate.Writer) {
-	if fw == nil {
-		return
-	}
-	fw.Reset(io.Discard)
-	switch level {
-	case flate.DefaultCompression:
-		flateDefaultWriterPool.Put(fw)
-	case flate.BestCompression:
-		flateBestWriterPool.Put(fw)
-	default:
-		_ = fw.Close()
-	}
-}
-
 // acquireWriteCopyBuf 从对象池借用32KiB写入拷贝缓冲区句柄
 // 返回: *[]byte 长度为32KiB的字节切片句柄
 func acquireWriteCopyBuf() *[]byte {
@@ -5620,11 +5735,15 @@ func releaseWriteCopyBuf(holder *[]byte) {
 	writeCopyBufPool.Put(holder)
 }
 
-// newZIPMetadataWriter 为包输出建立元数据校验入口，不接管输出流生命周期
+// newZIPMetadataWriter 为包输出建立元数据校验入口并注册池化高速DEFLATE压缩器，不接管输出流生命周期
 // 入参: output 输出流, ctx 取消Context
-// 返回: *zipMetadataWriter 使用标准库压缩和目录生成的写出器
+// 返回: *zipMetadataWriter 使用池化高速压缩和标准库目录生成的写出器
 func newZIPMetadataWriter(output io.Writer, ctx context.Context) *zipMetadataWriter {
-	return &zipMetadataWriter{Writer: zip.NewWriter(output), context: ctx}
+	zw := zip.NewWriter(output)
+	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
+		return acquireZIPFlateWriter(out), nil
+	})
+	return &zipMetadataWriter{Writer: zw, context: ctx}
 }
 
 // writeZIPStoreRawEntry 使用已知IEEE CRC32以无压缩Store方式通过CreateRaw写入ZIP条目，保持时间戳和UTF-8标志一致
@@ -5645,13 +5764,13 @@ func writeZIPStoreRawEntry(ctx context.Context, archive zipEntryWriter, header z
 	if err != nil {
 		return err
 	}
-	return writeCompressionInput(writer, bytes.NewReader(data), buffer, ctx)
+	return writeCompressionBytes(writer, data, len(buffer), ctx)
 }
 
 // writeZIPBufferEntry 将内存载荷按指定压缩策略写入单个ZIP条目，支持Store、Deflate与无损Optimize模式，已压缩媒体直接Store存储
 // 入参: ctx 已规范化取消Context, archive 输出ZIP写入器, header 目标条目头, data 未压缩载荷字节, compression 压缩策略, optimizer Optimize模式复用压缩器, candidate Optimize模式复用候选缓冲, buffer 复制缓冲区
 // 返回: error 压缩、取消或ZIP写出错误
-func writeZIPBufferEntry(ctx context.Context, archive zipEntryWriter, header zip.FileHeader, data []byte, compression Compression, optimizer *flate.Writer, candidate *compressionBuffer, buffer []byte) error {
+func writeZIPBufferEntry(ctx context.Context, archive zipEntryWriter, header zip.FileHeader, data []byte, compression Compression, optimizer *gfxgo.FlateWriter, candidate *compressionBuffer, buffer []byte) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
@@ -5667,7 +5786,7 @@ func writeZIPBufferEntry(ctx context.Context, archive zipEntryWriter, header zip
 		limit := min(len(data), compressionBufferLimit)
 		candidate.reset(limit)
 		optimizer.Reset(candidate)
-		copyErr := writeCompressionInput(optimizer, bytes.NewReader(data), buffer, ctx)
+		copyErr := writeCompressionBytes(optimizer, data, len(buffer), ctx)
 		closeErr := optimizer.Close()
 		if err := checkContext(ctx); err != nil {
 			return err
@@ -5703,7 +5822,7 @@ func writeZIPBufferEntry(ctx context.Context, archive zipEntryWriter, header zip
 		if err != nil {
 			return err
 		}
-		return writeCompressionInput(writer, bytes.NewReader(payload), buffer, ctx)
+		return writeCompressionBytes(writer, payload, len(buffer), ctx)
 	}
 	if header.Method == zip.Store && (compression == CompressionStore || header.Modified.IsZero()) {
 		crc, err := zipChunkedCRC32(ctx, data, len(buffer))
@@ -5716,7 +5835,7 @@ func writeZIPBufferEntry(ctx context.Context, archive zipEntryWriter, header zip
 	if err != nil {
 		return err
 	}
-	return writeCompressionInput(writer, bytes.NewReader(data), buffer, ctx)
+	return writeCompressionBytes(writer, data, len(buffer), ctx)
 }
 
 // prepareRawZIPHeader 在CreateRaw前按PKWARE与Go archive/zip规则补齐DOS时间、0x5455扩展时间戳及UTF-8标志位

@@ -3336,6 +3336,10 @@ func rewriteSubsetFontGlyphIndices(partName string, original []byte, format Form
 		return skip, err
 	}
 	encoder := pageEncoder{format: format, ns: namespace, part: partName, limits: limits, ctx: ctx}
+	stepFn := encoder.getStepFn()
+	var clustersBuf []GlyphCluster
+	var glyphsBuf []GlyphIndex
+	var outBuf []byte
 	return rewriteXMLAttributes(original, limits, ctx, nil, filter, func(node *xmlElement, attr xml.Attr) (string, bool, error) {
 		if node.Name != (xml.Name{Space: namespace, Local: "Glyphs"}) || attr.Name != (xml.Name{Local: "Indices"}) {
 			return attr.Value, false, nil
@@ -3360,7 +3364,9 @@ func rewriteSubsetFontGlyphIndices(partName string, original []byte, format Form
 		if !present {
 			return attr.Value, false, nil
 		}
-		clusters, err := ParseGlyphIndices(attr.Value)
+		clustersBuf = clustersBuf[:0]
+		glyphsBuf = glyphsBuf[:0]
+		clusters, err := parseGlyphIndicesInto(attr.Value, &clustersBuf, &glyphsBuf)
 		if err != nil {
 			return "", false, err
 		}
@@ -3385,11 +3391,15 @@ func rewriteSubsetFontGlyphIndices(partName string, original []byte, format Form
 			return attr.Value, false, nil
 		}
 		encoder.work, encoder.bytes = 0, 0
-		encoded, err := encoder.glyphIndices(clusters, 1)
+		needCap := len(attr.Value) + 16
+		if cap(outBuf) < needCap {
+			outBuf = make([]byte, 0, max(needCap, cap(outBuf)*2))
+		}
+		outBuf, err = appendGlyphIndices(outBuf[:0], clusters, 1, stepFn, limits.MaxPartBytes)
 		if err != nil {
 			return "", false, err
 		}
-		return encoded, true, nil
+		return string(outBuf), true, nil
 	})
 }
 

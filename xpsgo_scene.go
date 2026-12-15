@@ -15,6 +15,7 @@
 package xpsgo
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/xml"
@@ -33,15 +34,21 @@ import (
 	"unicode/utf8"
 )
 
-// sceneTileSize 等常量定义场景光栅化图块边长、嵌套深度与复用池像素上限
+// sceneTileSize 等常量定义场景光栅化图块边长、嵌套深度、复用池像素上限与场景Arena分块参数
 const (
 	sceneTileSize       = 32
 	sceneScratchPoolMax = 32 * 8 * 32 * 8
 	sceneMaxDepth       = 1024
+	sceneArenaInitChunk = 128
+	sceneArenaMaxChunk  = 256
+	sceneArenaMaxBytes  = 8 << 20
 )
 
 // sceneWorkerPool 复用场景多核光栅化工作Goroutine的临时图块缓冲
 var sceneWorkerPool sync.Pool
+
+// sceneArenaPool 池化页级只读场景解析缓冲，在Walk/Render/StreamPage结束后清零含指针区段并归还
+var sceneArenaPool sync.Pool
 
 // renderStandardSRGBProfile 缓存用于打印色彩计划预览输出的标准sRGB ICC配置字节
 var renderStandardSRGBProfile = buildRenderStandardSRGBICCProfile()
@@ -73,8 +80,9 @@ type scenePartURIKey struct {
 	target string
 }
 
-// sceneParsedFontURI 保存同页内已解析并规范化的字体部件与集合索引
+// sceneParsedFontURI 保存同页内已解析并规范化的字体URI、字体部件与集合索引
 type sceneParsedFontURI struct {
+	fontURI            string
 	fontPart           string
 	collectionIndex    uint32
 	hasCollectionIndex bool
@@ -92,6 +100,45 @@ type sceneResolvedPart struct {
 	lower string
 }
 
+// sceneArena 保存单页只读场景解析可复用的无指针与含指针分块缓冲，归还时无指针区段仅重置长度零clear
+type sceneArena struct {
+	segs         []GeometrySegment
+	glyphs       []GlyphIndex
+	dashes       []float64
+	colorChunks  [][][3]float64
+	colorChunk   int
+	colorOff     int
+	matrixChunks [][]Matrix
+	matrixChunk  int
+	matrixOff    int
+	boolChunks   [][]bool
+	boolChunk    int
+	boolOff      int
+	geoms        []Geometry
+	figs         []GeometryFigure
+	clusters     []GlyphCluster
+	elems        []Element
+	glyphsChunks [][]Glyphs
+	glyphsChunk  int
+	glyphsOff    int
+	pathChunks   [][]Path
+	pathChunk    int
+	pathOff      int
+	brushChunks  [][]Brush
+	brushChunk   int
+	brushOff     int
+	canvasChunks [][]Canvas
+	canvasChunk  int
+	canvasOff    int
+	fontURIs     map[scenePartURIKey]sceneParsedFontURI
+	solidBrushes map[sceneSolidBrushKey]*Brush
+	seenNames    map[string]struct{}
+	depSeen      map[reqResKey]struct{}
+	depURICache  map[scenePartURIKey]sceneResolvedPart
+	deps         []requiredResource
+	textIntern   [128]string
+}
+
 // sceneParser 将资源图中的已绑定定义解析为页面绘制数据
 type sceneParser struct {
 	format               Format
@@ -100,6 +147,7 @@ type sceneParser struct {
 	resources            *resourceGraph
 	context              context.Context
 	pageResources        *ResourceDictionary
+	arena                *sceneArena
 	geometries           map[*xmlElement]*Geometry
 	matrices             map[*xmlElement]Matrix
 	brushes              map[*xmlElement]*Brush
@@ -107,10 +155,17 @@ type sceneParser struct {
 	elements             map[*xmlElement]Element
 	fontURIs             map[scenePartURIKey]sceneParsedFontURI
 	solidBrushes         map[sceneSolidBrushKey]*Brush
+	localGeoms           []Geometry
+	localFigs            []GeometryFigure
+	localSegs            []GeometrySegment
+	localClusters        []GlyphCluster
+	localGlyphs          []GlyphIndex
+	localDashes          []float64
 	glyphsArena          []Glyphs
 	pathArena            []Path
 	brushArena           []Brush
 	colorArena           [][3]float64
+	matrixArena          []Matrix
 	arenaHint            int
 	budget               *printSideGeometryBudget
 	allowUnresolved      bool
@@ -483,6 +538,155 @@ func (s *streamPageSceneSource) RenderBrushTileWithState(ctx context.Context, br
 	return r.RenderBrushTileWithState(renderCtx, brush, basePart, state, options)
 }
 
+// acquireSceneArena 从对象池借用已重置的页级只读场景解析Arena
+// 返回: *sceneArena 可复用场景Arena
+func acquireSceneArena() *sceneArena {
+	if pooled := sceneArenaPool.Get(); pooled != nil {
+		return pooled.(*sceneArena)
+	}
+	return &sceneArena{}
+}
+
+// clearSceneChunks 仅清空分块Arena中本页实际使用过的含指针前缀区间
+// 入参: chunks 分块切片, usedChunk 当前最高已用块索引, usedOff 当前块内已用偏移
+func clearSceneChunks[T any](chunks [][]T, usedChunk, usedOff int) {
+	for i := 0; i <= usedChunk && i < len(chunks); i++ {
+		limit := len(chunks[i])
+		if i == usedChunk {
+			limit = usedOff
+		}
+		clear(chunks[i][:limit])
+	}
+}
+
+// approxBytes 估算页级场景Arena当前持有的全部底池字节容量，避免超大页长期驻留对象池
+// 返回: int 估算总字节数
+func (a *sceneArena) approxBytes() int {
+	total := cap(a.segs)*80 + cap(a.glyphs)*32 + cap(a.dashes)*8 + cap(a.geoms)*64 + cap(a.figs)*48 + cap(a.clusters)*40 + cap(a.elems)*16 + cap(a.deps)*72
+	for _, c := range a.colorChunks {
+		total += len(c) * 24
+	}
+	for _, c := range a.matrixChunks {
+		total += len(c) * 48
+	}
+	for _, c := range a.boolChunks {
+		total += len(c)
+	}
+	for _, c := range a.glyphsChunks {
+		total += len(c) * 224
+	}
+	for _, c := range a.pathChunks {
+		total += len(c) * 208
+	}
+	for _, c := range a.brushChunks {
+		total += len(c) * 208
+	}
+	for _, c := range a.canvasChunks {
+		total += len(c) * 160
+	}
+	return total
+}
+
+// releaseSceneArena 清空含指针slab与缓存后将容量受控的sceneArena归还对象池，无指针slab仅[:0]零clear
+// 入参: a 待归还的场景Arena，nil时忽略
+func releaseSceneArena(a *sceneArena) {
+	if a == nil {
+		return
+	}
+	if a.approxBytes() > sceneArenaMaxBytes {
+		return
+	}
+	a.segs = a.segs[:0]
+	a.glyphs = a.glyphs[:0]
+	a.dashes = a.dashes[:0]
+	a.colorChunk, a.colorOff = 0, 0
+	a.matrixChunk, a.matrixOff = 0, 0
+	a.boolChunk, a.boolOff = 0, 0
+	clear(a.geoms)
+	a.geoms = a.geoms[:0]
+	clear(a.figs)
+	a.figs = a.figs[:0]
+	clear(a.clusters)
+	a.clusters = a.clusters[:0]
+	clear(a.elems)
+	a.elems = a.elems[:0]
+	clear(a.deps)
+	a.deps = a.deps[:0]
+	clearSceneChunks(a.glyphsChunks, a.glyphsChunk, a.glyphsOff)
+	a.glyphsChunk, a.glyphsOff = 0, 0
+	clearSceneChunks(a.pathChunks, a.pathChunk, a.pathOff)
+	a.pathChunk, a.pathOff = 0, 0
+	clearSceneChunks(a.brushChunks, a.brushChunk, a.brushOff)
+	a.brushChunk, a.brushOff = 0, 0
+	clearSceneChunks(a.canvasChunks, a.canvasChunk, a.canvasOff)
+	a.canvasChunk, a.canvasOff = 0, 0
+	if len(a.fontURIs) > 256 {
+		a.fontURIs = nil
+	} else {
+		clear(a.fontURIs)
+	}
+	if len(a.solidBrushes) > 256 {
+		a.solidBrushes = nil
+	} else {
+		clear(a.solidBrushes)
+	}
+	if len(a.seenNames) > 256 {
+		a.seenNames = nil
+	} else {
+		clear(a.seenNames)
+	}
+	if len(a.depSeen) > 256 {
+		a.depSeen = nil
+	} else {
+		clear(a.depSeen)
+	}
+	if len(a.depURICache) > 256 {
+		a.depURICache = nil
+	} else {
+		clear(a.depURICache)
+	}
+	clear(a.textIntern[:])
+	sceneArenaPool.Put(a)
+}
+
+// allocSceneChunked 从固定分块Arena按128起至256块递增分配单个稳定地址元素指针
+// 入参: chunks 分块切片指针, chunkIdx 当前块索引指针, off 当前块偏移指针
+// 返回: *T 稳定地址元素指针
+func allocSceneChunked[T any](chunks *[][]T, chunkIdx, off *int) *T {
+	if len(*chunks) == 0 {
+		*chunks = append(*chunks, make([]T, sceneArenaInitChunk))
+		*chunkIdx = 0
+		*off = 0
+	}
+	c := (*chunks)[*chunkIdx]
+	if *off == len(c) {
+		*chunkIdx++
+		*off = 0
+		if *chunkIdx >= len(*chunks) {
+			*chunks = append(*chunks, make([]T, sceneArenaMaxChunk))
+		}
+		c = (*chunks)[*chunkIdx]
+	}
+	ptr := &c[*off]
+	*off++
+	return ptr
+}
+
+// allocElems 从页级场景Arena连续切片中一次性划出定长Element承载区间，避免嵌套Canvas交错覆盖
+// 入参: count 所需元素槽位数
+// 返回: []Element 长度与容量均为count的承载切片
+func (a *sceneArena) allocElems(count int) []Element {
+	if count <= 0 {
+		return nil
+	}
+	start := len(a.elems)
+	if cap(a.elems)-start < count {
+		a.elems = slices.Grow(a.elems, count)
+	}
+	a.elems = a.elems[:start+count]
+	return a.elems[start : start+count : start+count]
+}
+
 // newSceneParser 创建独立页面的绘制数据解析器
 // 入参: format 文档格式, resources 已完成引用绑定的资源图
 // 返回: *sceneParser 页面解析器
@@ -495,15 +699,68 @@ func newSceneParser(format Format, resources *resourceGraph) *sceneParser {
 	}
 }
 
-// allocGlyphs 从页内分块Arena分配默认初始化的Glyphs结构体，减少大量独立堆对象开销
+// attachArena 为只读页面解析绑定页级池化sceneArena并复用其中的页内缓存映射与依赖切片
+// 入参: a 页级池化Arena，nil时忽略
+func (p *sceneParser) attachArena(a *sceneArena) {
+	if a == nil {
+		return
+	}
+	p.arena = a
+	p.fontURIs = a.fontURIs
+	p.solidBrushes = a.solidBrushes
+	p.seenNames = a.seenNames
+	p.depSeen = a.depSeen
+	p.depURICache = a.depURICache
+	p.deps = a.deps[:0]
+}
+
+// syncArena 将解析期间惰性创建或扩容的页内缓存映射与依赖切片写回sceneArena以供下页复用
+func (p *sceneParser) syncArena() {
+	if p.arena == nil {
+		return
+	}
+	p.arena.fontURIs = p.fontURIs
+	p.arena.solidBrushes = p.solidBrushes
+	p.arena.seenNames = p.seenNames
+	p.arena.depSeen = p.depSeen
+	p.arena.depURICache = p.depURICache
+	p.arena.deps = p.deps
+}
+
+// localChunkCap 计算非池化场景解析的分块建议容量（最小32、最大256），平衡小页与密集页分配次数
+// 返回: int 建议分块容量
+func (p *sceneParser) localChunkCap() int {
+	if p.arenaHint <= 32 {
+		return 32
+	}
+	if p.arenaHint < sceneArenaMaxChunk {
+		return max(sceneArenaInitChunk, p.arenaHint)
+	}
+	return sceneArenaMaxChunk
+}
+
+// allocCanvas 从页级Arena或独立堆分配默认初始化的Canvas结构体
+// 返回: *Canvas 默认不透明度为1的画布元素
+func (p *sceneParser) allocCanvas() *Canvas {
+	if p.arena != nil {
+		v := allocSceneChunked(&p.arena.canvasChunks, &p.arena.canvasChunk, &p.arena.canvasOff)
+		v.Opacity = 1
+		return v
+	}
+	return NewCanvas()
+}
+
+// allocGlyphs 从池化或页内大块Arena分配默认初始化的Glyphs结构体，减少大量独立堆对象开销
 // 返回: *Glyphs 带默认不透明度与样式模拟的字形元素
 func (p *sceneParser) allocGlyphs() *Glyphs {
+	if p.arena != nil {
+		v := allocSceneChunked(&p.arena.glyphsChunks, &p.arena.glyphsChunk, &p.arena.glyphsOff)
+		v.Opacity = 1
+		v.StyleSimulations = StyleSimulationNone
+		return v
+	}
 	if len(p.glyphsArena) == 0 {
-		capHint := 32
-		if p.arenaHint > 0 && p.arenaHint < capHint {
-			capHint = p.arenaHint
-		}
-		p.glyphsArena = make([]Glyphs, capHint)
+		p.glyphsArena = make([]Glyphs, p.localChunkCap())
 	}
 	v := &p.glyphsArena[0]
 	p.glyphsArena = p.glyphsArena[1:]
@@ -512,15 +769,22 @@ func (p *sceneParser) allocGlyphs() *Glyphs {
 	return v
 }
 
-// allocPath 从页内分块Arena分配默认初始化的Path结构体，减少大量独立堆对象开销
+// allocPath 从池化或页内大块Arena分配默认初始化的Path结构体，减少大量独立堆对象开销
 // 返回: *Path 带默认描边参数的路径元素
 func (p *sceneParser) allocPath() *Path {
+	if p.arena != nil {
+		v := allocSceneChunked(&p.arena.pathChunks, &p.arena.pathChunk, &p.arena.pathOff)
+		v.Opacity = 1
+		v.StrokeThickness = 1
+		v.StrokeMiterLimit = 10
+		v.StrokeDashCap = LineCapFlat
+		v.StrokeStartLineCap = LineCapFlat
+		v.StrokeEndLineCap = LineCapFlat
+		v.StrokeLineJoin = LineJoinMiter
+		return v
+	}
 	if len(p.pathArena) == 0 {
-		capHint := 32
-		if p.arenaHint > 0 && p.arenaHint < capHint {
-			capHint = p.arenaHint
-		}
-		p.pathArena = make([]Path, capHint)
+		p.pathArena = make([]Path, p.localChunkCap())
 	}
 	v := &p.pathArena[0]
 	p.pathArena = p.pathArena[1:]
@@ -534,15 +798,17 @@ func (p *sceneParser) allocPath() *Path {
 	return v
 }
 
-// allocSolidBrush 从页内分块Arena分配纯色画刷结构体，减少独立小对象分配
+// allocSolidBrush 从池化或页内大块Arena分配纯色画刷结构体，减少独立小对象分配
 // 返回: *Brush 不透明纯色画刷
 func (p *sceneParser) allocSolidBrush() *Brush {
+	if p.arena != nil {
+		v := allocSceneChunked(&p.arena.brushChunks, &p.arena.brushChunk, &p.arena.brushOff)
+		v.Kind = BrushSolidColor
+		v.Opacity = 1
+		return v
+	}
 	if len(p.brushArena) == 0 {
-		capHint := 32
-		if p.arenaHint > 0 && p.arenaHint < capHint {
-			capHint = p.arenaHint
-		}
-		p.brushArena = make([]Brush, capHint)
+		p.brushArena = make([]Brush, p.localChunkCap())
 	}
 	v := &p.brushArena[0]
 	p.brushArena = p.brushArena[1:]
@@ -551,19 +817,113 @@ func (p *sceneParser) allocSolidBrush() *Brush {
 	return v
 }
 
-// allocRGBComponents 从页内分块Arena分配三通道浮点数组切片，避免纯色sRGB逐个逃逸分配
+// allocRGBComponents 从池化或页内大块无指针Arena分配三通道浮点数组切片，避免纯色sRGB逐个逃逸分配
 // 返回: []float64 长度与容量均为3的切片
 func (p *sceneParser) allocRGBComponents() []float64 {
+	if p.arena != nil {
+		slot := allocSceneChunked(&p.arena.colorChunks, &p.arena.colorChunk, &p.arena.colorOff)
+		return slot[:3:3]
+	}
 	if len(p.colorArena) == 0 {
-		capHint := 32
-		if p.arenaHint > 0 && p.arenaHint < capHint {
-			capHint = p.arenaHint
-		}
-		p.colorArena = make([][3]float64, capHint)
+		p.colorArena = make([][3]float64, p.localChunkCap())
 	}
 	slot := &p.colorArena[0]
 	p.colorArena = p.colorArena[1:]
 	return slot[:3:3]
+}
+
+// allocMatrix 从池化或页内大块无指针Arena分配仿射矩阵指针，避免RenderTransform逐元素逃逸
+// 入参: m 仿射矩阵值
+// 返回: *Matrix 稳定地址矩阵指针
+func (p *sceneParser) allocMatrix(m Matrix) *Matrix {
+	if p.arena != nil {
+		slot := allocSceneChunked(&p.arena.matrixChunks, &p.arena.matrixChunk, &p.arena.matrixOff)
+		*slot = m
+		return slot
+	}
+	if len(p.matrixArena) == 0 {
+		p.matrixArena = make([]Matrix, p.localChunkCap())
+	}
+	slot := &p.matrixArena[0]
+	p.matrixArena = p.matrixArena[1:]
+	*slot = m
+	return slot
+}
+
+// allocBool 从页级无指针Arena或独立堆分配布尔指针
+// 入参: v 布尔值
+// 返回: *bool 稳定地址布尔指针
+func (p *sceneParser) allocBool(v bool) *bool {
+	if p.arena != nil {
+		slot := allocSceneChunked(&p.arena.boolChunks, &p.arena.boolChunk, &p.arena.boolOff)
+		*slot = v
+		return slot
+	}
+	return &v
+}
+
+// parseGeometry 使用池化或页级分块无指针Segment切片解析路径缩写几何
+// 入参: s 路径缩写文本
+// 返回: *Geometry 绝对坐标几何, error 语法或预算错误
+func (p *sceneParser) parseGeometry(s string) (*Geometry, error) {
+	if p.arena != nil {
+		return parseGeometryInto(s, p.budget.charge, &p.arena.geoms, &p.arena.figs, &p.arena.segs)
+	}
+	if len(p.localGeoms) == cap(p.localGeoms) {
+		p.localGeoms = make([]Geometry, 0, p.localChunkCap())
+	}
+	if cap(p.localFigs)-len(p.localFigs) < 4 {
+		p.localFigs = make([]GeometryFigure, 0, p.localChunkCap())
+	}
+	if cap(p.localSegs)-len(p.localSegs) < 16 {
+		p.localSegs = make([]GeometrySegment, 0, max(p.localChunkCap()*2, 256))
+	}
+	return parseGeometryInto(s, p.budget.charge, &p.localGeoms, &p.localFigs, &p.localSegs)
+}
+
+// parseGlyphIndices 使用池化或页级分块无指针GlyphIndex切片解析字形索引属性，避免非池化倍增拷贝浪费
+// 入参: text Indices属性文本
+// 返回: []GlyphCluster 字形簇切片, error 语法或范围错误
+func (p *sceneParser) parseGlyphIndices(text string) ([]GlyphCluster, error) {
+	if p.arena != nil {
+		return parseGlyphIndicesInto(text, &p.arena.clusters, &p.arena.glyphs)
+	}
+	trimmed := strings.Trim(text, " \t\r\n")
+	if trimmed == "" {
+		return nil, nil
+	}
+	entries := strings.Count(trimmed, ";") + 1
+	if cap(p.localClusters)-len(p.localClusters) < entries {
+		p.localClusters = make([]GlyphCluster, 0, max(entries, 256))
+	}
+	if cap(p.localGlyphs)-len(p.localGlyphs) < entries {
+		p.localGlyphs = make([]GlyphIndex, 0, max(entries, 256))
+	}
+	cStart := len(p.localClusters)
+	gStart := len(p.localGlyphs)
+	cSlice, gSlice, err := parseGlyphIndicesAppend(trimmed, entries, p.localClusters, p.localGlyphs)
+	if err != nil {
+		clear(cSlice[cStart:])
+		p.localClusters = cSlice[:cStart]
+		p.localGlyphs = gSlice[:gStart]
+		return nil, err
+	}
+	p.localClusters = cSlice
+	p.localGlyphs = gSlice
+	return cSlice[cStart:len(cSlice):len(cSlice)], nil
+}
+
+// parseStrokeDashArray 使用池化或页级分块无指针浮点切片解析虚线数组属性
+// 入参: text StrokeDashArray属性文本
+// 返回: []float64 虚线长度数组, error 语法错误
+func (p *sceneParser) parseStrokeDashArray(text string) ([]float64, error) {
+	if p.arena != nil {
+		return parseStrokeDashArrayInto(text, &p.arena.dashes)
+	}
+	if cap(p.localDashes)-len(p.localDashes) < 8 {
+		p.localDashes = make([]float64, 0, 64)
+	}
+	return parseStrokeDashArrayInto(text, &p.localDashes)
 }
 
 // checkElementName 在单遍无字典解析路径中规范化元素Name并校验部件内标识唯一性
@@ -643,12 +1003,928 @@ func (p *sceneParser) resolveFontURICached(part, raw string) (sceneParsedFontURI
 	if err != nil {
 		return sceneParsedFontURI{}, err
 	}
-	parsed := sceneParsedFontURI{fontPart: fontPart, collectionIndex: index, hasCollectionIndex: hasIndex}
+	parsed := sceneParsedFontURI{fontURI: raw, fontPart: fontPart, collectionIndex: index, hasCollectionIndex: hasIndex}
 	if p.fontURIs == nil {
 		p.fontURIs = make(map[scenePartURIKey]sceneParsedFontURI, 8)
 	}
 	p.fontURIs[key] = parsed
 	return parsed, nil
+}
+
+// resolveFontURICachedFlat 以非逃逸字节视图查页内FontUri缓存，仅首次未命中时独立拷贝字符串并解析规范部件
+// 入参: part 所属源部件URI, rawBytes 原始FontUri字节切片
+// 返回: sceneParsedFontURI 已解析的独立字体URI、部件与集合索引, error URI或部件解析错误
+func (p *sceneParser) resolveFontURICachedFlat(part string, rawBytes []byte) (sceneParsedFontURI, error) {
+	keyView := scenePartURIKey{source: part, target: bytesViewString(rawBytes)}
+	if cached, ok := p.fontURIs[keyView]; ok {
+		return cached, nil
+	}
+	rawCopy := string(rawBytes)
+	font, index, hasIndex, err := ParseFontURI(strings.Trim(rawCopy, " \t\r\n"))
+	if err != nil {
+		return sceneParsedFontURI{}, fmt.Errorf("FontUri: %w", err)
+	}
+	fontPart, err := resolvePart(part, font)
+	if err != nil {
+		return sceneParsedFontURI{}, err
+	}
+	parsed := sceneParsedFontURI{fontURI: rawCopy, fontPart: fontPart, collectionIndex: index, hasCollectionIndex: hasIndex}
+	if p.fontURIs == nil {
+		p.fontURIs = make(map[scenePartURIKey]sceneParsedFontURI, 8)
+	}
+	p.fontURIs[scenePartURIKey{source: part, target: rawCopy}] = parsed
+	return parsed, nil
+}
+
+// internFlatText 安全去重短文本字节为独立字符串，池化场景下借助页内128槽直接映射表消灭重复UnicodeString分配
+// 入参: b 文本字节切片
+// 返回: string 独立安全字符串
+func (p *sceneParser) internFlatText(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	if p.arena != nil && len(b) <= 128 {
+		return internFastXMLShort(b, &p.arena.textIntern)
+	}
+	return string(b)
+}
+
+// checkElementNameFlat 在无指针扁平路径中零拷贝校验元素Name并记录部件内唯一性
+// 入参: part 所属部件, elemName 元素本地名, rawBytes 原始Name字节
+// 返回: string 独立规范化名称, error 非法或重复名称错误
+func (p *sceneParser) checkElementNameFlat(part, elemName string, rawBytes []byte) (string, error) {
+	trimmedBytes := bytes.Trim(rawBytes, " \t\r\n")
+	trimmedView := bytesViewString(trimmedBytes)
+	if !fixedNamePattern(trimmedView) || !xmlNCName(trimmedView) {
+		return "", wrapPartError(part, elemName, fmt.Errorf("%w: invalid or duplicate Name %q on %s", ErrInvalid, string(rawBytes), elemName))
+	}
+	if p.seenNames == nil {
+		p.seenNames = make(map[string]struct{}, 8)
+	}
+	if _, dup := p.seenNames[trimmedView]; dup {
+		return "", wrapPartError(part, elemName, fmt.Errorf("%w: invalid or duplicate Name %q on %s", ErrInvalid, string(rawBytes), elemName))
+	}
+	nameCopy := string(trimmedBytes)
+	p.seenNames[nameCopy] = struct{}{}
+	return nameCopy, nil
+}
+
+// parseFlatContext 从无指针扁平XML表直接单遍构建无字典FixedPage场景元素，彻底消除xmlElement与属性string堆分配
+// 入参: ctx 可选取消Context, doc 无指针扁平XML文档
+// 返回: []Element 页面绘制元素切片, error 取消或解析错误
+func (p *sceneParser) parseFlatContext(ctx context.Context, doc *flatXMLDoc) ([]Element, error) {
+	prev := p.context
+	p.context = ctx
+	defer func() { p.context = prev }()
+	rn := &doc.nodes[doc.root]
+	if int(rn.childCount) > p.arenaHint {
+		p.arenaHint = int(rn.childCount)
+	}
+	if rn.childCount == 0 {
+		return nil, checkContext(ctx)
+	}
+	var elements []Element
+	if p.arena != nil {
+		elements = p.arena.allocElems(int(rn.childCount))[:0]
+	} else {
+		elements = make([]Element, 0, rn.childCount)
+	}
+	nsID := formatFlatNSID(p.format)
+	keyNSID := formatFlatKeyNSID(p.format)
+	for c := rn.firstChild; c >= 0; c = doc.nodes[c].nextSib {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		value, err := p.parseFlatElement(doc, c, nsID, keyNSID)
+		if err != nil {
+			return nil, err
+		}
+		elements = append(elements, value)
+	}
+	if len(elements) == 0 {
+		elements = nil
+	}
+	return elements, checkContext(ctx)
+}
+
+// parseFlatElement 从无指针扁平节点单遍校验并构造Canvas、Path或Glyphs元素
+// 入参: doc 无指针扁平文档, nodeIdx 当前节点索引, nsID 当前方言命名空间编号, keyNSID 资源键命名空间编号
+// 返回: Element 绘制元素, error 校验或解析错误
+func (p *sceneParser) parseFlatElement(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSID uint16) (Element, error) {
+	if err := checkContext(p.context); err != nil {
+		return nil, err
+	}
+	if err := p.budget.charge(1, 0); err != nil {
+		return nil, wrapPartError(p.resources.PagePart, doc.nameString(doc.nodes[nodeIdx].localID), err)
+	}
+	switch doc.nodes[nodeIdx].localID {
+	case flatNameCanvas:
+		return p.parseFlatCanvas(doc, nodeIdx, nsID, keyNSID)
+	case flatNamePath:
+		return p.parseFlatPath(doc, nodeIdx, nsID, keyNSID)
+	case flatNameGlyphs:
+		return p.parseFlatGlyphs(doc, nodeIdx, nsID, keyNSID)
+	default:
+		name := doc.nameString(doc.nodes[nodeIdx].localID)
+		return nil, wrapPartError(p.resources.PagePart, name, fmt.Errorf("%w: unknown visual element %s", ErrInvalid, name))
+	}
+}
+
+// parseFlatPropChild 校验无指针扁平单值属性元素并将其唯一子节点局部转换为xmlElement供复杂内联元素复用解析器
+// 入参: doc 扁平文档, parentName 宿主元素名, childIdx 属性元素节点索引, propName 属性名
+// 返回: *xmlElement 内联属性值子节点, error 结构或属性错误
+func (p *sceneParser) parseFlatPropChild(doc *flatXMLDoc, parentName string, childIdx int32, propName string) (*xmlElement, error) {
+	part := p.resources.PagePart
+	cn := &doc.nodes[childIdx]
+	if cn.childCount != 1 {
+		return nil, wrapPartError(part, parentName, fmt.Errorf("%w: invalid or repeated %s property", ErrInvalid, propName))
+	}
+	for i := cn.firstAttr; i < cn.firstAttr+cn.attrCount; i++ {
+		if doc.attrs[i].flags&flatAttrIsXMLNS == 0 {
+			childName := doc.nameString(cn.localID)
+			return nil, wrapPartError(part, childName, fmt.Errorf("%w: unexpected attribute %s on %s", ErrInvalid, doc.nameString(doc.attrs[i].localID), childName))
+		}
+	}
+	return doc.nodeToXMLElement(cn.firstChild), nil
+}
+
+// parseFlatBrushProp 从无指针扁平属性或内联子元素解析画刷，纯色十六进制走非逃逸视图缓存零分配路径
+// 入参: doc 扁平文档, elemName 宿主元素名, childIdx 内联属性子元素索引（无则为-1）, propName 属性名, attr 属性记录, hasAttr 是否存在属性
+// 返回: *Brush 画刷，未指定时为nil, error 解析错误
+func (p *sceneParser) parseFlatBrushProp(doc *flatXMLDoc, elemName string, childIdx int32, propName string, attr flatXMLAttr, hasAttr bool) (*Brush, error) {
+	part := p.resources.PagePart
+	if childIdx >= 0 {
+		inline, err := p.parseFlatPropChild(doc, elemName, childIdx, propName)
+		if err != nil {
+			return nil, err
+		}
+		return p.brush(inline, false)
+	}
+	if !hasAttr {
+		return nil, nil
+	}
+	rawBytes := doc.attrBytes(attr)
+	rawView := bytesViewString(rawBytes)
+	if propName != "OpacityMask" && len(rawBytes) > 0 && rawBytes[0] == '#' {
+		if p.shareSolid {
+			if cached := p.solidBrushes[sceneSolidBrushKey{part: part, text: rawView}]; cached != nil {
+				return cached, nil
+			}
+		}
+		if len(rawBytes) == 7 || len(rawBytes) == 9 {
+			if v, ok := parseColorHexUint32(rawView[1:]); ok {
+				if p.ns != xpsNamespace && p.ns != openXPSNamespace {
+					return nil, wrapPartError(part, elemName, fmt.Errorf("%w: invalid color namespace", ErrInvalid))
+				}
+				comps := p.allocRGBComponents()
+				comps[0] = float64(v>>16&255) / 255
+				comps[1] = float64(v>>8&255) / 255
+				comps[2] = float64(v&255) / 255
+				alpha := 1.0
+				if len(rawBytes) == 9 {
+					alpha = float64(v>>24) / 255
+				}
+				rawCopy := internFlatAttrConst(rawBytes)
+				brush := p.allocSolidBrush()
+				brush.Part = part
+				brush.Color = Color{Space: ColorSRGB, Alpha: alpha, Components: comps, Raw: rawCopy}
+				if p.shareSolid {
+					if p.solidBrushes == nil {
+						p.solidBrushes = make(map[sceneSolidBrushKey]*Brush, 8)
+					}
+					p.solidBrushes[sceneSolidBrushKey{part: part, text: rawCopy}] = brush
+				}
+				return brush, nil
+			}
+		}
+	}
+	key, reference, err := parseResourceReference(rawView)
+	if err != nil {
+		return nil, wrapPartError(part, elemName, err)
+	}
+	if reference {
+		return nil, wrapPartError(part, elemName, fmt.Errorf("%w: unresolved brush %q", ErrInvalid, strings.Clone(key)))
+	}
+	if propName == "OpacityMask" {
+		return nil, wrapPartError(part, elemName, fmt.Errorf("%w: OpacityMask requires a brush", ErrInvalid))
+	}
+	if p.shareSolid {
+		if cached := p.solidBrushes[sceneSolidBrushKey{part: part, text: rawView}]; cached != nil {
+			return cached, nil
+		}
+	}
+	rawCopy := internFlatAttrConst(rawBytes)
+	color, err := parseBrushColor(rawCopy, p.ns)
+	if err != nil {
+		return nil, wrapPartError(part, elemName, err)
+	}
+	if p.fastCollectDeps && color.Space == ColorContext {
+		if err := p.recordDepURI(part, color.ProfileURI, requiredProfile, elemName, propName); err != nil {
+			return nil, err
+		}
+	}
+	brush := p.allocSolidBrush()
+	brush.Part = part
+	brush.Color = color
+	if p.shareSolid {
+		if p.solidBrushes == nil {
+			p.solidBrushes = make(map[sceneSolidBrushKey]*Brush, 8)
+		}
+		p.solidBrushes[sceneSolidBrushKey{part: part, text: rawCopy}] = brush
+	}
+	return brush, nil
+}
+
+// parseFlatGeometryProp 从无指针扁平属性或内联子元素解析路径几何，缩写路径走零拷贝视图直解
+// 入参: doc 扁平文档, elemName 宿主元素名, childIdx 内联属性子元素索引（无则为-1）, propName 属性名, attr 属性记录, hasAttr 是否存在属性
+// 返回: *Geometry 几何数据，未指定时为nil, error 解析错误
+func (p *sceneParser) parseFlatGeometryProp(doc *flatXMLDoc, elemName string, childIdx int32, propName string, attr flatXMLAttr, hasAttr bool) (*Geometry, error) {
+	part := p.resources.PagePart
+	if childIdx >= 0 {
+		inline, err := p.parseFlatPropChild(doc, elemName, childIdx, propName)
+		if err != nil {
+			return nil, err
+		}
+		return p.geometry(inline, false)
+	}
+	if !hasAttr {
+		return nil, nil
+	}
+	rawView := doc.attrView(attr)
+	key, reference, err := parseResourceReference(rawView)
+	if err != nil {
+		return nil, wrapPartError(part, elemName, err)
+	}
+	if reference {
+		return nil, wrapPartError(part, elemName, fmt.Errorf("%w: unresolved %s resource %q", ErrInvalid, propName, strings.Clone(key)))
+	}
+	if err := p.budget.charge(1, 0); err != nil {
+		return nil, wrapPartError(part, elemName, err)
+	}
+	value, err := p.parseGeometry(rawView)
+	if err != nil {
+		return nil, wrapPartError(part, elemName, err)
+	}
+	return value, nil
+}
+
+// parseFlatMatrixProp 从无指针扁平属性或内联子元素解析仿射变换矩阵，属性走零拷贝视图直解
+// 入参: doc 扁平文档, elemName 宿主元素名, childIdx 内联属性子元素索引（无则为-1）, propName 属性名, attr 属性记录, hasAttr 是否存在属性
+// 返回: *Matrix 矩阵指针，未指定时为nil, error 解析错误
+func (p *sceneParser) parseFlatMatrixProp(doc *flatXMLDoc, elemName string, childIdx int32, propName string, attr flatXMLAttr, hasAttr bool) (*Matrix, error) {
+	part := p.resources.PagePart
+	if childIdx >= 0 {
+		inline, err := p.parseFlatPropChild(doc, elemName, childIdx, propName)
+		if err != nil {
+			return nil, err
+		}
+		value, err := p.matrix(inline, false)
+		if err != nil {
+			return nil, err
+		}
+		return p.allocMatrix(value), nil
+	}
+	if !hasAttr {
+		return nil, nil
+	}
+	rawView := doc.attrView(attr)
+	key, reference, err := parseResourceReference(rawView)
+	if err != nil {
+		return nil, wrapPartError(part, elemName, err)
+	}
+	if reference {
+		return nil, wrapPartError(part, elemName, fmt.Errorf("%w: unresolved %s resource %q", ErrInvalid, propName, strings.Clone(key)))
+	}
+	value, err := ParseMatrix(rawView)
+	if err != nil {
+		return nil, wrapPartError(part, elemName, err)
+	}
+	return p.allocMatrix(value), nil
+}
+
+// parseFlatCanvas 从无指针扁平节点单遍校验属性与子元素顺序并构建Canvas元素
+// 入参: doc 扁平文档, nodeIdx Canvas节点索引, nsID 页面命名空间编号, keyNSID 资源键命名空间编号
+// 返回: *Canvas 画布元素, error 校验或解析错误
+func (p *sceneParser) parseFlatCanvas(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSID uint16) (*Canvas, error) {
+	part := p.resources.PagePart
+	node := &doc.nodes[nodeIdx]
+	value := p.allocCanvas()
+	value.Part = part
+	var rtAttr, clipAttr, maskAttr flatXMLAttr
+	var hasRT, hasClip, hasMask bool
+	attrEnd := node.firstAttr + node.attrCount
+	for i := node.firstAttr; i < attrEnd; i++ {
+		a := doc.attrs[i]
+		if a.flags&flatAttrIsXMLNS != 0 || a.spaceID == keyNSID && a.localID == flatNameKey {
+			continue
+		}
+		if a.spaceID == flatNSXML && a.localID == flatNameLang {
+			v := doc.attrView(a)
+			if v != "" && !fixedLanguageTag(v) {
+				return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: invalid xml:lang on Canvas", ErrInvalid))
+			}
+			lang := internFlatAttrConst(bytes.Trim(doc.attrBytes(a), " \t\r\n"))
+			value.Language = &lang
+			continue
+		}
+		if a.spaceID != flatNSEmpty {
+			return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: unexpected attribute {%s}%s on Canvas", ErrInvalid, doc.nsString(a.spaceID), doc.nameString(a.localID)))
+		}
+		switch a.localID {
+		case flatNameRenderTransform:
+			rtAttr, hasRT = a, true
+		case flatNameClip:
+			clipAttr, hasClip = a, true
+		case flatNameOpacity:
+			v := doc.attrView(a)
+			n, err := xmlNumber(v)
+			if err != nil || n < 0 || n > 1 {
+				return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: invalid Opacity %q", ErrInvalid, doc.attrString(a)))
+			}
+			value.Opacity = n
+		case flatNameOpacityMask:
+			maskAttr, hasMask = a, true
+		case flatNameName:
+			if p.checkNames {
+				name, err := p.checkElementNameFlat(part, "Canvas", doc.attrBytes(a))
+				if err != nil {
+					return nil, err
+				}
+				value.Name = name
+			} else {
+				value.Name = doc.attrString(a)
+			}
+		case flatNameFixedPageNavigateUri:
+			nav := doc.attrString(a)
+			value.NavigateURI = &nav
+		case flatNameRenderOptionsEdgeMode:
+			if doc.attrView(a) != string(EdgeModeAliased) {
+				return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: invalid EdgeMode %q", ErrInvalid, doc.attrString(a)))
+			}
+			value.EdgeMode = EdgeModeAliased
+		case flatNameAutomationPropertiesName:
+			value.AutomationName = doc.attrString(a)
+		case flatNameAutomationPropertiesHelpText:
+			value.AutomationHelpText = doc.attrString(a)
+		default:
+			return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: unexpected attribute {%s}%s on Canvas", ErrInvalid, doc.nsString(a.spaceID), doc.nameString(a.localID)))
+		}
+	}
+	rtChild, clipChild, maskChild := int32(-1), int32(-1), int32(-1)
+	last := -1
+	visualCount := 0
+	for c := node.firstChild; c >= 0; c = doc.nodes[c].nextSib {
+		cn := &doc.nodes[c]
+		if cn.spaceID != nsID {
+			return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: visual child namespace %s", ErrInvalid, doc.nsString(cn.spaceID)))
+		}
+		switch cn.localID {
+		case flatNamePath, flatNameGlyphs, flatNameCanvas:
+			last = 4
+			visualCount++
+		case flatNameCanvasRenderTransform:
+			if 1 <= last {
+				return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: unexpected or out-of-order child Canvas.RenderTransform", ErrInvalid))
+			}
+			if hasRT {
+				return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: attribute and element both specify RenderTransform", ErrInvalid))
+			}
+			last = 1
+			rtChild = c
+		case flatNameCanvasClip:
+			if 2 <= last {
+				return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: unexpected or out-of-order child Canvas.Clip", ErrInvalid))
+			}
+			if hasClip {
+				return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: attribute and element both specify Clip", ErrInvalid))
+			}
+			last = 2
+			clipChild = c
+		case flatNameCanvasOpacityMask:
+			if 3 <= last {
+				return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: unexpected or out-of-order child Canvas.OpacityMask", ErrInvalid))
+			}
+			if hasMask {
+				return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: attribute and element both specify OpacityMask", ErrInvalid))
+			}
+			last = 3
+			maskChild = c
+		default:
+			return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, doc.nameString(cn.localID)))
+		}
+	}
+	var err error
+	value.RenderTransform, err = p.parseFlatMatrixProp(doc, "Canvas", rtChild, "RenderTransform", rtAttr, hasRT)
+	if err != nil {
+		return nil, err
+	}
+	value.Clip, err = p.parseFlatGeometryProp(doc, "Canvas", clipChild, "Clip", clipAttr, hasClip)
+	if err != nil {
+		return nil, err
+	}
+	value.OpacityMask, err = p.parseFlatBrushProp(doc, "Canvas", maskChild, "OpacityMask", maskAttr, hasMask)
+	if err != nil {
+		return nil, err
+	}
+	if visualCount > 0 {
+		if p.arena != nil {
+			value.Elements = p.arena.allocElems(visualCount)[:0]
+		} else {
+			value.Elements = make([]Element, 0, visualCount)
+		}
+		for c := node.firstChild; c >= 0; c = doc.nodes[c].nextSib {
+			switch doc.nodes[c].localID {
+			case flatNamePath, flatNameGlyphs, flatNameCanvas:
+				element, err := p.parseFlatElement(doc, c, nsID, keyNSID)
+				if err != nil {
+					return nil, err
+				}
+				value.Elements = append(value.Elements, element)
+			}
+		}
+	}
+	return value, nil
+}
+
+// parseFlatLineCap 将非逃逸线帽属性视图匹配为编译期常量枚举
+// 入参: v 线帽视图字符串
+// 返回: LineCap 常量枚举, bool 是否合法
+func parseFlatLineCap(v string) (LineCap, bool) {
+	switch v {
+	case "Flat":
+		return LineCapFlat, true
+	case "Round":
+		return LineCapRound, true
+	case "Square":
+		return LineCapSquare, true
+	case "Triangle":
+		return LineCapTriangle, true
+	default:
+		return "", false
+	}
+}
+
+// parseFlatPath 从无指针扁平节点单遍校验属性与子元素顺序并构建Path元素，全面零拷贝解析数值、枚举与几何
+// 入参: doc 扁平文档, nodeIdx Path节点索引, nsID 页面命名空间编号, keyNSID 资源键命名空间编号
+// 返回: *Path 路径元素, error 校验或解析错误
+func (p *sceneParser) parseFlatPath(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSID uint16) (*Path, error) {
+	part := p.resources.PagePart
+	node := &doc.nodes[nodeIdx]
+	value := p.allocPath()
+	value.Part = part
+	var rtAttr, clipAttr, maskAttr, fillAttr, strokeAttr, dataAttr flatXMLAttr
+	var hasRT, hasClip, hasMask, hasFill, hasStroke, hasData bool
+	attrEnd := node.firstAttr + node.attrCount
+	for i := node.firstAttr; i < attrEnd; i++ {
+		a := doc.attrs[i]
+		if a.flags&flatAttrIsXMLNS != 0 || a.spaceID == keyNSID && a.localID == flatNameKey {
+			continue
+		}
+		if a.spaceID == flatNSXML && a.localID == flatNameLang {
+			v := doc.attrView(a)
+			if v != "" && !fixedLanguageTag(v) {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: invalid xml:lang on Path", ErrInvalid))
+			}
+			lang := internFlatAttrConst(bytes.Trim(doc.attrBytes(a), " \t\r\n"))
+			value.Language = &lang
+			continue
+		}
+		if a.spaceID != flatNSEmpty {
+			return nil, wrapPartError(part, "Path", fmt.Errorf("%w: unexpected attribute {%s}%s on Path", ErrInvalid, doc.nsString(a.spaceID), doc.nameString(a.localID)))
+		}
+		switch a.localID {
+		case flatNameRenderTransform:
+			rtAttr, hasRT = a, true
+		case flatNameClip:
+			clipAttr, hasClip = a, true
+		case flatNameOpacity:
+			n, err := xmlNumber(doc.attrView(a))
+			if err != nil || n < 0 || n > 1 {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: invalid Opacity %q", ErrInvalid, doc.attrString(a)))
+			}
+			value.Opacity = n
+		case flatNameOpacityMask:
+			maskAttr, hasMask = a, true
+		case flatNameName:
+			if p.checkNames {
+				name, err := p.checkElementNameFlat(part, "Path", doc.attrBytes(a))
+				if err != nil {
+					return nil, err
+				}
+				value.Name = name
+			} else {
+				value.Name = doc.attrString(a)
+			}
+		case flatNameFixedPageNavigateUri:
+			nav := doc.attrString(a)
+			value.NavigateURI = &nav
+		case flatNameData:
+			dataAttr, hasData = a, true
+		case flatNameFill:
+			fillAttr, hasFill = a, true
+		case flatNameStroke:
+			strokeAttr, hasStroke = a, true
+		case flatNameStrokeThickness:
+			n, err := xmlNumber(doc.attrView(a))
+			if err != nil || n < 0 {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: invalid StrokeThickness %q", ErrInvalid, doc.attrString(a)))
+			}
+			value.StrokeThickness = n
+		case flatNameStrokeMiterLimit:
+			n, err := xmlNumber(doc.attrView(a))
+			if err != nil || n < 1 {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: invalid StrokeMiterLimit %q", ErrInvalid, doc.attrString(a)))
+			}
+			value.StrokeMiterLimit = n
+		case flatNameStrokeDashOffset:
+			n, err := xmlNumber(doc.attrView(a))
+			if err != nil {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: invalid StrokeDashOffset %q", ErrInvalid, doc.attrString(a)))
+			}
+			value.StrokeDashOffset = n
+		case flatNameStrokeDashCap:
+			c, ok := parseFlatLineCap(doc.attrView(a))
+			if !ok {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: invalid StrokeDashCap %q", ErrInvalid, doc.attrString(a)))
+			}
+			value.StrokeDashCap = c
+		case flatNameStrokeStartLineCap:
+			c, ok := parseFlatLineCap(doc.attrView(a))
+			if !ok {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: invalid StrokeStartLineCap %q", ErrInvalid, doc.attrString(a)))
+			}
+			value.StrokeStartLineCap = c
+		case flatNameStrokeEndLineCap:
+			c, ok := parseFlatLineCap(doc.attrView(a))
+			if !ok {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: invalid StrokeEndLineCap %q", ErrInvalid, doc.attrString(a)))
+			}
+			value.StrokeEndLineCap = c
+		case flatNameStrokeLineJoin:
+			switch doc.attrView(a) {
+			case "Miter":
+				value.StrokeLineJoin = LineJoinMiter
+			case "Bevel":
+				value.StrokeLineJoin = LineJoinBevel
+			case "Round":
+				value.StrokeLineJoin = LineJoinRound
+			default:
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: invalid StrokeLineJoin %q", ErrInvalid, doc.attrString(a)))
+			}
+		case flatNameSnapsToDevicePixels:
+			flag, err := parseVisualBool("SnapsToDevicePixels", doc.attrView(a))
+			if err != nil {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: invalid boolean SnapsToDevicePixels %q", ErrInvalid, doc.attrString(a)))
+			}
+			value.SnapsToDevicePixels = p.allocBool(flag)
+		case flatNameStrokeDashArray:
+			dashes, err := p.parseStrokeDashArray(doc.attrView(a))
+			if err != nil {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: invalid StrokeDashArray", ErrInvalid))
+			}
+			value.StrokeDashArray = dashes
+		case flatNameAutomationPropertiesName:
+			value.AutomationName = doc.attrString(a)
+		case flatNameAutomationPropertiesHelpText:
+			value.AutomationHelpText = doc.attrString(a)
+		default:
+			return nil, wrapPartError(part, "Path", fmt.Errorf("%w: unexpected attribute {%s}%s on Path", ErrInvalid, doc.nsString(a.spaceID), doc.nameString(a.localID)))
+		}
+	}
+	rtChild, clipChild, maskChild, fillChild, strokeChild, dataChild := int32(-1), int32(-1), int32(-1), int32(-1), int32(-1), int32(-1)
+	last := -1
+	for c := node.firstChild; c >= 0; c = doc.nodes[c].nextSib {
+		cn := &doc.nodes[c]
+		if cn.spaceID != nsID {
+			return nil, wrapPartError(part, "Path", fmt.Errorf("%w: visual child namespace %s", ErrInvalid, doc.nsString(cn.spaceID)))
+		}
+		switch cn.localID {
+		case flatNamePathRenderTransform:
+			if 0 <= last {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: unexpected or out-of-order child Path.RenderTransform", ErrInvalid))
+			}
+			if hasRT {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: attribute and element both specify RenderTransform", ErrInvalid))
+			}
+			last = 0
+			rtChild = c
+		case flatNamePathClip:
+			if 1 <= last {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: unexpected or out-of-order child Path.Clip", ErrInvalid))
+			}
+			if hasClip {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: attribute and element both specify Clip", ErrInvalid))
+			}
+			last = 1
+			clipChild = c
+		case flatNamePathOpacityMask:
+			if 2 <= last {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: unexpected or out-of-order child Path.OpacityMask", ErrInvalid))
+			}
+			if hasMask {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: attribute and element both specify OpacityMask", ErrInvalid))
+			}
+			last = 2
+			maskChild = c
+		case flatNamePathFill:
+			if 3 <= last {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: unexpected or out-of-order child Path.Fill", ErrInvalid))
+			}
+			if hasFill {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: attribute and element both specify Fill", ErrInvalid))
+			}
+			last = 3
+			fillChild = c
+		case flatNamePathStroke:
+			if 4 <= last {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: unexpected or out-of-order child Path.Stroke", ErrInvalid))
+			}
+			if hasStroke {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: attribute and element both specify Stroke", ErrInvalid))
+			}
+			last = 4
+			strokeChild = c
+		case flatNamePathData:
+			if 5 <= last {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: unexpected or out-of-order child Path.Data", ErrInvalid))
+			}
+			if hasData {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: attribute and element both specify Data", ErrInvalid))
+			}
+			last = 5
+			dataChild = c
+		default:
+			return nil, wrapPartError(part, "Path", fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, doc.nameString(cn.localID)))
+		}
+	}
+	var err error
+	value.RenderTransform, err = p.parseFlatMatrixProp(doc, "Path", rtChild, "RenderTransform", rtAttr, hasRT)
+	if err != nil {
+		return nil, err
+	}
+	value.Clip, err = p.parseFlatGeometryProp(doc, "Path", clipChild, "Clip", clipAttr, hasClip)
+	if err != nil {
+		return nil, err
+	}
+	value.OpacityMask, err = p.parseFlatBrushProp(doc, "Path", maskChild, "OpacityMask", maskAttr, hasMask)
+	if err != nil {
+		return nil, err
+	}
+	value.Data, err = p.parseFlatGeometryProp(doc, "Path", dataChild, "Data", dataAttr, hasData)
+	if err != nil {
+		return nil, err
+	}
+	value.Fill, err = p.parseFlatBrushProp(doc, "Path", fillChild, "Fill", fillAttr, hasFill)
+	if err != nil {
+		return nil, err
+	}
+	value.Stroke, err = p.parseFlatBrushProp(doc, "Path", strokeChild, "Stroke", strokeAttr, hasStroke)
+	if err != nil {
+		return nil, err
+	}
+	return value, nil
+}
+
+// parseFlatGlyphs 从无指针扁平节点单遍校验属性与子元素顺序并构建Glyphs元素，零拷贝解析字号、坐标与Indices
+// 入参: doc 扁平文档, nodeIdx Glyphs节点索引, nsID 页面命名空间编号, keyNSID 资源键命名空间编号
+// 返回: *Glyphs 字形序列元素, error 校验或解析错误
+func (p *sceneParser) parseFlatGlyphs(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSID uint16) (*Glyphs, error) {
+	part := p.resources.PagePart
+	node := &doc.nodes[nodeIdx]
+	value := p.allocGlyphs()
+	value.Part = part
+	var rtAttr, clipAttr, maskAttr, fillAttr, indicesAttr, caretAttr flatXMLAttr
+	var hasRT, hasClip, hasMask, hasFill, hasIndices, hasCaretStops bool
+	var hasFontURI, hasEmSize, hasOriginX, hasOriginY bool
+	attrEnd := node.firstAttr + node.attrCount
+	for i := node.firstAttr; i < attrEnd; i++ {
+		a := doc.attrs[i]
+		if a.flags&flatAttrIsXMLNS != 0 || a.spaceID == keyNSID && a.localID == flatNameKey {
+			continue
+		}
+		if a.spaceID == flatNSXML && a.localID == flatNameLang {
+			v := doc.attrView(a)
+			if v != "" && !fixedLanguageTag(v) {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: invalid xml:lang on Glyphs", ErrInvalid))
+			}
+			lang := internFlatAttrConst(bytes.Trim(doc.attrBytes(a), " \t\r\n"))
+			value.Language = &lang
+			continue
+		}
+		if a.spaceID != flatNSEmpty {
+			return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: unexpected attribute {%s}%s on Glyphs", ErrInvalid, doc.nsString(a.spaceID), doc.nameString(a.localID)))
+		}
+		switch a.localID {
+		case flatNameRenderTransform:
+			rtAttr, hasRT = a, true
+		case flatNameClip:
+			clipAttr, hasClip = a, true
+		case flatNameOpacity:
+			n, err := xmlNumber(doc.attrView(a))
+			if err != nil || n < 0 || n > 1 {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: invalid Opacity %q", ErrInvalid, doc.attrString(a)))
+			}
+			value.Opacity = n
+		case flatNameOpacityMask:
+			maskAttr, hasMask = a, true
+		case flatNameName:
+			if p.checkNames {
+				name, err := p.checkElementNameFlat(part, "Glyphs", doc.attrBytes(a))
+				if err != nil {
+					return nil, err
+				}
+				value.Name = name
+			} else {
+				value.Name = doc.attrString(a)
+			}
+		case flatNameFixedPageNavigateUri:
+			nav := doc.attrString(a)
+			value.NavigateURI = &nav
+		case flatNameFontUri:
+			parsedFont, err := p.resolveFontURICachedFlat(part, doc.attrBytes(a))
+			if err != nil {
+				return nil, wrapPartError(part, "Glyphs", err)
+			}
+			value.FontURI = parsedFont.fontURI
+			value.FontPart = parsedFont.fontPart
+			value.CollectionIndex, value.HasCollectionIndex = parsedFont.collectionIndex, parsedFont.hasCollectionIndex
+			hasFontURI = true
+			if p.fastCollectDeps {
+				p.recordDepResolved(parsedFont.fontPart, requiredFont, part, "Glyphs", "FontUri")
+			}
+		case flatNameFontRenderingEmSize:
+			n, err := xmlNumber(doc.attrView(a))
+			if err != nil || n < 0 {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: missing or invalid FontRenderingEmSize", ErrInvalid))
+			}
+			value.FontRenderingEmSize = n
+			hasEmSize = true
+		case flatNameOriginX:
+			n, err := xmlNumber(doc.attrView(a))
+			if err != nil {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: missing or invalid OriginX", ErrInvalid))
+			}
+			value.Origin.X = n
+			hasOriginX = true
+		case flatNameOriginY:
+			n, err := xmlNumber(doc.attrView(a))
+			if err != nil {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: missing or invalid OriginY", ErrInvalid))
+			}
+			value.Origin.Y = n
+			hasOriginY = true
+		case flatNameFill:
+			fillAttr, hasFill = a, true
+		case flatNameBidiLevel:
+			level, err := strconv.ParseInt(strings.Trim(doc.attrView(a), " \t\r\n"), 10, 8)
+			if err != nil || level < 0 || level > 61 {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: invalid BidiLevel %q", ErrInvalid, doc.attrString(a)))
+			}
+			value.BidiLevel = int(level)
+		case flatNameIsSideways:
+			flag, err := parseVisualBool("IsSideways", doc.attrView(a))
+			if err != nil {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: invalid boolean IsSideways %q", ErrInvalid, doc.attrString(a)))
+			}
+			value.IsSideways = flag
+		case flatNameStyleSimulations:
+			switch doc.attrView(a) {
+			case "None":
+				value.StyleSimulations = StyleSimulationNone
+			case "ItalicSimulation":
+				value.StyleSimulations = StyleSimulationItalic
+			case "BoldSimulation":
+				value.StyleSimulations = StyleSimulationBold
+			case "BoldItalicSimulation":
+				value.StyleSimulations = StyleSimulationBoldItalic
+			default:
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: invalid StyleSimulations %q", ErrInvalid, doc.attrString(a)))
+			}
+		case flatNameUnicodeString:
+			rawBytes := doc.attrBytes(a)
+			if err := validateUnicodeString(bytesViewString(rawBytes), p.format); err != nil {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("UnicodeString: %w", err))
+			}
+			if len(rawBytes) >= 2 && rawBytes[0] == '{' && rawBytes[1] == '}' {
+				rawBytes = rawBytes[2:]
+			}
+			value.Text = p.internFlatText(rawBytes)
+		case flatNameDeviceFontName:
+			rawBytes := doc.attrBytes(a)
+			if err := validateUnicodeString(bytesViewString(rawBytes), p.format); err != nil {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("DeviceFontName: %w", err))
+			}
+			if len(rawBytes) >= 2 && rawBytes[0] == '{' && rawBytes[1] == '}' {
+				rawBytes = rawBytes[2:]
+			}
+			value.DeviceFontName = p.internFlatText(rawBytes)
+		case flatNameIndices:
+			indicesAttr, hasIndices = a, true
+		case flatNameCaretStops:
+			caretAttr, hasCaretStops = a, true
+		default:
+			return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: unexpected attribute {%s}%s on Glyphs", ErrInvalid, doc.nsString(a.spaceID), doc.nameString(a.localID)))
+		}
+	}
+	rtChild, clipChild, maskChild, fillChild := int32(-1), int32(-1), int32(-1), int32(-1)
+	last := -1
+	for c := node.firstChild; c >= 0; c = doc.nodes[c].nextSib {
+		cn := &doc.nodes[c]
+		if cn.spaceID != nsID {
+			return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: visual child namespace %s", ErrInvalid, doc.nsString(cn.spaceID)))
+		}
+		switch cn.localID {
+		case flatNameGlyphsRenderTransform:
+			if 0 <= last {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: unexpected or out-of-order child Glyphs.RenderTransform", ErrInvalid))
+			}
+			if hasRT {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: attribute and element both specify RenderTransform", ErrInvalid))
+			}
+			last = 0
+			rtChild = c
+		case flatNameGlyphsClip:
+			if 1 <= last {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: unexpected or out-of-order child Glyphs.Clip", ErrInvalid))
+			}
+			if hasClip {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: attribute and element both specify Clip", ErrInvalid))
+			}
+			last = 1
+			clipChild = c
+		case flatNameGlyphsOpacityMask:
+			if 2 <= last {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: unexpected or out-of-order child Glyphs.OpacityMask", ErrInvalid))
+			}
+			if hasMask {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: attribute and element both specify OpacityMask", ErrInvalid))
+			}
+			last = 2
+			maskChild = c
+		case flatNameGlyphsFill:
+			if 3 <= last {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: unexpected or out-of-order child Glyphs.Fill", ErrInvalid))
+			}
+			if hasFill {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: attribute and element both specify Fill", ErrInvalid))
+			}
+			last = 3
+			fillChild = c
+		default:
+			return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, doc.nameString(cn.localID)))
+		}
+	}
+	if !hasEmSize {
+		return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: missing or invalid FontRenderingEmSize", ErrInvalid))
+	}
+	if !hasOriginX {
+		return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: missing or invalid OriginX", ErrInvalid))
+	}
+	if !hasOriginY {
+		return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: missing or invalid OriginY", ErrInvalid))
+	}
+	if !hasFontURI {
+		return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: missing FontUri", ErrInvalid))
+	}
+	if value.IsSideways && value.BidiLevel%2 != 0 {
+		return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: sideways Glyphs cannot use an odd BidiLevel", ErrInvalid))
+	}
+	var err error
+	if hasIndices && indicesAttr.valLen > 0 {
+		value.Indices, err = p.parseGlyphIndices(doc.attrView(indicesAttr))
+		if err != nil {
+			return nil, wrapPartError(part, "Glyphs", fmt.Errorf("Indices: %w", err))
+		}
+	}
+	glyphCount, err := validateGlyphIndicesUnescaped(value.Indices, value.Text)
+	if err != nil {
+		return nil, wrapPartError(part, "Glyphs", err)
+	}
+	value.glyphCount = glyphCount
+	if hasCaretStops {
+		if _, _, err := validateCaretStopsCount(doc.attrView(caretAttr), value.Text); err != nil {
+			return nil, wrapPartError(part, "Glyphs", err)
+		}
+		value.CaretStops = string(bytes.Trim(doc.attrBytes(caretAttr), " \t\r\n"))
+	}
+	value.RenderTransform, err = p.parseFlatMatrixProp(doc, "Glyphs", rtChild, "RenderTransform", rtAttr, hasRT)
+	if err != nil {
+		return nil, err
+	}
+	value.Clip, err = p.parseFlatGeometryProp(doc, "Glyphs", clipChild, "Clip", clipAttr, hasClip)
+	if err != nil {
+		return nil, err
+	}
+	value.OpacityMask, err = p.parseFlatBrushProp(doc, "Glyphs", maskChild, "OpacityMask", maskAttr, hasMask)
+	if err != nil {
+		return nil, err
+	}
+	value.Fill, err = p.parseFlatBrushProp(doc, "Glyphs", fillChild, "Fill", fillAttr, hasFill)
+	if err != nil {
+		return nil, err
+	}
+	value.validated = true
+	return value, nil
 }
 
 // parseDefinitions 按依赖顺序解析资源图中的全部几何、变换、画刷与视觉定义
@@ -709,7 +1985,12 @@ func (p *sceneParser) parseContext(ctx context.Context, root *xmlElement) ([]Ele
 	if err := p.parseDefinitions(ctx); err != nil {
 		return nil, err
 	}
-	elements := make([]Element, 0, len(root.Children))
+	var elements []Element
+	if p.arena != nil && len(root.Children) > 0 {
+		elements = p.arena.allocElems(len(root.Children))[:0]
+	} else {
+		elements = make([]Element, 0, len(root.Children))
+	}
 	for _, child := range root.Children {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -912,7 +2193,7 @@ func parseVisualBool(name, text string) (bool, error) {
 func (p *sceneParser) parseCanvasElement(node *xmlElement) (*Canvas, error) {
 	ns := p.ns
 	keySpace := p.keySpace
-	value := NewCanvas()
+	value := p.allocCanvas()
 	value.ElementProperties = ElementProperties{Part: p.resources.partOf(node), Opacity: 1}
 	if !p.skipSourceLink {
 		value.ElementProperties.source = node
@@ -1042,7 +2323,11 @@ func (p *sceneParser) parseCanvasElement(node *xmlElement) (*Canvas, error) {
 		value.Resources = dict
 	}
 	if visualCount > 0 {
-		value.Elements = make([]Element, 0, visualCount)
+		if p.arena != nil {
+			value.Elements = p.arena.allocElems(visualCount)[:0]
+		} else {
+			value.Elements = make([]Element, 0, visualCount)
+		}
 		for _, child := range node.Children {
 			switch child.Name.Local {
 			case "Path", "Glyphs", "Canvas":
@@ -1161,9 +2446,9 @@ func (p *sceneParser) parsePathElement(node *xmlElement) (*Path, error) {
 			if err != nil {
 				return nil, p.elementError(node, err)
 			}
-			value.SnapsToDevicePixels = &flag
+			value.SnapsToDevicePixels = p.allocBool(flag)
 		case "StrokeDashArray":
-			dashes, err := parseStrokeDashArray(attr.Value)
+			dashes, err := p.parseStrokeDashArray(attr.Value)
 			if err != nil {
 				return nil, p.elementError(node, err)
 			}
@@ -1464,7 +2749,7 @@ func (p *sceneParser) parseGlyphElement(node *xmlElement) (*Glyphs, error) {
 	}
 	var err error
 	if rawIndices != "" {
-		value.Indices, err = ParseGlyphIndices(rawIndices)
+		value.Indices, err = p.parseGlyphIndices(rawIndices)
 		if err != nil {
 			return nil, p.elementError(node, fmt.Errorf("Indices: %w", err))
 		}
@@ -1538,7 +2823,7 @@ func (p *sceneParser) glyphValue(node *xmlElement, properties ElementProperties)
 		value.DeviceFontName = strings.TrimPrefix(text, "{}")
 	}
 	if text, ok := node.attribute("Indices"); ok {
-		value.Indices, _ = ParseGlyphIndices(text)
+		value.Indices, _ = p.parseGlyphIndices(text)
 	}
 	if text, ok := node.attribute("CaretStops"); ok {
 		value.CaretStops = strings.Trim(text, " \t\r\n")
@@ -1715,7 +3000,7 @@ func (p *sceneParser) geometryPropertyValue(node, child *xmlElement, name, text 
 	if err := p.budget.charge(1, 0); err != nil {
 		return nil, p.elementError(node, err)
 	}
-	value, err := parseGeometryLimited(text, p.budget.charge)
+	value, err := p.parseGeometry(text)
 	if err != nil {
 		return nil, p.elementError(node, err)
 	}
@@ -1735,7 +3020,7 @@ func (p *sceneParser) matrixPropertyKeyValue(node, child *xmlElement, name, text
 		if err != nil {
 			return nil, "", err
 		}
-		return &value, "", nil
+		return p.allocMatrix(value), "", nil
 	}
 	if !present {
 		return nil, "", nil
@@ -1757,13 +3042,13 @@ func (p *sceneParser) matrixPropertyKeyValue(node, child *xmlElement, name, text
 		if err != nil {
 			return nil, "", p.elementError(node, err)
 		}
-		return &value, key, nil
+		return p.allocMatrix(value), key, nil
 	}
 	value, err = ParseMatrix(text)
 	if err != nil {
 		return nil, "", p.elementError(node, err)
 	}
-	return &value, "", nil
+	return p.allocMatrix(value), "", nil
 }
 
 // brush 解析画刷并在原定义作用域中绑定视觉内容
@@ -2120,6 +3405,13 @@ func validatePathAttributes(attrs map[string]string) error {
 // 入参: text XML属性值
 // 返回: []float64 虚线长度数组, error 错误信息
 func parseStrokeDashArray(text string) ([]float64, error) {
+	return parseStrokeDashArrayInto(text, nil)
+}
+
+// parseStrokeDashArrayInto 将描边虚线数组解析至调用方连续无指针浮点切片，nil时独立分配
+// 入参: text XML属性值, dst 目标连续浮点切片指针
+// 返回: []float64 虚线长度数组, error 错误信息
+func parseStrokeDashArrayInto(text string, dst *[]float64) ([]float64, error) {
 	n := len(text)
 	count := 0
 	for i := 0; i < n; {
@@ -2137,7 +3429,17 @@ func parseStrokeDashArray(text string) ([]float64, error) {
 	if count < 2 || count%2 != 0 {
 		return nil, fmt.Errorf("%w: StrokeDashArray requires a nonempty even number of values", ErrInvalid)
 	}
-	values := make([]float64, 0, count)
+	var values []float64
+	startIdx := 0
+	if dst != nil {
+		startIdx = len(*dst)
+		if cap(*dst)-startIdx < count {
+			*dst = slices.Grow(*dst, count)
+		}
+		values = *dst
+	} else {
+		values = make([]float64, 0, count)
+	}
 	for i := 0; i < n; {
 		for i < n && xmlSpace(text[i]) {
 			i++
@@ -2152,9 +3454,16 @@ func parseStrokeDashArray(text string) ([]float64, error) {
 		item := text[start:i]
 		value, err := xmlNumber(item)
 		if err != nil || value < 0 || item[0] == '-' {
+			if dst != nil {
+				*dst = values[:startIdx]
+			}
 			return nil, fmt.Errorf("%w: invalid dash length %q", ErrInvalid, item)
 		}
 		values = append(values, value)
+	}
+	if dst != nil {
+		*dst = values
+		return values[startIdx:len(values):len(values)], nil
 	}
 	return values, nil
 }

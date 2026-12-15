@@ -1172,6 +1172,7 @@ func (b *DirectPageBuilder) FinishPreparedPage(ctx context.Context) (*PreparedPa
 		return nil, fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
 	}
 	var data []byte
+	var rawBufHolder *bytes.Buffer
 	var precompressed []byte
 	var precompHolder *compressionBuffer
 	var precompCRC uint32
@@ -1185,13 +1186,19 @@ func (b *DirectPageBuilder) FinishPreparedPage(ctx context.Context) (*PreparedPa
 			return nil, preErr
 		}
 		if hasPrecomp && precompMethod == zip.Store {
-			data = bytes.Clone(d.buf.Bytes())
+			data = d.buf.Bytes()
+			rawBufHolder = b.buf
 			precompressed = data
+			b.buf = nil
 		} else if !hasPrecomp {
-			data = bytes.Clone(d.buf.Bytes())
+			data = d.buf.Bytes()
+			rawBufHolder = b.buf
+			b.buf = nil
 		}
 	} else {
-		data = bytes.Clone(d.buf.Bytes())
+		data = d.buf.Bytes()
+		rawBufHolder = b.buf
+		b.buf = nil
 	}
 	pageTargetNames := slices.Clone(d.pageTargetNames)
 	pageNavs := slices.Clone(d.pageNavs)
@@ -1213,6 +1220,7 @@ func (b *DirectPageBuilder) FinishPreparedPage(ctx context.Context) (*PreparedPa
 		page:             pageMeta,
 		encodedPart:      encodedPart,
 		data:             data,
+		rawBufHolder:     rawBufHolder,
 		rawLen:           rawLen,
 		precompressed:    precompressed,
 		precompHolder:    precompHolder,

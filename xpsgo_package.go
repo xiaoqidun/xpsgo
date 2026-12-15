@@ -2362,12 +2362,76 @@ func parseRelationship(source string, element xml.StartElement, attrs map[string
 	return rel, nil
 }
 
-// opcMetadataContext 在取消检查下校验两层OPC元数据，对内容类型流与关系部件均执行快速UTF-8解析与兼容性预处理
+// opcMetadataContext 在取消检查下校验两层OPC元数据，对内容类型流与关系部件优先走无指针扁平XML表零树解析
 // 入参: ctx 取消Context, data XML数据, limits 资源上限, namespace 预期命名空间, root 根元素名, visit 子元素处理函数
 // 返回: error 错误信息
 func opcMetadataContext(ctx context.Context, data []byte, limits Limits, namespace, root string, visit func(xml.StartElement, map[string]string) error) error {
 	if err := checkContext(ctx); err != nil {
 		return err
+	}
+	if doc, handled, err := decodeXMLFlatContext(data, limits, ctx); handled {
+		if err != nil {
+			return err
+		}
+		defer releaseFlatXMLDoc(doc)
+		nsID := flatStaticNSID([]byte(namespace))
+		rootID := flatStaticNameID([]byte(root))
+		if !doc.hasMCE && nsID != flatNSEmpty && rootID != flatNameEmpty && doc.namespacesUnderstood(nsID, nsID) {
+			rn := &doc.nodes[doc.root]
+			if rn.spaceID != nsID || rn.localID != rootID {
+				return fmt.Errorf("%w: invalid OPC XML root", ErrInvalid)
+			}
+			for i := rn.firstAttr; i < rn.firstAttr+rn.attrCount; i++ {
+				a := doc.attrs[i]
+				if a.flags&flatAttrIsXMLNS != 0 {
+					continue
+				}
+				if a.spaceID != flatNSEmpty {
+					return fmt.Errorf("%w: namespaced OPC attribute %q", ErrUnsupported, doc.nameString(a.localID))
+				}
+				return fmt.Errorf("%w: attributes on OPC XML root", ErrInvalid)
+			}
+			if !xmlWhitespaceBytes(doc.nodeTextBytes(rn)) {
+				return fmt.Errorf("%w: attributes on OPC XML root", ErrInvalid)
+			}
+			attrs := make(map[string]string, 4)
+			for c := rn.firstChild; c >= 0; c = doc.nodes[c].nextSib {
+				cn := &doc.nodes[c]
+				if cn.spaceID != nsID {
+					return fmt.Errorf("%w: unexpected OPC namespace %q", ErrUnsupported, doc.nsString(cn.spaceID))
+				}
+				if namespace != opcRelsNS && !xmlWhitespaceBytes(doc.nodeTextBytes(cn)) {
+					return fmt.Errorf("%w: unexpected OPC XML text", ErrInvalid)
+				}
+				clear(attrs)
+				for i := cn.firstAttr; i < cn.firstAttr+cn.attrCount; i++ {
+					a := doc.attrs[i]
+					if a.flags&flatAttrIsXMLNS != 0 {
+						continue
+					}
+					if a.spaceID != flatNSEmpty {
+						return fmt.Errorf("%w: namespaced OPC attribute %q", ErrUnsupported, doc.nameString(a.localID))
+					}
+					attrs[doc.nameString(a.localID)] = doc.attrString(a)
+				}
+				if cn.childCount != 0 {
+					return fmt.Errorf("%w: nested OPC metadata content", ErrInvalid)
+				}
+				if err := visit(xml.StartElement{Name: xml.Name{Space: namespace, Local: doc.nameString(cn.localID)}}, attrs); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		document, err := doc.toXMLElement(ctx)
+		if err != nil {
+			return err
+		}
+		document, err = preprocessXMLContext(document, []string{namespace}, ctx)
+		if err != nil {
+			return err
+		}
+		return opcMetadataElements(document, namespace, root, visit)
 	}
 	document, err := decodeXMLContext(data, limits, ctx)
 	if err != nil {
@@ -2472,10 +2536,10 @@ func (p *packageReader) readXMLPart(name string, ctx context.Context) (*xmlEleme
 	return root, err
 }
 
-// readXMLPartArena 解析逻辑部件XML树并尽量借用可回收块Arena，调用方在消费完XML树后须归还Arena
+// readXMLPartFlat 优先解析逻辑部件为全标量无指针扁平XML文档并移交池化ZIP读缓冲所有权，遇非快速路径自动回退xmlElement
 // 入参: name 部件URI, ctx 取消Context, limits 本次解析上限
-// 返回: *xmlElement 完整根元素, *fastXMLArena 可回收Arena句柄（未使用时为nil）, error 部件、XML、CRC、预算或取消错误
-func (p *packageReader) readXMLPartArena(name string, ctx context.Context, limits Limits) (*xmlElement, *fastXMLArena, error) {
+// 返回: *flatXMLDoc 无指针扁平文档（调用方须Defer归还）, *xmlElement 回退路径根元素（二选一非nil）, error 部件、XML、CRC、预算或取消错误
+func (p *packageReader) readXMLPartFlat(name string, ctx context.Context, limits Limits) (*flatXMLDoc, *xmlElement, error) {
 	_, key, err := p.resolveCanonicalKey(name)
 	if err != nil {
 		return nil, nil, err
@@ -2489,14 +2553,22 @@ func (p *packageReader) readXMLPartArena(name string, ctx context.Context, limit
 			if int64(len(data)) > limit {
 				return nil, nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
 			}
-			return decodeXMLContextArena(data, limits, ctx)
+			if doc, handled, derr := decodeXMLFlatContext(data, limits, ctx); handled {
+				return doc, nil, derr
+			}
+			root, derr := decodeXMLContext(data, limits, ctx)
+			return nil, root, derr
 		}
 		if p.cache != nil {
 			if data, present := p.cache.get(key); present {
 				if int64(len(data)) > limit {
 					return nil, nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
 				}
-				return decodeXMLContextArena(data, limits, ctx)
+				if doc, handled, derr := decodeXMLFlatContext(data, limits, ctx); handled {
+					return doc, nil, derr
+				}
+				root, derr := decodeXMLContext(data, limits, ctx)
+				return nil, root, derr
 			}
 		} else if p.open == nil {
 			if size, sizeErr := p.partSize(key); sizeErr == nil && size <= packageZIPMaxPrealloc && size <= uint64(limit) {
@@ -2506,14 +2578,23 @@ func (p *packageReader) readXMLPartArena(name string, ctx context.Context, limit
 					if readErr != nil {
 						return nil, nil, readErr
 					}
-					defer releasePackageZIPReadBuf(holder)
-					return decodeXMLContextArena(data, limits, ctx)
+					if doc, handled, derr := decodeXMLFlatContext(data, limits, ctx); handled {
+						if derr != nil {
+							releasePackageZIPReadBuf(holder)
+							return nil, nil, derr
+						}
+						doc.zipBufHolder = holder
+						return doc, nil, nil
+					}
+					root, derr := decodeXMLContext(data, limits, ctx)
+					releasePackageZIPReadBuf(holder)
+					return nil, root, derr
 				}
 			}
 		}
 	}
 	root, err := p.readXMLPartLimits(name, ctx, limits, nil)
-	return root, nil, err
+	return nil, root, err
 }
 
 // readXMLPartLimits 通过独立流按调用方的只读上限解析XML，不填充共享字节缓存
