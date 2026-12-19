@@ -89,6 +89,7 @@ type strokeOutlineBuilder struct {
 	fill      geometryFillBuilder
 	transform Matrix
 	radius    float64
+	roundBuf  []Point
 }
 
 // strokeRoundNumber 扩展区间端点查询，用于圆弧的切线三角形与共享截面误差证书
@@ -934,7 +935,27 @@ func (b *strokeOutlineBuilder) polygon(center Point, points []Point, scale float
 // 返回: int 正向为1，反向为负1，共线为0
 func strokeOutlineTriangleSign(points [3]Point) int {
 	a, b, c := points[0], points[1], points[2]
-	x, y := (b.X-a.X)*(c.Y-a.Y), (b.Y-a.Y)*(c.X-a.X)
+	dx1, dy1 := b.X-a.X, b.Y-a.Y
+	dx2, dy2 := c.X-a.X, c.Y-a.Y
+	if dx1 == 0 && dy1 == 0 || dx2 == 0 && dy2 == 0 || dx1 == 0 && dx2 == 0 || dy1 == 0 && dy2 == 0 {
+		return 0
+	}
+	if dx1 == 0 || dy2 == 0 {
+		if (dy1 > 0) == (dx2 > 0) {
+			return -1
+		}
+		return 1
+	}
+	if dy1 == 0 || dx2 == 0 {
+		if (dx1 > 0) == (dy2 > 0) {
+			return 1
+		}
+		return -1
+	}
+	if b == c || a == (Point{}) && b.X == -c.X && b.Y == -c.Y {
+		return 0
+	}
+	x, y := dx1*dy2, dy1*dx2
 	bound := (math.Abs(x)+math.Abs(y))*8*(math.Nextafter(1, 2)-1) + 16*math.SmallestNonzeroFloat64
 	if finite4(x, y, bound, x-y) && math.Abs(x-y) > bound {
 		if x > y {
@@ -1084,38 +1105,59 @@ func (b *strokeOutlineBuilder) outlinePoint(center, offset Point, scale float64)
 func (b *strokeOutlineBuilder) outlineCombination(center, offset, extra Point, scale float64) (Point, error) {
 	m := b.transform
 	var result Point
-	constant := strokeMiterInterval{}.constant
-	x := constant(center.X).add(constant(offset.X).add(constant(extra.X)).mul(constant(scale)))
-	y := constant(center.Y).add(constant(offset.Y).add(constant(extra.Y)).mul(constant(scale)))
 	combined := Point{offset.X + extra.X, offset.Y + extra.Y}
-	underflow := scale != 0 && (combined.X != 0 && math.Abs(combined.X*scale) < 0x1p-1022 || combined.Y != 0 && math.Abs(combined.Y*scale) < 0x1p-1022)
+	sx, sy := combined.X*scale, combined.Y*scale
+	underflow := scale != 0 && (combined.X != 0 && math.Abs(sx) < 0x1p-1022 || combined.Y != 0 && math.Abs(sy) < 0x1p-1022)
+	tolQuarter := b.fill.tolerance / 4
+	absScale := math.Abs(scale)
+	absX := math.Abs(center.X) + (math.Abs(offset.X)+math.Abs(extra.X))*absScale
+	absY := math.Abs(center.Y) + (math.Abs(offset.Y)+math.Abs(extra.Y))*absScale
+	fastReady := !underflow && finite4(sx, sy, absX, absY) && absX <= 0x1p900 && absY <= 0x1p900
+	intervalInit := false
+	var x, y strokeMiterInterval
 	for axis := 0; axis < 2; axis++ {
 		a, c, e := m.A, m.C, m.E
 		if axis == 1 {
 			a, c, e = m.B, m.D, m.F
 		}
-		interval := x.mul(constant(a)).add(y.mul(constant(c))).add(constant(e))
 		anchor := geometryLinearCombination(e, a, center.X, c, center.Y)
 		value := math.NaN()
-		if finite3(anchor, combined.X*scale, combined.Y*scale) {
-			value = geometryLinearCombination(anchor, a, combined.X*scale, c, combined.Y*scale)
+		if finite3(anchor, sx, sy) {
+			value = geometryLinearCombination(anchor, a, sx, c, sy)
 		}
-		bound := math.Nextafter(max(value-interval.low, interval.high-value), math.Inf(1))
-		if underflow || !finite2(value, bound) || bound > b.fill.tolerance/4 {
-			xo := new(big.Rat).Add(new(big.Rat).SetFloat64(offset.X), new(big.Rat).SetFloat64(extra.X))
-			yo := new(big.Rat).Add(new(big.Rat).SetFloat64(offset.Y), new(big.Rat).SetFloat64(extra.Y))
-			xr := new(big.Rat).Add(new(big.Rat).SetFloat64(center.X), xo.Mul(xo, new(big.Rat).SetFloat64(scale)))
-			yr := new(big.Rat).Add(new(big.Rat).SetFloat64(center.Y), yo.Mul(yo, new(big.Rat).SetFloat64(scale)))
-			xr.Mul(xr, new(big.Rat).SetFloat64(a))
-			yr.Mul(yr, new(big.Rat).SetFloat64(c))
-			xr.Add(xr, yr).Add(xr, new(big.Rat).SetFloat64(e))
-			value, _ = xr.Float64()
-			if !finite1(value) {
-				return Point{}, fmt.Errorf("%w: stroke outline coordinate overflow", ErrLimit)
+		accepted := false
+		if fastReady && finite1(value) {
+			mag := math.Abs(e) + math.Abs(a)*absX + math.Abs(c)*absY
+			if finite1(mag) && mag <= 0x1p900 && mag*0x1p-46+0x1p-900 <= tolQuarter {
+				accepted = true
 			}
-			xr.Sub(xr, new(big.Rat).SetFloat64(value)).Abs(xr)
-			if xr.Cmp(new(big.Rat).SetFloat64(b.fill.tolerance/4)) > 0 {
-				return Point{}, fmt.Errorf("%w: stroke outline coordinate precision exceeds tolerance", ErrLimit)
+		}
+		if !accepted {
+			if !intervalInit {
+				constant := strokeMiterInterval{}.constant
+				x = constant(center.X).add(constant(offset.X).add(constant(extra.X)).mul(constant(scale)))
+				y = constant(center.Y).add(constant(offset.Y).add(constant(extra.Y)).mul(constant(scale)))
+				intervalInit = true
+			}
+			constant := strokeMiterInterval{}.constant
+			interval := x.mul(constant(a)).add(y.mul(constant(c))).add(constant(e))
+			bound := math.Nextafter(max(value-interval.low, interval.high-value), math.Inf(1))
+			if underflow || !finite2(value, bound) || bound > tolQuarter {
+				xo := new(big.Rat).Add(new(big.Rat).SetFloat64(offset.X), new(big.Rat).SetFloat64(extra.X))
+				yo := new(big.Rat).Add(new(big.Rat).SetFloat64(offset.Y), new(big.Rat).SetFloat64(extra.Y))
+				xr := new(big.Rat).Add(new(big.Rat).SetFloat64(center.X), xo.Mul(xo, new(big.Rat).SetFloat64(scale)))
+				yr := new(big.Rat).Add(new(big.Rat).SetFloat64(center.Y), yo.Mul(yo, new(big.Rat).SetFloat64(scale)))
+				xr.Mul(xr, new(big.Rat).SetFloat64(a))
+				yr.Mul(yr, new(big.Rat).SetFloat64(c))
+				xr.Add(xr, yr).Add(xr, new(big.Rat).SetFloat64(e))
+				value, _ = xr.Float64()
+				if !finite1(value) {
+					return Point{}, fmt.Errorf("%w: stroke outline coordinate overflow", ErrLimit)
+				}
+				xr.Sub(xr, new(big.Rat).SetFloat64(value)).Abs(xr)
+				if xr.Cmp(new(big.Rat).SetFloat64(tolQuarter)) > 0 {
+					return Point{}, fmt.Errorf("%w: stroke outline coordinate precision exceeds tolerance", ErrLimit)
+				}
 			}
 		}
 		if axis == 0 {
@@ -1309,7 +1351,7 @@ func strokeRoundPoints[T strokeRoundNumber[T]](number T, source *strokeOutlineBu
 	f := number.constant
 	u := strokeRoundNormalize([2]T{f(from.X), f(from.Y)})
 	v := strokeRoundNormalize([2]T{f(to.X), f(to.Y)})
-	b := strokeRoundBuilder[T]{number: number, source: source, center: center, maxPoints: source.fill.maxEdges - len(source.fill.edges) - 1, maxSplits: source.fill.maxEdges - source.fill.splits}
+	b := strokeRoundBuilder[T]{number: number, source: source, center: center, points: source.roundBuf[:0], maxPoints: source.fill.maxEdges - len(source.fill.edges) - 1, maxSplits: source.fill.maxEdges - source.fill.splits}
 	for _, entry := range []struct {
 		vector [2]T
 		point  Point
@@ -1330,9 +1372,15 @@ func strokeRoundPoints[T strokeRoundNumber[T]](number T, source *strokeOutlineBu
 		approximate := Point{-from.Y, from.X}
 		point, precise := b.point(middle, approximate)
 		if !precise {
+			if cap(b.points) <= 1024 {
+				source.roundBuf = b.points[:0]
+			}
 			return nil, 0, false, nil
 		}
 		if b.maxSplits == 0 {
+			if cap(b.points) <= 1024 {
+				source.roundBuf = b.points[:0]
+			}
 			return nil, 0, false, fmt.Errorf("%w: stroke round subdivision budget exceeded", ErrLimit)
 		}
 		b.splits = 1
@@ -1342,6 +1390,9 @@ func strokeRoundPoints[T strokeRoundNumber[T]](number T, source *strokeOutlineBu
 		}
 	} else {
 		ok, err = b.arc(u, v, from, to, last, 0)
+	}
+	if cap(b.points) <= 1024 {
+		source.roundBuf = b.points[:0]
 	}
 	if !ok || err != nil {
 		return nil, 0, ok, err

@@ -1,0 +1,623 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build amd64 && !purego
+
+#include "textflag.h"
+
+DATA simdF64One<>+0(SB)/8, $0x3ff0000000000000
+GLOBL simdF64One<>(SB), RODATA|NOPTR, $8
+
+DATA simdF64Quarter<>+0(SB)/8, $0x3fd0000000000000
+GLOBL simdF64Quarter<>(SB), RODATA|NOPTR, $8
+
+DATA simdF64Inv16<>+0(SB)/8, $0x3fb0000000000000
+GLOBL simdF64Inv16<>(SB), RODATA|NOPTR, $8
+
+DATA simdF64Inv64<>+0(SB)/8, $0x3f90000000000000
+GLOBL simdF64Inv64<>(SB), RODATA|NOPTR, $8
+
+TEXT ·cpuHasAVX2Asm(SB), NOSPLIT, $0-1
+	XORL AX, AX
+	CPUID
+	CMPL AX, $7
+	JL no_avx2
+	MOVL $1, AX
+	XORL CX, CX
+	CPUID
+	ANDL $0x18000000, CX
+	CMPL CX, $0x18000000
+	JNE no_avx2
+	XORL CX, CX
+	BYTE $0x0F; BYTE $0x01; BYTE $0xD0
+	ANDL $0x06, AX
+	CMPL AX, $0x06
+	JNE no_avx2
+	MOVL $7, AX
+	XORL CX, CX
+	CPUID
+	TESTL $0x20, BX
+	JZ no_avx2
+	MOVB $1, ret+0(FP)
+	RET
+no_avx2:
+	MOVB $0, ret+0(FP)
+	RET
+
+TEXT ·fillRenderColorAVX2(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ c+8(FP), SI
+	MOVQ count+16(FP), CX
+	VMOVUPD (SI), Y0
+fill_loop4:
+	CMPQ CX, $4
+	JL fill_tail
+	VMOVUPD Y0, 0(DI)
+	VMOVUPD Y0, 32(DI)
+	VMOVUPD Y0, 64(DI)
+	VMOVUPD Y0, 96(DI)
+	ADDQ $128, DI
+	SUBQ $4, CX
+	JMP fill_loop4
+fill_tail:
+	TESTQ CX, CX
+	JLE fill_done
+fill_loop1:
+	VMOVUPD Y0, (DI)
+	ADDQ $32, DI
+	DECQ CX
+	JNZ fill_loop1
+fill_done:
+	VZEROUPPER
+	RET
+
+TEXT ·blendSolidRowSRGBAVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ fg+8(FP), SI
+	VBROADCASTSD rem+16(FP), Y1
+	MOVQ count+24(FP), CX
+	VMOVUPD (SI), Y0
+blend_loop4:
+	CMPQ CX, $4
+	JL blend_tail
+	VMOVUPD 0(DI), Y2
+	VMOVUPD 32(DI), Y3
+	VMOVUPD 64(DI), Y4
+	VMOVUPD 96(DI), Y5
+	VMULPD Y1, Y2, Y2
+	VMULPD Y1, Y3, Y3
+	VMULPD Y1, Y4, Y4
+	VMULPD Y1, Y5, Y5
+	VADDPD Y0, Y2, Y2
+	VADDPD Y0, Y3, Y3
+	VADDPD Y0, Y4, Y4
+	VADDPD Y0, Y5, Y5
+	VMOVUPD Y2, 0(DI)
+	VMOVUPD Y3, 32(DI)
+	VMOVUPD Y4, 64(DI)
+	VMOVUPD Y5, 96(DI)
+	ADDQ $128, DI
+	SUBQ $4, CX
+	JMP blend_loop4
+blend_tail:
+	TESTQ CX, CX
+	JLE blend_done
+blend_loop1:
+	VMOVUPD (DI), Y2
+	VMULPD Y1, Y2, Y2
+	VADDPD Y0, Y2, Y2
+	VMOVUPD Y2, (DI)
+	ADDQ $32, DI
+	DECQ CX
+	JNZ blend_loop1
+blend_done:
+	VZEROUPPER
+	RET
+
+TEXT ·paintBinarySolidRowOpaqueAVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ mask+8(FP), SI
+	MOVQ fg+16(FP), DX
+	MOVQ count+24(FP), CX
+	VMOVUPD (DX), Y0
+	MOVQ $-1, R11
+pb_op_loop8:
+	CMPQ CX, $8
+	JL pb_op_tail
+	MOVQ (SI), AX
+	TESTQ AX, AX
+	JZ pb_op_skip8
+	CMPQ AX, R11
+	JE pb_op_full8
+	XORQ R8, R8
+pb_op_part:
+	TESTB $0xFF, (SI)(R8*1)
+	JZ pb_op_part_next
+	MOVQ R8, R9
+	SHLQ $5, R9
+	VMOVUPD Y0, (DI)(R9*1)
+pb_op_part_next:
+	INCQ R8
+	CMPQ R8, $8
+	JL pb_op_part
+	JMP pb_op_skip8
+pb_op_full8:
+	VMOVUPD Y0, 0(DI)
+	VMOVUPD Y0, 32(DI)
+	VMOVUPD Y0, 64(DI)
+	VMOVUPD Y0, 96(DI)
+	VMOVUPD Y0, 128(DI)
+	VMOVUPD Y0, 160(DI)
+	VMOVUPD Y0, 192(DI)
+	VMOVUPD Y0, 224(DI)
+pb_op_skip8:
+	ADDQ $8, SI
+	ADDQ $256, DI
+	SUBQ $8, CX
+	JMP pb_op_loop8
+pb_op_tail:
+	TESTQ CX, CX
+	JLE pb_op_done
+pb_op_loop1:
+	CMPB (SI), $0
+	JE pb_op_next1
+	VMOVUPD Y0, (DI)
+pb_op_next1:
+	INCQ SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ pb_op_loop1
+pb_op_done:
+	VZEROUPPER
+	RET
+
+TEXT ·paintBinarySolidRowBlendSRGBAVX2(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ mask+8(FP), SI
+	MOVQ fg+16(FP), DX
+	VBROADCASTSD rem+24(FP), Y1
+	MOVQ count+32(FP), CX
+	VMOVUPD (DX), Y0
+	MOVQ $-1, R11
+pb_bl_loop8:
+	CMPQ CX, $8
+	JL pb_bl_tail
+	MOVQ (SI), AX
+	TESTQ AX, AX
+	JZ pb_bl_skip8
+	CMPQ AX, R11
+	JE pb_bl_full8
+	XORQ R8, R8
+pb_bl_part:
+	TESTB $0xFF, (SI)(R8*1)
+	JZ pb_bl_part_next
+	MOVQ R8, R9
+	SHLQ $5, R9
+	VMOVUPD (DI)(R9*1), Y2
+	VMULPD Y1, Y2, Y2
+	VADDPD Y0, Y2, Y2
+	VMOVUPD Y2, (DI)(R9*1)
+pb_bl_part_next:
+	INCQ R8
+	CMPQ R8, $8
+	JL pb_bl_part
+	JMP pb_bl_skip8
+pb_bl_full8:
+	VMOVUPD 0(DI), Y2
+	VMOVUPD 32(DI), Y3
+	VMOVUPD 64(DI), Y4
+	VMOVUPD 96(DI), Y5
+	VMULPD Y1, Y2, Y2
+	VMULPD Y1, Y3, Y3
+	VMULPD Y1, Y4, Y4
+	VMULPD Y1, Y5, Y5
+	VADDPD Y0, Y2, Y2
+	VADDPD Y0, Y3, Y3
+	VADDPD Y0, Y4, Y4
+	VADDPD Y0, Y5, Y5
+	VMOVUPD Y2, 0(DI)
+	VMOVUPD Y3, 32(DI)
+	VMOVUPD Y4, 64(DI)
+	VMOVUPD Y5, 96(DI)
+	VMOVUPD 128(DI), Y2
+	VMOVUPD 160(DI), Y3
+	VMOVUPD 192(DI), Y4
+	VMOVUPD 224(DI), Y5
+	VMULPD Y1, Y2, Y2
+	VMULPD Y1, Y3, Y3
+	VMULPD Y1, Y4, Y4
+	VMULPD Y1, Y5, Y5
+	VADDPD Y0, Y2, Y2
+	VADDPD Y0, Y3, Y3
+	VADDPD Y0, Y4, Y4
+	VADDPD Y0, Y5, Y5
+	VMOVUPD Y2, 128(DI)
+	VMOVUPD Y3, 160(DI)
+	VMOVUPD Y4, 192(DI)
+	VMOVUPD Y5, 224(DI)
+pb_bl_skip8:
+	ADDQ $8, SI
+	ADDQ $256, DI
+	SUBQ $8, CX
+	JMP pb_bl_loop8
+pb_bl_tail:
+	TESTQ CX, CX
+	JLE pb_bl_done
+pb_bl_loop1:
+	CMPB (SI), $0
+	JE pb_bl_next1
+	VMOVUPD (DI), Y2
+	VMULPD Y1, Y2, Y2
+	VADDPD Y0, Y2, Y2
+	VMOVUPD Y2, (DI)
+pb_bl_next1:
+	INCQ SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ pb_bl_loop1
+pb_bl_done:
+	VZEROUPPER
+	RET
+
+TEXT ·sourceOverRowSRGBAVX2(SB), NOSPLIT, $0-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ count+16(FP), CX
+	MOVQ $0x3ff0000000000000, R11
+	VMOVSD simdF64One<>(SB), X4
+so_loop:
+	TESTQ CX, CX
+	JLE so_done
+	MOVQ 24(SI), AX
+	MOVQ AX, DX
+	ADDQ DX, DX
+	JZ so_next
+	CMPQ AX, R11
+	JE so_copy
+	VMOVQ AX, X0
+	VSUBSD X0, X4, X1
+	VBROADCASTSD X1, Y1
+	VMOVUPD (SI), Y2
+	VMOVUPD (DI), Y3
+	VMULPD Y1, Y3, Y3
+	VADDPD Y2, Y3, Y3
+	VMOVUPD Y3, (DI)
+	JMP so_next
+so_copy:
+	VMOVUPD (SI), Y2
+	VMOVUPD Y2, (DI)
+so_next:
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ so_loop
+so_done:
+	VZEROUPPER
+	RET
+
+TEXT ·sourceOverRowMaskSRGBAVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ mask+16(FP), BX
+	MOVQ count+24(FP), CX
+	MOVQ $0x3ff0000000000000, R11
+	VMOVSD simdF64One<>(SB), X4
+som_loop:
+	TESTQ CX, CX
+	JLE som_done
+	CMPB (BX), $0
+	JE som_next
+	MOVQ 24(SI), AX
+	MOVQ AX, DX
+	ADDQ DX, DX
+	JZ som_next
+	CMPQ AX, R11
+	JE som_copy
+	VMOVQ AX, X0
+	VSUBSD X0, X4, X1
+	VBROADCASTSD X1, Y1
+	VMOVUPD (SI), Y2
+	VMOVUPD (DI), Y3
+	VMULPD Y1, Y3, Y3
+	VADDPD Y2, Y3, Y3
+	VMOVUPD Y3, (DI)
+	JMP som_next
+som_copy:
+	VMOVUPD (SI), Y2
+	VMOVUPD Y2, (DI)
+som_next:
+	INCQ BX
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ som_loop
+som_done:
+	VZEROUPPER
+	RET
+
+TEXT ·downsample2x2RowAVX2(SB), NOSPLIT, $0-32
+	MOVQ out+0(FP), DI
+	MOVQ pixels+8(FP), SI
+	MOVQ stride+16(FP), R8
+	MOVQ width+24(FP), CX
+	SHLQ $5, R8
+	LEAQ (SI)(R8*1), R9
+	VBROADCASTSD simdF64Quarter<>(SB), Y15
+ds2_loop:
+	TESTQ CX, CX
+	JLE ds2_done
+	VMOVUPD 0(SI), Y0
+	VCMPPD $0, 32(SI), Y0, Y1
+	VCMPPD $0, 0(R9), Y0, Y2
+	VCMPPD $0, 32(R9), Y0, Y3
+	VANDPD Y2, Y1, Y1
+	VANDPD Y3, Y1, Y1
+	VMOVMSKPD Y1, AX
+	CMPQ AX, $0xF
+	JE ds2_store
+	VADDPD 32(SI), Y0, Y1
+	VMOVUPD 0(R9), Y2
+	VADDPD 32(R9), Y2, Y2
+	VADDPD Y2, Y1, Y0
+	VMULPD Y15, Y0, Y0
+ds2_store:
+	VMOVUPD Y0, (DI)
+	ADDQ $64, SI
+	ADDQ $64, R9
+	ADDQ $32, DI
+	DECQ CX
+	JNZ ds2_loop
+ds2_done:
+	VZEROUPPER
+	RET
+
+TEXT ·downsample4x4RowAVX2(SB), NOSPLIT, $0-32
+	MOVQ out+0(FP), DI
+	MOVQ pixels+8(FP), SI
+	MOVQ stride+16(FP), R8
+	MOVQ width+24(FP), CX
+	SHLQ $5, R8
+	LEAQ (SI)(R8*1), R9
+	LEAQ (R9)(R8*1), R10
+	LEAQ (R10)(R8*1), R11
+	VBROADCASTSD simdF64Inv16<>(SB), Y15
+ds4_loop:
+	TESTQ CX, CX
+	JLE ds4_done
+	VMOVUPD 0(SI), Y0
+	VCMPPD $0, 32(SI), Y0, Y1
+	VCMPPD $0, 64(SI), Y0, Y2
+	VCMPPD $0, 96(SI), Y0, Y3
+	VANDPD Y2, Y1, Y1
+	VANDPD Y3, Y1, Y1
+	VMOVMSKPD Y1, AX
+	CMPQ AX, $0xF
+	JNE ds4_avg
+	VCMPPD $0, 0(R9), Y0, Y1
+	VCMPPD $0, 32(R9), Y0, Y2
+	VCMPPD $0, 64(R9), Y0, Y3
+	VCMPPD $0, 96(R9), Y0, Y4
+	VANDPD Y2, Y1, Y1
+	VANDPD Y4, Y3, Y3
+	VANDPD Y3, Y1, Y1
+	VMOVMSKPD Y1, AX
+	CMPQ AX, $0xF
+	JNE ds4_avg
+	VCMPPD $0, 0(R10), Y0, Y1
+	VCMPPD $0, 32(R10), Y0, Y2
+	VCMPPD $0, 64(R10), Y0, Y3
+	VCMPPD $0, 96(R10), Y0, Y4
+	VANDPD Y2, Y1, Y1
+	VANDPD Y4, Y3, Y3
+	VANDPD Y3, Y1, Y1
+	VMOVMSKPD Y1, AX
+	CMPQ AX, $0xF
+	JNE ds4_avg
+	VCMPPD $0, 0(R11), Y0, Y1
+	VCMPPD $0, 32(R11), Y0, Y2
+	VCMPPD $0, 64(R11), Y0, Y3
+	VCMPPD $0, 96(R11), Y0, Y4
+	VANDPD Y2, Y1, Y1
+	VANDPD Y4, Y3, Y3
+	VANDPD Y3, Y1, Y1
+	VMOVMSKPD Y1, AX
+	CMPQ AX, $0xF
+	JE ds4_store
+ds4_avg:
+	VADDPD 32(SI), Y0, Y1
+	VMOVUPD 64(SI), Y2
+	VADDPD 96(SI), Y2, Y2
+	VADDPD Y2, Y1, Y1
+	VMOVUPD 0(R9), Y3
+	VADDPD 32(R9), Y3, Y3
+	VMOVUPD 64(R9), Y4
+	VADDPD 96(R9), Y4, Y4
+	VADDPD Y4, Y3, Y3
+	VMOVUPD 0(R10), Y5
+	VADDPD 32(R10), Y5, Y5
+	VMOVUPD 64(R10), Y6
+	VADDPD 96(R10), Y6, Y6
+	VADDPD Y6, Y5, Y5
+	VMOVUPD 0(R11), Y7
+	VADDPD 32(R11), Y7, Y7
+	VMOVUPD 64(R11), Y8
+	VADDPD 96(R11), Y8, Y8
+	VADDPD Y8, Y7, Y7
+	VADDPD Y3, Y1, Y1
+	VADDPD Y7, Y5, Y5
+	VADDPD Y5, Y1, Y0
+	VMULPD Y15, Y0, Y0
+ds4_store:
+	VMOVUPD Y0, (DI)
+	ADDQ $128, SI
+	ADDQ $128, R9
+	ADDQ $128, R10
+	ADDQ $128, R11
+	ADDQ $32, DI
+	DECQ CX
+	JNZ ds4_loop
+ds4_done:
+	VZEROUPPER
+	RET
+
+TEXT ·downsample8x8RowAVX2(SB), NOSPLIT, $0-32
+	MOVQ out+0(FP), DI
+	MOVQ pixels+8(FP), SI
+	MOVQ stride+16(FP), R8
+	MOVQ width+24(FP), CX
+	SHLQ $5, R8
+	VBROADCASTSD simdF64Inv64<>(SB), Y15
+ds8_loop:
+	TESTQ CX, CX
+	JLE ds8_done
+	VMOVUPD 0(SI), Y0
+	MOVQ SI, R9
+	MOVQ $8, R10
+ds8_eq:
+	VCMPPD $0, 0(R9), Y0, Y1
+	VCMPPD $0, 32(R9), Y0, Y2
+	VCMPPD $0, 64(R9), Y0, Y3
+	VCMPPD $0, 96(R9), Y0, Y4
+	VANDPD Y2, Y1, Y1
+	VANDPD Y4, Y3, Y3
+	VANDPD Y3, Y1, Y1
+	VCMPPD $0, 128(R9), Y0, Y5
+	VCMPPD $0, 160(R9), Y0, Y6
+	VCMPPD $0, 192(R9), Y0, Y7
+	VCMPPD $0, 224(R9), Y0, Y8
+	VANDPD Y6, Y5, Y5
+	VANDPD Y8, Y7, Y7
+	VANDPD Y7, Y5, Y5
+	VANDPD Y5, Y1, Y1
+	VMOVMSKPD Y1, AX
+	CMPQ AX, $0xF
+	JNE ds8_avg
+	ADDQ R8, R9
+	DECQ R10
+	JNZ ds8_eq
+	JMP ds8_store
+ds8_avg:
+	MOVQ SI, R9
+	VMOVUPD 0(R9), Y1
+	VADDPD 32(R9), Y1, Y1
+	VMOVUPD 64(R9), Y2
+	VADDPD 96(R9), Y2, Y2
+	VADDPD Y2, Y1, Y1
+	VMOVUPD 128(R9), Y3
+	VADDPD 160(R9), Y3, Y3
+	VMOVUPD 192(R9), Y4
+	VADDPD 224(R9), Y4, Y4
+	VADDPD Y4, Y3, Y3
+	VADDPD Y3, Y1, Y8
+	ADDQ R8, R9
+	VMOVUPD 0(R9), Y1
+	VADDPD 32(R9), Y1, Y1
+	VMOVUPD 64(R9), Y2
+	VADDPD 96(R9), Y2, Y2
+	VADDPD Y2, Y1, Y1
+	VMOVUPD 128(R9), Y3
+	VADDPD 160(R9), Y3, Y3
+	VMOVUPD 192(R9), Y4
+	VADDPD 224(R9), Y4, Y4
+	VADDPD Y4, Y3, Y3
+	VADDPD Y3, Y1, Y9
+	ADDQ R8, R9
+	VMOVUPD 0(R9), Y1
+	VADDPD 32(R9), Y1, Y1
+	VMOVUPD 64(R9), Y2
+	VADDPD 96(R9), Y2, Y2
+	VADDPD Y2, Y1, Y1
+	VMOVUPD 128(R9), Y3
+	VADDPD 160(R9), Y3, Y3
+	VMOVUPD 192(R9), Y4
+	VADDPD 224(R9), Y4, Y4
+	VADDPD Y4, Y3, Y3
+	VADDPD Y3, Y1, Y10
+	ADDQ R8, R9
+	VMOVUPD 0(R9), Y1
+	VADDPD 32(R9), Y1, Y1
+	VMOVUPD 64(R9), Y2
+	VADDPD 96(R9), Y2, Y2
+	VADDPD Y2, Y1, Y1
+	VMOVUPD 128(R9), Y3
+	VADDPD 160(R9), Y3, Y3
+	VMOVUPD 192(R9), Y4
+	VADDPD 224(R9), Y4, Y4
+	VADDPD Y4, Y3, Y3
+	VADDPD Y3, Y1, Y11
+	VADDPD Y9, Y8, Y8
+	VADDPD Y11, Y10, Y10
+	VADDPD Y10, Y8, Y14
+	ADDQ R8, R9
+	VMOVUPD 0(R9), Y1
+	VADDPD 32(R9), Y1, Y1
+	VMOVUPD 64(R9), Y2
+	VADDPD 96(R9), Y2, Y2
+	VADDPD Y2, Y1, Y1
+	VMOVUPD 128(R9), Y3
+	VADDPD 160(R9), Y3, Y3
+	VMOVUPD 192(R9), Y4
+	VADDPD 224(R9), Y4, Y4
+	VADDPD Y4, Y3, Y3
+	VADDPD Y3, Y1, Y8
+	ADDQ R8, R9
+	VMOVUPD 0(R9), Y1
+	VADDPD 32(R9), Y1, Y1
+	VMOVUPD 64(R9), Y2
+	VADDPD 96(R9), Y2, Y2
+	VADDPD Y2, Y1, Y1
+	VMOVUPD 128(R9), Y3
+	VADDPD 160(R9), Y3, Y3
+	VMOVUPD 192(R9), Y4
+	VADDPD 224(R9), Y4, Y4
+	VADDPD Y4, Y3, Y3
+	VADDPD Y3, Y1, Y9
+	ADDQ R8, R9
+	VMOVUPD 0(R9), Y1
+	VADDPD 32(R9), Y1, Y1
+	VMOVUPD 64(R9), Y2
+	VADDPD 96(R9), Y2, Y2
+	VADDPD Y2, Y1, Y1
+	VMOVUPD 128(R9), Y3
+	VADDPD 160(R9), Y3, Y3
+	VMOVUPD 192(R9), Y4
+	VADDPD 224(R9), Y4, Y4
+	VADDPD Y4, Y3, Y3
+	VADDPD Y3, Y1, Y10
+	ADDQ R8, R9
+	VMOVUPD 0(R9), Y1
+	VADDPD 32(R9), Y1, Y1
+	VMOVUPD 64(R9), Y2
+	VADDPD 96(R9), Y2, Y2
+	VADDPD Y2, Y1, Y1
+	VMOVUPD 128(R9), Y3
+	VADDPD 160(R9), Y3, Y3
+	VMOVUPD 192(R9), Y4
+	VADDPD 224(R9), Y4, Y4
+	VADDPD Y4, Y3, Y3
+	VADDPD Y3, Y1, Y11
+	VADDPD Y9, Y8, Y8
+	VADDPD Y11, Y10, Y10
+	VADDPD Y10, Y8, Y8
+	VADDPD Y8, Y14, Y0
+	VMULPD Y15, Y0, Y0
+ds8_store:
+	VMOVUPD Y0, (DI)
+	ADDQ $256, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ ds8_loop
+ds8_done:
+	VZEROUPPER
+	RET

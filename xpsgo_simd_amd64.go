@@ -1,0 +1,217 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build amd64 && !purego
+
+package xpsgo
+
+// simdHasAVX2 标记当前amd64平台硬件AVX2向量指令集可用状态
+var simdHasAVX2 bool
+
+// init 在amd64平台通过零依赖CPUID与XGETBV探测OS与CPU对AVX2的支持状态
+func init() {
+	simdHasAVX2 = cpuHasAVX2Asm()
+}
+
+// cpuHasAVX2Asm 通过CPUID与XGETBV探测当前CPU与操作系统是否支持AVX2指令集
+// 返回: bool 是否支持AVX2
+//
+//go:noescape
+func cpuHasAVX2Asm() bool
+
+// fillRenderColorAVX2 使用AVX2内核批量填充预乘双精度颜色
+// 入参: dst 目标像素首地址, c 填充颜色指针, count 像素数量
+//
+//go:noescape
+func fillRenderColorAVX2(dst *renderColor, c *renderColor, count int)
+
+// blendSolidRowSRGBAVX2 使用AVX2内核执行sRGB空间无掩模半透明实色行源叠合成
+// 入参: dst 目标像素首地址, fg 预乘前景色指针, rem 背景保留系数(1-fg.a), count 像素数量
+//
+//go:noescape
+func blendSolidRowSRGBAVX2(dst *renderColor, fg *renderColor, rem float64, count int)
+
+// paintBinarySolidRowOpaqueAVX2 使用AVX2内核执行不透明实色二值掩模行写入
+// 入参: dst 目标像素首地址, mask 二值覆盖掩模首地址, fg 预乘不透明前景色指针, count 像素数量
+//
+//go:noescape
+func paintBinarySolidRowOpaqueAVX2(dst *renderColor, mask *byte, fg *renderColor, count int)
+
+// paintBinarySolidRowBlendSRGBAVX2 使用AVX2内核执行sRGB空间半透明实色二值掩模行源叠合成
+// 入参: dst 目标像素首地址, mask 二值覆盖掩模首地址, fg 预乘前景色指针, rem 背景保留系数(1-fg.a), count 像素数量
+//
+//go:noescape
+func paintBinarySolidRowBlendSRGBAVX2(dst *renderColor, mask *byte, fg *renderColor, rem float64, count int)
+
+// sourceOverRowSRGBAVX2 使用AVX2内核执行sRGB空间无掩模预乘源叠行合成
+// 入参: dst 目标像素首地址, src 源像素首地址, count 像素数量
+//
+//go:noescape
+func sourceOverRowSRGBAVX2(dst, src *renderColor, count int)
+
+// sourceOverRowMaskSRGBAVX2 使用AVX2内核执行sRGB空间二值裁剪掩模预乘源叠行合成
+// 入参: dst 目标像素首地址, src 源像素首地址, mask 二值裁剪掩模首地址, count 像素数量
+//
+//go:noescape
+func sourceOverRowMaskSRGBAVX2(dst, src *renderColor, mask *byte, count int)
+
+// downsample2x2RowAVX2 使用AVX2内核执行2x2超采样整行降采样
+// 入参: out 输出降采样行首地址, pixels 子像素行首地址, stride 子像素行跨距, width 输出像素宽度
+//
+//go:noescape
+func downsample2x2RowAVX2(out, pixels *renderColor, stride, width int)
+
+// downsample4x4RowAVX2 使用AVX2内核执行4x4超采样整行降采样
+// 入参: out 输出降采样行首地址, pixels 子像素行首地址, stride 子像素行跨距, width 输出像素宽度
+//
+//go:noescape
+func downsample4x4RowAVX2(out, pixels *renderColor, stride, width int)
+
+// downsample8x8RowAVX2 使用AVX2内核执行8x8超采样整行降采样
+// 入参: out 输出降采样行首地址, pixels 子像素行首地址, stride 子像素行跨距, width 输出像素宽度
+//
+//go:noescape
+func downsample8x8RowAVX2(out, pixels *renderColor, stride, width int)
+
+// fillRenderColor 将预乘双精度颜色填充至目标行缓冲，优先分发至AVX2内核
+// 入参: dst 目标像素切片, c 填充颜色
+func fillRenderColor(dst []renderColor, c renderColor) {
+	if len(dst) == 0 {
+		return
+	}
+	if simdHasAVX2 {
+		fillRenderColorAVX2(&dst[0], &c, len(dst))
+		return
+	}
+	fillRenderColorScalar(dst, c)
+}
+
+// blendSolidRowSRGB 执行sRGB空间无掩模半透明实色行源叠合成，优先分发至AVX2内核
+// 入参: dst 目标像素行, fg 预乘前景色, rem 背景保留系数(1-fg.a)
+func blendSolidRowSRGB(dst []renderColor, fg renderColor, rem float64) {
+	if len(dst) == 0 {
+		return
+	}
+	if simdHasAVX2 {
+		blendSolidRowSRGBAVX2(&dst[0], &fg, rem, len(dst))
+		return
+	}
+	blendSolidRowSRGBScalar(dst, fg, rem)
+}
+
+// paintBinarySolidRowOpaque 执行不透明实色二值掩模行写入，优先分发至AVX2内核
+// 入参: dst 目标像素行, mask 二值覆盖掩模行, fg 预乘不透明前景色
+func paintBinarySolidRowOpaque(dst []renderColor, mask []byte, fg renderColor) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = mask[n-1]
+	if simdHasAVX2 {
+		paintBinarySolidRowOpaqueAVX2(&dst[0], &mask[0], &fg, n)
+		return
+	}
+	paintBinarySolidRowOpaqueScalar(dst, mask, fg)
+}
+
+// paintBinarySolidRowBlendSRGB 执行sRGB空间半透明实色二值掩模行源叠合成，优先分发至AVX2内核
+// 入参: dst 目标像素行, mask 二值覆盖掩模行, fg 预乘前景色, rem 背景保留系数(1-fg.a)
+func paintBinarySolidRowBlendSRGB(dst []renderColor, mask []byte, fg renderColor, rem float64) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = mask[n-1]
+	if simdHasAVX2 {
+		paintBinarySolidRowBlendSRGBAVX2(&dst[0], &mask[0], &fg, rem, n)
+		return
+	}
+	paintBinarySolidRowBlendSRGBScalar(dst, mask, fg, rem)
+}
+
+// sourceOverRowSRGB 执行sRGB空间无掩模预乘源叠行合成，优先分发至AVX2内核
+// 入参: dst 目标像素行, src 源像素行
+func sourceOverRowSRGB(dst, src []renderColor) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = src[n-1]
+	if simdHasAVX2 {
+		sourceOverRowSRGBAVX2(&dst[0], &src[0], n)
+		return
+	}
+	sourceOverRowSRGBScalar(dst, src)
+}
+
+// sourceOverRowMaskSRGB 执行sRGB空间二值裁剪掩模预乘源叠行合成，优先分发至AVX2内核
+// 入参: dst 目标像素行, src 源像素行, mask 二值裁剪掩模行
+func sourceOverRowMaskSRGB(dst, src []renderColor, mask []byte) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = src[n-1]
+	_ = mask[n-1]
+	if simdHasAVX2 {
+		sourceOverRowMaskSRGBAVX2(&dst[0], &src[0], &mask[0], n)
+		return
+	}
+	sourceOverRowMaskSRGBScalar(dst, src, mask)
+}
+
+// downsample2x2Row 执行2x2超采样整行降采样，优先分发至AVX2内核
+// 入参: out 输出降采样行, pixels 当前输出行起始子像素切片, stride 子像素行跨距, width 输出像素宽度
+func downsample2x2Row(out []renderColor, pixels []renderColor, stride, width int) {
+	if width <= 0 {
+		return
+	}
+	if simdHasAVX2 && stride >= width*2 && width <= len(pixels)/2 && stride <= len(pixels)-width*2 {
+		_ = out[width-1]
+		_ = pixels[stride+width*2-1]
+		downsample2x2RowAVX2(&out[0], &pixels[0], stride, width)
+		return
+	}
+	downsample2x2RowScalar(out, pixels, stride, width)
+}
+
+// downsample4x4Row 执行4x4超采样整行降采样，优先分发至AVX2内核
+// 入参: out 输出降采样行, pixels 当前输出行起始子像素切片, stride 子像素行跨距, width 输出像素宽度
+func downsample4x4Row(out []renderColor, pixels []renderColor, stride, width int) {
+	if width <= 0 {
+		return
+	}
+	if simdHasAVX2 && stride >= width*4 && width <= len(pixels)/4 && stride <= (len(pixels)-width*4)/3 {
+		_ = out[width-1]
+		_ = pixels[3*stride+width*4-1]
+		downsample4x4RowAVX2(&out[0], &pixels[0], stride, width)
+		return
+	}
+	downsample4x4RowScalar(out, pixels, stride, width)
+}
+
+// downsample8x8Row 执行8x8超采样整行降采样，优先分发至AVX2内核
+// 入参: out 输出降采样行, pixels 当前输出行起始子像素切片, stride 子像素行跨距, width 输出像素宽度
+func downsample8x8Row(out []renderColor, pixels []renderColor, stride, width int) {
+	if width <= 0 {
+		return
+	}
+	if simdHasAVX2 && stride >= width*8 && width <= len(pixels)/8 && stride <= (len(pixels)-width*8)/7 {
+		_ = out[width-1]
+		_ = pixels[7*stride+width*8-1]
+		downsample8x8RowAVX2(&out[0], &pixels[0], stride, width)
+		return
+	}
+	downsample8x8RowScalar(out, pixels, stride, width)
+}

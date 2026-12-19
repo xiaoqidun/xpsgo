@@ -289,6 +289,7 @@ type StreamWriter struct {
 	dictDeps           map[string][]streamResourceRef
 	dictNavRefs        map[string][]string
 	pageDeps           []streamPageDeps
+	priorRefSet        map[string]struct{}
 	pageNames          map[string]map[string]bool
 	pageNavRefs        []streamNavRef
 	docStructures      map[int]*streamDocStructInfo
@@ -444,6 +445,7 @@ func NewStreamWriter(ctx context.Context, w io.Writer, format Format, options *S
 		prohibitedFaces:    make(map[fontCacheKey]bool),
 		dictDeps:           make(map[string][]streamResourceRef),
 		dictNavRefs:        make(map[string][]string),
+		priorRefSet:        make(map[string]struct{}),
 		pageNames:          make(map[string]map[string]bool),
 		docStructures:      make(map[int]*streamDocStructInfo),
 		pageStories:        make(map[string]*streamPageStoryInfo),
@@ -673,32 +675,7 @@ func (w *StreamWriter) RegisterDeferredFont(ctx context.Context, data []byte, op
 		return "", err
 	}
 	depKey := strings.ToLower(prep.part)
-	hasPriorRef := false
-	for _, pd := range w.pageDeps {
-		for _, ref := range pd.deps {
-			if strings.EqualFold(ref.part, prep.part) {
-				hasPriorRef = true
-				break
-			}
-		}
-		if hasPriorRef {
-			break
-		}
-	}
-	if !hasPriorRef {
-		for _, refs := range w.dictDeps {
-			for _, ref := range refs {
-				if strings.EqualFold(ref.part, prep.part) {
-					hasPriorRef = true
-					break
-				}
-			}
-			if hasPriorRef {
-				break
-			}
-		}
-	}
-	if hasPriorRef {
+	if _, hasPriorRef := w.priorRefSet[depKey]; hasPriorRef {
 		clear(df.subsettable)
 	}
 	w.registry.register(prep.part)
@@ -725,8 +702,9 @@ func (w *StreamWriter) AddImage(ctx context.Context, data []byte) (string, error
 	return w.AddImageWithOptions(ctx, data, nil)
 }
 
-// AddImageWithOptions 按魔数与轻量容器头校验图像，锁外并行完成摘要、头探测、ICC校验与可选CRC计算，短持锁查重落盘
-// 入参: ctx 取消Context，nil采用Background, data 原始图像字节, options 嵌入选项，nil禁用去重
+// AddImageWithOptions 按魔数与轻量容器头校验图像，锁外完成头探测、ICC校验与可选CRC计算后短持锁落盘
+// options非nil且Deduplicate为true时按内容摘要在启用去重的调用之间复用已落盘图像，否则直接写入且不计算或登记内容摘要
+// 入参: ctx 取消Context，nil采用Background, data 原始图像字节, options 嵌入选项，nil表示不启用去重
 // 返回: string 图像部件URI, error 格式、预算、取消或写出错误
 func (w *StreamWriter) AddImageWithOptions(ctx context.Context, data []byte, options *AddImageOptions) (string, error) {
 	ctx = normalizeContext(ctx)
@@ -752,9 +730,10 @@ func (w *StreamWriter) AddImageWithOptions(ctx context.Context, data []byte, opt
 	if int64(len(data)) > w.limits.MaxPartBytes {
 		return "", fmt.Errorf("%w: image byte budget", ErrLimit)
 	}
-	digest := sha256.Sum256(data)
 	dedup := options != nil && options.Deduplicate
+	var digest [32]byte
 	if dedup {
+		digest = sha256.Sum256(data)
 		w.mu.Lock()
 		if err := w.stateErrorLocked(); err != nil {
 			w.mu.Unlock()
@@ -827,7 +806,9 @@ func (w *StreamWriter) AddImageWithOptions(ctx context.Context, data []byte, opt
 		return "", err
 	}
 	w.commitNameLocked(pattern, part)
-	w.recordHashLocked(digest, part, media, len(data))
+	if dedup {
+		w.recordHashLocked(digest, part, media, len(data))
+	}
 	w.mu.Unlock()
 	for _, diag := range pendingWarnings {
 		diag.Part = part
@@ -836,8 +817,9 @@ func (w *StreamWriter) AddImageWithOptions(ctx context.Context, data []byte, opt
 	return part, nil
 }
 
-// AddGoImage 编码Go标准图像并立即落盘至底层流，支持内容去重与MaxImagePixels像素上限控制
-// 入参: ctx 取消Context，nil采用Background, img 标准Go图像, options 编码与去重选项，nil自动选择格式
+// AddGoImage 编码Go标准图像并立即落盘至底层流，支持MaxImagePixels像素上限控制与可选内容去重
+// options非nil且Deduplicate为true时按内容摘要在启用去重的调用之间复用已落盘图像，否则直接写入且不计算或登记内容摘要
+// 入参: ctx 取消Context，nil采用Background, img 标准Go图像, options 编码与去重选项，nil自动选择格式且不启用去重
 // 返回: string 图像部件URI, error 编码、预算、取消或写出错误
 func (w *StreamWriter) AddGoImage(ctx context.Context, img image.Image, options *ImageEncodeOptions) (string, error) {
 	ctx = normalizeContext(ctx)
@@ -1489,8 +1471,9 @@ func (w *StreamWriter) AddColorProfile(ctx context.Context, data []byte) (string
 	return w.AddColorProfileWithOptions(ctx, data, false)
 }
 
-// AddColorProfileWithOptions 校验ICC颜色配置文件并支持去重后立即落盘至底层流
-// 入参: ctx 取消Context，nil采用Background, data 原始ICC字节, deduplicate 是否按摘要去重
+// AddColorProfileWithOptions 校验ICC颜色配置文件并立即落盘至底层流，支持按内容摘要可选去重
+// deduplicate为true时按内容摘要在启用去重的调用之间复用已落盘配置文件，为false时直接写入且不计算或登记内容摘要
+// 入参: ctx 取消Context，nil采用Background, data 原始ICC字节, deduplicate 是否启用内容摘要去重
 // 返回: string 配置文件部件URI, error 格式、预算、取消或写出错误
 func (w *StreamWriter) AddColorProfileWithOptions(ctx context.Context, data []byte, deduplicate bool) (string, error) {
 	ctx = normalizeContext(ctx)
@@ -1520,8 +1503,9 @@ func (w *StreamWriter) AddResourceDictionary(ctx context.Context, dict *Resource
 	return w.AddResourceDictionaryWithOptions(ctx, dict, false)
 }
 
-// AddResourceDictionaryWithOptions 编码共享远程资源字典并支持按内容摘要去重，复用编码树记录依赖、导航引用与延迟字体用字
-// 入参: ctx 取消Context，nil采用Background, dict 资源字典模型，Source必须为空, deduplicate 是否按内容摘要复用已落盘的相同字典
+// AddResourceDictionaryWithOptions 编码共享远程资源字典并复用编码树记录依赖、导航引用与延迟字体用字
+// deduplicate为true时按内容摘要在启用去重的调用之间复用已落盘资源字典，为false时直接写入且不计算或登记内容摘要
+// 入参: ctx 取消Context，nil采用Background, dict 资源字典模型，Source必须为空, deduplicate 是否启用内容摘要去重
 // 返回: string 资源字典部件URI, error 模型、编码、预算、取消或写出错误
 func (w *StreamWriter) AddResourceDictionaryWithOptions(ctx context.Context, dict *ResourceDictionary, deduplicate bool) (string, error) {
 	ctx = normalizeContext(ctx)
@@ -1541,8 +1525,9 @@ func (w *StreamWriter) AddResourceDictionaryWithOptions(ctx context.Context, dic
 	if err != nil {
 		return "", err
 	}
-	digest := sha256.Sum256(data)
+	var digest [32]byte
 	if deduplicate {
+		digest = sha256.Sum256(data)
 		if existing, found := w.findHashLocked(digest, resourceDictionaryContentType, len(data)); found {
 			return existing, nil
 		}
@@ -1565,10 +1550,13 @@ func (w *StreamWriter) AddResourceDictionaryWithOptions(ctx context.Context, dic
 		return "", err
 	}
 	w.commitNameLocked(pattern, part)
-	w.recordHashLocked(digest, part, resourceDictionaryContentType, len(data))
+	if deduplicate {
+		w.recordHashLocked(digest, part, resourceDictionaryContentType, len(data))
+	}
 	w.recordDeferredFontGlyphsLocked(part, root)
 	dictKey := strings.ToLower(part)
 	w.dictDeps[dictKey] = deps
+	w.recordPriorRefsLocked(deps)
 	if len(navRefs) != 0 {
 		w.dictNavRefs[dictKey] = navRefs
 	}
@@ -3466,8 +3454,9 @@ func swapUint16Bytes(data []byte) {
 // 入参: ctx 已规范化取消Context, pattern 路径模板, media 内容类型, data 资源字节, deduplicate 是否启用摘要去重
 // 返回: string 部件URI, error 名称、预算、取消或写出错误
 func (w *StreamWriter) writeDeduplicatedResourceLocked(ctx context.Context, pattern, media string, data []byte, deduplicate bool) (string, error) {
-	digest := sha256.Sum256(data)
+	var digest [32]byte
 	if deduplicate {
+		digest = sha256.Sum256(data)
 		if existing, found := w.findHashLocked(digest, media, len(data)); found {
 			return existing, nil
 		}
@@ -3480,7 +3469,9 @@ func (w *StreamWriter) writeDeduplicatedResourceLocked(ctx context.Context, patt
 		return "", err
 	}
 	w.commitNameLocked(pattern, part)
-	w.recordHashLocked(digest, part, media, len(data))
+	if deduplicate {
+		w.recordHashLocked(digest, part, media, len(data))
+	}
 	return part, nil
 }
 
@@ -3579,6 +3570,7 @@ func (w *StreamWriter) addPartLocked(ctx context.Context, canonical, media strin
 		w.recordDeferredFontGlyphsLocked(canonical, parsedDictRoot)
 		dictKey := strings.ToLower(canonical)
 		w.dictDeps[dictKey] = parsedDictDeps
+		w.recordPriorRefsLocked(parsedDictDeps)
 		if len(parsedDictNavs) != 0 {
 			w.dictNavRefs[dictKey] = parsedDictNavs
 		}
@@ -3840,6 +3832,7 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 	w.allPages = append(w.allPages, part)
 	w.documents[docIdx].Pages = append(w.documents[docIdx].Pages, ref)
 	w.pageDeps = append(w.pageDeps, streamPageDeps{docPart: docPart, pagePart: part, pageIndex: pageIndex, deps: deps})
+	w.recordPriorRefsLocked(deps)
 	nameSet := make(map[string]bool, len(pageTargetNames))
 	for _, name := range pageTargetNames {
 		nameSet[name] = true
@@ -4503,7 +4496,7 @@ func streamMaxPhysicalEntries(maxPartCount int) int {
 	return int(limit)
 }
 
-// writeZIPPayloadLocked 写入单个物理ZIP条目，EarlyContentTypes的Deflate条目走预压缩CreateRaw以消除尾条挂起延迟并支持即时Flush
+// writeZIPPayloadLocked 写入单个物理ZIP条目，受控尺寸Deflate条目复用独占FlateWriter走预压缩CreateRaw以消除池竞争与尾条挂起延迟
 // 入参: ctx 取消Context, entryName 物理ZIP条目路径, data 未压缩载荷
 // 返回: error 条目计数、压缩、取消或写出错误
 func (w *StreamWriter) writeZIPPayloadLocked(ctx context.Context, entryName string, data []byte) error {
@@ -4516,7 +4509,7 @@ func (w *StreamWriter) writeZIPPayloadLocked(ctx context.Context, entryName stri
 	w.entryCount++
 	header := zip.FileHeader{Name: entryName, Method: zip.Deflate, Modified: w.fixedTime}
 	precompressed := isPrecompressedMediaEntry(entryName)
-	if w.earlyContentTypes && w.compression == CompressionDeflate && !precompressed && len(data) <= compressionBufferLimit {
+	if w.compression == CompressionDeflate && !precompressed && len(data) <= compressionBufferLimit {
 		if w.deflater == nil {
 			w.deflater = gfxgo.AcquireFlateWriter(io.Discard, zipFlateDefaultLevel)
 		}
@@ -5641,6 +5634,14 @@ func (w *StreamWriter) findHashLocked(digest [32]byte, media string, size int) (
 		}
 	}
 	return "", false
+}
+
+// recordPriorRefsLocked 将页面或字典直接依赖的小写部件名登记到O(1)前向引用集合
+// 入参: refs 直接依赖列表
+func (w *StreamWriter) recordPriorRefsLocked(refs []streamResourceRef) {
+	for _, ref := range refs {
+		w.priorRefSet[strings.ToLower(ref.part)] = struct{}{}
+	}
 }
 
 // recordHashLocked 记录已落盘资源的轻量哈希索引项

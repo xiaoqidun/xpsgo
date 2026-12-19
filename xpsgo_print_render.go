@@ -3351,31 +3351,48 @@ func (r *sceneRenderer) drawPrintColor(node *sceneNode, target []printNativeColo
 			continue
 		}
 		regions := paint.regions
+		indices := paint.regionIndices
 		if len(paint.regionBounds) == len(paint.regions) {
 			filtered := worker.regions[:0]
+			var filteredIdx []*rasterRegionYIndex
+			hasIdx := len(indices) == len(paint.regions)
+			if hasIdx {
+				filteredIdx = worker.regionIndices[:0]
+			}
 			for i, rb := range paint.regionBounds {
 				if rb.Overlaps(paintTile) {
 					filtered = append(filtered, paint.regions[i])
+					if hasIdx {
+						filteredIdx = append(filteredIdx, indices[i])
+					}
 				}
 			}
 			worker.regions = filtered
+			if hasIdx {
+				worker.regionIndices = filteredIdx
+			}
 			if len(filtered) == 0 {
 				continue
 			}
 			regions = filtered
+			indices = filteredIdx
 		}
 		minY, maxY := float64(subBounds.Min.Y), float64(subBounds.Max.Y)
 		if paint.aliased {
 			minY, maxY = float64(paintTile.Min.Y), float64(paintTile.Max.Y)
 		}
 		var edgeCost uint64
-		for _, region := range regions {
-			edgeCost += sceneRegionEdgeCost(region, minY, maxY)
+		for i, region := range regions {
+			var idx *rasterRegionYIndex
+			if i < len(indices) {
+				idx = indices[i]
+			}
+			edgeCost += sceneRegionEdgeCostIndexed(region, idx, minY, maxY)
 		}
 		if err := r.charge(uint64(subBounds.Dx())*uint64(subBounds.Dy()) + edgeCost); err != nil {
 			return err
 		}
-		mask, err := r.coverageScratch(regions, paint.aliased, subBounds, &worker.mask, worker)
+		mask, err := r.coverageScratchIndexed(regions, indices, paint.aliased, subBounds, &worker.mask, worker)
 		if err != nil {
 			return err
 		}
@@ -3397,11 +3414,15 @@ func (r *sceneRenderer) drawPrintColor(node *sceneNode, target []printNativeColo
 		if node.aliased {
 			minY, maxY = float64(nodeTile.Min.Y), float64(nodeTile.Max.Y)
 		}
-		if err := r.charge(sceneRegionEdgeCost(*node.clip, minY, maxY)); err != nil {
+		if err := r.charge(sceneRegionEdgeCostIndexed(*node.clip, node.clipIndex, minY, maxY)); err != nil {
 			return err
 		}
+		var clipIndices []*rasterRegionYIndex
+		if node.clipIndex != nil {
+			clipIndices = []*rasterRegionYIndex{node.clipIndex}
+		}
 		var err error
-		clip, err = r.coverageScratch([]rasterRegion{*node.clip}, node.aliased, surfaceBounds, &worker.clip, worker)
+		clip, err = r.coverageScratchIndexed([]rasterRegion{*node.clip}, clipIndices, node.aliased, surfaceBounds, &worker.clip, worker)
 		if err != nil {
 			return err
 		}

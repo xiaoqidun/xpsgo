@@ -1,0 +1,247 @@
+// Copyright 2026 肖其顿 (XIAO QI DUN)
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package xpsgo
+
+import "encoding/binary"
+
+// fillRenderColorScalar 使用标量实现将预乘双精度颜色填充至目标行缓冲
+// 入参: dst 目标像素切片, c 填充颜色
+func fillRenderColorScalar(dst []renderColor, c renderColor) {
+	for i := range dst {
+		dst[i] = c
+	}
+}
+
+// blendSolidRowSRGBScalar 使用标量实现执行sRGB空间无掩模半透明实色行源叠合成
+// 入参: dst 目标像素行, fg 预乘前景色, rem 背景保留系数(1-fg.a)
+func blendSolidRowSRGBScalar(dst []renderColor, fg renderColor, rem float64) {
+	for i, d := range dst {
+		dst[i] = renderColor{fg.r + d.r*rem, fg.g + d.g*rem, fg.b + d.b*rem, fg.a + d.a*rem}
+	}
+}
+
+// paintBinarySolidRowOpaqueScalar 使用标量实现执行不透明实色二值掩模行写入
+// 入参: dst 目标像素行, mask 二值覆盖掩模行, fg 预乘不透明前景色
+func paintBinarySolidRowOpaqueScalar(dst []renderColor, mask []byte, fg renderColor) {
+	width := len(dst)
+	if width == 0 {
+		return
+	}
+	_ = mask[width-1]
+	col := 0
+	for ; col+8 <= width; col += 8 {
+		word := binary.LittleEndian.Uint64(mask[col:])
+		if word == 0 {
+			continue
+		}
+		if word == 0xFFFFFFFFFFFFFFFF {
+			dst[col] = fg
+			dst[col+1] = fg
+			dst[col+2] = fg
+			dst[col+3] = fg
+			dst[col+4] = fg
+			dst[col+5] = fg
+			dst[col+6] = fg
+			dst[col+7] = fg
+			continue
+		}
+		for k := range 8 {
+			if mask[col+k] != 0 {
+				dst[col+k] = fg
+			}
+		}
+	}
+	for ; col < width; col++ {
+		if mask[col] != 0 {
+			dst[col] = fg
+		}
+	}
+}
+
+// paintBinarySolidRowBlendSRGBScalar 使用标量实现执行sRGB空间半透明实色二值掩模行源叠合成
+// 入参: dst 目标像素行, mask 二值覆盖掩模行, fg 预乘前景色, rem 背景保留系数(1-fg.a)
+func paintBinarySolidRowBlendSRGBScalar(dst []renderColor, mask []byte, fg renderColor, rem float64) {
+	width := len(dst)
+	if width == 0 {
+		return
+	}
+	_ = mask[width-1]
+	col := 0
+	for ; col+8 <= width; col += 8 {
+		word := binary.LittleEndian.Uint64(mask[col:])
+		if word == 0 {
+			continue
+		}
+		if word == 0xFFFFFFFFFFFFFFFF {
+			for k := range 8 {
+				d := dst[col+k]
+				dst[col+k] = renderColor{fg.r + d.r*rem, fg.g + d.g*rem, fg.b + d.b*rem, fg.a + d.a*rem}
+			}
+			continue
+		}
+		for k := range 8 {
+			if mask[col+k] != 0 {
+				d := dst[col+k]
+				dst[col+k] = renderColor{fg.r + d.r*rem, fg.g + d.g*rem, fg.b + d.b*rem, fg.a + d.a*rem}
+			}
+		}
+	}
+	for ; col < width; col++ {
+		if mask[col] != 0 {
+			d := dst[col]
+			dst[col] = renderColor{fg.r + d.r*rem, fg.g + d.g*rem, fg.b + d.b*rem, fg.a + d.a*rem}
+		}
+	}
+}
+
+// sourceOverRowSRGBScalar 使用标量实现执行sRGB空间无掩模预乘源叠行合成
+// 入参: dst 目标像素行, src 源像素行
+func sourceOverRowSRGBScalar(dst, src []renderColor) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = src[n-1]
+	for i, s := range src[:n] {
+		if s.a == 0 {
+			continue
+		}
+		if s.a == 1 {
+			dst[i] = s
+			continue
+		}
+		rem := 1 - s.a
+		d := dst[i]
+		dst[i] = renderColor{s.r + d.r*rem, s.g + d.g*rem, s.b + d.b*rem, s.a + d.a*rem}
+	}
+}
+
+// sourceOverRowMaskSRGBScalar 使用标量实现执行sRGB空间二值裁剪掩模预乘源叠行合成
+// 入参: dst 目标像素行, src 源像素行, mask 二值裁剪掩模行
+func sourceOverRowMaskSRGBScalar(dst, src []renderColor, mask []byte) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = src[n-1]
+	_ = mask[n-1]
+	for i, m := range mask[:n] {
+		if m == 0 {
+			continue
+		}
+		s := src[i]
+		if s.a == 0 {
+			continue
+		}
+		if s.a == 1 {
+			dst[i] = s
+			continue
+		}
+		rem := 1 - s.a
+		d := dst[i]
+		dst[i] = renderColor{s.r + d.r*rem, s.g + d.g*rem, s.b + d.b*rem, s.a + d.a*rem}
+	}
+}
+
+// renderColorAdd 返回两个预乘颜色逐通道双精度和，确保跨架构求值顺序一致
+// 入参: a 左操作数, b 右操作数
+// 返回: renderColor 逐通道和
+func renderColorAdd(a, b renderColor) renderColor {
+	return renderColor{a.r + b.r, a.g + b.g, a.b + b.b, a.a + b.a}
+}
+
+// renderColorScale 返回预乘颜色乘以双精度标量因子后的结果
+// 入参: c 预乘颜色, k 缩放因子
+// 返回: renderColor 缩放后颜色
+func renderColorScale(c renderColor, k float64) renderColor {
+	return renderColor{c.r * k, c.g * k, c.b * k, c.a * k}
+}
+
+// downsample2x2RowScalar 使用标量实现执行2x2超采样整行降采样，与向量内核保持严格IEEE-754逐位等价
+// 入参: out 输出降采样行, pixels 当前输出行起始子像素切片, stride 子像素行跨距, width 输出像素宽度
+func downsample2x2RowScalar(out []renderColor, pixels []renderColor, stride, width int) {
+	for col := range width {
+		base := col * 2
+		r0 := pixels[base : base+2]
+		r1 := pixels[stride+base : stride+base+2]
+		p0 := r0[0]
+		if p0 == r0[1] && p0 == r1[0] && p0 == r1[1] {
+			out[col] = p0
+			continue
+		}
+		s0 := renderColorAdd(r0[0], r0[1])
+		s1 := renderColorAdd(r1[0], r1[1])
+		out[col] = renderColorScale(renderColorAdd(s0, s1), 0.25)
+	}
+}
+
+// downsample4x4RowScalar 使用标量实现执行4x4超采样整行降采样，与向量内核保持严格IEEE-754逐位等价
+// 入参: out 输出降采样行, pixels 当前输出行起始子像素切片, stride 子像素行跨距, width 输出像素宽度
+func downsample4x4RowScalar(out []renderColor, pixels []renderColor, stride, width int) {
+	s2Off := 2 * stride
+	s3Off := 3 * stride
+	for col := range width {
+		base := col * 4
+		r0 := pixels[base : base+4]
+		r1 := pixels[stride+base : stride+base+4]
+		r2 := pixels[s2Off+base : s2Off+base+4]
+		r3 := pixels[s3Off+base : s3Off+base+4]
+		p0 := r0[0]
+		if p0 == r0[1] && p0 == r0[2] && p0 == r0[3] &&
+			p0 == r1[0] && p0 == r1[1] && p0 == r1[2] && p0 == r1[3] &&
+			p0 == r2[0] && p0 == r2[1] && p0 == r2[2] && p0 == r2[3] &&
+			p0 == r3[0] && p0 == r3[1] && p0 == r3[2] && p0 == r3[3] {
+			out[col] = p0
+			continue
+		}
+		s0 := renderColorAdd(renderColorAdd(r0[0], r0[1]), renderColorAdd(r0[2], r0[3]))
+		s1 := renderColorAdd(renderColorAdd(r1[0], r1[1]), renderColorAdd(r1[2], r1[3]))
+		s2 := renderColorAdd(renderColorAdd(r2[0], r2[1]), renderColorAdd(r2[2], r2[3]))
+		s3 := renderColorAdd(renderColorAdd(r3[0], r3[1]), renderColorAdd(r3[2], r3[3]))
+		out[col] = renderColorScale(renderColorAdd(renderColorAdd(s0, s1), renderColorAdd(s2, s3)), 0.0625)
+	}
+}
+
+// downsample8x8RowScalar 使用标量实现执行8x8超采样整行降采样，与向量内核保持严格IEEE-754逐位等价
+// 入参: out 输出降采样行, pixels 当前输出行起始子像素切片, stride 子像素行跨距, width 输出像素宽度
+func downsample8x8RowScalar(out []renderColor, pixels []renderColor, stride, width int) {
+	for col := range width {
+		base := col * 8
+		p0 := pixels[base]
+		uniform := true
+		for j := range 8 {
+			row := pixels[j*stride+base : j*stride+base+8]
+			if p0 != row[0] || p0 != row[1] || p0 != row[2] || p0 != row[3] ||
+				p0 != row[4] || p0 != row[5] || p0 != row[6] || p0 != row[7] {
+				uniform = false
+				break
+			}
+		}
+		if uniform {
+			out[col] = p0
+			continue
+		}
+		var rs [8]renderColor
+		for j := range 8 {
+			row := pixels[j*stride+base : j*stride+base+8]
+			lo := renderColorAdd(renderColorAdd(row[0], row[1]), renderColorAdd(row[2], row[3]))
+			hi := renderColorAdd(renderColorAdd(row[4], row[5]), renderColorAdd(row[6], row[7]))
+			rs[j] = renderColorAdd(lo, hi)
+		}
+		top := renderColorAdd(renderColorAdd(rs[0], rs[1]), renderColorAdd(rs[2], rs[3]))
+		bot := renderColorAdd(renderColorAdd(rs[4], rs[5]), renderColorAdd(rs[6], rs[7]))
+		out[col] = renderColorScale(renderColorAdd(top, bot), 0.015625)
+	}
+}

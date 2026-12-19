@@ -18,7 +18,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -70,6 +69,9 @@ const (
 
 // renderSurfacePool 复用隔离合成与图块光栅化所需的像素缓冲
 var renderSurfacePool sync.Pool
+
+// boldScratchPool 复用粗体轮廓提取与扩张所需的扁平工作缓冲，消除跨字形与跨页大块堆分配
+var boldScratchPool sync.Pool
 
 // rasterFullMaskRow 保存用于快速填充的满覆盖率掩模行模板
 var rasterFullMaskRow = makeRasterFullMaskRow()
@@ -201,6 +203,63 @@ type sceneBitmapIndex struct {
 type boldEdgeY struct {
 	line geometryEdge
 	y    float64
+}
+
+// boldContourKey 标识单次绘制内相同字形轮廓与展开容差的设计空间去共边缓存键
+type boldContourKey struct {
+	geometry  *Geometry
+	tolerance uint64
+}
+
+// boldContourEntry 缓存设计空间去共边闭合轮廓及对应预算度量
+type boldContourEntry struct {
+	contours   [][]Point
+	srcEdges   int
+	phase1Work uint64
+}
+
+// boldLineEvent 保存斜边扁平扫描事件，通过紧凑edgeID消除按边分桶与32字节键复制
+type boldLineEvent struct {
+	value  float64
+	x      float64
+	edgeID int32
+	delta  int32
+}
+
+// boldHorizEvent 保存水平边扁平扫描事件，通过紧凑edgeID消除按纵坐标分桶小切片分配
+type boldHorizEvent struct {
+	y      float64
+	value  float64
+	edgeID int32
+	delta  int32
+}
+
+// boldCancelItem 保存边抵消排序项及原始索引
+type boldCancelItem struct {
+	edge    geometryEdge
+	origIdx int32
+	dir     int8
+}
+
+// boldScratch 保存粗体轮廓展开跨字形复用的扁平工作缓冲，避免高频小对象分配
+type boldScratch struct {
+	prepared    []rasterEdge
+	edgeTable   []geometryEdge
+	vertices    []float64
+	active      []rasterEdge
+	band        []rasterBandEdge
+	lineEvents  []boldLineEvent
+	lineBuckets []boldLineEvent
+	lineCounts  []int
+	lineOffsets []int
+	horizEvents []boldHorizEvent
+	directed    []geometryEdge
+	nodePoints  []Point
+	nodeRanges  [][2]int
+	fillEdges   []geometryEdge
+	roundBuf    []Point
+	cancelItems []boldCancelItem
+	cancelKeep  []int8
 }
 
 // boldBoundary 汇总实心梯形的有向边，消除内部共边及水平边的部分重合
@@ -894,62 +953,14 @@ func (s *renderSurface) paintBinarySolid(mask *image.Alpha, fg renderColor) erro
 			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 				mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
 				sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-				maskRow := mask.Pix[mOff : mOff+width]
-				dstRow := s.pixels[sOff : sOff+width]
-				col := 0
-				for ; col+8 <= width; col += 8 {
-					word := binary.LittleEndian.Uint64(maskRow[col:])
-					if word == 0 {
-						continue
-					}
-					if word == 0xFFFFFFFFFFFFFFFF {
-						dstRow[col] = fg
-						dstRow[col+1] = fg
-						dstRow[col+2] = fg
-						dstRow[col+3] = fg
-						dstRow[col+4] = fg
-						dstRow[col+5] = fg
-						dstRow[col+6] = fg
-						dstRow[col+7] = fg
-						continue
-					}
-					for k := range 8 {
-						if maskRow[col+k] != 0 {
-							dstRow[col+k] = fg
-						}
-					}
-				}
-				for ; col < width; col++ {
-					if maskRow[col] != 0 {
-						dstRow[col] = fg
-					}
-				}
+				paintBinarySolidRowOpaque(s.pixels[sOff:sOff+width], mask.Pix[mOff:mOff+width], fg)
 			}
 			return nil
 		}
 		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 			mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
 			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-			maskRow := mask.Pix[mOff : mOff+width]
-			dstRow := s.pixels[sOff : sOff+width]
-			col := 0
-			for ; col+8 <= width; col += 8 {
-				if binary.LittleEndian.Uint64(maskRow[col:]) == 0 {
-					continue
-				}
-				for k := range 8 {
-					if maskRow[col+k] != 0 {
-						d := dstRow[col+k]
-						dstRow[col+k] = renderColor{fg.r + d.r*rem, fg.g + d.g*rem, fg.b + d.b*rem, fg.a + d.a*rem}
-					}
-				}
-			}
-			for ; col < width; col++ {
-				if maskRow[col] != 0 {
-					d := dstRow[col]
-					dstRow[col] = renderColor{fg.r + d.r*rem, fg.g + d.g*rem, fg.b + d.b*rem, fg.a + d.a*rem}
-				}
-			}
+			paintBinarySolidRowBlendSRGB(s.pixels[sOff:sOff+width], mask.Pix[mOff:mOff+width], fg, rem)
 		}
 		return nil
 	}
@@ -1177,6 +1188,503 @@ func (s *renderSurface) paintBinarySampleCached(mask *image.Alpha, scale float64
 				return err
 			}
 			dstRow[col] = pixel
+		}
+	}
+	return nil
+}
+
+// fillRectSolid 对轴对齐子像素矩形无掩模直接填充或源叠合成已校验纯色画刷
+// 入参: rect 子像素填充范围, fg 已校验的预乘纯色
+// 返回: error 扩展空间溢出错误
+func (s *renderSurface) fillRectSolid(rect image.Rectangle, fg renderColor) error {
+	if fg.a == 0 {
+		return nil
+	}
+	bounds := s.bounds.Intersect(rect)
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	rem := 1 - fg.a
+	if s.space == renderSRGB {
+		if fg.a == 1 {
+			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+				sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+				fillRenderColor(s.pixels[sOff:sOff+width], fg)
+			}
+			return nil
+		}
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+			blendSolidRowSRGB(s.pixels[sOff:sOff+width], fg, rem)
+		}
+		return nil
+	}
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col, d := range dstRow {
+			r := fg.r + d.r*rem
+			g := fg.g + d.g*rem
+			b := fg.b + d.b*rem
+			a := fg.a + d.a*rem
+			if !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			dstRow[col] = renderColor{r, g, b, a}
+		}
+	}
+	return nil
+}
+
+// fillRectGradient 对轴对齐子像素矩形无掩模采样并合成渐变画刷
+// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sampler 只读渐变采样器
+// 返回: error 采样或合成错误
+func (s *renderSurface) fillRectGradient(rect image.Rectangle, scale float64, sampler *gradientSampler) error {
+	bounds := s.bounds.Intersect(rect)
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	isSRGB := s.space == renderSRGB
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		py := (float64(y) + 0.5) / scale
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col := range width {
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sampler.sampleRenderColor(Point{px, py}, s.space)
+			if err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			rem := 1 - fg.a
+			d := dstRow[col]
+			r := fg.r + d.r*rem
+			g := fg.g + d.g*rem
+			b := fg.b + d.b*rem
+			a := fg.a + d.a*rem
+			if !isSRGB && !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			dstRow[col] = renderColor{r, g, b, a}
+		}
+	}
+	return nil
+}
+
+// fillRectImage 对轴对齐子像素矩形无掩模采样并合成图像画刷
+// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sampler 图像画刷采样器, cache 工作Goroutine独占缓存, concurrent 是否并发阶段
+// 返回: error 采样或合成错误
+func (s *renderSurface) fillRectImage(rect image.Rectangle, scale float64, sampler *imageSampler, cache *imageSampleCache, concurrent bool) error {
+	bounds := s.bounds.Intersect(rect)
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	cache.valid = false
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	isSRGB := s.space == renderSRGB
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		py := (float64(y) + 0.5) / scale
+		cy := math.Floor(py) + 0.5
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col := range width {
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sampler.sampleAtCached(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, cache, concurrent)
+			if err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			rem := 1 - fg.a
+			d := dstRow[col]
+			r := fg.r + d.r*rem
+			g := fg.g + d.g*rem
+			b := fg.b + d.b*rem
+			a := fg.a + d.a*rem
+			if !isSRGB && !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			dstRow[col] = renderColor{r, g, b, a}
+		}
+	}
+	return nil
+}
+
+// fillRectSample 对轴对齐子像素矩形无掩模采样通用画刷并合成
+// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sample 颜色采样器, lock 可选并发保护锁
+// 返回: error 采样或合成错误
+func (s *renderSurface) fillRectSample(rect image.Rectangle, scale float64, sample sceneSample, lock *sync.Mutex) error {
+	bounds := s.bounds.Intersect(rect)
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	if lock != nil {
+		lock.Lock()
+		defer lock.Unlock()
+	}
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		py := (float64(y) + 0.5) / scale
+		cy := math.Floor(py) + 0.5
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col := range width {
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sample(Point{px, py}, Point{math.Floor(px) + 0.5, cy})
+			if err != nil {
+				return err
+			}
+			if err := fg.validate(); err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			pixel, err := renderSourceOver(fg, dstRow[col])
+			if err != nil {
+				return err
+			}
+			dstRow[col] = pixel
+		}
+	}
+	return nil
+}
+
+// fillRectSampleCached 对轴对齐子像素矩形无掩模并使用独占缓存采样通用画刷并合成
+// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sample 带缓存的颜色采样器, cache 工作Goroutine独占缓存, lock 可选并发保护锁
+// 返回: error 采样或合成错误
+func (s *renderSurface) fillRectSampleCached(rect image.Rectangle, scale float64, sample sceneSampleCached, cache *imageSampleCache, lock *sync.Mutex) error {
+	bounds := s.bounds.Intersect(rect)
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	if lock != nil {
+		lock.Lock()
+		defer lock.Unlock()
+	}
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		py := (float64(y) + 0.5) / scale
+		cy := math.Floor(py) + 0.5
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col := range width {
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sample(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, cache)
+			if err != nil {
+				return err
+			}
+			if err := fg.validate(); err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			pixel, err := renderSourceOver(fg, dstRow[col])
+			if err != nil {
+				return err
+			}
+			dstRow[col] = pixel
+		}
+	}
+	return nil
+}
+
+// fillRectVisualTile 对轴对齐子像素矩形直接合成无锁预光栅化单瓦片视觉画刷，轴对齐逆变换按列预计算瓦片横坐标
+// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sampler 预光栅化单瓦片视觉采样器
+// 返回: error 坐标、取消或合成溢出错误
+func (s *renderSurface) fillRectVisualTile(rect image.Rectangle, scale float64, sampler *visualTileSampler) error {
+	bounds := s.bounds.Intersect(rect)
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	inv := sampler.inverse
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	isSRGB := s.space == renderSRGB
+	if inv.B == 0 && inv.C == 0 {
+		var txStack [256]int
+		txMap := txStack[:]
+		if width > len(txMap) {
+			txMap = make([]int, width)
+		}
+		flipX := sampler.tile == TileFlipX || sampler.tile == TileFlipXY
+		flipY := sampler.tile == TileFlipY || sampler.tile == TileFlipXY
+		tileW, tileH := sampler.tileW, sampler.tileH
+		tileWF, tileHF := float64(tileW), float64(tileH)
+		vx, vw := sampler.viewport.X, sampler.viewport.Width
+		vy, vh := sampler.viewport.Y, sampler.viewport.Height
+		for col := range width {
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			u := (inv.A*px + inv.E - vx) / vw
+			if !finite1(u) {
+				return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+			}
+			if math.Abs(u) >= 1<<52 {
+				return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
+			}
+			c := math.Floor(u)
+			u -= c
+			if flipX && int64(c)&1 != 0 {
+				u = 1 - u
+			}
+			tx := int(math.Floor(u * tileWF))
+			if tx < 0 {
+				tx = 0
+			} else if tx >= tileW {
+				tx = tileW - 1
+			}
+			txMap[col] = tx
+		}
+		var srcStack [256]renderColor
+		srcBuf := srcStack[:]
+		if width > len(srcBuf) {
+			srcBuf = make([]renderColor, width)
+		}
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			if sampler.renderer.concurrent {
+				if sampler.renderer.cancelled.Load() {
+					return context.Canceled
+				}
+			} else if sampler.renderer.options.context != nil {
+				if err := sampler.renderer.options.context.Err(); err != nil {
+					return err
+				}
+			}
+			py := (float64(y) + 0.5) / scale
+			v := (inv.D*py + inv.F - vy) / vh
+			if !finite1(v) {
+				return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+			}
+			if math.Abs(v) >= 1<<52 {
+				return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
+			}
+			rowIdx := math.Floor(v)
+			v -= rowIdx
+			if flipY && int64(rowIdx)&1 != 0 {
+				v = 1 - v
+			}
+			ty := int(math.Floor(v * tileHF))
+			if ty < 0 {
+				ty = 0
+			} else if ty >= tileH {
+				ty = tileH - 1
+			}
+			cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
+			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+			dstRow := s.pixels[sOff : sOff+width]
+			if isSRGB {
+				for col := range width {
+					srcBuf[col] = cellRow[txMap[col]]
+				}
+				sourceOverRowSRGB(dstRow, srcBuf[:width])
+				continue
+			}
+			for col := range width {
+				fg := cellRow[txMap[col]]
+				if fg.a == 0 {
+					continue
+				}
+				if fg.a == 1 {
+					dstRow[col] = fg
+					continue
+				}
+				rem := 1 - fg.a
+				d := dstRow[col]
+				r := fg.r + d.r*rem
+				g := fg.g + d.g*rem
+				b := fg.b + d.b*rem
+				a := fg.a + d.a*rem
+				if !finite4(r, g, b, a) {
+					return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+				}
+				dstRow[col] = renderColor{r, g, b, a}
+			}
+		}
+		return nil
+	}
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		py := (float64(y) + 0.5) / scale
+		cy := math.Floor(py) + 0.5
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col := range width {
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sampler.sampleCached(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, nil)
+			if err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			rem := 1 - fg.a
+			d := dstRow[col]
+			r := fg.r + d.r*rem
+			g := fg.g + d.g*rem
+			b := fg.b + d.b*rem
+			a := fg.a + d.a*rem
+			if !isSRGB && !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			dstRow[col] = renderColor{r, g, b, a}
+		}
+	}
+	return nil
+}
+
+// paintBinaryVisualTile 以二值覆盖掩模直接合成无锁预光栅化单瓦片视觉画刷，消除重复颜色校验与闭包开销
+// 入参: mask 二值覆盖掩模, scale 子像素缩放倍率, sampler 预光栅化单瓦片视觉采样器
+// 返回: error 坐标、取消或合成溢出错误
+func (s *renderSurface) paintBinaryVisualTile(mask *image.Alpha, scale float64, sampler *visualTileSampler) error {
+	bounds := s.bounds.Intersect(mask.Bounds())
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	inv := sampler.inverse
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	maskColOff := bounds.Min.X - mask.Rect.Min.X
+	isSRGB := s.space == renderSRGB
+	if inv.B == 0 && inv.C == 0 {
+		var txStack [256]int
+		txMap := txStack[:]
+		if width > len(txMap) {
+			txMap = make([]int, width)
+		}
+		flipX := sampler.tile == TileFlipX || sampler.tile == TileFlipXY
+		flipY := sampler.tile == TileFlipY || sampler.tile == TileFlipXY
+		tileW, tileH := sampler.tileW, sampler.tileH
+		tileWF, tileHF := float64(tileW), float64(tileH)
+		vx, vw := sampler.viewport.X, sampler.viewport.Width
+		vy, vh := sampler.viewport.Y, sampler.viewport.Height
+		for col := range width {
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			u := (inv.A*px + inv.E - vx) / vw
+			if !finite1(u) {
+				return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+			}
+			if math.Abs(u) >= 1<<52 {
+				return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
+			}
+			c := math.Floor(u)
+			u -= c
+			if flipX && int64(c)&1 != 0 {
+				u = 1 - u
+			}
+			tx := int(math.Floor(u * tileWF))
+			if tx < 0 {
+				tx = 0
+			} else if tx >= tileW {
+				tx = tileW - 1
+			}
+			txMap[col] = tx
+		}
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			if sampler.renderer.concurrent {
+				if sampler.renderer.cancelled.Load() {
+					return context.Canceled
+				}
+			} else if sampler.renderer.options.context != nil {
+				if err := sampler.renderer.options.context.Err(); err != nil {
+					return err
+				}
+			}
+			py := (float64(y) + 0.5) / scale
+			v := (inv.D*py + inv.F - vy) / vh
+			if !finite1(v) {
+				return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+			}
+			if math.Abs(v) >= 1<<52 {
+				return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
+			}
+			rowIdx := math.Floor(v)
+			v -= rowIdx
+			if flipY && int64(rowIdx)&1 != 0 {
+				v = 1 - v
+			}
+			ty := int(math.Floor(v * tileHF))
+			if ty < 0 {
+				ty = 0
+			} else if ty >= tileH {
+				ty = tileH - 1
+			}
+			cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
+			mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+			maskRow := mask.Pix[mOff : mOff+width]
+			dstRow := s.pixels[sOff : sOff+width]
+			for col, alpha := range maskRow {
+				if alpha == 0 {
+					continue
+				}
+				fg := cellRow[txMap[col]]
+				if fg.a == 0 {
+					continue
+				}
+				if fg.a == 1 {
+					dstRow[col] = fg
+					continue
+				}
+				rem := 1 - fg.a
+				d := dstRow[col]
+				r := fg.r + d.r*rem
+				g := fg.g + d.g*rem
+				b := fg.b + d.b*rem
+				a := fg.a + d.a*rem
+				if !isSRGB && !finite4(r, g, b, a) {
+					return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+				}
+				dstRow[col] = renderColor{r, g, b, a}
+			}
+		}
+		return nil
+	}
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		py := (float64(y) + 0.5) / scale
+		cy := math.Floor(py) + 0.5
+		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		maskRow := mask.Pix[mOff : mOff+width]
+		dstRow := s.pixels[sOff : sOff+width]
+		for col, alpha := range maskRow {
+			if alpha == 0 {
+				continue
+			}
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sampler.sampleCached(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, nil)
+			if err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			rem := 1 - fg.a
+			d := dstRow[col]
+			r := fg.r + d.r*rem
+			g := fg.g + d.g*rem
+			b := fg.b + d.b*rem
+			a := fg.a + d.a*rem
+			if !isSRGB && !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			dstRow[col] = renderColor{r, g, b, a}
 		}
 	}
 	return nil
@@ -1479,7 +1987,18 @@ func (r *sceneRenderer) glyphPaint(glyphs *Glyphs, transform Matrix, aliased boo
 		return nil, err
 	}
 	meta := r.brushMeta
-	paint := scenePaint{sample: sample, sampleCached: meta.sampleCached, aliased: aliased, native: r.nativeSample, solid: meta.solid, solidColor: meta.solidColor, gradient: meta.gradient, image: meta.image, visual: meta.visual}
+	paint := scenePaint{sample: sample, sampleCached: meta.sampleCached, aliased: aliased, native: r.nativeSample, solid: meta.solid, solidColor: meta.solidColor, gradient: meta.gradient, image: meta.image, visualTile: meta.visualTile, visual: meta.visual}
+	if run.bold && len(run.glyphs) >= 2 && resolveXPSWorkers(r.options.workers, len(run.glyphs)) > 1 {
+		regions, err := r.boldGlyphRunParallel(source, run.glyphs, run.boldRadius, transform, aliased)
+		if err != nil {
+			return nil, err
+		}
+		if len(regions) == 0 {
+			return nil, nil
+		}
+		paint.regions = regions
+		return []scenePaint{paint}, nil
+	}
 	for _, glyph := range run.glyphs {
 		if err := r.charge(0); err != nil {
 			return nil, err
@@ -1833,36 +2352,139 @@ func (b sceneBitmapGlyph) coverage(r *sceneRenderer, point Point) (uint8, error)
 	return alpha, nil
 }
 
-// bold 消除原填充区域内部共边后向外扩张粗体边界并应用斜体与设备变换
-// 入参: geometry 字体设计单位轮廓, radius 设计单位扩张半径, transform 有效设备变换, aliased 是否保留设备像素坐标
-// 返回: rasterRegion 独立粗体区域, error 几何、数值或资源错误
-func (r *sceneRenderer) bold(geometry *Geometry, radius float64, transform Matrix, aliased bool) (rasterRegion, error) {
-	if !finite1(radius) || radius <= 0 || !geometryFillMatrixFinite(transform) {
-		return rasterRegion{}, fmt.Errorf("%w: bold geometry parameters", ErrInvalid)
+// acquireBoldScratch 从复用池借用粗体展开扁平工作缓冲
+// 返回: *boldScratch 可复用工作缓冲
+func acquireBoldScratch() *boldScratch {
+	if pooled, ok := boldScratchPool.Get().(*boldScratch); ok && pooled != nil {
+		return pooled
 	}
-	if err := r.geometryWork(geometry); err != nil {
-		return rasterRegion{}, err
+	return &boldScratch{}
+}
+
+// releaseBoldScratch 重置并归还粗体展开扁平工作缓冲，超大缓冲交由GC回收
+// 入参: sc 待归还工作缓冲
+func releaseBoldScratch(sc *boldScratch) {
+	if sc == nil {
+		return
 	}
-	scale := math.Hypot(math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D))
-	if !finite1(scale) || scale == 0 {
-		return rasterRegion{}, fmt.Errorf("%w: bold geometry scale", ErrLimit)
+	const maxCap = 1 << 18
+	if cap(sc.prepared) > maxCap {
+		sc.prepared = nil
+	} else {
+		sc.prepared = sc.prepared[:0]
 	}
-	tolerance := r.options.tolerance / scale / 2
-	if !finite1(tolerance) || tolerance <= 0 {
-		return rasterRegion{}, fmt.Errorf("%w: bold geometry tolerance", ErrLimit)
+	if cap(sc.edgeTable) > maxCap {
+		sc.edgeTable = nil
+	} else {
+		sc.edgeTable = sc.edgeTable[:0]
 	}
-	edges, err := geometryFillEdges(geometry, IdentityMatrix(), tolerance, r.edges)
+	if cap(sc.vertices) > maxCap {
+		sc.vertices = nil
+	} else {
+		sc.vertices = sc.vertices[:0]
+	}
+	if cap(sc.active) > maxCap {
+		sc.active = nil
+	} else {
+		sc.active = sc.active[:0]
+	}
+	if cap(sc.band) > maxCap {
+		sc.band = nil
+	} else {
+		sc.band = sc.band[:0]
+	}
+	if cap(sc.lineEvents) > maxCap {
+		sc.lineEvents = nil
+	} else {
+		sc.lineEvents = sc.lineEvents[:0]
+	}
+	if cap(sc.lineBuckets) > maxCap {
+		sc.lineBuckets = nil
+	} else {
+		sc.lineBuckets = sc.lineBuckets[:0]
+	}
+	if cap(sc.lineCounts) > maxCap {
+		sc.lineCounts = nil
+	} else {
+		sc.lineCounts = sc.lineCounts[:0]
+	}
+	if cap(sc.lineOffsets) > maxCap {
+		sc.lineOffsets = nil
+	} else {
+		sc.lineOffsets = sc.lineOffsets[:0]
+	}
+	if cap(sc.horizEvents) > maxCap {
+		sc.horizEvents = nil
+	} else {
+		sc.horizEvents = sc.horizEvents[:0]
+	}
+	if cap(sc.directed) > maxCap {
+		sc.directed = nil
+	} else {
+		sc.directed = sc.directed[:0]
+	}
+	if cap(sc.nodePoints) > maxCap {
+		sc.nodePoints = nil
+	} else {
+		sc.nodePoints = sc.nodePoints[:0]
+	}
+	if cap(sc.nodeRanges) > maxCap {
+		sc.nodeRanges = nil
+	} else {
+		sc.nodeRanges = sc.nodeRanges[:0]
+	}
+	if cap(sc.fillEdges) > maxCap {
+		sc.fillEdges = nil
+	} else {
+		sc.fillEdges = sc.fillEdges[:0]
+	}
+	if cap(sc.roundBuf) > 1024 {
+		sc.roundBuf = nil
+	} else {
+		sc.roundBuf = sc.roundBuf[:0]
+	}
+	if cap(sc.cancelItems) > maxCap {
+		sc.cancelItems = nil
+	} else {
+		sc.cancelItems = sc.cancelItems[:0]
+	}
+	if cap(sc.cancelKeep) > maxCap {
+		sc.cancelKeep = nil
+	} else {
+		sc.cancelKeep = sc.cancelKeep[:0]
+	}
+	boldScratchPool.Put(sc)
+}
+
+// boldComputeContours 在设计空间执行无内部共边闭合轮廓提取，不修改共享渲染器状态以支持多核并发
+// 入参: ctx 取消Context, geometry 字形几何, tolerance 设计空间展开容差, maxEdges 源边数预算上限, maxWork 工作预算上限, maxExact 精确算术预算上限, sc 独占工作缓冲
+// 返回: boldContourEntry 提取结果与预算消耗, int 消耗精确算术次数, error 几何、数值、取消或预算错误
+func boldComputeContours(ctx context.Context, geometry *Geometry, tolerance float64, maxEdges int, maxWork uint64, maxExact int, sc *boldScratch) (boldContourEntry, int, error) {
+	var usedWork uint64
+	charge := func(count uint64) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if count > maxWork-usedWork {
+			return fmt.Errorf("%w: scene work budget", ErrLimit)
+		}
+		usedWork += count
+		return nil
+	}
+	edges, err := geometryFillEdges(geometry, IdentityMatrix(), tolerance, maxEdges)
 	if err != nil {
-		return rasterRegion{}, err
+		return boldContourEntry{}, 0, err
 	}
 	if len(edges) > rasterMaxEdges {
-		return rasterRegion{}, fmt.Errorf("%w: bold source edge count", ErrLimit)
+		return boldContourEntry{}, 0, fmt.Errorf("%w: bold source edge count", ErrLimit)
 	}
-	if err := r.charge(uint64(len(edges)) * 4); err != nil {
-		return rasterRegion{}, err
+	if err := charge(uint64(len(edges)) * 4); err != nil {
+		return boldContourEntry{}, 0, err
 	}
-	prepared := make([]rasterEdge, 0, len(edges))
-	vertices := make([]float64, 0, 2*len(edges))
+	prepared := sc.prepared[:0]
+	vertices := sc.vertices[:0]
 	for _, edge := range edges {
 		a, b, direction := edge.start, edge.end, 1
 		if a.Y == b.Y {
@@ -1874,16 +2496,43 @@ func (r *sceneRenderer) bold(geometry *Geometry, radius float64, transform Matri
 		prepared = append(prepared, rasterEdge{start: a, end: b, direction: direction})
 		vertices = append(vertices, a.Y, b.Y)
 	}
+	slices.SortFunc(prepared, func(a, b rasterEdge) int {
+		if c := cmp.Compare(a.start.Y, b.start.Y); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.start.X, b.start.X); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.end.Y, b.end.Y); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.end.X, b.end.X)
+	})
+	edgeTable := sc.edgeTable[:0]
+	for i := range prepared {
+		cur := geometryEdge{prepared[i].start, prepared[i].end}
+		if len(edgeTable) == 0 || edgeTable[len(edgeTable)-1] != cur {
+			edgeTable = append(edgeTable, cur)
+		}
+		prepared[i].first = len(edgeTable) - 1
+	}
 	slices.Sort(vertices)
 	vertices = slices.Compact(vertices)
-	boundary := boldBoundary{lines: make(map[geometryEdge][]boldBoundaryEvent), horizontal: make(map[float64][]boldBoundaryEvent), edgeX: make(map[boldEdgeY]float64), limit: rasterMaxEdges}
-	active := make([]rasterEdge, 0, len(prepared))
-	band := make([]rasterBandEdge, 0, len(prepared))
+	active := sc.active[:0]
+	if cap(sc.band) < len(prepared) {
+		sc.band = make([]rasterBandEdge, 0, max(64, len(prepared)))
+	}
+	band := sc.band[:0]
+	lineEvents := sc.lineEvents[:0]
+	horizEvents := sc.horizEvents[:0]
+	var exactPos map[float64]rasterBandPosition
 	regions := []rasterRegion{{rule: geometry.FillRule}}
 	winding := []int{0}
 	work, charged := uint64(0), uint64(0)
+	eventCount := 0
+	exactRem := maxExact
 	emit := func(lower, upper rasterBandPosition, left, right rasterBandEdge) error {
-		if err := r.charge(work - charged); err != nil {
+		if err := charge(work - charged); err != nil {
 			return err
 		}
 		charged = work
@@ -1908,62 +2557,645 @@ func (r *sceneRenderer) bold(geometry *Geometry, radius float64, transform Matri
 		}
 		left.lo, left.hi = boldCanonicalZero(left.lo), boldCanonicalZero(left.hi)
 		right.lo, right.hi = boldCanonicalZero(right.lo), boldCanonicalZero(right.hi)
-		if err := boundary.recordEdgeX(left.edge, lower, lo, left.lo, &r.exact); err != nil {
-			return err
+		if lower.exact != nil {
+			if exactPos == nil {
+				exactPos = make(map[float64]rasterBandPosition)
+			}
+			exactPos[lo] = lower
 		}
-		if err := boundary.recordEdgeX(left.edge, upper, hi, left.hi, &r.exact); err != nil {
-			return err
+		if upper.exact != nil {
+			if exactPos == nil {
+				exactPos = make(map[float64]rasterBandPosition)
+			}
+			exactPos[hi] = upper
 		}
-		if err := boundary.recordEdgeX(right.edge, lower, lo, right.lo, &r.exact); err != nil {
-			return err
+		if eventCount > rasterMaxEdges-4 {
+			return fmt.Errorf("%w: bold boundary edge budget", ErrLimit)
 		}
-		if err := boundary.recordEdgeX(right.edge, upper, hi, right.hi, &r.exact); err != nil {
-			return err
-		}
-		return boundary.add(lo, hi, left, right)
+		eventCount += 4
+		leftID := int32(left.edge.first)
+		rightID := int32(right.edge.first)
+		horizEvents = append(horizEvents,
+			boldHorizEvent{y: lo, value: left.lo, edgeID: leftID, delta: 1},
+			boldHorizEvent{y: lo, value: right.lo, edgeID: rightID, delta: -1},
+			boldHorizEvent{y: hi, value: left.hi, edgeID: leftID, delta: -1},
+			boldHorizEvent{y: hi, value: right.hi, edgeID: rightID, delta: 1},
+		)
+		lineEvents = append(lineEvents,
+			boldLineEvent{value: lo, x: left.lo, edgeID: leftID, delta: -1},
+			boldLineEvent{value: hi, x: left.hi, edgeID: leftID, delta: 1},
+			boldLineEvent{value: lo, x: right.lo, edgeID: rightID, delta: 1},
+			boldLineEvent{value: hi, x: right.hi, edgeID: rightID, delta: -1},
+		)
+		return nil
 	}
+	next := 0
 	for i := 1; i < len(vertices); i++ {
-		if err := r.charge(uint64(len(prepared))); err != nil {
-			return rasterRegion{}, err
+		if err := charge(uint64(len(prepared))); err != nil {
+			return boldContourEntry{}, 0, err
 		}
 		lo, hi := vertices[i-1], vertices[i]
-		active = active[:0]
-		for _, edge := range prepared {
-			if edge.start.Y <= lo && edge.end.Y >= hi {
-				active = append(active, edge)
+		retained := active[:0]
+		for _, edge := range active {
+			if edge.end.Y >= hi {
+				retained = append(retained, edge)
 			}
 		}
-		if err := rasterBandSpans(active, band, lo, hi, regions, 1, winding, &work, rasterMaxWork, &r.exact, emit); err != nil {
-			return rasterRegion{}, err
+		active = retained
+		for next < len(prepared) && prepared[next].start.Y <= lo {
+			if prepared[next].end.Y >= hi {
+				active = append(active, prepared[next])
+			}
+			next++
 		}
-		if err := r.charge(work - charged); err != nil {
-			return rasterRegion{}, err
+		if len(active) == 0 {
+			continue
+		}
+		if err := rasterBandSpans(active, band, lo, hi, regions, 1, winding, &work, rasterMaxWork, &exactRem, emit); err != nil {
+			return boldContourEntry{}, 0, err
+		}
+		if err := charge(work - charged); err != nil {
+			return boldContourEntry{}, 0, err
 		}
 		charged = work
 	}
-	contours, err := boundary.contours(r.charge)
+	sc.prepared = prepared[:0]
+	sc.edgeTable = edgeTable
+	sc.vertices = vertices[:0]
+	sc.active = active[:0]
+	sc.band = band[:0]
+	sc.lineEvents = lineEvents
+	sc.horizEvents = horizEvents
+	contours, err := boldFlatContours(sc, exactPos, &exactRem, charge)
+	sc.edgeTable = sc.edgeTable[:0]
+	sc.lineEvents = sc.lineEvents[:0]
+	sc.horizEvents = sc.horizEvents[:0]
 	if err != nil {
-		return rasterRegion{}, err
+		return boldContourEntry{}, 0, err
 	}
-	builder := strokeOutlineBuilder{fill: geometryFillBuilder{tolerance: r.options.tolerance / 2, maxEdges: rasterMaxEdges}, transform: transform, radius: radius}
+	return boldContourEntry{contours: contours, srcEdges: len(edges), phase1Work: usedWork}, maxExact - exactRem, nil
+}
+
+// boldExpandContours 按给定设备变换与半宽将闭合轮廓向外扩张并抵消重合反向边，不修改共享渲染器状态
+// 入参: ctx 取消Context, contours 设计空间闭合轮廓, radius 设计空间扩张半径, transform 有效设备变换, tolerance 输出容差, samples 线性采样倍率, aliased 是否保留输出像素坐标, maxWork 工作预算上限, sc 独占工作缓冲
+// 返回: rasterRegion 独立粗体区域, uint64 消耗工作量, error 数值、取消或预算错误
+func boldExpandContours(ctx context.Context, contours [][]Point, radius float64, transform Matrix, tolerance float64, samples int, aliased bool, maxWork uint64, sc *boldScratch) (rasterRegion, uint64, error) {
+	var usedWork uint64
+	charge := func(count uint64) error {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		if count > maxWork-usedWork {
+			return fmt.Errorf("%w: scene work budget", ErrLimit)
+		}
+		usedWork += count
+		return nil
+	}
+	builder := strokeOutlineBuilder{
+		fill:      geometryFillBuilder{edges: sc.fillEdges[:0], tolerance: tolerance / 2, maxEdges: rasterMaxEdges},
+		transform: transform,
+		radius:    radius,
+		roundBuf:  sc.roundBuf[:0],
+	}
 	for _, points := range contours {
 		before := len(builder.fill.edges)
 		if err := builder.boldOutline(points); err != nil {
-			return rasterRegion{}, err
+			return rasterRegion{}, 0, err
 		}
-		if err := r.charge(uint64(len(builder.fill.edges) - before)); err != nil {
-			return rasterRegion{}, err
+		if err := charge(uint64(len(builder.fill.edges) - before)); err != nil {
+			return rasterRegion{}, 0, err
 		}
 	}
-	expanded, err := boldCancelEdges(builder.fill.edges, r.charge)
+	sc.roundBuf = builder.roundBuf[:0]
+	expanded, err := boldCancelEdgesScratch(builder.fill.edges, charge, sc)
+	if err != nil {
+		sc.fillEdges = builder.fill.edges[:0]
+		return rasterRegion{}, 0, err
+	}
+	owned := make([]geometryEdge, len(expanded))
+	copy(owned, expanded)
+	sc.fillEdges = builder.fill.edges[:0]
+	if !aliased {
+		scale := float64(samples)
+		for i := range owned {
+			owned[i].start.X *= scale
+			owned[i].start.Y *= scale
+			owned[i].end.X *= scale
+			owned[i].end.Y *= scale
+			if !finite4(owned[i].start.X, owned[i].start.Y, owned[i].end.X, owned[i].end.Y) {
+				return rasterRegion{}, 0, fmt.Errorf("%w: scene sampling coordinates", ErrLimit)
+			}
+		}
+	}
+	return rasterRegion{edges: owned, rule: GeometryNonZero}, usedWork, nil
+}
+
+// boldGlyphRunParallel 在单次字形串含多个粗体模拟字形时确定性并发执行设计空间去共边与外扩抵消，严格保持原顺序与预算语义
+// 入参: source 已加载字体, glyphs 已定位字形序列, radius 设计单位扩张半径, transform 有效设备变换, aliased 是否保留输出像素坐标
+// 返回: []rasterRegion 非空粗体区域列表, error 几何、数值、取消或预算错误
+func (r *sceneRenderer) boldGlyphRunParallel(source *fontSource, glyphs []positionedGlyph, radius float64, transform Matrix, aliased bool) ([]rasterRegion, error) {
+	if !finite1(radius) || radius <= 0 {
+		return nil, fmt.Errorf("%w: bold geometry parameters", ErrInvalid)
+	}
+	type boldGlyphTask struct {
+		geometry  *Geometry
+		matrix    Matrix
+		tolerance float64
+		key       boldContourKey
+		contours  [][]Point
+		region    rasterRegion
+		workUsed  uint64
+		err       error
+	}
+	type contourJob struct {
+		geometry  *Geometry
+		tolerance float64
+		key       boldContourKey
+		entry     boldContourEntry
+		exactUsed int
+		err       error
+	}
+	tasks := make([]boldGlyphTask, len(glyphs))
+	var jobs []contourJob
+	seenMissing := make(map[boldContourKey]int)
+	for i, glyph := range glyphs {
+		if err := r.charge(0); err != nil {
+			return nil, err
+		}
+		geometry, err := source.glyphOutlineCached(glyph.gid)
+		if err != nil {
+			return nil, err
+		}
+		matrix := strokePathCompose(transform, glyph.matrix)
+		if !geometryFillMatrixFinite(matrix) {
+			return nil, fmt.Errorf("%w: scene glyph transform range", ErrLimit)
+		}
+		if err := r.geometryWork(geometry); err != nil {
+			return nil, err
+		}
+		scale := math.Hypot(math.Hypot(matrix.A, matrix.B), math.Hypot(matrix.C, matrix.D))
+		if !finite1(scale) || scale == 0 {
+			return nil, fmt.Errorf("%w: bold geometry scale", ErrLimit)
+		}
+		tol := r.options.tolerance / scale / 2
+		if !finite1(tol) || tol <= 0 {
+			return nil, fmt.Errorf("%w: bold geometry tolerance", ErrLimit)
+		}
+		key := boldContourKey{geometry: geometry, tolerance: math.Float64bits(tol)}
+		tasks[i] = boldGlyphTask{geometry: geometry, matrix: matrix, tolerance: tol, key: key}
+		if _, cached := r.boldContours[key]; !cached {
+			if _, queued := seenMissing[key]; !queued {
+				seenMissing[key] = len(jobs)
+				jobs = append(jobs, contourJob{geometry: geometry, tolerance: tol, key: key})
+			}
+		}
+	}
+	maxWorkers := min(resolveXPSWorkers(r.options.workers, len(tasks)), 8)
+	for len(r.boldWorkers) < maxWorkers {
+		r.boldWorkers = append(r.boldWorkers, acquireBoldScratch())
+	}
+	if len(jobs) > 0 {
+		workers := min(maxWorkers, len(jobs))
+		maxEdges, maxWork, maxExact := r.edges, r.work, r.exact
+		_ = runXPSWorkerSlots(r.options.context, workers, len(jobs), func(runCtx context.Context, slot, idx int) error {
+			entry, exactUsed, err := boldComputeContours(runCtx, jobs[idx].geometry, jobs[idx].tolerance, maxEdges, maxWork, maxExact, r.boldWorkers[slot])
+			jobs[idx].entry = entry
+			jobs[idx].exactUsed = exactUsed
+			jobs[idx].err = err
+			return nil
+		})
+		if r.boldContours == nil {
+			r.boldContours = make(map[boldContourKey]boldContourEntry, len(jobs))
+		}
+		for i := range jobs {
+			if jobs[i].err != nil {
+				return nil, jobs[i].err
+			}
+			r.boldContours[jobs[i].key] = jobs[i].entry
+		}
+		jobExact := make([]int, len(jobs))
+		for i := range jobs {
+			jobExact[i] = jobs[i].exactUsed
+		}
+		for i := range tasks {
+			entry := r.boldContours[tasks[i].key]
+			if entry.srcEdges > r.edges {
+				return nil, fmt.Errorf("%w: geometry edge budget", ErrLimit)
+			}
+			if idx, ok := seenMissing[tasks[i].key]; ok && jobExact[idx] > 0 {
+				if jobExact[idx] > r.exact {
+					return nil, fmt.Errorf("%w: raster exact arithmetic work", ErrLimit)
+				}
+				r.exact -= jobExact[idx]
+				jobExact[idx] = 0
+			}
+			if err := r.charge(entry.phase1Work); err != nil {
+				return nil, err
+			}
+			tasks[i].contours = entry.contours
+		}
+	} else {
+		for i := range tasks {
+			entry := r.boldContours[tasks[i].key]
+			if entry.srcEdges > r.edges {
+				return nil, fmt.Errorf("%w: geometry edge budget", ErrLimit)
+			}
+			if err := r.charge(entry.phase1Work); err != nil {
+				return nil, err
+			}
+			tasks[i].contours = entry.contours
+		}
+	}
+	workers := min(maxWorkers, len(tasks))
+	maxWork := r.work
+	tol := r.options.tolerance
+	samples := r.options.samples
+	_ = runXPSWorkerSlots(r.options.context, workers, len(tasks), func(runCtx context.Context, slot, idx int) error {
+		region, used, err := boldExpandContours(runCtx, tasks[idx].contours, radius, tasks[idx].matrix, tol, samples, aliased, maxWork, r.boldWorkers[slot])
+		tasks[idx].region = region
+		tasks[idx].workUsed = used
+		tasks[idx].err = err
+		return nil
+	})
+	regions := make([]rasterRegion, 0, len(tasks))
+	for i := range tasks {
+		if tasks[i].err != nil {
+			return nil, tasks[i].err
+		}
+		if err := r.charge(tasks[i].workUsed); err != nil {
+			return nil, err
+		}
+		if len(tasks[i].region.edges) > r.edges {
+			return nil, fmt.Errorf("%w: bold output edge budget", ErrLimit)
+		}
+		r.edges -= len(tasks[i].region.edges)
+		if len(tasks[i].region.edges) != 0 {
+			regions = append(regions, tasks[i].region)
+		}
+	}
+	return regions, nil
+}
+
+// bold 消除原填充区域内部共边后向外扩张粗体边界并应用斜体与设备变换
+// 入参: geometry 字体设计单位轮廓, radius 设计单位扩张半径, transform 有效设备变换, aliased 是否保留设备像素坐标
+// 返回: rasterRegion 独立粗体区域, error 几何、数值或资源错误
+func (r *sceneRenderer) bold(geometry *Geometry, radius float64, transform Matrix, aliased bool) (rasterRegion, error) {
+	if !finite1(radius) || radius <= 0 || !geometryFillMatrixFinite(transform) {
+		return rasterRegion{}, fmt.Errorf("%w: bold geometry parameters", ErrInvalid)
+	}
+	if err := r.geometryWork(geometry); err != nil {
+		return rasterRegion{}, err
+	}
+	scale := math.Hypot(math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D))
+	if !finite1(scale) || scale == 0 {
+		return rasterRegion{}, fmt.Errorf("%w: bold geometry scale", ErrLimit)
+	}
+	tolerance := r.options.tolerance / scale / 2
+	if !finite1(tolerance) || tolerance <= 0 {
+		return rasterRegion{}, fmt.Errorf("%w: bold geometry tolerance", ErrLimit)
+	}
+	if r.boldScratch == nil {
+		r.boldScratch = acquireBoldScratch()
+	}
+	sc := r.boldScratch
+	key := boldContourKey{geometry: geometry, tolerance: math.Float64bits(tolerance)}
+	var contours [][]Point
+	if entry, ok := r.boldContours[key]; ok {
+		if entry.srcEdges > r.edges {
+			return rasterRegion{}, fmt.Errorf("%w: geometry edge budget", ErrLimit)
+		}
+		if err := r.charge(entry.phase1Work); err != nil {
+			return rasterRegion{}, err
+		}
+		contours = entry.contours
+	} else {
+		entry, exactUsed, err := boldComputeContours(r.options.context, geometry, tolerance, r.edges, r.work, r.exact, sc)
+		if err != nil {
+			return rasterRegion{}, err
+		}
+		r.exact -= exactUsed
+		if err := r.charge(entry.phase1Work); err != nil {
+			return rasterRegion{}, err
+		}
+		if r.boldContours == nil {
+			r.boldContours = make(map[boldContourKey]boldContourEntry, 16)
+		}
+		r.boldContours[key] = entry
+		contours = entry.contours
+	}
+	region, usedWork, err := boldExpandContours(r.options.context, contours, radius, transform, r.options.tolerance, r.options.samples, aliased, r.work, sc)
 	if err != nil {
 		return rasterRegion{}, err
 	}
-	if len(expanded) > r.edges {
+	if err := r.charge(usedWork); err != nil {
+		return rasterRegion{}, err
+	}
+	if len(region.edges) > r.edges {
 		return rasterRegion{}, fmt.Errorf("%w: bold output edge budget", ErrLimit)
 	}
-	r.edges -= len(expanded)
-	return r.region(expanded, GeometryNonZero, aliased)
+	r.edges -= len(region.edges)
+	return region, nil
+}
+
+// cmpGeometryEdge 比较两条几何边的字典序，用于扁平事件排序与边抵消分组
+// 入参: a 左边, b 右边
+// 返回: int 比较结果(-1, 0, 1)
+func cmpGeometryEdge(a, b geometryEdge) int {
+	if c := cmp.Compare(a.start.X, b.start.X); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.start.Y, b.start.Y); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.end.X, b.end.X); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.end.Y, b.end.Y)
+}
+
+// cmpPoint 比较两个二维点的字典序，用于有向边起点排序与二分查找
+// 入参: a 左点, b 右点
+// 返回: int 比较结果(-1, 0, 1)
+func cmpPoint(a, b Point) int {
+	if c := cmp.Compare(a.X, b.X); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.Y, b.Y)
+}
+
+// boldFindPointNode 在升序点表中二分查找目标顶点索引
+// 入参: nodes 升序去重顶点表, p 目标顶点
+// 返回: int 命中索引，未命中为-1
+func boldFindPointNode(nodes []Point, p Point) int {
+	lo, hi := 0, len(nodes)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		c := cmpPoint(nodes[mid], p)
+		if c == 0 {
+			return mid
+		}
+		if c < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return -1
+}
+
+// boldFlatContours 以O(N)边号计数分桶与紧凑邻接区间替代嵌套哈希表，提取消除内部共边后的闭合粗体轮廓
+// 入参: sc 复用的扁平工作缓冲, exactPos 含精确有理数纵坐标的映射表, exact 剩余精确计算次数, charge 工作量及取消检查函数
+// 返回: [][]Point 闭合轮廓列表, error 边界、预算或取消错误
+func boldFlatContours(sc *boldScratch, exactPos map[float64]rasterBandPosition, exact *int, charge func(uint64) error) ([][]Point, error) {
+	lineEvents := sc.lineEvents
+	horizEvents := sc.horizEvents
+	edgeTable := sc.edgeTable
+	numEdges := len(edgeTable)
+	directed := sc.directed[:0]
+	var conflictX map[boldEdgeY]float64
+	if len(lineEvents) > 0 && numEdges > 0 {
+		if cap(sc.lineCounts) < numEdges {
+			sc.lineCounts = make([]int, numEdges)
+		} else {
+			sc.lineCounts = sc.lineCounts[:numEdges]
+			clear(sc.lineCounts)
+		}
+		counts := sc.lineCounts
+		for i := range lineEvents {
+			counts[lineEvents[i].edgeID]++
+		}
+		if cap(sc.lineOffsets) < numEdges+1 {
+			sc.lineOffsets = make([]int, numEdges+1)
+		} else {
+			sc.lineOffsets = sc.lineOffsets[:numEdges+1]
+		}
+		offsets := sc.lineOffsets
+		total := 0
+		for i := range numEdges {
+			offsets[i] = total
+			total += counts[i]
+		}
+		offsets[numEdges] = total
+		if cap(sc.lineBuckets) < total {
+			sc.lineBuckets = make([]boldLineEvent, total)
+		} else {
+			sc.lineBuckets = sc.lineBuckets[:total]
+		}
+		buckets := sc.lineBuckets
+		for i := range numEdges {
+			counts[i] = offsets[i]
+		}
+		for i := range lineEvents {
+			ev := lineEvents[i]
+			pos := counts[ev.edgeID]
+			buckets[pos] = ev
+			counts[ev.edgeID] = pos + 1
+		}
+		for edgeID := range numEdges {
+			gStart, gEnd := offsets[edgeID], offsets[edgeID+1]
+			groupLen := gEnd - gStart
+			if groupLen == 0 {
+				continue
+			}
+			if err := charge(uint64(groupLen) * uint64(1+bits.Len(uint(groupLen)))); err != nil {
+				return nil, err
+			}
+			group := buckets[gStart:gEnd]
+			ordered := true
+			for k := 1; k < len(group); k++ {
+				if group[k].value < group[k-1].value {
+					ordered = false
+					break
+				}
+			}
+			if !ordered {
+				if len(group) <= 16 {
+					for k := 1; k < len(group); k++ {
+						item := group[k]
+						m := k - 1
+						for m >= 0 && group[m].value > item.value {
+							group[m+1] = group[m]
+							m--
+						}
+						group[m+1] = item
+					}
+				} else {
+					slices.SortFunc(group, func(a, b boldLineEvent) int { return cmp.Compare(a.value, b.value) })
+				}
+			}
+			line := edgeTable[edgeID]
+			winding := int32(0)
+			var start Point
+			for i := 0; i < len(group); {
+				val := group[i].value
+				x := group[i].x
+				before := winding
+				j := i
+				conflict := false
+				for j < len(group) && group[j].value == val {
+					if group[j].x != x {
+						conflict = true
+					}
+					winding += group[j].delta
+					j++
+				}
+				if conflict {
+					pos := rasterBandPosition{value: val}
+					if p, ok := exactPos[val]; ok {
+						pos = p
+					}
+					exactX, err := rasterBandExactFloat(rasterEdge{start: line.start, end: line.end}, pos, exact)
+					if err != nil {
+						return nil, err
+					}
+					x = boldCanonicalZero(exactX)
+					if conflictX == nil {
+						conflictX = make(map[boldEdgeY]float64)
+					}
+					conflictX[boldEdgeY{line: line, y: val}] = x
+				}
+				point := Point{X: x, Y: val}
+				if winding != before {
+					if before != 0 {
+						a, c := start, point
+						if before < 0 {
+							a, c = c, a
+						}
+						directed = append(directed, geometryEdge{start: a, end: c})
+					}
+					start = point
+				}
+				i = j
+			}
+			if winding != 0 {
+				return nil, fmt.Errorf("%w: open bold boundary interval", ErrInvalid)
+			}
+		}
+	}
+	if len(conflictX) != 0 {
+		for i := range horizEvents {
+			key := boldEdgeY{line: edgeTable[horizEvents[i].edgeID], y: horizEvents[i].y}
+			if cx, hit := conflictX[key]; hit {
+				horizEvents[i].value = cx
+			}
+		}
+	}
+	slices.SortFunc(horizEvents, func(a, b boldHorizEvent) int {
+		if c := cmp.Compare(a.y, b.y); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.value, b.value)
+	})
+	for gStart := 0; gStart < len(horizEvents); {
+		y := horizEvents[gStart].y
+		gEnd := gStart + 1
+		for gEnd < len(horizEvents) && horizEvents[gEnd].y == y {
+			gEnd++
+		}
+		groupLen := gEnd - gStart
+		if err := charge(uint64(groupLen) * uint64(1+bits.Len(uint(groupLen)))); err != nil {
+			return nil, err
+		}
+		winding := int32(0)
+		var start Point
+		for i := gStart; i < gEnd; {
+			val := horizEvents[i].value
+			before := winding
+			for i < gEnd && horizEvents[i].value == val {
+				winding += horizEvents[i].delta
+				i++
+			}
+			point := Point{X: val, Y: y}
+			if winding != before {
+				if before != 0 {
+					a, c := start, point
+					if before < 0 {
+						a, c = c, a
+					}
+					directed = append(directed, geometryEdge{start: a, end: c})
+				}
+				start = point
+			}
+		}
+		if winding != 0 {
+			return nil, fmt.Errorf("%w: open bold boundary interval", ErrInvalid)
+		}
+		gStart = gEnd
+	}
+	if len(directed) == 0 {
+		sc.directed = directed[:0]
+		return nil, nil
+	}
+	slices.SortFunc(directed, func(a, b geometryEdge) int { return cmpPoint(a.start, b.start) })
+	nodePoints := sc.nodePoints[:0]
+	nodeRanges := sc.nodeRanges[:0]
+	for i := 0; i < len(directed); {
+		p := directed[i].start
+		j := i + 1
+		for j < len(directed) && directed[j].start == p {
+			j++
+		}
+		nodePoints = append(nodePoints, p)
+		nodeRanges = append(nodeRanges, [2]int{i, j})
+		i = j
+	}
+	var contours [][]Point
+	for nodeIdx := range nodePoints {
+		start := nodePoints[nodeIdx]
+		for nodeRanges[nodeIdx][1] > nodeRanges[nodeIdx][0] {
+			if err := charge(1); err != nil {
+				return nil, err
+			}
+			endIdx := nodeRanges[nodeIdx][1] - 1
+			nodeRanges[nodeIdx][1] = endIdx
+			previous, current := start, directed[endIdx].end
+			points := []Point{start}
+			for current != start {
+				points = append(points, current)
+				curNode := boldFindPointNode(nodePoints, current)
+				if curNode < 0 {
+					if err := charge(1); err != nil {
+						return nil, err
+					}
+					return nil, fmt.Errorf("%w: open bold boundary", ErrInvalid)
+				}
+				rng := nodeRanges[curNode]
+				candCount := rng[1] - rng[0]
+				if err := charge(uint64(candCount + 1)); err != nil {
+					return nil, err
+				}
+				if candCount == 0 {
+					return nil, fmt.Errorf("%w: open bold boundary", ErrInvalid)
+				}
+				chosenIdx := rng[0]
+				if candCount > 1 {
+					angle := math.Inf(-1)
+					incoming := strokeOutlineDirection(previous, current)
+					for k := rng[0]; k < rng[1]; k++ {
+						direction := strokeOutlineDirection(current, directed[k].end)
+						turn := math.Atan2(incoming.X*direction.Y-incoming.Y*direction.X, incoming.X*direction.X+incoming.Y*direction.Y)
+						if turn > angle {
+							chosenIdx, angle = k, turn
+						}
+					}
+				}
+				following := directed[chosenIdx].end
+				lastIdx := rng[1] - 1
+				directed[chosenIdx] = directed[lastIdx]
+				nodeRanges[curNode][1] = lastIdx
+				previous, current = current, following
+			}
+			if len(points) >= 3 {
+				contours = append(contours, points)
+			}
+		}
+	}
+	sc.directed = directed[:0]
+	sc.nodePoints = nodePoints[:0]
+	sc.nodeRanges = nodeRanges[:0]
+	return contours, nil
 }
 
 // boldOutline 沿闭合填充轮廓向外生成半笔宽条带与凸角圆弧并加入粗体区域
@@ -1974,18 +3206,26 @@ func (b *strokeOutlineBuilder) boldOutline(points []Point) error {
 		return fmt.Errorf("%w: bold boundary contour", ErrInvalid)
 	}
 	previous := strokeOutlineDirection(points[len(points)-1], points[0])
+	firstCenter, err := b.outlinePoint(points[0], Point{}, 1)
+	if err != nil {
+		return err
+	}
+	center := firstCenter
 	for i, p := range points {
-		q := points[(i+1)%len(points)]
+		nextIdx := i + 1
+		var q, end Point
+		if nextIdx < len(points) {
+			q = points[nextIdx]
+			end, err = b.outlinePoint(q, Point{}, 1)
+			if err != nil {
+				return err
+			}
+		} else {
+			q = points[0]
+			end = firstCenter
+		}
 		direction := strokeOutlineDirection(p, q)
 		normal := Point{direction.Y, -direction.X}
-		center, err := b.outlinePoint(p, Point{}, 1)
-		if err != nil {
-			return err
-		}
-		end, err := b.outlinePoint(q, Point{}, 1)
-		if err != nil {
-			return err
-		}
 		outer, err := b.outlinePoint(p, normal, b.radius)
 		if err != nil {
 			return err
@@ -1997,7 +3237,8 @@ func (b *strokeOutlineBuilder) boldOutline(points []Point) error {
 		if err := b.fill.edge(center, end); err != nil {
 			return err
 		}
-		if err := b.devicePolygon([]Point{center, outer, outerEnd, end}); err != nil {
+		poly := [4]Point{center, outer, outerEnd, end}
+		if err := b.devicePolygon(poly[:]); err != nil {
 			return err
 		}
 		if strokeOutlineTriangleSign([3]Point{{}, previous, direction}) > 0 {
@@ -2006,6 +3247,7 @@ func (b *strokeOutlineBuilder) boldOutline(points []Point) error {
 			}
 		}
 		previous = direction
+		center = end
 	}
 	return nil
 }
@@ -2014,41 +3256,90 @@ func (b *strokeOutlineBuilder) boldOutline(points []Point) error {
 // 入参: edges 有限有向边, charge 工作量及取消检查函数
 // 返回: []geometryEdge 复用原缓冲区的边, error 预算或取消错误
 func boldCancelEdges(edges []geometryEdge, charge func(uint64) error) ([]geometryEdge, error) {
+	return boldCancelEdgesScratch(edges, charge, nil)
+}
+
+// boldCancelEdgesScratch 使用扁平排序与可选工作缓冲抵消完全重合的反向边，消除大哈希表分配与哈希开销
+// 入参: edges 有限有向边, charge 工作量及取消检查函数, sc 可选复用工作缓冲
+// 返回: []geometryEdge 复用原缓冲区的边, error 预算或取消错误
+func boldCancelEdgesScratch(edges []geometryEdge, charge func(uint64) error, sc *boldScratch) ([]geometryEdge, error) {
 	if err := charge(uint64(len(edges)) * 2); err != nil {
 		return nil, err
 	}
-	counts := make(map[geometryEdge]int, len(edges))
+	n := len(edges)
+	if n == 0 {
+		return edges[:0], nil
+	}
+	var items []boldCancelItem
+	if sc != nil && cap(sc.cancelItems) >= n {
+		items = sc.cancelItems[:n]
+	} else {
+		items = make([]boldCancelItem, n)
+	}
 	for i, edge := range edges {
-		if i%1024 == 0 {
+		if i&1023 == 0 {
 			if err := charge(0); err != nil {
 				return nil, err
 			}
 		}
-		direction := 1
+		dir := int8(1)
 		if edge.start.X > edge.end.X || edge.start.X == edge.end.X && edge.start.Y > edge.end.Y {
-			edge.start, edge.end, direction = edge.end, edge.start, -1
+			edge.start, edge.end, dir = edge.end, edge.start, -1
 		}
-		counts[edge] += direction
+		items[i] = boldCancelItem{edge: edge, origIdx: int32(i), dir: dir}
+	}
+	slices.SortFunc(items, func(a, b boldCancelItem) int {
+		if c := cmpGeometryEdge(a.edge, b.edge); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.origIdx, b.origIdx)
+	})
+	var keep []int8
+	if sc != nil && cap(sc.cancelKeep) >= n {
+		keep = sc.cancelKeep[:n]
+		clear(keep)
+	} else {
+		keep = make([]int8, n)
+	}
+	for i := 0; i < n; {
+		e := items[i].edge
+		net := int(items[i].dir)
+		j := i + 1
+		for j < n && items[j].edge == e {
+			net += int(items[j].dir)
+			j++
+		}
+		if net > 0 {
+			for k := range net {
+				keep[items[i+k].origIdx] = 1
+			}
+		} else if net < 0 {
+			for k := range -net {
+				keep[items[i+k].origIdx] = -1
+			}
+		}
+		i = j
+	}
+	if sc != nil {
+		sc.cancelItems = items[:0]
+		sc.cancelKeep = keep[:0]
 	}
 	result := edges[:0]
 	for i, edge := range edges {
-		if i%1024 == 0 {
+		if i&1023 == 0 {
 			if err := charge(0); err != nil {
 				return nil, err
 			}
 		}
+		k := keep[i]
+		if k == 0 {
+			continue
+		}
 		if edge.start.X > edge.end.X || edge.start.X == edge.end.X && edge.start.Y > edge.end.Y {
 			edge.start, edge.end = edge.end, edge.start
 		}
-		count := counts[edge]
-		if count == 0 {
-			continue
-		}
-		if count < 0 {
-			counts[edge] = count + 1
+		if k < 0 {
 			edge.start, edge.end = edge.end, edge.start
-		} else {
-			counts[edge] = count - 1
 		}
 		result = append(result, edge)
 	}
@@ -2244,6 +3535,13 @@ func rasterFillOnes(dst []byte) {
 // 入参: regions 非空独立区域列表, bounds 输出像素范围, aliased 是否禁用抗锯齿, required 所需命中区域数, maxPixels 最大像素预算, maxEdges 最大边数预算, maxWork 最大扫描工作量, dst 可选复用输出掩模, scratch 可选复用工作区
 // 返回: *image.Alpha 覆盖率图像, error 参数、闭合性或资源限制错误，失败时不返回部分图像
 func rasterRegionsCoverageBudget(regions []rasterRegion, bounds image.Rectangle, aliased bool, required int, maxPixels uint64, maxEdges int, maxWork uint64, dst *image.Alpha, scratch *rasterScratch) (*image.Alpha, error) {
+	return rasterRegionsCoverageBudgetIndexed(regions, nil, bounds, aliased, required, maxPixels, maxEdges, maxWork, dst, scratch)
+}
+
+// rasterRegionsCoverageBudgetIndexed 利用可选预建Y轴区间索引执行区域扫描，消除图块重复全边Y过滤与排序
+// 入参: regions 非空独立区域列表, indices 与regions对齐的可选Y轴区间索引切片, bounds 输出像素范围, aliased 是否禁用抗锯齿, required 所需命中区域数, maxPixels 最大像素预算, maxEdges 最大边数预算, maxWork 最大扫描工作量, dst 可选复用输出掩模, scratch 可选复用工作区
+// 返回: *image.Alpha 覆盖率图像, error 参数、闭合性或资源限制错误，失败时不返回部分图像
+func rasterRegionsCoverageBudgetIndexed(regions []rasterRegion, indices []*rasterRegionYIndex, bounds image.Rectangle, aliased bool, required int, maxPixels uint64, maxEdges int, maxWork uint64, dst *image.Alpha, scratch *rasterScratch) (*image.Alpha, error) {
 	if len(regions) == 0 || bounds.Min.X > bounds.Max.X || bounds.Min.Y > bounds.Max.Y || maxEdges < 0 {
 		return nil, fmt.Errorf("%w: raster regions or bounds", ErrInvalid)
 	}
@@ -2270,15 +3568,55 @@ func rasterRegionsCoverageBudget(regions []rasterRegion, bounds image.Rectangle,
 	width, height := int(width64), int(height64)
 	rows := height
 	var prepared []rasterEdge
-	if scratch != nil && cap(scratch.prepared) >= edgeCount {
+	if scratch != nil {
 		prepared = scratch.prepared[:0]
 	} else {
-		prepared = make([]rasterEdge, 0, edgeCount)
+		prepared = make([]rasterEdge, 0, min(edgeCount, 64))
 	}
 	empty := false
+	sorted := true
+	prevFirst := -1
 	minYFloat, maxYFloat := float64(bounds.Min.Y), float64(bounds.Max.Y)
 	for index, region := range regions {
 		before := len(prepared)
+		var idx *rasterRegionYIndex
+		if index < len(indices) {
+			idx = indices[index]
+		}
+		if idx != nil {
+			if idx.maxY > minYFloat && idx.minY < maxYFloat {
+				edges := idx.edges
+				start := sort.Search(len(edges), func(i int) bool { return idx.prefixMaxY[i] > minYFloat })
+				end := sort.Search(len(edges), func(i int) bool { return edges[i].a.Y >= maxYFloat })
+				for i := start; i < end; i++ {
+					e := edges[i]
+					if e.b.Y <= minYFloat {
+						continue
+					}
+					lo := max(e.a.Y, minYFloat)
+					hi := min(e.b.Y, maxYFloat)
+					var first, last int
+					if aliased {
+						first = rasterFirstSample(lo, bounds.Min.Y, rows)
+						last = rasterFirstSample(hi, bounds.Min.Y, rows)
+					} else {
+						lower := math.Nextafter(lo-minYFloat, math.Inf(-1))
+						upper := math.Nextafter(hi-minYFloat, math.Inf(1))
+						first = max(0, int(math.Floor(lower)))
+						last = min(rows, int(math.Ceil(upper)))
+					}
+					if first < last {
+						if first < prevFirst {
+							sorted = false
+						}
+						prevFirst = first
+						prepared = append(prepared, rasterEdge{e.a, e.b, first, last, e.direction, index})
+					}
+				}
+			}
+			empty = empty || len(prepared) == before
+			continue
+		}
 		for _, edge := range region.edges {
 			a, b, direction := edge.start, edge.end, 1
 			if !finite4(a.X, a.Y, b.X, b.Y) {
@@ -2306,6 +3644,10 @@ func rasterRegionsCoverageBudget(regions []rasterRegion, bounds image.Rectangle,
 				last = min(rows, int(math.Ceil(upper)))
 			}
 			if first < last {
+				if first < prevFirst {
+					sorted = false
+				}
+				prevFirst = first
 				prepared = append(prepared, rasterEdge{a, b, first, last, direction, index})
 			}
 		}
@@ -2332,18 +3674,20 @@ func rasterRegionsCoverageBudget(regions []rasterRegion, bounds image.Rectangle,
 	if width == 0 || height == 0 || len(prepared) == 0 || empty && required == len(regions) {
 		return mask, nil
 	}
-	if len(prepared) <= 16 {
-		for i := 1; i < len(prepared); i++ {
-			item := prepared[i]
-			j := i - 1
-			for j >= 0 && prepared[j].first > item.first {
-				prepared[j+1] = prepared[j]
-				j--
+	if !sorted {
+		if len(prepared) <= 16 {
+			for i := 1; i < len(prepared); i++ {
+				item := prepared[i]
+				j := i - 1
+				for j >= 0 && prepared[j].first > item.first {
+					prepared[j+1] = prepared[j]
+					j--
+				}
+				prepared[j+1] = item
 			}
-			prepared[j+1] = item
+		} else {
+			slices.SortFunc(prepared, func(a, b rasterEdge) int { return cmp.Compare(a.first, b.first) })
 		}
-	} else {
-		slices.SortFunc(prepared, func(a, b rasterEdge) int { return cmp.Compare(a.first, b.first) })
 	}
 	var active []rasterEdge
 	if scratch != nil && cap(scratch.active) >= len(prepared) {
@@ -2539,28 +3883,52 @@ func rasterAliasedEdgeCol(edge rasterEdge, origin, width int, y float64, exact *
 	if lastCenter < min(edge.start.X, edge.end.X) {
 		return width, nil
 	}
-	dx, dy := edge.end.X-edge.start.X, edge.end.Y-edge.start.Y
+	ax, ay := edge.start.X, edge.start.Y
+	dx, dy := edge.end.X-ax, edge.end.Y-ay
 	lo, hi := 0, width
 	if dy > 0 && finite2(dx, dy) {
-		xEst := edge.start.X + (y-edge.start.Y)*(dx/dy)
-		if finite1(xEst) {
+		left := dx * (y - ay)
+		xEst := ax + left/dy
+		if finite2(left, xEst) {
+			absLeft := math.Abs(left)
 			cand := int(math.Ceil(xEst - 0.5 - float64(origin)))
 			if cand >= 0 && cand <= width {
+				pxCand := float64(origin+cand) + 0.5
+				rightCand := (pxCand - ax) * dy
+				diffCand := left - rightCand
+				errCand := (absLeft+math.Abs(rightCand))*rasterAtOrRightEps + 16*math.SmallestNonzeroFloat64
+				rightPrev := (pxCand - 1 - ax) * dy
+				diffPrev := left - rightPrev
+				errPrev := (absLeft+math.Abs(rightPrev))*rasterAtOrRightEps + 16*math.SmallestNonzeroFloat64
+				if (cand == width || finite3(rightCand, diffCand, errCand) && diffCand < -errCand) &&
+					(cand == 0 || finite3(rightPrev, diffPrev, errPrev) && diffPrev > errPrev) {
+					return cand, nil
+				}
 				atCand := true
 				if cand < width {
-					var err error
-					atCand, err = rasterAtOrRight(edge.start, edge.end, Point{float64(origin+cand) + 0.5, y}, exact)
-					if err != nil {
-						return 0, err
+					if finite3(rightCand, diffCand, errCand) && math.Abs(diffCand) > errCand {
+						atCand = diffCand < 0
+					} else {
+						var err error
+						atCand, err = rasterAtOrRight(edge.start, edge.end, Point{pxCand, y}, exact)
+						if err != nil {
+							return 0, err
+						}
 					}
 				}
 				if atCand {
 					if cand == 0 {
 						return 0, nil
 					}
-					prev, err := rasterAtOrRight(edge.start, edge.end, Point{float64(origin+cand-1) + 0.5, y}, exact)
-					if err != nil {
-						return 0, err
+					var prev bool
+					if finite3(rightPrev, diffPrev, errPrev) && math.Abs(diffPrev) > errPrev {
+						prev = diffPrev < 0
+					} else {
+						var err error
+						prev, err = rasterAtOrRight(edge.start, edge.end, Point{pxCand - 1, y}, exact)
+						if err != nil {
+							return 0, err
+						}
 					}
 					if !prev {
 						return cand, nil
@@ -2570,14 +3938,38 @@ func rasterAliasedEdgeCol(edge rasterEdge, origin, width int, y float64, exact *
 					if cand+1 == width {
 						return width, nil
 					}
-					next, err := rasterAtOrRight(edge.start, edge.end, Point{float64(origin+cand+1) + 0.5, y}, exact)
-					if err != nil {
-						return 0, err
+					pxNext := pxCand + 1
+					rightNext := (pxNext - ax) * dy
+					diffNext := left - rightNext
+					errNext := (absLeft+math.Abs(rightNext))*rasterAtOrRightEps + 16*math.SmallestNonzeroFloat64
+					var next bool
+					if finite3(rightNext, diffNext, errNext) && math.Abs(diffNext) > errNext {
+						next = diffNext < 0
+					} else {
+						var err error
+						next, err = rasterAtOrRight(edge.start, edge.end, Point{pxNext, y}, exact)
+						if err != nil {
+							return 0, err
+						}
 					}
 					if next {
 						return cand + 1, nil
 					}
 					lo = cand + 2
+				}
+			} else if cand < 0 {
+				right0 := (firstCenter - ax) * dy
+				diff0 := left - right0
+				err0 := (absLeft+math.Abs(right0))*rasterAtOrRightEps + 16*math.SmallestNonzeroFloat64
+				if finite3(right0, diff0, err0) && diff0 < -err0 {
+					return 0, nil
+				}
+			} else {
+				rightLast := (lastCenter - ax) * dy
+				diffLast := left - rightLast
+				errLast := (absLeft+math.Abs(rightLast))*rasterAtOrRightEps + 16*math.SmallestNonzeroFloat64
+				if finite3(rightLast, diffLast, errLast) && diffLast > errLast {
+					return width, nil
 				}
 			}
 		}
@@ -2778,6 +4170,9 @@ func buildRasterRegionYIndex(region rasterRegion) *rasterRegionYIndex {
 	minX, minY, maxY := math.Inf(1), math.Inf(1), math.Inf(-1)
 	for _, edge := range region.edges {
 		a, b, dir := edge.start, edge.end, 1
+		if !finite4(a.X, a.Y, b.X, b.Y) {
+			return nil
+		}
 		if a.Y == b.Y {
 			continue
 		}

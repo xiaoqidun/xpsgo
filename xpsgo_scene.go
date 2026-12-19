@@ -27,6 +27,7 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -230,8 +231,19 @@ type sceneBrushMeta struct {
 	solidColor   renderColor
 	gradient     *gradientSampler
 	image        *imageSampler
+	visualTile   *visualTileSampler
 	visual       bool
 	sampleCached sceneSampleCached
+}
+
+// sceneAxisRect 保存轴对齐单矩形区域在采样空间的解析边界，供直填与裁剪快路免掩模使用
+type sceneAxisRect struct {
+	xLo   float64
+	xHi   float64
+	yLo   float64
+	yHi   float64
+	valid bool
+	empty bool
 }
 
 // scenePaint 保存设备空间绘制区域及包含画刷透明度的颜色采样器
@@ -240,6 +252,7 @@ type scenePaint struct {
 	regionIndices []*rasterRegionYIndex
 	regionBounds  []image.Rectangle
 	bounds        image.Rectangle
+	axisRect      sceneAxisRect
 	sample        sceneSample
 	sampleCached  sceneSampleCached
 	aliased       bool
@@ -248,6 +261,7 @@ type scenePaint struct {
 	solidColor    renderColor
 	gradient      *gradientSampler
 	image         *imageSampler
+	visualTile    *visualTileSampler
 	visual        bool
 }
 
@@ -265,6 +279,7 @@ type sceneNode struct {
 	maskImage    *imageSampler
 	clip         *rasterRegion
 	clipIndex    *rasterRegionYIndex
+	clipRect     sceneAxisRect
 	paints       []scenePaint
 	children     []*sceneNode
 	negative     bool
@@ -276,6 +291,7 @@ type sceneNode struct {
 type sceneWorkerState struct {
 	raster        rasterScratch
 	regions       []rasterRegion
+	regionIndices []*rasterRegionYIndex
 	mask          image.Alpha
 	coarse        image.Alpha
 	part          image.Alpha
@@ -316,6 +332,9 @@ type sceneRenderer struct {
 	budgetMu         sync.Mutex
 	visualMu         sync.Mutex
 	cleanups         []func()
+	boldContours     map[boldContourKey]boldContourEntry
+	boldScratch      *boldScratch
+	boldWorkers      []*boldScratch
 }
 
 // SceneSource 统一抽象随机阅读器、流式页面视图与流式拼版纸张视图的场景资源访问与局部回退渲染能力
@@ -3609,7 +3628,14 @@ func releaseSceneWorker(state *sceneWorkerState) {
 	if cap(state.regions) > 4096 {
 		state.regions = nil
 	} else {
+		clear(state.regions)
 		state.regions = state.regions[:0]
+	}
+	if cap(state.regionIndices) > 4096 {
+		state.regionIndices = nil
+	} else {
+		clear(state.regionIndices)
+		state.regionIndices = state.regionIndices[:0]
 	}
 	state.imageCache.sampler = nil
 	state.imageCache.valid = false
@@ -4091,11 +4117,15 @@ func (r *sceneRenderer) renderPreparedPrintColor(nodes []*sceneNode, bounds imag
 // 返回: error 表面申请、预算、渲染或取消错误
 func runPreparedTiles[S any](r *sceneRenderer, nodes []*sceneNode, bounds image.Rectangle, pixelScale uint64, acquire func(image.Rectangle) (S, error), release func(S), render func(S, image.Rectangle, *sceneWorkerState) error) error {
 	samples := r.options.samples
-	cols := (bounds.Dx() + sceneTileSize - 1) / sceneTileSize
-	rows := (bounds.Dy() + sceneTileSize - 1) / sceneTileSize
+	tileEdge := sceneTileSize
+	if samples >= 8 && bounds.Dx()*bounds.Dy() >= 4096 {
+		tileEdge = 16
+	}
+	cols := (bounds.Dx() + tileEdge - 1) / tileEdge
+	rows := (bounds.Dy() + tileEdge - 1) / tileEdge
 	tileCount := cols * rows
-	tileW := min(sceneTileSize, bounds.Dx()) * samples
-	tileH := min(sceneTileSize, bounds.Dy()) * samples
+	tileW := min(tileEdge, bounds.Dx()) * samples
+	tileH := min(tileEdge, bounds.Dy()) * samples
 	first := image.Rect(bounds.Min.X*samples, bounds.Min.Y*samples, bounds.Min.X*samples+tileW, bounds.Min.Y*samples+tileH)
 	workers := resolveXPSWorkers(r.options.workers, tileCount)
 	if r.options.workers == 0 && (tileCount < 4 || bounds.Dx()*bounds.Dy() < 4096) {
@@ -4122,9 +4152,9 @@ func runPreparedTiles[S any](r *sceneRenderer, nodes []*sceneNode, bounds image.
 		defer release(surface)
 		worker := acquireSceneWorker()
 		defer releaseSceneWorker(worker)
-		for y := bounds.Min.Y; y < bounds.Max.Y; y += sceneTileSize {
-			for x := bounds.Min.X; x < bounds.Max.X; x += sceneTileSize {
-				tile := image.Rect(x, y, min(x+sceneTileSize, bounds.Max.X), min(y+sceneTileSize, bounds.Max.Y))
+		for y := bounds.Min.Y; y < bounds.Max.Y; y += tileEdge {
+			for x := bounds.Min.X; x < bounds.Max.X; x += tileEdge {
+				tile := image.Rect(x, y, min(x+tileEdge, bounds.Max.X), min(y+tileEdge, bounds.Max.Y))
 				if err := render(surface, tile, worker); err != nil {
 					return err
 				}
@@ -4176,9 +4206,9 @@ func runPreparedTiles[S any](r *sceneRenderer, nodes []*sceneNode, bounds image.
 		}
 		tx := task % cols
 		ty := task / cols
-		x := bounds.Min.X + tx*sceneTileSize
-		y := bounds.Min.Y + ty*sceneTileSize
-		tile := image.Rect(x, y, min(x+sceneTileSize, bounds.Max.X), min(y+sceneTileSize, bounds.Max.Y))
+		x := bounds.Min.X + tx*tileEdge
+		y := bounds.Min.Y + ty*tileEdge
+		tile := image.Rect(x, y, min(x+tileEdge, bounds.Max.X), min(y+tileEdge, bounds.Max.Y))
 		if err := render(surfaces[slot], tile, states[slot]); err != nil {
 			r.cancelled.Store(true)
 			return err
@@ -4781,7 +4811,7 @@ func (r *sceneRenderer) node(element Element, transform Matrix, aliased bool, de
 				return nil, e
 			}
 			meta := r.brushMeta
-			n.paints = append(n.paints, scenePaint{regions: []rasterRegion{region}, sample: sample, sampleCached: meta.sampleCached, aliased: aliased, native: r.nativeSample, solid: meta.solid, solidColor: meta.solidColor, gradient: meta.gradient, image: meta.image, visual: meta.visual})
+			n.paints = append(n.paints, scenePaint{regions: []rasterRegion{region}, sample: sample, sampleCached: meta.sampleCached, aliased: aliased, native: r.nativeSample, solid: meta.solid, solidColor: meta.solidColor, gradient: meta.gradient, image: meta.image, visualTile: meta.visualTile, visual: meta.visual})
 		}
 		if value.Stroke != nil {
 			if err := r.geometryWork(value.Data); err != nil {
@@ -4801,7 +4831,7 @@ func (r *sceneRenderer) node(element Element, transform Matrix, aliased bool, de
 				return nil, e
 			}
 			meta := r.brushMeta
-			n.paints = append(n.paints, scenePaint{regions: []rasterRegion{region}, sample: sample, sampleCached: meta.sampleCached, aliased: aliased, native: r.nativeSample, solid: meta.solid, solidColor: meta.solidColor, gradient: meta.gradient, image: meta.image, visual: meta.visual})
+			n.paints = append(n.paints, scenePaint{regions: []rasterRegion{region}, sample: sample, sampleCached: meta.sampleCached, aliased: aliased, native: r.nativeSample, solid: meta.solid, solidColor: meta.solidColor, gradient: meta.gradient, image: meta.image, visualTile: meta.visualTile, visual: meta.visual})
 		}
 	case *Glyphs:
 		n.paints, err = r.glyphPaint(value, transform, aliased, depth)
@@ -4810,24 +4840,42 @@ func (r *sceneRenderer) node(element Element, transform Matrix, aliased bool, de
 		return nil, err
 	}
 	for i := range n.paints {
+		p := &n.paints[i]
 		var paintBounds image.Rectangle
-		if len(n.paints[i].regions) > 1 {
-			n.paints[i].regionBounds = make([]image.Rectangle, len(n.paints[i].regions))
+		if len(p.regions) > 1 {
+			p.regionBounds = make([]image.Rectangle, len(p.regions))
 		}
-		for j, region := range n.paints[i].regions {
-			rb := r.regionBounds(region, n.paints[i].aliased)
-			if n.paints[i].regionBounds != nil {
-				n.paints[i].regionBounds[j] = rb
+		if len(p.regions) == 1 {
+			p.axisRect = extractAxisAlignedRect(p.regions[0])
+		}
+		var indices []*rasterRegionYIndex
+		for j, region := range p.regions {
+			rb := r.regionBounds(region, p.aliased)
+			if p.regionBounds != nil {
+				p.regionBounds[j] = rb
 			}
 			paintBounds = paintBounds.Union(rb)
+			if !p.axisRect.valid && len(region.edges) >= 6 {
+				if idx := buildRasterRegionYIndex(region); idx != nil {
+					if indices == nil {
+						indices = make([]*rasterRegionYIndex, len(p.regions))
+					}
+					indices[j] = idx
+				}
+			}
 		}
-		n.paints[i].bounds = paintBounds
+		p.regionIndices = indices
+		p.bounds = paintBounds
 		n.bounds = n.bounds.Union(paintBounds)
 	}
 	for _, child := range n.children {
 		n.bounds = n.bounds.Union(child.bounds)
 	}
 	if n.clip != nil {
+		n.clipRect = extractAxisAlignedRect(*n.clip)
+		if !n.clipRect.valid && len(n.clip.edges) >= 6 {
+			n.clipIndex = buildRasterRegionYIndex(*n.clip)
+		}
 		n.bounds = n.bounds.Intersect(r.regionBounds(*n.clip, n.aliased))
 	}
 	return n, nil
@@ -5010,8 +5058,9 @@ func (r *sceneRenderer) brushMode(brush *Brush, transform Matrix, aliased bool, 
 		}
 		cached := r.brushMeta.sampleCached
 		needLock := r.brushMeta.visual
+		tiled := r.brushMeta.visualTile
 		r.hasFiltered = true
-		r.brushMeta = sceneBrushMeta{visual: needLock, sampleCached: cached}
+		r.brushMeta = sceneBrushMeta{visual: needLock, visualTile: tiled, sampleCached: cached}
 		return sample, nil
 	default:
 		return nil, fmt.Errorf("%w: scene brush kind %d", ErrUnsupported, brush.Kind)
@@ -5093,6 +5142,15 @@ func (r *sceneRenderer) cleanup() {
 		r.cleanups[i]()
 	}
 	r.cleanups = nil
+	if r.boldScratch != nil {
+		releaseBoldScratch(r.boldScratch)
+		r.boldScratch = nil
+	}
+	for i, sc := range r.boldWorkers {
+		releaseBoldScratch(sc)
+		r.boldWorkers[i] = nil
+	}
+	r.boldWorkers = nil
 }
 
 // reservePixels 线程安全地扣减同时存活的像素预算，与隔离表面及预乘缓存共用限额
@@ -5154,24 +5212,27 @@ func (r *sceneRenderer) acquireIsolatedSurface(bounds image.Rectangle, depth int
 // 返回: error 绘制或颜色转换错误
 func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output *image.NRGBA, bounds image.Rectangle, worker *sceneWorkerState) error {
 	samples := r.options.samples
-	surface.bounds = image.Rect(bounds.Min.X*samples, bounds.Min.Y*samples, bounds.Max.X*samples, bounds.Max.Y*samples)
-	surface.pixels = surface.pixels[:surface.bounds.Dx()*surface.bounds.Dy()]
-	subClip := surface.bounds
+	fullSubBounds := image.Rect(bounds.Min.X*samples, bounds.Min.Y*samples, bounds.Max.X*samples, bounds.Max.Y*samples)
+	subClip := fullSubBounds
 	if r.options.pageSubClip != nil {
 		subClip = subClip.Intersect(*r.options.pageSubClip)
 	}
-	hasContent := false
+	var contentBounds image.Rectangle
 	if !subClip.Empty() {
 		for _, node := range nodes {
-			if node.opacity != 0 && node.bounds.Overlaps(bounds) {
-				hasContent = true
-				break
+			if node.opacity != 0 {
+				if inter := node.bounds.Intersect(bounds); !inter.Empty() {
+					contentBounds = contentBounds.Union(inter)
+				}
 			}
 		}
 	}
+	hasContent := !contentBounds.Empty()
 	width := bounds.Dx()
 	tilePixels := uint64(width) * uint64(bounds.Dy())
 	if !hasContent {
+		surface.bounds = fullSubBounds
+		surface.pixels = surface.pixels[:surface.bounds.Dx()*surface.bounds.Dy()]
 		if err := r.chargeWorker(worker, tilePixels); err != nil {
 			return err
 		}
@@ -5227,20 +5288,50 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 		}
 		return nil
 	}
-	if r.options.background != (renderColor{}) {
-		bg := r.options.background
-		for i := range surface.pixels {
-			surface.pixels[i] = bg
+	renderBounds := bounds
+	if r.options.device == nil && contentBounds != bounds {
+		renderBounds = contentBounds
+		if bg := r.options.background; bg != (renderColor{}) {
+			scRGBTonePeak := r.options.hdrPeakNits
+			if scRGBTonePeak == 0 {
+				scRGBTonePeak = math.Float64frombits(r.sceneHDRPeakNits.Load())
+			}
+			outColor, err := r.resolveOutputColor(bg, scRGBTonePeak)
+			if err != nil {
+				return err
+			}
+			if outColor.A != 0 {
+				firstOff := (bounds.Min.Y-output.Rect.Min.Y)*output.Stride + (bounds.Min.X-output.Rect.Min.X)*4
+				firstRow := output.Pix[firstOff : firstOff+width*4]
+				for col := range width {
+					dstOff := col * 4
+					firstRow[dstOff] = outColor.R
+					firstRow[dstOff+1] = outColor.G
+					firstRow[dstOff+2] = outColor.B
+					firstRow[dstOff+3] = outColor.A
+				}
+				for y := bounds.Min.Y + 1; y < bounds.Max.Y; y++ {
+					outOff := (y-output.Rect.Min.Y)*output.Stride + (bounds.Min.X-output.Rect.Min.X)*4
+					copy(output.Pix[outOff:outOff+width*4], firstRow)
+				}
+			}
 		}
+	}
+	surface.bounds = image.Rect(renderBounds.Min.X*samples, renderBounds.Min.Y*samples, renderBounds.Max.X*samples, renderBounds.Max.Y*samples)
+	surface.pixels = surface.pixels[:surface.bounds.Dx()*surface.bounds.Dy()]
+	subClip = subClip.Intersect(surface.bounds)
+	if r.options.background != (renderColor{}) {
+		fillRenderColor(surface.pixels, r.options.background)
 	} else {
 		clear(surface.pixels)
 	}
 	for _, node := range nodes {
-		if err := r.draw(node, surface, bounds, subClip, nil, 0, 0, worker); err != nil {
+		if err := r.draw(node, surface, renderBounds, subClip, nil, 0, 0, worker); err != nil {
 			return err
 		}
 	}
-	if err := r.chargeWorker(worker, uint64(len(surface.pixels))); err != nil {
+	blankPixels := tilePixels - uint64(renderBounds.Dx())*uint64(renderBounds.Dy())
+	if err := r.chargeWorker(worker, uint64(len(surface.pixels))+blankPixels); err != nil {
 		return err
 	}
 	if r.options.outputColor == PrintColorGrayscale || r.options.outputColor == PrintColorMonochrome {
@@ -5248,8 +5339,13 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 			return err
 		}
 	}
+	renderWidth := renderBounds.Dx()
 	surfStride := surface.bounds.Dx()
-	factor := 1 / float64(samples*samples)
+	var rowColorsBuf [sceneTileSize]renderColor
+	rowColors := rowColorsBuf[:]
+	if renderWidth > len(rowColors) {
+		rowColors = make([]renderColor, renderWidth)
+	}
 	if r.options.device != nil {
 		hi, lo := bits.Mul64(tilePixels, r.options.device.pixelWork)
 		if hi != 0 {
@@ -5258,14 +5354,41 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 		if err := r.chargeWorker(worker, lo); err != nil {
 			return err
 		}
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			rowBase := (y - bounds.Min.Y) * samples * surfStride
-			for x := bounds.Min.X; x < bounds.Max.X; x++ {
-				colBase := (x - bounds.Min.X) * samples
-				var c renderColor
-				if samples == 1 {
-					c = surface.pixels[rowBase+colBase]
-				} else {
+		for y := renderBounds.Min.Y; y < renderBounds.Max.Y; y++ {
+			rowBase := (y - renderBounds.Min.Y) * samples * surfStride
+			switch samples {
+			case 1:
+				for col := range renderWidth {
+					if err := r.options.device.pixel(renderBounds.Min.X+col, y, surface.pixels[rowBase+col], r.options.space, r.options.outputColor); err != nil {
+						return err
+					}
+				}
+			case 2:
+				downsample2x2Row(rowColors[:renderWidth], surface.pixels[rowBase:], surfStride, renderWidth)
+				for col := range renderWidth {
+					if err := r.options.device.pixel(renderBounds.Min.X+col, y, rowColors[col], r.options.space, r.options.outputColor); err != nil {
+						return err
+					}
+				}
+			case 4:
+				downsample4x4Row(rowColors[:renderWidth], surface.pixels[rowBase:], surfStride, renderWidth)
+				for col := range renderWidth {
+					if err := r.options.device.pixel(renderBounds.Min.X+col, y, rowColors[col], r.options.space, r.options.outputColor); err != nil {
+						return err
+					}
+				}
+			case 8:
+				downsample8x8Row(rowColors[:renderWidth], surface.pixels[rowBase:], surfStride, renderWidth)
+				for col := range renderWidth {
+					if err := r.options.device.pixel(renderBounds.Min.X+col, y, rowColors[col], r.options.space, r.options.outputColor); err != nil {
+						return err
+					}
+				}
+			default:
+				factor := 1 / float64(samples*samples)
+				for col := range renderWidth {
+					colBase := col * samples
+					var c renderColor
 					for j := range samples {
 						row := surface.pixels[rowBase+j*surfStride+colBase : rowBase+j*surfStride+colBase+samples]
 						for _, p := range row {
@@ -5275,9 +5398,9 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 							c.a += p.a * factor
 						}
 					}
-				}
-				if err := r.options.device.pixel(x, y, c, r.options.space, r.options.outputColor); err != nil {
-					return err
+					if err := r.options.device.pixel(renderBounds.Min.X+col, y, c, r.options.space, r.options.outputColor); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -5292,46 +5415,28 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 	var lastC renderColor
 	var lastOut color.NRGBA
 	hasLast := false
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		rowBase := (y - bounds.Min.Y) * samples * surfStride
-		outOff := (y-output.Rect.Min.Y)*output.Stride + (bounds.Min.X-output.Rect.Min.X)*4
-		outRow := output.Pix[outOff : outOff+width*4]
-		for col := range width {
-			colBase := col * samples
-			var c renderColor
-			switch samples {
-			case 1:
-				c = pixels[rowBase+colBase]
-			case 4:
-				r0 := pixels[rowBase+colBase : rowBase+colBase+4]
-				r1 := pixels[rowBase+surfStride+colBase : rowBase+surfStride+colBase+4]
-				r2 := pixels[rowBase+2*surfStride+colBase : rowBase+2*surfStride+colBase+4]
-				r3 := pixels[rowBase+3*surfStride+colBase : rowBase+3*surfStride+colBase+4]
-				p0 := r0[0]
-				if p0 == r0[1] && p0 == r0[2] && p0 == r0[3] &&
-					p0 == r1[0] && p0 == r1[1] && p0 == r1[2] && p0 == r1[3] &&
-					p0 == r2[0] && p0 == r2[1] && p0 == r2[2] && p0 == r2[3] &&
-					p0 == r3[0] && p0 == r3[1] && p0 == r3[2] && p0 == r3[3] {
-					c = p0
-				} else {
-					c.r = (r0[0].r + r0[1].r + r0[2].r + r0[3].r +
-						r1[0].r + r1[1].r + r1[2].r + r1[3].r +
-						r2[0].r + r2[1].r + r2[2].r + r2[3].r +
-						r3[0].r + r3[1].r + r3[2].r + r3[3].r) * 0.0625
-					c.g = (r0[0].g + r0[1].g + r0[2].g + r0[3].g +
-						r1[0].g + r1[1].g + r1[2].g + r1[3].g +
-						r2[0].g + r2[1].g + r2[2].g + r2[3].g +
-						r3[0].g + r3[1].g + r3[2].g + r3[3].g) * 0.0625
-					c.b = (r0[0].b + r0[1].b + r0[2].b + r0[3].b +
-						r1[0].b + r1[1].b + r1[2].b + r1[3].b +
-						r2[0].b + r2[1].b + r2[2].b + r2[3].b +
-						r3[0].b + r3[1].b + r3[2].b + r3[3].b) * 0.0625
-					c.a = (r0[0].a + r0[1].a + r0[2].a + r0[3].a +
-						r1[0].a + r1[1].a + r1[2].a + r1[3].a +
-						r2[0].a + r2[1].a + r2[2].a + r2[3].a +
-						r3[0].a + r3[1].a + r3[2].a + r3[3].a) * 0.0625
-				}
-			default:
+	for y := renderBounds.Min.Y; y < renderBounds.Max.Y; y++ {
+		rowBase := (y - renderBounds.Min.Y) * samples * surfStride
+		outOff := (y-output.Rect.Min.Y)*output.Stride + (renderBounds.Min.X-output.Rect.Min.X)*4
+		outRow := output.Pix[outOff : outOff+renderWidth*4]
+		var srcColors []renderColor
+		switch samples {
+		case 1:
+			srcColors = pixels[rowBase : rowBase+renderWidth]
+		case 2:
+			downsample2x2Row(rowColors[:renderWidth], pixels[rowBase:], surfStride, renderWidth)
+			srcColors = rowColors[:renderWidth]
+		case 4:
+			downsample4x4Row(rowColors[:renderWidth], pixels[rowBase:], surfStride, renderWidth)
+			srcColors = rowColors[:renderWidth]
+		case 8:
+			downsample8x8Row(rowColors[:renderWidth], pixels[rowBase:], surfStride, renderWidth)
+			srcColors = rowColors[:renderWidth]
+		default:
+			factor := 1 / float64(samples*samples)
+			for col := range renderWidth {
+				colBase := col * samples
+				var c renderColor
 				for j := range samples {
 					row := pixels[rowBase+j*surfStride+colBase : rowBase+j*surfStride+colBase+samples]
 					for _, p := range row {
@@ -5341,7 +5446,11 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 						c.a += p.a * factor
 					}
 				}
+				rowColors[col] = c
 			}
+			srcColors = rowColors[:renderWidth]
+		}
+		for col, c := range srcColors {
 			if c == (renderColor{}) {
 				continue
 			}
@@ -5451,52 +5560,98 @@ func sceneRegionEdgeCost(region rasterRegion, minY, maxY float64) uint64 {
 	return count
 }
 
-// renderAxisAlignedClipRect 判断裁剪区域是否等价于单个轴对齐矩形，并返回与subClip求交后的精确子像素矩形
-// 入参: region 已准备的裁剪区域, aliased 裁剪区域是否采用粗像素空间, samples 线性采样倍率, subClip 当前有效子像素半开裁剪范围
-// 返回: image.Rectangle 收缩后的精确子像素半开裁剪范围, bool 是否可直接以矩形边界替代掩模光栅化
-func renderAxisAlignedClipRect(region rasterRegion, aliased bool, samples int, subClip image.Rectangle) (image.Rectangle, bool) {
+// sceneRegionEdgeCostIndexed 借助可选预建Y轴区间索引统计落入当前图块纵范围的非水平边数
+// 入参: region 采样空间区域, idx 可选Y轴区间索引, minY 图块纵范围下界, maxY 图块纵范围上界
+// 返回: uint64 落入当前图块纵范围的边数
+func sceneRegionEdgeCostIndexed(region rasterRegion, idx *rasterRegionYIndex, minY, maxY float64) uint64 {
+	if idx == nil {
+		return sceneRegionEdgeCost(region, minY, maxY)
+	}
+	if idx.maxY <= minY || idx.minY >= maxY {
+		return 0
+	}
+	edges := idx.edges
+	start := sort.Search(len(edges), func(i int) bool { return idx.prefixMaxY[i] > minY })
+	end := sort.Search(len(edges), func(i int) bool { return edges[i].a.Y >= maxY })
+	var count uint64
+	for i := start; i < end; i++ {
+		if edges[i].b.Y > minY {
+			count++
+		}
+	}
+	return count
+}
+
+// extractAxisAlignedRect 识别区域是否等价于单个闭合轴对齐矩形，供准备阶段预计算并复用
+// 入参: region 已准备的采样空间区域
+// 返回: sceneAxisRect 解析矩形元数据，valid为false表示非轴对齐矩形
+func extractAxisAlignedRect(region rasterRegion) sceneAxisRect {
+	if region.rule != GeometryEvenOdd && region.rule != GeometryNonZero {
+		return sceneAxisRect{}
+	}
 	var vEdges [2]geometryEdge
 	count := 0
 	for _, edge := range region.edges {
 		if !finite4(edge.start.X, edge.start.Y, edge.end.X, edge.end.Y) {
-			return image.Rectangle{}, false
+			return sceneAxisRect{}
 		}
 		if edge.start.Y == edge.end.Y {
 			continue
 		}
 		if edge.start.X != edge.end.X || count >= 2 {
-			return image.Rectangle{}, false
+			return sceneAxisRect{}
 		}
 		vEdges[count] = edge
 		count++
 	}
 	if count == 0 {
-		return image.Rectangle{}, true
+		return sceneAxisRect{valid: true, empty: true}
 	}
 	if count != 2 {
-		return image.Rectangle{}, false
+		return sceneAxisRect{}
 	}
 	e0, e1 := vEdges[0], vEdges[1]
 	if (e0.start.Y < e0.end.Y) == (e1.start.Y < e1.end.Y) {
-		return image.Rectangle{}, false
+		return sceneAxisRect{}
 	}
 	y0Lo, y0Hi := min(e0.start.Y, e0.end.Y), max(e0.start.Y, e0.end.Y)
 	y1Lo, y1Hi := min(e1.start.Y, e1.end.Y), max(e1.start.Y, e1.end.Y)
 	if y0Lo != y1Lo || y0Hi != y1Hi {
-		return image.Rectangle{}, false
+		return sceneAxisRect{}
 	}
 	xLo, xHi := min(e0.start.X, e1.start.X), max(e0.start.X, e1.start.X)
 	if xLo >= xHi {
-		return image.Rectangle{}, true
+		return sceneAxisRect{valid: true, empty: true}
+	}
+	return sceneAxisRect{xLo: xLo, xHi: xHi, yLo: y0Lo, yHi: y0Hi, valid: true}
+}
+
+// axisAlignedRectSubClip 将已识别的轴对齐矩形解析换算并与subClip求交得到精确子像素半开范围
+// 入参: rect 已识别的轴对齐矩形, aliased 区域是否采用粗像素空间, samples 线性采样倍率, subClip 当前有效子像素半开裁剪范围
+// 返回: image.Rectangle 精确子像素半开覆盖范围
+func axisAlignedRectSubClip(rect sceneAxisRect, aliased bool, samples int, subClip image.Rectangle) image.Rectangle {
+	if rect.empty || subClip.Empty() {
+		return image.Rectangle{}
 	}
 	if !aliased || samples == 1 {
-		x0, x1 := renderSubClipInterval(xLo, xHi, subClip.Min.X, subClip.Max.X)
-		y0, y1 := renderSubClipInterval(y0Lo, y0Hi, subClip.Min.Y, subClip.Max.Y)
-		return image.Rect(x0, y0, x1, y1), true
+		x0, x1 := renderSubClipInterval(rect.xLo, rect.xHi, subClip.Min.X, subClip.Max.X)
+		y0, y1 := renderSubClipInterval(rect.yLo, rect.yHi, subClip.Min.Y, subClip.Max.Y)
+		return image.Rect(x0, y0, x1, y1)
 	}
-	cx0, cx1 := renderSubClipInterval(xLo, xHi, renderFloorDiv(subClip.Min.X, samples), renderCeilDiv(subClip.Max.X, samples))
-	cy0, cy1 := renderSubClipInterval(y0Lo, y0Hi, renderFloorDiv(subClip.Min.Y, samples), renderCeilDiv(subClip.Max.Y, samples))
-	return image.Rect(cx0*samples, cy0*samples, cx1*samples, cy1*samples).Intersect(subClip), true
+	cx0, cx1 := renderSubClipInterval(rect.xLo, rect.xHi, renderFloorDiv(subClip.Min.X, samples), renderCeilDiv(subClip.Max.X, samples))
+	cy0, cy1 := renderSubClipInterval(rect.yLo, rect.yHi, renderFloorDiv(subClip.Min.Y, samples), renderCeilDiv(subClip.Max.Y, samples))
+	return image.Rect(cx0*samples, cy0*samples, cx1*samples, cy1*samples).Intersect(subClip)
+}
+
+// renderAxisAlignedClipRect 判断裁剪区域是否等价于单个轴对齐矩形，并返回与subClip求交后的精确子像素矩形
+// 入参: region 已准备的裁剪区域, aliased 裁剪区域是否采用粗像素空间, samples 线性采样倍率, subClip 当前有效子像素半开裁剪范围
+// 返回: image.Rectangle 收缩后的精确子像素半开裁剪范围, bool 是否可直接以矩形边界替代掩模光栅化
+func renderAxisAlignedClipRect(region rasterRegion, aliased bool, samples int, subClip image.Rectangle) (image.Rectangle, bool) {
+	rect := extractAxisAlignedRect(region)
+	if !rect.valid {
+		return image.Rectangle{}, false
+	}
+	return axisAlignedRectSubClip(rect, aliased, samples, subClip), true
 }
 
 // sceneIntersectAlphaMask 将目标二值覆盖掩模与父级裁剪掩模就地求交，交集范围外全部清零
@@ -5558,7 +5713,8 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 	childClip := subClip
 	childClipMask := clipMask
 	if !isolated && node.clip != nil {
-		if rectClip, ok := renderAxisAlignedClipRect(*node.clip, node.aliased, samples, subClip); ok {
+		if node.clipRect.valid {
+			rectClip := axisAlignedRectSubClip(node.clipRect, node.aliased, samples, subClip)
 			if rectClip.Empty() {
 				return nil
 			}
@@ -5572,13 +5728,17 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 			if node.aliased {
 				minY, maxY = float64(nodeTile.Min.Y), float64(nodeTile.Max.Y)
 			}
-			if err := r.chargeWorker(worker, uint64(clipSub.Dx())*uint64(clipSub.Dy())+sceneRegionEdgeCost(*node.clip, minY, maxY)); err != nil {
+			if err := r.chargeWorker(worker, uint64(clipSub.Dx())*uint64(clipSub.Dy())+sceneRegionEdgeCostIndexed(*node.clip, node.clipIndex, minY, maxY)); err != nil {
 				return err
 			}
 			for len(worker.clipStack) <= clipDepth {
 				worker.clipStack = append(worker.clipStack, &image.Alpha{})
 			}
-			localMask, err := r.coverageScratch([]rasterRegion{*node.clip}, node.aliased, clipSub, worker.clipStack[clipDepth], worker)
+			var clipIndices []*rasterRegionYIndex
+			if node.clipIndex != nil {
+				clipIndices = []*rasterRegionYIndex{node.clipIndex}
+			}
+			localMask, err := r.coverageScratchIndexed([]rasterRegion{*node.clip}, clipIndices, node.aliased, clipSub, worker.clipStack[clipDepth], worker)
 			if err != nil {
 				return err
 			}
@@ -5610,7 +5770,8 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 		childClipMask = nil
 	}
 	scale := float64(samples)
-	for _, paint := range node.paints {
+	for i := range node.paints {
+		paint := &node.paints[i]
 		paintTile := paint.bounds.Intersect(drawBounds)
 		if paintTile.Empty() {
 			continue
@@ -5619,32 +5780,123 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 		if subBounds.Empty() {
 			continue
 		}
+		if paint.axisRect.valid {
+			fillRect := axisAlignedRectSubClip(paint.axisRect, paint.aliased, samples, subBounds)
+			if fillRect.Empty() {
+				continue
+			}
+			minY, maxY := float64(subBounds.Min.Y), float64(subBounds.Max.Y)
+			if paint.aliased {
+				minY, maxY = float64(paintTile.Min.Y), float64(paintTile.Max.Y)
+			}
+			var edgeCost uint64
+			if !paint.axisRect.empty && paint.axisRect.yLo < maxY && paint.axisRect.yHi > minY {
+				edgeCost = 2
+			}
+			if err := r.chargeWorker(worker, uint64(subBounds.Dx())*uint64(subBounds.Dy())+edgeCost); err != nil {
+				return err
+			}
+			if childClipMask == nil {
+				switch {
+				case paint.solid:
+					err = surface.fillRectSolid(fillRect, paint.solidColor)
+				case paint.gradient != nil:
+					err = surface.fillRectGradient(fillRect, scale, paint.gradient)
+				case paint.image != nil:
+					err = surface.fillRectImage(fillRect, scale, paint.image, &worker.imageCache, r.concurrent)
+				case paint.visualTile != nil:
+					err = surface.fillRectVisualTile(fillRect, scale, paint.visualTile)
+				case paint.sampleCached != nil:
+					var lock *sync.Mutex
+					if paint.visual && r.concurrent {
+						lock = &r.visualMu
+					}
+					err = surface.fillRectSampleCached(fillRect, scale, paint.sampleCached, &worker.imageCache, lock)
+				default:
+					var lock *sync.Mutex
+					if paint.visual && r.concurrent {
+						lock = &r.visualMu
+					}
+					err = surface.fillRectSample(fillRect, scale, paint.sample, lock)
+				}
+			} else {
+				maskedRect := fillRect.Intersect(childClipMask.Rect)
+				if maskedRect.Empty() {
+					continue
+				}
+				mOff := (maskedRect.Min.Y-childClipMask.Rect.Min.Y)*childClipMask.Stride + (maskedRect.Min.X - childClipMask.Rect.Min.X)
+				subMask := &image.Alpha{Pix: childClipMask.Pix[mOff:], Stride: childClipMask.Stride, Rect: maskedRect}
+				switch {
+				case paint.solid:
+					err = surface.paintBinarySolid(subMask, paint.solidColor)
+				case paint.gradient != nil:
+					err = surface.paintBinaryGradient(subMask, scale, paint.gradient)
+				case paint.image != nil:
+					err = surface.paintBinaryImage(subMask, scale, paint.image, &worker.imageCache, r.concurrent)
+				case paint.visualTile != nil:
+					err = surface.paintBinaryVisualTile(subMask, scale, paint.visualTile)
+				case paint.sampleCached != nil:
+					var lock *sync.Mutex
+					if paint.visual && r.concurrent {
+						lock = &r.visualMu
+					}
+					err = surface.paintBinarySampleCached(subMask, scale, paint.sampleCached, &worker.imageCache, lock)
+				default:
+					var lock *sync.Mutex
+					if paint.visual && r.concurrent {
+						lock = &r.visualMu
+					}
+					err = surface.paintBinarySample(subMask, scale, paint.sample, lock)
+				}
+			}
+			if err != nil {
+				return err
+			}
+			continue
+		}
 		regions := paint.regions
+		indices := paint.regionIndices
 		if len(paint.regionBounds) == len(paint.regions) {
 			filtered := worker.regions[:0]
-			for i, rb := range paint.regionBounds {
+			var filteredIdx []*rasterRegionYIndex
+			hasIdx := len(indices) == len(paint.regions)
+			if hasIdx {
+				filteredIdx = worker.regionIndices[:0]
+			}
+			for j, rb := range paint.regionBounds {
 				if rb.Overlaps(paintTile) {
-					filtered = append(filtered, paint.regions[i])
+					filtered = append(filtered, paint.regions[j])
+					if hasIdx {
+						filteredIdx = append(filteredIdx, indices[j])
+					}
 				}
 			}
 			worker.regions = filtered
+			if hasIdx {
+				worker.regionIndices = filteredIdx
+			}
 			if len(filtered) == 0 {
 				continue
 			}
 			regions = filtered
+			indices = filteredIdx
 		}
 		minY, maxY := float64(subBounds.Min.Y), float64(subBounds.Max.Y)
 		if paint.aliased {
 			minY, maxY = float64(paintTile.Min.Y), float64(paintTile.Max.Y)
 		}
 		var edgeCost uint64
-		for _, region := range regions {
-			edgeCost += sceneRegionEdgeCost(region, minY, maxY)
+		for j, region := range regions {
+			var idx *rasterRegionYIndex
+			if j < len(indices) {
+				idx = indices[j]
+			}
+			edgeCost += sceneRegionEdgeCostIndexed(region, idx, minY, maxY)
 		}
 		if err := r.chargeWorker(worker, uint64(subBounds.Dx())*uint64(subBounds.Dy())+edgeCost); err != nil {
 			return err
 		}
-		mask, err := r.coverageScratch(regions, paint.aliased, subBounds, &worker.mask, worker)
+		mask, err := r.coverageScratchIndexed(regions, indices, paint.aliased, subBounds, &worker.mask, worker)
 		if err != nil {
 			return err
 		}
@@ -5658,6 +5910,8 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 			err = surface.paintBinaryGradient(mask, scale, paint.gradient)
 		case paint.image != nil:
 			err = surface.paintBinaryImage(mask, scale, paint.image, &worker.imageCache, r.concurrent)
+		case paint.visualTile != nil:
+			err = surface.paintBinaryVisualTile(mask, scale, paint.visualTile)
 		case paint.sampleCached != nil:
 			var lock *sync.Mutex
 			if paint.visual && r.concurrent {
@@ -5695,6 +5949,13 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 // 入参: regions 取并集的绘制区域, aliased 是否使用输出像素中心, bounds 子像素裁剪范围, dst 输出掩模缓冲, worker 工作Goroutine独占状态
 // 返回: *image.Alpha 仅含零和满覆盖的掩模, error 光栅化错误
 func (r *sceneRenderer) coverageScratch(regions []rasterRegion, aliased bool, bounds image.Rectangle, dst *image.Alpha, worker *sceneWorkerState) (*image.Alpha, error) {
+	return r.coverageScratchIndexed(regions, nil, aliased, bounds, dst, worker)
+}
+
+// coverageScratchIndexed 使用可选预建Y轴区间索引生成统一采样空间的二值掩模并复用工作Goroutine缓冲
+// 入参: regions 取并集的绘制区域, indices 与regions对齐的可选Y轴区间索引切片, aliased 是否使用输出像素中心, bounds 子像素裁剪范围, dst 输出掩模缓冲, worker 工作Goroutine独占状态
+// 返回: *image.Alpha 仅含零和满覆盖的掩模, error 光栅化错误
+func (r *sceneRenderer) coverageScratchIndexed(regions []rasterRegion, indices []*rasterRegionYIndex, aliased bool, bounds image.Rectangle, dst *image.Alpha, worker *sceneWorkerState) (*image.Alpha, error) {
 	samples := r.options.samples
 	coarse := bounds
 	if aliased {
@@ -5716,7 +5977,11 @@ func (r *sceneRenderer) coverageScratch(regions []rasterRegion, aliased bool, bo
 		if mask == nil {
 			target = coarseDst
 		}
-		part, err := rasterRegionsCoverageBudget(regions[first:last], coarse, true, 1, maxPixels, maxEdges, maxWork, target, scratch)
+		var subIdx []*rasterRegionYIndex
+		if first < len(indices) {
+			subIdx = indices[first:min(last, len(indices))]
+		}
+		part, err := rasterRegionsCoverageBudgetIndexed(regions[first:last], subIdx, coarse, true, 1, maxPixels, maxEdges, maxWork, target, scratch)
 		if err != nil {
 			return nil, err
 		}
@@ -5790,20 +6055,38 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 		if node.aliased {
 			minY, maxY = float64(compTile.Min.Y), float64(compTile.Max.Y)
 		}
-		cost += sceneRegionEdgeCost(*node.clip, minY, maxY)
+		if node.clipRect.valid {
+			if !node.clipRect.empty && node.clipRect.yLo < maxY && node.clipRect.yHi > minY {
+				cost += 2
+			}
+		} else {
+			cost += sceneRegionEdgeCostIndexed(*node.clip, node.clipIndex, minY, maxY)
+		}
 	}
 	if err := r.chargeWorker(worker, cost); err != nil {
 		return err
 	}
 	var clip *image.Alpha
 	if node.clip != nil {
-		var err error
-		clip, err = r.coverageScratch([]rasterRegion{*node.clip}, node.aliased, subBounds, &worker.clip, worker)
-		if err != nil {
-			return err
-		}
-		if parentClip != nil {
-			sceneIntersectAlphaMask(clip, parentClip)
+		if node.clipRect.valid {
+			subBounds = axisAlignedRectSubClip(node.clipRect, node.aliased, samples, subBounds)
+			if subBounds.Empty() {
+				return nil
+			}
+			clip = parentClip
+		} else {
+			var clipIndices []*rasterRegionYIndex
+			if node.clipIndex != nil {
+				clipIndices = []*rasterRegionYIndex{node.clipIndex}
+			}
+			var err error
+			clip, err = r.coverageScratchIndexed([]rasterRegion{*node.clip}, clipIndices, node.aliased, subBounds, &worker.clip, worker)
+			if err != nil {
+				return err
+			}
+			if parentClip != nil {
+				sceneIntersectAlphaMask(clip, parentClip)
+			}
 		}
 	} else if parentClip != nil {
 		clip = parentClip
@@ -5822,36 +6105,9 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 			dstRow := target.pixels[tOff : tOff+width]
 			if clip != nil {
 				cOff := (y-clip.Rect.Min.Y)*clip.Stride + (subBounds.Min.X - clip.Rect.Min.X)
-				clipRow := clip.Pix[cOff : cOff+width]
-				for col, m := range clipRow {
-					if m == 0 {
-						continue
-					}
-					src := srcRow[col]
-					if src.a == 0 {
-						continue
-					}
-					if src.a == 1 {
-						dstRow[col] = src
-					} else {
-						rem := 1 - src.a
-						dst := dstRow[col]
-						dstRow[col] = renderColor{src.r + dst.r*rem, src.g + dst.g*rem, src.b + dst.b*rem, src.a + dst.a*rem}
-					}
-				}
+				sourceOverRowMaskSRGB(dstRow, srcRow, clip.Pix[cOff:cOff+width])
 			} else {
-				for col, src := range srcRow {
-					if src.a == 0 {
-						continue
-					}
-					if src.a == 1 {
-						dstRow[col] = src
-					} else {
-						rem := 1 - src.a
-						dst := dstRow[col]
-						dstRow[col] = renderColor{src.r + dst.r*rem, src.g + dst.g*rem, src.b + dst.b*rem, src.a + dst.a*rem}
-					}
-				}
+				sourceOverRowSRGB(dstRow, srcRow)
 			}
 		}
 		return nil

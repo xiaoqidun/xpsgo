@@ -3,6 +3,6 @@ module github.com/xiaoqidun/xpsgo
 go 1.26.0
 
 require (
-	github.com/xiaoqidun/gfxgo v1.0.10
-	github.com/xiaoqidun/jxrgo v1.0.7
+	github.com/xiaoqidun/gfxgo v1.0.11
+	github.com/xiaoqidun/jxrgo v1.0.8
 )

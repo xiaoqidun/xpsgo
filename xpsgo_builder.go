@@ -137,6 +137,7 @@ type ImageEncodeOptions struct {
 }
 
 // AddImageOptions 设置原始图像字节嵌入时的去重等选项
+// Deduplicate为true时按内容摘要在启用去重的调用之间复用已落盘资源，为false时直接写入且不计算内容摘要
 type AddImageOptions struct {
 	Deduplicate bool
 }

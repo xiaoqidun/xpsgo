@@ -3416,6 +3416,7 @@ func (r *sceneRenderer) visualBrush(brush *Brush, transform Matrix, aliased bool
 			return nil, tileErr
 		} else if ok {
 			r.brushMeta.visual = false
+			r.brushMeta.visualTile = tiled
 			r.brushMeta.sampleCached = tiled.sampleCached
 			return tiled.sample, nil
 		}
