@@ -2602,7 +2602,7 @@ func (s *imageSampler) sampleSourceComponents(x, y int, jxrCache *jxrRowCache) (
 	alpha, channels, jxrLinear, colorLinear := 1.0, imageColorChannels(s.image), false, false
 	if source := s.image.jxr; source != nil {
 		var err error
-		if jxrCache != nil {
+		if jxrCache != nil && source.direct == nil {
 			alpha, err = jxrCache.sample(source, x, y, components[:], s.jxrMode, s.jxrKey)
 		} else {
 			switch s.jxrMode {
@@ -2734,7 +2734,7 @@ func (s *imageSampler) initGrayLUT() {
 // 入参: x 源横坐标, y 源纵坐标, jxrCache 可选JPEG XR滑动行缓存
 // 返回: renderColor 合成空间颜色, error 颜色或通道错误
 func (s *imageSampler) pixelColorWithCache(x, y int, jxrCache *jxrRowCache) (renderColor, error) {
-	if s.image.jxr == nil && s.image.native == nil && s.convert == nil && (s.space == renderSRGB || s.space == renderScRGB) {
+	if (s.image.jxr == nil || s.image.jxr.direct != nil) && s.image.native == nil && s.convert == nil && (s.space == renderSRGB || s.space == renderScRGB) {
 		if s.image.transform == nil && s.cicp == nil && s.toneMapPeak == 0 && !s.image.linear {
 			switch src := s.image.pixels.(type) {
 			case *image.NRGBA:
@@ -2913,7 +2913,7 @@ func (s *imageSampler) pixelColorWithCache(x, y int, jxrCache *jxrRowCache) (ren
 // 入参: source JPEG XR图像视图
 // 返回: bool 是否含非无符号扩展范围颜色通道
 func jxrHasExtendedFormat(source *jxrImage) bool {
-	if source == nil {
+	if source == nil || source.direct != nil {
 		return false
 	}
 	for i := range source.channels {

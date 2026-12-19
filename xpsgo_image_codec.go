@@ -57,10 +57,11 @@ type jxrLinearKey struct {
 	hdrPeakNits float64
 }
 
-// jxrImage 保存独立解码图像的原生通道与按需缓存读取器，取样时处理非预乘，不复制整幅像素
+// jxrImage 保存独立解码图像的原生通道、八位直出图像与按需缓存读取器，取样时处理非预乘，不复制整幅像素
 type jxrImage struct {
 	bounds        image.Rectangle
 	raster        *jxrgo.Raster
+	direct        image.Image
 	info          jxrgo.Info
 	components    [iccMaxChannels + 1]jxrgo.Component
 	limits        jxrgo.Limits
@@ -314,10 +315,64 @@ func jxrDecodeOptions(workers int, limits jxrgo.Limits, part string, warning fun
 	return opts
 }
 
-// decodeJXRImageWithWarning 按警告回调使用JXRGo重建主图原生分量并完整保留内嵌ICC及CICP元数据
+// jxrCanDirect8 判断JPEG XR主图是否严格满足jxrgo.DecodeContext零中间NRGBA64无损直出八位标准图像的条件
+// 入参: info 已方向变换的主图元数据, imageIndex 选中的图像目录索引
+// 返回: bool 是否可安全直出*image.Gray、*image.RGBA或*image.NRGBA
+func jxrCanDirect8(info jxrgo.Info, imageIndex int) bool {
+	if imageIndex != 0 || len(info.ICCProfile) != 0 || info.ColorEncoding != nil || info.Linear || info.Premultiplied || info.ColorHint == jxrgo.ColorHintUnspecified {
+		return false
+	}
+	if info.Bounds.Empty() || info.Bounds.Min != (image.Point{}) {
+		return false
+	}
+	switch info.ColorSpace {
+	case jxrgo.ColorGray:
+		if info.Channels != 1 {
+			return false
+		}
+	case jxrgo.ColorRGB:
+		if info.Channels != 3 {
+			return false
+		}
+	default:
+		return false
+	}
+	stride := info.Channels
+	if info.Alpha {
+		stride++
+	}
+	if len(info.Components) != stride {
+		return false
+	}
+	for _, comp := range info.Components {
+		if comp.Format != jxrgo.SampleUnsigned || comp.Inverted || comp.Precision != 8 || comp.XStep != 1 || comp.YStep != 1 || comp.Bounds != info.Bounds {
+			return false
+		}
+		if comp.XPositionKnown && comp.XOffset != 0 || comp.YPositionKnown && comp.YOffset != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// decodeJXRImageWithWarning 按警告回调使用JXRGo重建主图，对八位无符号灰度/RGB/非预乘RGBA直出紧凑标准图像，其余保留原生栅格与ICC/CICP元数据
 // 入参: ctx 已规范化取消Context, data JPEG XR文件, maxPixels 剩余RGBA64等价容量, maxBytes 调用方图像字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: *rasterImage 独立原生图像, error 数据、能力、资源或取消错误
 func decodeJXRImageWithWarning(ctx context.Context, data []byte, maxPixels, maxBytes uint64, part string, warning func(Diagnostic)) (*rasterImage, error) {
+	return decodeJXRImageCore(ctx, data, maxPixels, maxBytes, part, warning, true)
+}
+
+// decodeJXRRasterWithWarning 强制重建原生*jxrgo.Raster供无损重编码使用，完整保留原始多通道与编码提示元数据
+// 入参: ctx 已规范化取消Context, data JPEG XR文件, maxPixels 剩余RGBA64等价容量, maxBytes 调用方图像字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
+// 返回: *rasterImage 携带原生jxrgo.Raster的图像, error 数据、能力、资源或取消错误
+func decodeJXRRasterWithWarning(ctx context.Context, data []byte, maxPixels, maxBytes uint64, part string, warning func(Diagnostic)) (*rasterImage, error) {
+	return decodeJXRImageCore(ctx, data, maxPixels, maxBytes, part, warning, false)
+}
+
+// decodeJXRImageCore 统一执行JPEG XR容器校验、预算检查、八位直出优化及原生栅格回退解码
+// 入参: ctx 已规范化取消Context, data JPEG XR文件, maxPixels 剩余RGBA64等价容量, maxBytes 调用方图像字节上限, part 所属图像部件URI, warning 非标准恢复警告回调, allowDirect8 是否启用八位直出路径
+// 返回: *rasterImage 独立解码图像, error 数据、能力、资源或取消错误
+func decodeJXRImageCore(ctx context.Context, data []byte, maxPixels, maxBytes uint64, part string, warning func(Diagnostic), allowDirect8 bool) (*rasterImage, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -376,6 +431,41 @@ func decodeJXRImageWithWarning(ctx context.Context, data []byte, maxPixels, maxB
 	count := uint64(info.Bounds.Dx()) * uint64(info.Bounds.Dy())
 	if info.Bounds.Min != (image.Point{}) || info.Bounds.Empty() || info.Bounds.Dx() > rasterMaxDimension || info.Bounds.Dy() > rasterMaxDimension || count > maxPixels/units {
 		return nil, fmt.Errorf("%w: JPEG XR document pixel capacity", ErrLimit)
+	}
+	if allowDirect8 && jxrCanDirect8(info, imageIndex) {
+		directImg, derr := decoder.DecodeDisplay(ctx)
+		if derr != nil {
+			return nil, jxrImageError(derr)
+		}
+		_ = decoder.Close()
+		switch directImg.(type) {
+		case *image.Gray, *image.RGBA, *image.NRGBA:
+			if err := checkContext(ctx); err != nil {
+				return nil, err
+			}
+			view := &jxrImage{
+				bounds:   info.Bounds,
+				direct:   directImg,
+				info:     info,
+				limits:   limits,
+				channels: info.Channels,
+				alpha:    info.Alpha,
+				units:    units,
+			}
+			flush()
+			return &rasterImage{
+				pixels:      directImg,
+				jxr:         view,
+				dpi:         Point{info.Resolution.X, info.Resolution.Y},
+				channels:    info.Channels,
+				srgb:        info.ColorHint == jxrgo.ColorHintSRGB,
+				colorSpace:  jxrImageColorSpace(info.ColorSpace),
+				hasAlpha:    info.Alpha,
+				bitDepth:    8,
+				orientation: jxrEXIFOrientation(info.Orientation),
+			}, nil
+		}
+		return decodeJXRImageCore(ctx, data, maxPixels, maxBytes, part, warning, false)
 	}
 	var raster *jxrgo.Raster
 	if imageIndex == 0 {
@@ -578,6 +668,9 @@ func jxrSampleComponent(comp jxrgo.Component, x, y int, bounds image.Rectangle) 
 // 入参: key 线性读取配置键
 // 返回: *jxrgo.LinearReader 只读并发安全的线性读取器, error 构建失败错误
 func (source *jxrImage) getLinearReader(key jxrLinearKey) (*jxrgo.LinearReader, error) {
+	if source.raster == nil {
+		return nil, fmt.Errorf("%w: JPEG XR linear reader requires native raster", ErrUnsupported)
+	}
 	source.readerMu.Lock()
 	defer source.readerMu.Unlock()
 	if reader := source.linearReaders[key]; reader != nil {
@@ -606,6 +699,9 @@ func (source *jxrImage) getLinearReader(key jxrLinearKey) (*jxrgo.LinearReader, 
 // getRGBReader 线程安全地复用或懒创建JXRGo设备域非线性RGB读取器
 // 返回: *jxrgo.RGBReader 只读并发安全的设备RGB读取器, error 构建失败错误
 func (source *jxrImage) getRGBReader() (*jxrgo.RGBReader, error) {
+	if source.raster == nil {
+		return nil, fmt.Errorf("%w: JPEG XR RGB reader requires native raster", ErrUnsupported)
+	}
 	source.readerMu.Lock()
 	defer source.readerMu.Unlock()
 	if source.rgbReader != nil {
@@ -711,6 +807,38 @@ func (source *jxrImage) readRow4(read func(context.Context, int, []float64) erro
 // 入参: x, y 像素位置, components 颜色分量缓冲区
 // 返回: float64 有限且归一化的透明度, error 取样或数值错误
 func (source *jxrImage) sample(x, y int, components []float64) (float64, error) {
+	if source.direct != nil {
+		switch img := source.direct.(type) {
+		case *image.Gray:
+			if x < img.Rect.Min.X || x >= img.Rect.Max.X || y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
+				return 0, fmt.Errorf("%w: JPEG XR sample coordinates", ErrInvalid)
+			}
+			components[0] = imageByteToUnit[img.Pix[(y-img.Rect.Min.Y)*img.Stride+(x-img.Rect.Min.X)]]
+			return 1, nil
+		case *image.RGBA:
+			if x < img.Rect.Min.X || x >= img.Rect.Max.X || y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
+				return 0, fmt.Errorf("%w: JPEG XR sample coordinates", ErrInvalid)
+			}
+			off := (y-img.Rect.Min.Y)*img.Stride + (x-img.Rect.Min.X)*4
+			components[0] = imageByteToUnit[img.Pix[off]]
+			components[1] = imageByteToUnit[img.Pix[off+1]]
+			components[2] = imageByteToUnit[img.Pix[off+2]]
+			return 1, nil
+		case *image.NRGBA:
+			if x < img.Rect.Min.X || x >= img.Rect.Max.X || y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
+				return 0, fmt.Errorf("%w: JPEG XR sample coordinates", ErrInvalid)
+			}
+			off := (y-img.Rect.Min.Y)*img.Stride + (x-img.Rect.Min.X)*4
+			if source.channels == 1 {
+				components[0] = imageByteToUnit[img.Pix[off]]
+			} else {
+				components[0] = imageByteToUnit[img.Pix[off]]
+				components[1] = imageByteToUnit[img.Pix[off+1]]
+				components[2] = imageByteToUnit[img.Pix[off+2]]
+			}
+			return imageByteToUnit[img.Pix[off+3]], nil
+		}
+	}
 	alpha := 1.0
 	if source.alpha {
 		var value float64
@@ -798,6 +926,59 @@ func (source *jxrImage) readRow(y int, buf *jxrRowBuffer) error {
 		} else {
 			buf.alpha = buf.alpha[:width]
 		}
+	}
+	if source.direct != nil {
+		switch img := source.direct.(type) {
+		case *image.Gray:
+			if y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
+				return fmt.Errorf("%w: JPEG XR row coordinates", ErrInvalid)
+			}
+			srcRow := img.Pix[(y-img.Rect.Min.Y)*img.Stride : (y-img.Rect.Min.Y)*img.Stride+width]
+			dst0 := buf.channels[0][:width]
+			for x, v := range srcRow {
+				dst0[x] = imageByteToUnit[v]
+			}
+			return nil
+		case *image.RGBA:
+			if y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
+				return fmt.Errorf("%w: JPEG XR row coordinates", ErrInvalid)
+			}
+			srcRow := img.Pix[(y-img.Rect.Min.Y)*img.Stride : (y-img.Rect.Min.Y)*img.Stride+width*4]
+			dst0, dst1, dst2 := buf.channels[0][:width], buf.channels[1][:width], buf.channels[2][:width]
+			for x := range width {
+				off := x * 4
+				dst0[x] = imageByteToUnit[srcRow[off]]
+				dst1[x] = imageByteToUnit[srcRow[off+1]]
+				dst2[x] = imageByteToUnit[srcRow[off+2]]
+			}
+			return nil
+		case *image.NRGBA:
+			if y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
+				return fmt.Errorf("%w: JPEG XR row coordinates", ErrInvalid)
+			}
+			srcRow := img.Pix[(y-img.Rect.Min.Y)*img.Stride : (y-img.Rect.Min.Y)*img.Stride+width*4]
+			alphaRow := buf.alpha[:width]
+			if source.channels == 1 {
+				dst0 := buf.channels[0][:width]
+				for x := range width {
+					off := x * 4
+					dst0[x] = imageByteToUnit[srcRow[off]]
+					alphaRow[x] = imageByteToUnit[srcRow[off+3]]
+				}
+			} else {
+				dst0, dst1, dst2 := buf.channels[0][:width], buf.channels[1][:width], buf.channels[2][:width]
+				for x := range width {
+					off := x * 4
+					dst0[x] = imageByteToUnit[srcRow[off]]
+					dst1[x] = imageByteToUnit[srcRow[off+1]]
+					dst2[x] = imageByteToUnit[srcRow[off+2]]
+					alphaRow[x] = imageByteToUnit[srcRow[off+3]]
+				}
+			}
+			return nil
+		}
+	}
+	if source.alpha {
 		if err := source.readAlphaRow(y, buf.alpha); err != nil {
 			return err
 		}
@@ -1139,6 +1320,16 @@ func (source *jxrImage) readAlphaRow(y int, dst []float64) error {
 	if !source.alpha {
 		for x := range width {
 			dst[x] = 1
+		}
+		return nil
+	}
+	if img, ok := source.direct.(*image.NRGBA); ok {
+		if y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
+			return fmt.Errorf("%w: JPEG XR row coordinates", ErrInvalid)
+		}
+		srcRow := img.Pix[(y-img.Rect.Min.Y)*img.Stride : (y-img.Rect.Min.Y)*img.Stride+width*4]
+		for x := range width {
+			dst[x] = imageByteToUnit[srcRow[x*4+3]]
 		}
 		return nil
 	}
@@ -2151,7 +2342,7 @@ func recompressJXRLossless(ctx context.Context, data []byte, maxPixels uint64, p
 		return nil, err
 	}
 	collect, flush := newWarningBuffer(warning)
-	decoded, err := decodeRasterImageWithWarning(ctx, data, "image/vnd.ms-photo", maxPixels, uint64(max(1, budget.bytes)), part, collect)
+	decoded, err := decodeJXRRasterWithWarning(ctx, data, maxPixels, uint64(max(1, budget.bytes)), part, collect)
 	if err != nil {
 		return nil, err
 	}
@@ -2333,6 +2524,62 @@ func rasterRawRGBToNRGBA(ctx context.Context, source *rasterImage) (*image.NRGBA
 	}
 	if source.pixels == nil {
 		return nil, fmt.Errorf("%w: unsupported external-profile pixel source", ErrUnsupported)
+	}
+	switch img := source.pixels.(type) {
+	case *image.NRGBA:
+		for y := range h {
+			if y&31 == 0 {
+				if err := checkContext(ctx); err != nil {
+					return nil, err
+				}
+			}
+			srcOff := (bounds.Min.Y+y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X-img.Rect.Min.X)*4
+			copy(dst.Pix[y*dst.Stride:y*dst.Stride+w*4], img.Pix[srcOff:srcOff+w*4])
+		}
+		return dst, nil
+	case *image.RGBA:
+		for y := range h {
+			if y&31 == 0 {
+				if err := checkContext(ctx); err != nil {
+					return nil, err
+				}
+			}
+			srcOff := (bounds.Min.Y+y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X-img.Rect.Min.X)*4
+			srcRow := img.Pix[srcOff : srcOff+w*4]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
+			for x := range w {
+				off := x * 4
+				a := srcRow[off+3]
+				if a == 255 {
+					dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = srcRow[off], srcRow[off+1], srcRow[off+2], 255
+				} else if a == 0 {
+					dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = 0, 0, 0, 0
+				} else {
+					a16 := uint32(a) * 257
+					dstRow[off] = uint8(uint16(uint32(srcRow[off])*257*65535/a16) >> 8)
+					dstRow[off+1] = uint8(uint16(uint32(srcRow[off+1])*257*65535/a16) >> 8)
+					dstRow[off+2] = uint8(uint16(uint32(srcRow[off+2])*257*65535/a16) >> 8)
+					dstRow[off+3] = a
+				}
+			}
+		}
+		return dst, nil
+	case *image.Gray:
+		for y := range h {
+			if y&31 == 0 {
+				if err := checkContext(ctx); err != nil {
+					return nil, err
+				}
+			}
+			srcOff := (bounds.Min.Y+y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X - img.Rect.Min.X)
+			srcRow := img.Pix[srcOff : srcOff+w]
+			dstRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
+			for x, v := range srcRow {
+				off := x * 4
+				dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = v, v, v, 255
+			}
+		}
+		return dst, nil
 	}
 	for y := range h {
 		if y&31 == 0 {

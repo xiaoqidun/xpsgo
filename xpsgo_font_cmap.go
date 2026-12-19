@@ -15,7 +15,6 @@
 package xpsgo
 
 import (
-	"compress/flate"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -26,6 +25,8 @@ import (
 	"sync/atomic"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // fontCmapLegacyShiftJISCount 等常量定义传统CJK字符集cmap表大小
@@ -1754,8 +1755,8 @@ func (t *fontCmapLegacyTable) load() []fontCmapLegacyRange {
 // 入参: data Base64编码的Deflate数据, count 区间总数, rawLen 解压字节数
 // 返回: []fontCmapLegacyRange 有序映射区间
 func decodeFontCmapLegacy(data string, count, rawLen int) []fontCmapLegacyRange {
-	reader := flate.NewReader(base64.NewDecoder(base64.RawStdEncoding, strings.NewReader(data)))
-	defer reader.Close()
+	reader := gfxgo.AcquireFlateReader(base64.NewDecoder(base64.RawStdEncoding, strings.NewReader(data)))
+	defer gfxgo.ReleaseFlateReader(reader)
 	raw := make([]byte, rawLen)
 	if _, err := io.ReadFull(reader, raw); err != nil {
 		panic(err)

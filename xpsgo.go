@@ -652,6 +652,46 @@ func (r *Reader) readAcquire() (*packageReader, func(), error) {
 	return r.pkg, release, nil
 }
 
+// readAcquireFast 零分配获取只读包视图并指示是否持有内存原子引用计数，须与readReleaseFast成对调用
+// 返回: *packageReader 有效包视图, bool 是否为内存只读引用模式, error 空、已关闭或未初始化错误
+func (r *Reader) readAcquireFast() (*packageReader, bool, error) {
+	if r == nil {
+		return nil, false, fmt.Errorf("%w: nil reader", ErrInvalid)
+	}
+	if r.memOnly && r.readDrained != nil {
+		if r.readState.Load()&readerStateClosedBit != 0 {
+			return nil, false, ErrClosed
+		}
+		if r.readState.Add(1)&readerStateClosedBit != 0 {
+			r.releaseMemRead()
+			return nil, false, ErrClosed
+		}
+		pkg := r.pkgPtr.Load()
+		if pkg == nil {
+			r.releaseMemRead()
+			if r.readState.Load()&readerStateClosedBit != 0 {
+				return nil, false, ErrClosed
+			}
+			return nil, false, fmt.Errorf("%w: uninitialized reader", ErrInvalid)
+		}
+		return pkg, true, nil
+	}
+	if err := r.readLock(); err != nil {
+		return nil, false, err
+	}
+	return r.pkg, false, nil
+}
+
+// readReleaseFast 释放由readAcquireFast获取的内存只读引用或读锁
+// 入参: mem 是否为内存只读引用模式
+func (r *Reader) readReleaseFast(mem bool) {
+	if mem {
+		r.releaseMemRead()
+		return
+	}
+	r.mu.RUnlock()
+}
+
 // releaseMemRead 释放一次内存只读活跃读引用，并在关闭等待且引用归零时唤醒Close
 func (r *Reader) releaseMemRead() {
 	if r.readState.Add(-1) == readerStateClosedBit|readerStateWaitBit {

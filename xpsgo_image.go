@@ -1759,6 +1759,67 @@ func (r *ImageResource) convertJXRDisplayRows(ctx context.Context, bounds image.
 		return false, nil
 	}
 	jxr := r.source.jxr
+	if jxr.direct != nil {
+		if wide || len(cfg.Profile) > 0 || cfg.Background != nil || cfg.Negative || cfg.ColorMode != PrintColorOriginal {
+			return false, nil
+		}
+		width := bounds.Dx()
+		switch img := jxr.direct.(type) {
+		case *image.RGBA:
+			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+				if err := checkContext(ctx); err != nil {
+					return true, err
+				}
+				dstRow := rowDst(y)
+				srcOff := (y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X-img.Rect.Min.X)*4
+				copy(dstRow[:width*4], img.Pix[srcOff:srcOff+width*4])
+				if onRow != nil {
+					if err := onRow(y-bounds.Min.Y, dstRow); err != nil {
+						return true, err
+					}
+				}
+			}
+			return true, checkContext(ctx)
+		case *image.NRGBA:
+			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+				if err := checkContext(ctx); err != nil {
+					return true, err
+				}
+				dstRow := rowDst(y)
+				srcOff := (y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X-img.Rect.Min.X)*4
+				copy(dstRow[:width*4], img.Pix[srcOff:srcOff+width*4])
+				if jxr.alpha {
+					zeroTransparentNRGBARow(dstRow[:width*4])
+				}
+				if onRow != nil {
+					if err := onRow(y-bounds.Min.Y, dstRow); err != nil {
+						return true, err
+					}
+				}
+			}
+			return true, checkContext(ctx)
+		case *image.Gray:
+			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+				if err := checkContext(ctx); err != nil {
+					return true, err
+				}
+				dstRow := rowDst(y)
+				srcOff := (y-img.Rect.Min.Y)*img.Stride + (bounds.Min.X - img.Rect.Min.X)
+				srcRow := img.Pix[srcOff : srcOff+width]
+				for x, v := range srcRow {
+					off := x * 4
+					dstRow[off], dstRow[off+1], dstRow[off+2], dstRow[off+3] = v, v, v, 255
+				}
+				if onRow != nil {
+					if err := onRow(y-bounds.Min.Y, dstRow); err != nil {
+						return true, err
+					}
+				}
+			}
+			return true, checkContext(ctx)
+		}
+		return false, nil
+	}
 	conv, usable, err := jxrDisplayConverter(ctx, jxr.info, cfg, jxr.limits)
 	if err != nil || !usable {
 		return false, err

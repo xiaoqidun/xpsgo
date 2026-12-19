@@ -2094,7 +2094,7 @@ func (p *streamPackage) readEntry(offset int64, buffer []byte) (*streamEntry, bo
 	}
 	var decoder io.ReadCloser
 	if header.Method == zip.Deflate {
-		decoder = openPooledFlateReader(source)
+		decoder = openExactPooledFlateReader(source)
 		defer decoder.Close()
 		source = decoder
 	}
@@ -2826,7 +2826,7 @@ func validateStreamPayload(record packageZIPLocal, storage StreamStorage, buffer
 	raw := bufio.NewReaderSize(io.NewSectionReader(storage, record.data, record.end-record.data), streamBufferBytes)
 	var source io.Reader = raw
 	if record.file.Method == zip.Deflate {
-		decoder := openPooledFlateReader(raw)
+		decoder := openExactPooledFlateReader(raw)
 		defer decoder.Close()
 		source = decoder
 	}
