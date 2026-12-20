@@ -331,6 +331,7 @@ type visualTileSampler struct {
 	tileW    int
 	tileH    int
 	cells    []renderColor
+	rowEmpty []bool
 	reserved int
 }
 
@@ -687,7 +688,7 @@ func ResolveGradientStops(ctx context.Context, r *Reader, brush *Brush, basePart
 		result.RadiusX = 1
 		result.RadiusY = 1
 		result.ShadingToPage = shadingToPage
-		result.FocusOutsideEllipse = math.Hypot(fx, fy) > 1
+		result.FocusOutsideEllipse = fastHypot(fx, fy) > 1
 		return result, nil
 	}
 	result.Center = brush.Center
@@ -859,8 +860,8 @@ func (r *Reader) RenderBrushTileWithState(ctx context.Context, brush *Brush, bas
 	if !geometryFillMatrixFinite(scaleMatrix) {
 		return nil, Rect{}, fmt.Errorf("%w: brush tile scale range", ErrLimit)
 	}
-	axisX := math.Hypot(scaleMatrix.A, scaleMatrix.B)
-	axisY := math.Hypot(scaleMatrix.C, scaleMatrix.D)
+	axisX := fastHypot(scaleMatrix.A, scaleMatrix.B)
+	axisY := fastHypot(scaleMatrix.C, scaleMatrix.D)
 	if !finite2(axisX, axisY) {
 		return nil, Rect{}, fmt.Errorf("%w: brush tile scale range", ErrLimit)
 	}
@@ -1367,8 +1368,8 @@ func splitTwoXMLTokens(body string) (string, string, bool) {
 // 入参: viewport 初始图块, transform 画刷到设备的变换
 // 返回: bool 是否平均横轴, bool 是否平均纵轴, error 数值范围错误
 func brushTileFilter(viewport Rect, transform Matrix) (bool, bool, error) {
-	x := math.Hypot(transform.A, transform.B) * viewport.Width
-	y := math.Hypot(transform.C, transform.D) * viewport.Height
+	x := fastHypot(transform.A, transform.B) * viewport.Width
+	y := fastHypot(transform.C, transform.D) * viewport.Height
 	if !finite2(x, y) || x < 0 || y < 0 {
 		return false, false, fmt.Errorf("%w: brush tile device extent", ErrLimit)
 	}
@@ -3523,11 +3524,13 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 		return nil, false, nil
 	}
 	cells := make([]renderColor, total)
+	rowEmpty := make([]bool, tileH)
 	invW := 1.0 / float64(tileW)
 	invH := 1.0 / float64(tileH)
 	for ty := range tileH {
 		v := (float64(ty) + 0.5) * invH
 		vy := s.viewport.Y + v*s.viewport.Height
+		empty := true
 		for tx := range tileW {
 			u := (float64(tx) + 0.5) * invW
 			vx := s.viewport.X + u*s.viewport.Width
@@ -3546,8 +3549,12 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 				r.releaseLive(total)
 				return nil, false, err
 			}
+			if col.a != 0 {
+				empty = false
+			}
 			cells[ty*tileW+tx] = col
 		}
+		rowEmpty[ty] = empty
 	}
 	ts := &visualTileSampler{
 		renderer: r,
@@ -3557,6 +3564,7 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 		tileW:    tileW,
 		tileH:    tileH,
 		cells:    cells,
+		rowEmpty: rowEmpty,
 		reserved: total,
 	}
 	r.registerCleanup(ts.release)
@@ -3566,6 +3574,7 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 // release 释放预光栅化单瓦片只读缓冲并归还存活像素预算
 func (s *visualTileSampler) release() {
 	s.cells = nil
+	s.rowEmpty = nil
 	if s.reserved != 0 {
 		count := s.reserved
 		s.reserved = 0
@@ -3960,8 +3969,8 @@ func (r *sceneRenderer) filteredVisualBrush(brush *Brush, transform Matrix, alia
 	}
 	w, h := float64(visualBrushFilterSamples), float64(visualBrushFilterSamples)
 	if !collapsed {
-		w = math.Max(w, math.Hypot(transform.A, transform.B)*brush.Viewport.Width)
-		h = math.Max(h, math.Hypot(transform.C, transform.D)*brush.Viewport.Height)
+		w = math.Max(w, fastHypot(transform.A, transform.B)*brush.Viewport.Width)
+		h = math.Max(h, fastHypot(transform.C, transform.D)*brush.Viewport.Height)
 	}
 	width, height := brush.Viewbox.Width, brush.Viewbox.Height
 	if width == 0 {
@@ -4317,8 +4326,8 @@ func brushTileViewport(brush *Brush) (Rect, error) {
 			if err != nil {
 				return Rect{}, err
 			}
-			rx = math.Hypot(m.A*brush.RadiusX, m.C*brush.RadiusY)
-			ry = math.Hypot(m.B*brush.RadiusX, m.D*brush.RadiusY)
+			rx = fastHypot(m.A*brush.RadiusX, m.C*brush.RadiusY)
+			ry = fastHypot(m.B*brush.RadiusX, m.D*brush.RadiusY)
 			if !finite2(rx, ry) {
 				return Rect{}, fmt.Errorf("%w: radial gradient viewport range", ErrLimit)
 			}

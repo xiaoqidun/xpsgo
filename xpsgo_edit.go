@@ -104,11 +104,13 @@ func (p *Package) SetPage(ctx context.Context, docIndex, pageIndex int, page *Pa
 		return p.setStoryPage(docIndex, pageIndex, &value, ctx)
 	}
 	return p.mutateWithDiscardSync(func(target *Package) error {
+		oldTargets := target.documents[docIndex].Pages[pageIndex].LinkTargets
 		targets, err := target.storePage(&value, docIndex, pageIndex, ctx)
 		if err != nil {
 			return err
 		}
 		target.documents[docIndex].Pages[pageIndex] = PageReference{Part: part, Width: value.Width, Height: value.Height, LinkTargets: targets}
+		target.recordDocLinkTargets(docIndex, oldTargets, targets)
 		target.dirty[strings.ToLower(target.documents[docIndex].Part)] = true
 		return nil
 	})
@@ -1203,6 +1205,7 @@ func (p *Package) movePage(document, index, target, position int) {
 	page := p.documents[document].Pages[index]
 	p.documents[document].Pages = slices.Delete(p.documents[document].Pages, index, index+1)
 	p.documents[target].Pages = slices.Insert(p.documents[target].Pages, position, page)
+	p.docLinkTargets = nil
 	p.dirty[strings.ToLower(p.documents[document].Part)] = true
 	p.dirty[strings.ToLower(p.documents[target].Part)] = true
 }
@@ -1212,6 +1215,7 @@ func (p *Package) movePage(document, index, target, position int) {
 func (p *Package) deletePage(document, index int) {
 	p.removePart(p.documents[document].Pages[index].Part)
 	p.documents[document].Pages = slices.Delete(p.documents[document].Pages, index, index+1)
+	p.docLinkTargets = nil
 	p.pageCount--
 	p.dirty[strings.ToLower(p.documents[document].Part)] = true
 }
@@ -1222,6 +1226,7 @@ func (p *Package) moveDocument(docIndex, position int) {
 	document := p.documents[docIndex]
 	p.documents = slices.Delete(p.documents, docIndex, docIndex+1)
 	p.documents = slices.Insert(p.documents, position, document)
+	p.docLinkTargets = nil
 	p.dirty[strings.ToLower(p.sequence)] = true
 }
 
@@ -1234,6 +1239,7 @@ func (p *Package) deleteDocument(docIndex int) {
 	p.pageCount -= len(p.documents[docIndex].Pages)
 	p.removePart(p.documents[docIndex].Part)
 	p.documents = slices.Delete(p.documents, docIndex, docIndex+1)
+	p.docLinkTargets = nil
 	p.dirty[strings.ToLower(p.sequence)] = true
 }
 
@@ -2290,7 +2296,7 @@ func (p *Package) storyCopy() *Package {
 // commitStory 在结构校验成功后提交候选状态，调用方持有原包写锁
 // 入参: q 已校验的候选状态
 func (p *Package) commitStory(q *Package) {
-	p.documents, p.pageCount = q.documents, q.pageCount
+	p.documents, p.pageCount, p.docLinkTargets = q.documents, q.pageCount, q.docLinkTargets
 	p.parts, p.relations, p.relationSizes, p.total = q.parts, q.relations, q.relationSizes, q.total
 	p.names, p.parents, p.allocated, p.layout = q.names, q.parents, q.allocated, q.layout
 	p.dirty, p.dirtyRels, p.deleted = q.dirty, q.dirtyRels, q.deleted
@@ -2319,11 +2325,13 @@ func (p *Package) setStoryPage(document, index int, page *Page, ctx context.Cont
 	collect, flush := newWarningBuffer(p.warning)
 	q := p.storyCopy()
 	q.warning = collect
+	oldTargets := q.documents[document].Pages[index].LinkTargets
 	targets, err := q.storePage(page, document, index, ctx)
 	if err != nil {
 		return err
 	}
 	q.documents[document].Pages[index] = PageReference{Part: page.Part, Width: page.Width, Height: page.Height, LinkTargets: targets}
+	q.recordDocLinkTargets(document, oldTargets, targets)
 	q.dirty[strings.ToLower(q.documents[document].Part)] = true
 	if err := q.validateStoryEdit(ctx); err != nil {
 		return err

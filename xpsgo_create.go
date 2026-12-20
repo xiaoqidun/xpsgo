@@ -99,6 +99,7 @@ type Package struct {
 	partHashes     map[[32]byte][]string
 	fontHashes     map[[32]byte][]string
 	hashPartsCount int
+	docLinkTargets []map[string]int
 }
 
 // packagePart 保存不可修改的部件数据，来源参数在写入模型时复制
@@ -872,6 +873,7 @@ func (p *Package) addPageLocked(ctx context.Context, docIndex int, page *Page) (
 		}
 		target.layout[strings.ToLower(part)] = true
 		target.documents[docIndex].Pages = append(target.documents[docIndex].Pages, PageReference{Part: part, Width: value.Width, Height: value.Height, LinkTargets: targets})
+		target.recordDocLinkTargets(docIndex, nil, targets)
 		target.pageCount++
 		target.dirty[strings.ToLower(target.documents[docIndex].Part)] = true
 		target.commitName(pattern, part)
@@ -1369,6 +1371,52 @@ func (p *Package) managed(part string) bool {
 	return p.layout[strings.ToLower(part)]
 }
 
+// docLinkTargetsFor 在XPS 1.0下惰性构建并返回指定文档的持久化链接目标计数表
+// 入参: docIndex 所属文档序号
+// 返回: map[string]int 文档内各显式链接目标出现次数，非XPS 1.0或序号越界时为nil
+func (p *Package) docLinkTargetsFor(docIndex int) map[string]int {
+	if p.format != FormatXPS || docIndex < 0 || docIndex >= len(p.documents) {
+		return nil
+	}
+	for len(p.docLinkTargets) <= docIndex {
+		p.docLinkTargets = append(p.docLinkTargets, nil)
+	}
+	counts := p.docLinkTargets[docIndex]
+	if counts != nil {
+		return counts
+	}
+	counts = make(map[string]int)
+	for _, ref := range p.documents[docIndex].Pages {
+		for _, name := range ref.LinkTargets {
+			counts[name]++
+		}
+	}
+	p.docLinkTargets[docIndex] = counts
+	return counts
+}
+
+// recordDocLinkTargets 在页面提交后增量更新指定文档的持久化链接目标计数表
+// 入参: docIndex 所属文档序号, oldTargets 被替换页面的旧链接目标, newTargets 新提交页面的链接目标
+func (p *Package) recordDocLinkTargets(docIndex int, oldTargets, newTargets []string) {
+	if p.format != FormatXPS || docIndex < 0 || docIndex >= len(p.docLinkTargets) {
+		return
+	}
+	counts := p.docLinkTargets[docIndex]
+	if counts == nil {
+		return
+	}
+	for _, name := range oldTargets {
+		if n := counts[name]; n <= 1 {
+			delete(counts, name)
+		} else {
+			counts[name] = n - 1
+		}
+	}
+	for _, name := range newTargets {
+		counts[name]++
+	}
+}
+
 // storePage 完成页面编码及显式链接目标校验后原子替换部件，直接复用编码节点树消除写后二次解码
 // 入参: page 带有目标部件名的模型, docIndex 所属文档序号, replacePageIndex 替换页面序号，新增页传-1, ctx 取消Context
 // 返回: []string 经校验的显式页面链接目标, error 编码、链接目标或预算错误
@@ -1377,7 +1425,15 @@ func (p *Package) storePage(page *Page, docIndex, replacePageIndex int, ctx cont
 	if err != nil {
 		return nil, err
 	}
-	targets, err := validateExplicitLinkTargetsForPage(p.format, p.documents, page.LinkTargets, createdPageTargets(root), docIndex, replacePageIndex)
+	var counts map[string]int
+	var replaceOld []string
+	if len(page.LinkTargets) != 0 && p.format == FormatXPS && docIndex >= 0 && docIndex < len(p.documents) {
+		counts = p.docLinkTargetsFor(docIndex)
+		if replacePageIndex >= 0 && replacePageIndex < len(p.documents[docIndex].Pages) {
+			replaceOld = p.documents[docIndex].Pages[replacePageIndex].LinkTargets
+		}
+	}
+	targets, err := validateExplicitLinkTargetsForPage(p.format, nil, counts, replaceOld, page.LinkTargets, createdPageTargets(root))
 	if err != nil {
 		return nil, err
 	}
@@ -1388,46 +1444,70 @@ func (p *Package) storePage(page *Page, docIndex, replacePageIndex int, ctx cont
 }
 
 // validateExplicitLinkTargetsForPage 校验显式LinkTargets名称均存在于当前页内且在XPS 1.0下不与同文档其它页重名
-// 入参: format 文档格式, documents 文档列表, declared 调用方显式声明的链接目标列表, pageNames 页内可寻址元素名称列表, docIndex 所属文档序号, replacePageIndex 替换页面序号，新增页传-1
+// 入参: format 文档格式, existing 同文档已有链接目标只读集合, existingCounts 同文档链接目标计数表, replaceOld 被替换页面原链接目标, declared 调用方显式声明的链接目标列表, pageNames 页内可寻址元素名称列表
 // 返回: []string 独立拷贝的链接目标列表，未声明时为nil, error 缺失、重复或命名冲突错误
-func validateExplicitLinkTargetsForPage(format Format, documents []Document, declared, pageNames []string, docIndex, replacePageIndex int) ([]string, error) {
+func validateExplicitLinkTargetsForPage(format Format, existing map[string]struct{}, existingCounts map[string]int, replaceOld, declared, pageNames []string) ([]string, error) {
 	if len(declared) == 0 {
 		return nil, nil
 	}
-	present := make(map[string]bool, len(pageNames))
-	for _, name := range pageNames {
-		present[name] = true
-	}
-	var otherTargets map[string]bool
-	if format == FormatXPS && docIndex >= 0 && docIndex < len(documents) {
-		otherTargets = make(map[string]bool)
-		for i, ref := range documents[docIndex].Pages {
-			if i == replacePageIndex {
-				continue
-			}
-			for _, name := range ref.LinkTargets {
-				otherTargets[name] = true
-			}
+	var present map[string]struct{}
+	if len(declared) > 1 && len(pageNames) > 16 {
+		present = make(map[string]struct{}, len(pageNames))
+		for _, name := range pageNames {
+			present[name] = struct{}{}
 		}
 	}
-	seen := make(map[string]bool, len(declared))
+	var seen map[string]struct{}
+	if len(declared) > 8 {
+		seen = make(map[string]struct{}, len(declared))
+	}
 	result := make([]string, 0, len(declared))
 	for _, target := range declared {
-		if target == "" || !present[target] {
+		found := false
+		if target != "" {
+			if present != nil {
+				_, found = present[target]
+			} else {
+				found = slices.Contains(pageNames, target)
+			}
+		}
+		if !found {
 			return nil, fmt.Errorf("%w: LinkTarget %q does not match any element Name on page", ErrInvalid, target)
 		}
-		if seen[target] {
+		dup := false
+		if seen != nil {
+			_, dup = seen[target]
+		} else {
+			dup = slices.Contains(result, target)
+		}
+		if dup {
 			return nil, fmt.Errorf("%w: duplicate LinkTarget %q on page", ErrInvalid, target)
 		}
 		if format == FormatXPS {
 			if !xmlNCName(target) {
 				return nil, fmt.Errorf("%w: invalid XPS LinkTarget Name %q", ErrInvalid, target)
 			}
-			if otherTargets[target] {
-				return nil, fmt.Errorf("%w: duplicate XPS LinkTarget %q across document pages", ErrInvalid, target)
+			if existing != nil {
+				if _, exists := existing[target]; exists {
+					return nil, fmt.Errorf("%w: duplicate XPS LinkTarget %q across document pages", ErrInvalid, target)
+				}
+			} else if existingCounts != nil {
+				if count := existingCounts[target]; count > 0 {
+					oldCount := 0
+					for _, name := range replaceOld {
+						if name == target {
+							oldCount++
+						}
+					}
+					if count > oldCount {
+						return nil, fmt.Errorf("%w: duplicate XPS LinkTarget %q across document pages", ErrInvalid, target)
+					}
+				}
 			}
 		}
-		seen[target] = true
+		if seen != nil {
+			seen[target] = struct{}{}
+		}
 		result = append(result, target)
 	}
 	return result, nil

@@ -3222,6 +3222,17 @@ func (r *sceneRenderer) negative(surface *renderSurface) error {
 	if err := r.charge(uint64(len(surface.pixels))); err != nil {
 		return err
 	}
+	if surface.lazy {
+		if surface.dirtyRows == 0 {
+			converted, err := renderNegativeColor(surface.uniform, r.options.space)
+			if err != nil {
+				return err
+			}
+			surface.uniform = converted
+			return nil
+		}
+		surface.materializeAll()
+	}
 	for index, value := range surface.pixels {
 		converted, err := renderNegativeColor(value, r.options.space)
 		if err != nil {

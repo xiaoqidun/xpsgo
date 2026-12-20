@@ -3622,7 +3622,7 @@ func releaseSceneWorker(state *sceneWorkerState) {
 		}
 		state.clipStack = state.clipStack[:8]
 	}
-	if cap(state.raster.prepared) > 4096 {
+	if cap(state.raster.prepared) > 4096 || cap(state.raster.preparedBuf) > 4096 {
 		state.raster = rasterScratch{}
 	}
 	if cap(state.regions) > 4096 {
@@ -5095,7 +5095,7 @@ func (r *sceneRenderer) acquireSurface(bounds image.Rectangle) (*renderSurface, 
 	if err := r.reservePixels(count); err != nil {
 		return nil, err
 	}
-	surface := allocRenderSurface(bounds, r.options.space, count)
+	surface := allocRenderSurfaceRaw(bounds, r.options.space, count)
 	surface.reserved = count
 	return surface, nil
 }
@@ -5194,15 +5194,16 @@ func (r *sceneRenderer) acquireIsolatedSurface(bounds image.Rectangle, depth int
 		surface.space = r.options.space
 		surface.pixels = surface.pixels[:count]
 		surface.reserved = count
-		clear(surface.pixels)
+		surface.resetUniform(renderColor{}, r.options.samples)
 		return surface, nil
 	}
 	if surface != nil {
 		releaseRenderSurface(surface)
 		worker.isolated[depth] = nil
 	}
-	surface = allocRenderSurface(bounds, r.options.space, count)
+	surface = allocRenderSurfaceRaw(bounds, r.options.space, count)
 	surface.reserved = count
+	surface.resetUniform(renderColor{}, r.options.samples)
 	worker.isolated[depth] = surface
 	return surface, nil
 }
@@ -5233,6 +5234,7 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 	if !hasContent {
 		surface.bounds = fullSubBounds
 		surface.pixels = surface.pixels[:surface.bounds.Dx()*surface.bounds.Dy()]
+		surface.lazy = false
 		if err := r.chargeWorker(worker, tilePixels); err != nil {
 			return err
 		}
@@ -5320,11 +5322,7 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 	surface.bounds = image.Rect(renderBounds.Min.X*samples, renderBounds.Min.Y*samples, renderBounds.Max.X*samples, renderBounds.Max.Y*samples)
 	surface.pixels = surface.pixels[:surface.bounds.Dx()*surface.bounds.Dy()]
 	subClip = subClip.Intersect(surface.bounds)
-	if r.options.background != (renderColor{}) {
-		fillRenderColor(surface.pixels, r.options.background)
-	} else {
-		clear(surface.pixels)
-	}
+	surface.resetUniform(r.options.background, samples)
 	for _, node := range nodes {
 		if err := r.draw(node, surface, renderBounds, subClip, nil, 0, 0, worker); err != nil {
 			return err
@@ -5355,6 +5353,14 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 			return err
 		}
 		for y := renderBounds.Min.Y; y < renderBounds.Max.Y; y++ {
+			if surface.lazy && surface.dirtyRows&(uint32(1)<<uint(y-renderBounds.Min.Y)) == 0 {
+				for col := range renderWidth {
+					if err := r.options.device.pixel(renderBounds.Min.X+col, y, surface.uniform, r.options.space, r.options.outputColor); err != nil {
+						return err
+					}
+				}
+				continue
+			}
 			rowBase := (y - renderBounds.Min.Y) * samples * surfStride
 			switch samples {
 			case 1:
@@ -5411,14 +5417,77 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 	if scRGBTonePeak == 0 {
 		scRGBTonePeak = math.Float64frombits(r.sceneHDRPeakNits.Load())
 	}
+	if surface.lazy && surface.dirtyRows == 0 {
+		outColor, skip, err := r.resolveTileOutputColor(surface.uniform, fastSRGB, scRGBTonePeak)
+		if err != nil {
+			return err
+		}
+		if skip {
+			return nil
+		}
+		firstOff := (renderBounds.Min.Y-output.Rect.Min.Y)*output.Stride + (renderBounds.Min.X-output.Rect.Min.X)*4
+		firstRow := output.Pix[firstOff : firstOff+renderWidth*4]
+		for col := range renderWidth {
+			dstOff := col * 4
+			firstRow[dstOff] = outColor.R
+			firstRow[dstOff+1] = outColor.G
+			firstRow[dstOff+2] = outColor.B
+			firstRow[dstOff+3] = outColor.A
+		}
+		for y := renderBounds.Min.Y + 1; y < renderBounds.Max.Y; y++ {
+			outOff := (y-output.Rect.Min.Y)*output.Stride + (renderBounds.Min.X-output.Rect.Min.X)*4
+			copy(output.Pix[outOff:outOff+renderWidth*4], firstRow)
+		}
+		return nil
+	}
 	pixels := surface.pixels
 	var lastC renderColor
 	var lastOut color.NRGBA
 	hasLast := false
+	var cleanRowBuf [sceneTileSize * 4]byte
+	var cleanRow []byte
+	var cleanOut color.NRGBA
+	cleanReady := false
+	cleanSkip := false
 	for y := renderBounds.Min.Y; y < renderBounds.Max.Y; y++ {
-		rowBase := (y - renderBounds.Min.Y) * samples * surfStride
 		outOff := (y-output.Rect.Min.Y)*output.Stride + (renderBounds.Min.X-output.Rect.Min.X)*4
 		outRow := output.Pix[outOff : outOff+renderWidth*4]
+		if surface.lazy && surface.dirtyRows&(uint32(1)<<uint(y-renderBounds.Min.Y)) == 0 {
+			if !cleanReady {
+				var err error
+				cleanOut, cleanSkip, err = r.resolveTileOutputColor(surface.uniform, fastSRGB, scRGBTonePeak)
+				if err != nil {
+					return err
+				}
+				if !cleanSkip && renderWidth <= sceneTileSize {
+					cleanRow = cleanRowBuf[:renderWidth*4]
+					for col := range renderWidth {
+						dstOff := col * 4
+						cleanRow[dstOff] = cleanOut.R
+						cleanRow[dstOff+1] = cleanOut.G
+						cleanRow[dstOff+2] = cleanOut.B
+						cleanRow[dstOff+3] = cleanOut.A
+					}
+				}
+				cleanReady = true
+			}
+			if cleanSkip {
+				continue
+			}
+			if cleanRow != nil {
+				copy(outRow, cleanRow)
+			} else {
+				for col := range renderWidth {
+					dstOff := col * 4
+					outRow[dstOff] = cleanOut.R
+					outRow[dstOff+1] = cleanOut.G
+					outRow[dstOff+2] = cleanOut.B
+					outRow[dstOff+3] = cleanOut.A
+				}
+			}
+			continue
+		}
+		rowBase := (y - renderBounds.Min.Y) * samples * surfStride
 		var srcColors []renderColor
 		switch samples {
 		case 1:
@@ -5515,6 +5584,59 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 		}
 	}
 	return nil
+}
+
+// resolveTileOutputColor 将预乘图块像素按当前输出模式转换为NRGBA并指示是否跳过透明写入
+// 入参: c 预乘像素颜色, fastSRGB 是否处于sRGB直接输出路径, scRGBTonePeak HDR色调映射峰值亮度
+// 返回: color.NRGBA 八位非预乘颜色, bool 是否跳过写入, error 数值或转换错误
+func (r *sceneRenderer) resolveTileOutputColor(c renderColor, fastSRGB bool, scRGBTonePeak float64) (color.NRGBA, bool, error) {
+	if c == (renderColor{}) {
+		return color.NRGBA{}, true, nil
+	}
+	if fastSRGB {
+		if err := c.validate(); err != nil {
+			return color.NRGBA{}, false, err
+		}
+		alpha := uint8(math.Floor(c.a*255 + 0.5))
+		if alpha == 0 {
+			return color.NRGBA{}, true, nil
+		}
+		rv, gv, bv := c.r, c.g, c.b
+		if c.a != 1 {
+			if rv <= 0 {
+				rv = 0
+			} else if rv >= c.a {
+				rv = 1
+			} else {
+				rv /= c.a
+			}
+			if gv <= 0 {
+				gv = 0
+			} else if gv >= c.a {
+				gv = 1
+			} else {
+				gv /= c.a
+			}
+			if bv <= 0 {
+				bv = 0
+			} else if bv >= c.a {
+				bv = 1
+			} else {
+				bv /= c.a
+			}
+		}
+		return color.NRGBA{
+			R: uint8(math.Floor(colorClamp(rv)*255 + 0.5)),
+			G: uint8(math.Floor(colorClamp(gv)*255 + 0.5)),
+			B: uint8(math.Floor(colorClamp(bv)*255 + 0.5)),
+			A: alpha,
+		}, false, nil
+	}
+	outColor, err := r.resolveOutputColor(c, scRGBTonePeak)
+	if err != nil {
+		return color.NRGBA{}, false, err
+	}
+	return outColor, false, nil
 }
 
 // resolveOutputColor 按合成色彩空间、HDR色调映射与打印灰度黑白模式将预乘像素转换为NRGBA
@@ -6091,6 +6213,26 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 	} else if parentClip != nil {
 		clip = parentClip
 	}
+	sourceLazyZero := false
+	if source.lazy {
+		if source.dirtyRows == 0 {
+			if source.uniform.a == 0 {
+				return nil
+			}
+			if node.mask == nil && node.opacity == 1 && r.options.space == renderSRGB && clip == nil {
+				return target.fillRectSolid(subBounds, source.uniform)
+			}
+			source.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
+			target.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
+		} else if source.uniform == (renderColor{}) {
+			sourceLazyZero = true
+		} else {
+			source.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
+			target.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
+		}
+	} else if target.lazy {
+		target.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
+	}
 	width := subBounds.Dx()
 	srcStride := source.bounds.Dx()
 	srcColOff := subBounds.Min.X - source.bounds.Min.X
@@ -6099,13 +6241,26 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 	scale := float64(samples)
 	if node.mask == nil && node.opacity == 1 && r.options.space == renderSRGB {
 		for y := subBounds.Min.Y; y < subBounds.Max.Y; y++ {
+			if sourceLazyZero && source.dirtyRows&(uint32(1)<<(uint(y-source.bounds.Min.Y)>>source.rowShift)) == 0 {
+				continue
+			}
+			var clipRow []byte
+			if clip != nil {
+				cOff := (y-clip.Rect.Min.Y)*clip.Stride + (subBounds.Min.X - clip.Rect.Min.X)
+				clipRow = clip.Pix[cOff : cOff+width]
+				if sourceLazyZero && !maskRowNonZero(clipRow) {
+					continue
+				}
+			}
+			if target.lazy {
+				target.materializeRow(y)
+			}
 			sOff := (y-source.bounds.Min.Y)*srcStride + srcColOff
 			tOff := (y-target.bounds.Min.Y)*dstStride + dstColOff
 			srcRow := source.pixels[sOff : sOff+width]
 			dstRow := target.pixels[tOff : tOff+width]
-			if clip != nil {
-				cOff := (y-clip.Rect.Min.Y)*clip.Stride + (subBounds.Min.X - clip.Rect.Min.X)
-				sourceOverRowMaskSRGB(dstRow, srcRow, clip.Pix[cOff:cOff+width])
+			if clipRow != nil {
+				sourceOverRowMaskSRGB(dstRow, srcRow, clipRow)
 			} else {
 				sourceOverRowSRGB(dstRow, srcRow)
 			}
@@ -6124,15 +6279,24 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 		}()
 	}
 	for y := subBounds.Min.Y; y < subBounds.Max.Y; y++ {
-		sOff := (y-source.bounds.Min.Y)*srcStride + srcColOff
-		tOff := (y-target.bounds.Min.Y)*dstStride + dstColOff
-		srcRow := source.pixels[sOff : sOff+width]
-		dstRow := target.pixels[tOff : tOff+width]
+		if sourceLazyZero && source.dirtyRows&(uint32(1)<<(uint(y-source.bounds.Min.Y)>>source.rowShift)) == 0 {
+			continue
+		}
 		var clipRow []byte
 		if clip != nil {
 			cOff := (y-clip.Rect.Min.Y)*clip.Stride + (subBounds.Min.X - clip.Rect.Min.X)
 			clipRow = clip.Pix[cOff : cOff+width]
+			if sourceLazyZero && !maskRowNonZero(clipRow) {
+				continue
+			}
 		}
+		if target.lazy {
+			target.materializeRow(y)
+		}
+		sOff := (y-source.bounds.Min.Y)*srcStride + srcColOff
+		tOff := (y-target.bounds.Min.Y)*dstStride + dstColOff
+		srcRow := source.pixels[sOff : sOff+width]
+		dstRow := target.pixels[tOff : tOff+width]
 		py := (float64(y) + 0.5) / scale
 		cy := math.Floor(py) + 0.5
 		for col := range width {

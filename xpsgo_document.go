@@ -3973,7 +3973,7 @@ func geometryArcCenter(start Point, seg GeometrySegment) (geometryArcParam, bool
 		return geometryArcParam{}, false, fmt.Errorf("%w: rotated arc chord exceeds finite float64 range", ErrLimit)
 	}
 	ux, uy := x1p/rx, y1p/ry
-	r := math.Hypot(ux, uy)
+	r := fastHypot(ux, uy)
 	if !finite1(r) {
 		return geometryArcParam{}, false, fmt.Errorf("%w: arc normalization exceeds float64 range", ErrLimit)
 	}
@@ -3987,7 +3987,7 @@ func geometryArcCenter(start Point, seg GeometrySegment) (geometryArcParam, bool
 			return geometryArcParam{}, false, fmt.Errorf("%w: arc normalization exceeds float64 range", ErrLimit)
 		}
 		ux, uy = x1p/rx, y1p/ry
-		r = math.Hypot(ux, uy)
+		r = fastHypot(ux, uy)
 		if r == 0 {
 			return geometryArcParam{}, false, nil
 		}
@@ -4193,8 +4193,8 @@ func pathElementBounds(path *Path, local Matrix) (Rect, bool, error) {
 	if len(path.StrokeDashArray) > 0 && path.StrokeDashCap == LineCapSquare {
 		baseScale = math.Sqrt2
 	}
-	padX := baseScale * half * math.Hypot(local.A, local.C)
-	padY := baseScale * half * math.Hypot(local.B, local.D)
+	padX := baseScale * half * fastHypot(local.A, local.C)
+	padY := baseScale * half * fastHypot(local.B, local.D)
 	if !finite2(padX, padY) {
 		return Rect{}, false, fmt.Errorf("%w: path stroke padding overflow", ErrLimit)
 	}
@@ -4237,11 +4237,11 @@ func pathElementBounds(path *Path, local Matrix) (Rect, bool, error) {
 		u1 := Point{X: -tIn.X, Y: -tIn.Y}
 		u2 := tOut
 		bisector := Point{X: -(u1.X + u2.X), Y: -(u1.Y + u2.Y)}
-		bLen := math.Hypot(bisector.X, bisector.Y)
+		bLen := fastHypot(bisector.X, bisector.Y)
 		if bLen <= 1e-12 {
 			return nil
 		}
-		sinHalf := 0.5 * math.Hypot(u1.X-u2.X, u1.Y-u2.Y)
+		sinHalf := 0.5 * fastHypot(u1.X-u2.X, u1.Y-u2.Y)
 		if sinHalf <= 1e-12 {
 			if bLen <= 1 {
 				return nil
@@ -4356,7 +4356,7 @@ func pathElementBounds(path *Path, local Matrix) (Rect, bool, error) {
 // 入参: dx 横向分量, dy 纵向分量
 // 返回: Point 单位向量, bool 是否有效归一化
 func strokeUnitVector(dx, dy float64) (Point, bool) {
-	length := math.Hypot(dx, dy)
+	length := fastHypot(dx, dy)
 	if !finite1(length) || length <= 1e-12 {
 		return Point{}, false
 	}

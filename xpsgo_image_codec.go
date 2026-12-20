@@ -1854,8 +1854,8 @@ func collectImageDisplayRequirements(ctx context.Context, r *Reader, p *Package,
 			vbW, vbH := brush.Viewbox.Width, brush.Viewbox.Height
 			vpW, vpH := brush.Viewport.Width, brush.Viewport.Height
 			if vbW > 0 && vbH > 0 && vpW > 0 && vpH > 0 && geometryFillMatrixFinite(m) {
-				sx := (vpW / vbW) * math.Hypot(m.A, m.B)
-				sy := (vpH / vbH) * math.Hypot(m.C, m.D)
+				sx := (vpW / vbW) * fastHypot(m.A, m.B)
+				sy := (vpH / vbH) * fastHypot(m.C, m.D)
 				if finite2(sx, sy) && sx > 0 && sy > 0 {
 					req.maxScaleX = max(req.maxScaleX, sx)
 					req.maxScaleY = max(req.maxScaleY, sy)

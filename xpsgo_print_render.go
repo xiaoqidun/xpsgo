@@ -1286,7 +1286,7 @@ func (r *printWatermarkRenderer) bitmapStrike(source *fontSource, size float64, 
 			if matchDirection && candidate.flags&wantFlag == 0 {
 				continue
 			}
-			dist := math.Hypot(float64(candidate.ppemX)-size, float64(candidate.ppemY)-size)
+			dist := fastHypot(float64(candidate.ppemX)-size, float64(candidate.ppemY)-size)
 			if best < 0 || dist < bestDist {
 				best, bestDist = i, dist
 			}

@@ -2443,7 +2443,7 @@ func (w *sceneWalker) bitmapGlyphYMax(ctx context.Context, source *fontSource, g
 	if err := charge(uint64(source.face.tables["EBLC"].length) + uint64(source.face.tables["EBSC"].length) + 1); err != nil {
 		return nil, err
 	}
-	x, y := math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D)
+	x, y := fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D)
 	if glyphs.IsSideways {
 		x, y = y, x
 	}
@@ -2488,7 +2488,7 @@ func (w *sceneWalker) bitmapGlyphYMax(ctx context.Context, source *fontSource, g
 				}
 				dist := 0.0
 				if hasTarget {
-					dist = math.Hypot(float64(candidate.ppemX)-x, float64(candidate.ppemY)-y)
+					dist = fastHypot(float64(candidate.ppemX)-x, float64(candidate.ppemY)-y)
 				}
 				if strike == nil || dist < bestDist {
 					strike = candidate

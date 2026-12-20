@@ -682,7 +682,7 @@ func strokeDistanceBounds(value, errorBound float64) strokeDistanceRange {
 // 返回: float64 弦长, float64 绝对误差余量, error 长度超出表示范围错误
 func strokePathChordLength(a, b Point) (float64, float64, error) {
 	x, y := b.X-a.X, b.Y-a.Y
-	length := math.Hypot(x, y)
+	length := fastHypot(x, y)
 	if !finite3(x, y, length) {
 		return 0, 0, fmt.Errorf("%w: stroke chord length range", ErrLimit)
 	}
@@ -820,7 +820,7 @@ func strokePathDashEndpoint(run strokePathRun, target strokeDistanceRange, dista
 			}
 		}
 		candidate := strokeOutlineDirection(run.points[i-1], run.points[i])
-		difference := math.Hypot(candidate.X-direction.X, candidate.Y-direction.Y)
+		difference := fastHypot(candidate.X-direction.X, candidate.Y-direction.Y)
 		if difference != 0 && strokeCurveUp(difference+0x1p-45) > limit {
 			return errStrokePathRefine
 		}
@@ -882,7 +882,7 @@ func strokeOutlineDirection(p, q Point) Point {
 	}
 	scale := max(math.Abs(x), math.Abs(y))
 	x, y = x/scale, y/scale
-	norm := math.Hypot(x, y)
+	norm := fastHypot(x, y)
 	return Point{x / norm, y / norm}
 }
 
@@ -1316,7 +1316,7 @@ func (b *strokeRoundBuilder[T]) arc(u, v [2]T, approximateU, approximateV, last 
 				return false, nil
 			}
 		}
-		bound := math.Nextafter(math.Hypot(delta[0].upperAbs(), delta[1].upperAbs()), math.Inf(1))
+		bound := math.Nextafter(fastHypot(delta[0].upperAbs(), delta[1].upperAbs()), math.Inf(1))
 		if bound <= b.source.fill.tolerance/2 {
 			if len(b.points) >= b.maxPoints {
 				return false, fmt.Errorf("%w: stroke round edge budget exceeded", ErrLimit)
@@ -1746,7 +1746,7 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 	if style.thickness == 0 && !nominal {
 		return nil, nil
 	}
-	scale := math.Hypot(math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D))
+	scale := fastHypot(fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D))
 	if !finite1(scale) {
 		return nil, fmt.Errorf("%w: stroke metric tolerance", ErrLimit)
 	}
@@ -1794,7 +1794,7 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 	metric := curveDevice
 	curveAngle := angularTolerance
 	if dashed {
-		norm := strokeCurveUp(math.Hypot(math.Hypot(metric.A, metric.B), math.Hypot(metric.C, metric.D)) * (1 + 0x1p-45))
+		norm := strokeCurveUp(fastHypot(fastHypot(metric.A, metric.B), fastHypot(metric.C, metric.D)) * (1 + 0x1p-45))
 		if !finite1(norm) {
 			return nil, fmt.Errorf("%w: stroke dash metric range", ErrLimit)
 		}
@@ -1873,7 +1873,7 @@ func strokePathAngleBudgetWidth(radius float64, transform Matrix, tolerance floa
 	if deviceSpace {
 		angle = strokePathRadiusAngle(tolerance, nominalRadius, 1)
 	} else {
-		scale := math.Hypot(math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D))
+		scale := fastHypot(fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D))
 		if radius > 0 {
 			angle = strokePathRadiusAngle(tolerance, radius, scale)
 		}
@@ -1884,7 +1884,7 @@ func strokePathAngleBudgetWidth(radius float64, transform Matrix, tolerance floa
 			if err != nil {
 				return 0, fmt.Errorf("%w: nominal stroke direction conditioning", ErrLimit)
 			}
-			inverseScale := math.Hypot(math.Hypot(inverse.A, inverse.B), math.Hypot(inverse.C, inverse.D))
+			inverseScale := fastHypot(fastHypot(inverse.A, inverse.B), fastHypot(inverse.C, inverse.D))
 			condition := scale * inverseScale
 			if !finite1(condition) || condition == 0 {
 				return 0, fmt.Errorf("%w: nominal stroke direction range", ErrLimit)
@@ -1918,7 +1918,7 @@ func strokePathSolidAngleBudgetWidth(radius float64, transform Matrix, tolerance
 	if deviceSpace {
 		angle = strokePathSolidRadiusAngle(tolerance, nominalRadius, 1)
 	} else {
-		scale := math.Hypot(math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D))
+		scale := fastHypot(fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D))
 		if radius > 0 {
 			angle = strokePathSolidRadiusAngle(tolerance, radius, scale)
 		}
@@ -1929,7 +1929,7 @@ func strokePathSolidAngleBudgetWidth(radius float64, transform Matrix, tolerance
 			if err != nil {
 				return 0, fmt.Errorf("%w: nominal stroke direction conditioning", ErrLimit)
 			}
-			inverseScale := math.Hypot(math.Hypot(inverse.A, inverse.B), math.Hypot(inverse.C, inverse.D))
+			inverseScale := fastHypot(fastHypot(inverse.A, inverse.B), fastHypot(inverse.C, inverse.D))
 			condition := scale * inverseScale
 			if !finite1(condition) || condition == 0 {
 				return 0, fmt.Errorf("%w: nominal stroke direction range", ErrLimit)
@@ -2935,7 +2935,7 @@ func strokeFlattenSegmentMode(start Point, segment GeometrySegment, geometryTran
 		return strokeCurve{}, err
 	}
 	deviceTransform.E, deviceTransform.F = 0, 0
-	norm := math.Hypot(deviceTransform.A, deviceTransform.B) + math.Hypot(deviceTransform.C, deviceTransform.D)
+	norm := fastHypot(deviceTransform.A, deviceTransform.B) + fastHypot(deviceTransform.C, deviceTransform.D)
 	if deviceTransform.B == 0 && deviceTransform.C == 0 {
 		norm = max(math.Abs(deviceTransform.A), math.Abs(deviceTransform.D))
 	}
@@ -2992,7 +2992,7 @@ func strokeFlattenSegmentMode(start Point, segment GeometrySegment, geometryTran
 			if norm == 0 || bound+firstError == 0 {
 				margin = 0
 			}
-			if e != nil || !finite3(math.Hypot(p[1].X, p[1].Y), bound, margin) || !skipLength && bound > lengthTolerance || margin > tolerance {
+			if e != nil || !finite3(fastHypot(p[1].X, p[1].Y), bound, margin) || !skipLength && bound > lengthTolerance || margin > tolerance {
 				return strokeCurve{}, fmt.Errorf("%w: stroke line precision or length range exhausted", ErrLimit)
 			}
 			if !b.bezierAngle(p, radius, n, first, last, 0, 1) {
@@ -3022,7 +3022,7 @@ func strokeCurveAffine(m Matrix, p, base Point, vector bool) (Point, float64, er
 		}
 		q := Point{p.X - base.X, p.Y - base.Y}
 		if finite2(q.X, q.Y) {
-			e := math.Hypot(strokeCurveSumError(p.X, -base.X, q.X), strokeCurveSumError(p.Y, -base.Y, q.Y))
+			e := fastHypot(strokeCurveSumError(p.X, -base.X, q.X), strokeCurveSumError(p.Y, -base.Y, q.Y))
 			if finite1(e) {
 				return q, strokeCurveUp(e), nil
 			}
@@ -3044,7 +3044,7 @@ func strokeCurveAffine(m Matrix, p, base Point, vector bool) (Point, float64, er
 		}
 		vx, rx := strokeCurveAffineAxis(m.A, m.C, m.E, x, y, ex, ey)
 		vy, ry := strokeCurveAffineAxis(m.B, m.D, m.F, x, y, ex, ey)
-		return Point{vx, vy}, strokeCurveUp(math.Hypot(rx, ry)), nil
+		return Point{vx, vy}, strokeCurveUp(fastHypot(rx, ry)), nil
 	}
 	return strokeCurveAffineExact(m, p, base, vector)
 }
@@ -3084,7 +3084,7 @@ func strokeCurveAffineExact(m Matrix, p, base Point, vector bool) (Point, float6
 			out.Y = v
 		}
 	}
-	return out, strokeCurveUp(math.Hypot(errors[0], errors[1])), nil
+	return out, strokeCurveUp(fastHypot(errors[0], errors[1])), nil
 }
 
 // strokeCurveTangent 从未平移的原始控制差求方向，消减区间改用精确运算
@@ -3095,7 +3095,7 @@ func strokeCurveTangent(m Matrix, start, end Point) (Point, error) {
 	if err != nil {
 		return Point{}, err
 	}
-	if radius > 0 && math.Hypot(v.X, v.Y) <= 16*radius {
+	if radius > 0 && fastHypot(v.X, v.Y) <= 16*radius {
 		v, radius, err = strokeCurveAffineExact(m, end, start, true)
 		if err != nil {
 			return Point{}, err
@@ -3125,14 +3125,37 @@ func strokeCurveAffineAxis(a, c, e, x, y, ex, ey float64) (float64, float64) {
 	return value, bound
 }
 
-// strokeCurveUp 向外扩展非负误差，精确零不引入虚构误差
-// 入参: value 非负数值
+// fastHypot 在安全浮点范围内直接通过硬件开方计算欧氏范数，仅在超大、极小或零值边界回落math.Hypot
+// 入参: x 第一直角边, y 第二直角边
+// 返回: float64 欧氏范数，NaN与Inf语义与math.Hypot一致
+func fastHypot(x, y float64) float64 {
+	if s := x*x + y*y; s >= 0x1p-900 && s < 0x1p1000 {
+		return math.Sqrt(s)
+	}
+	return math.Hypot(x, y)
+}
+
+// strokeCurveUp 通过IEEE-754位操作向外扩展浮点上界，精确零不引入虚构误差且与math.Nextafter向正无穷方向逐比特等价
+// 入参: value 输入数值
 // 返回: float64 向上舍入的上界
 func strokeCurveUp(value float64) float64 {
-	if value == 0 {
+	bits := math.Float64bits(value)
+	if bits < 0x7FF0000000000000 {
+		if bits == 0 {
+			return 0
+		}
+		return math.Float64frombits(bits + 1)
+	}
+	if bits <= 0x7FFFFFFFFFFFFFFF {
+		return value
+	}
+	if bits == 0x8000000000000000 {
 		return 0
 	}
-	return math.Nextafter(value, math.Inf(1))
+	if bits > 0xFFF0000000000000 {
+		return value
+	}
+	return math.Float64frombits(bits - 1)
 }
 
 // strokeCurveRound 给出有限计算量的保守浮点舍入余量
@@ -3161,9 +3184,9 @@ func (b *strokeCurveBuilder) output(p Point, final bool) (Point, float64, error)
 	if !finite2(q.X, q.Y) {
 		return Point{}, 0, fmt.Errorf("%w: stroke output coordinate overflow", ErrLimit)
 	}
-	e := math.Hypot(strokeCurveSumError(b.origin.X, p.X, q.X), strokeCurveSumError(b.origin.Y, p.Y, q.Y))
+	e := fastHypot(strokeCurveSumError(b.origin.X, p.X, q.X), strokeCurveSumError(b.origin.Y, p.Y, q.Y))
 	if final {
-		e += math.Hypot(q.X-b.last.X, q.Y-b.last.Y)
+		e += fastHypot(q.X-b.last.X, q.Y-b.last.Y)
 		q = b.last
 	}
 	return q, strokeCurveUp(e), nil
@@ -3206,15 +3229,15 @@ func (b *strokeCurveBuilder) bezier(p [4]Point, radius [4]float64, n, depth int,
 		return err
 	}
 	previous := b.result.points[len(b.result.points)-1]
-	firstError += math.Hypot(first.X-previous.X, first.Y-previous.Y)
+	firstError += fastHypot(first.X-previous.X, first.Y-previous.Y)
 	bound := 0.0
 	if !b.skipLength {
 		polygon := 0.0
 		for i := 1; i < n; i++ {
-			d := math.Hypot(p[i].X-p[i-1].X, p[i].Y-p[i-1].Y)
+			d := fastHypot(p[i].X-p[i-1].X, p[i].Y-p[i-1].Y)
 			polygon = strokeCurveUp(polygon + d + radius[i] + radius[i-1] + strokeCurveRound(d))
 		}
-		chord := math.Hypot(p[n-1].X-p[0].X, p[n-1].Y-p[0].Y)
+		chord := fastHypot(p[n-1].X-p[0].X, p[n-1].Y-p[0].Y)
 		bound = strokeCurveUp(max(0, polygon-chord) + strokeCurveRound(chord) + firstError + endError + radius[0] + radius[n-1])
 	}
 	flat := true
@@ -3237,7 +3260,7 @@ func (b *strokeCurveBuilder) bezier(p [4]Point, radius [4]float64, n, depth int,
 		if localError == 0 {
 			margin = 0
 		}
-		if !(math.Hypot(device.X, device.Y)+margin <= b.tolerance) {
+		if !(fastHypot(device.X, device.Y)+margin <= b.tolerance) {
 			flat = false
 		}
 	}
@@ -3336,7 +3359,7 @@ func strokeCurveExactFloat(value strokeCurveExact) (Point, float64, error) {
 			e[axis] = math.Nextafter(e[axis], math.Inf(1))
 		}
 	}
-	return Point{p[0], p[1]}, strokeCurveUp(math.Hypot(e[0], e[1])), nil
+	return Point{p[0], p[1]}, strokeCurveUp(fastHypot(e[0], e[1])), nil
 }
 
 // strokeCurveExactCone 检查非负组合的导数向量是否位于实际输出弦的凸角锥中
@@ -3775,7 +3798,7 @@ func (b *strokeCurveBuilder) arc(start Point, s GeometrySegment, m Matrix) error
 		if end {
 			radial, derivative = endRadial, endDerivative
 		}
-		if math.Hypot(derivative.X, derivative.Y) <= strokeCurveRound(max(math.Abs(a.X), math.Abs(a.Y), math.Abs(d.X), math.Abs(d.Y))) {
+		if fastHypot(derivative.X, derivative.Y) <= strokeCurveRound(max(math.Abs(a.X), math.Abs(a.Y), math.Abs(d.X), math.Abs(d.Y))) {
 			direction, e := strokeCurveArcPreciseDirection(x, y, rx, ry, sin, cos, chordExponent, m, s.IsLargeArc, s.SweepClockwise, end)
 			if e != nil {
 				return e
@@ -3817,7 +3840,7 @@ func (b *strokeCurveBuilder) collinearArc(p, q Point, span float64, m Matrix) er
 	if axis == 1 {
 		a, c, component = p.Y, q.Y, direction.Y
 	}
-	amplitude := math.Hypot(a, c)
+	amplitude := fastHypot(a, c)
 	uncertainty := strokeCurveUp(4*b.arcVectorError + 8*strokeCurveRound(max(math.Abs(a), math.Abs(c))))
 	if !finite2(amplitude, uncertainty) || amplitude <= uncertainty {
 		return fmt.Errorf("%w: stroke projected arc amplitude precision exhausted", ErrLimit)
@@ -3989,7 +4012,7 @@ func strokeCurveArcPreciseDirection(x, y, rx, ry, sin, cos float64, chordExponen
 	}
 	dx, _ := new(big.Float).SetPrec(256).Quo(values[0], scale).Float64()
 	dy, _ := new(big.Float).SetPrec(256).Quo(values[1], scale).Float64()
-	norm := math.Hypot(dx, dy)
+	norm := fastHypot(dx, dy)
 	if !clockwise {
 		norm = -norm
 	}
@@ -4061,7 +4084,7 @@ func (b *strokeCurveBuilder) arcInterval(p, q Point, lo, hi float64, depth int, 
 			return err
 		}
 		previous := b.result.points[len(b.result.points)-1]
-		beginError += math.Hypot(begin.X-previous.X, begin.Y-previous.Y)
+		beginError += fastHypot(begin.X-previous.X, begin.Y-previous.Y)
 		s0, c0 := math.Sincos(lo)
 		s1, c1 := math.Sincos(hi)
 		v0 := Point{geometryLinearCombination(0, -s0, p.X, c0, q.X), geometryLinearCombination(0, -s0, p.Y, c0, q.Y)}
@@ -4070,8 +4093,8 @@ func (b *strokeCurveBuilder) arcInterval(p, q Point, lo, hi float64, depth int, 
 		evaluation := (strokeCurveRound(scale) + b.arcVectorError) * min(4, max(math.Abs(lo), math.Abs(hi)))
 		bound := 0.0
 		if !b.skipLength {
-			upper := math.Abs(math.Tan(step/2)) * (math.Hypot(v0.X, v0.Y) + math.Hypot(v1.X, v1.Y))
-			chord := math.Hypot(last.X-first.X, last.Y-first.Y)
+			upper := math.Abs(math.Tan(step/2)) * (fastHypot(v0.X, v0.Y) + fastHypot(v1.X, v1.Y))
+			chord := fastHypot(last.X-first.X, last.Y-first.Y)
 			bound = strokeCurveUp(max(0, upper-chord) + strokeCurveRound(upper+chord) + 2*evaluation + beginError + endError + b.arcVectorError*math.Abs(step))
 		}
 		dp, ep := geometryFillPoint(b.device, p)

@@ -1496,7 +1496,7 @@ func (f *fontSource) selectBitmapStrikeNearest(targetX, targetY float64, vertica
 				}
 				continue
 			}
-			dist := math.Hypot(float64(candidate.ppemX)-targetX, float64(candidate.ppemY)-targetY)
+			dist := fastHypot(float64(candidate.ppemX)-targetX, float64(candidate.ppemY)-targetY)
 			if best < 0 || dist < bestDist {
 				best, bestDist = i, dist
 			}

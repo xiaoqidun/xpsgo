@@ -275,6 +275,7 @@ type StreamWriter struct {
 	archive            *zipMetadataWriter
 	sequence           string
 	documents          []Document
+	docLinkTargets     []map[string]struct{}
 	currentDoc         int
 	allPages           []string
 	parts              map[string]streamWrittenPart
@@ -3666,7 +3667,11 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 		deps = encoded.deps
 		glyphUsages = encoded.glyphUsages
 	}
-	targets, err := validateExplicitLinkTargetsForPage(w.format, w.documents, value.LinkTargets, pageTargetNames, docIdx, -1)
+	var existingTargets map[string]struct{}
+	if w.format == FormatXPS && docIdx >= 0 && docIdx < len(w.docLinkTargets) {
+		existingTargets = w.docLinkTargets[docIdx]
+	}
+	targets, err := validateExplicitLinkTargetsForPage(w.format, existingTargets, nil, nil, value.LinkTargets, pageTargetNames)
 	if err != nil {
 		return "", err
 	}
@@ -3831,6 +3836,19 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 	pageIndex := len(w.allPages)
 	w.allPages = append(w.allPages, part)
 	w.documents[docIdx].Pages = append(w.documents[docIdx].Pages, ref)
+	if w.format == FormatXPS && len(targets) != 0 {
+		for len(w.docLinkTargets) <= docIdx {
+			w.docLinkTargets = append(w.docLinkTargets, nil)
+		}
+		set := w.docLinkTargets[docIdx]
+		if set == nil {
+			set = make(map[string]struct{}, len(targets))
+			w.docLinkTargets[docIdx] = set
+		}
+		for _, target := range targets {
+			set[target] = struct{}{}
+		}
+	}
 	w.pageDeps = append(w.pageDeps, streamPageDeps{docPart: docPart, pagePart: part, pageIndex: pageIndex, deps: deps})
 	w.recordPriorRefsLocked(deps)
 	nameSet := make(map[string]bool, len(pageTargetNames))

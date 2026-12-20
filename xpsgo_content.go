@@ -1255,7 +1255,7 @@ func (g *contentGraph) bitmapGlyphYMax(font *fontSource, glyphs *Glyphs, transfo
 		}
 		if !ready {
 			ready = true
-			x, y := math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D)
+			x, y := fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D)
 			if glyphs.IsSideways {
 				x, y = y, x
 			}
@@ -1298,7 +1298,7 @@ func (g *contentGraph) bitmapGlyphYMax(font *fontSource, glyphs *Glyphs, transfo
 							}
 							dist := 0.0
 							if hasTarget {
-								dist = math.Hypot(float64(candidate.ppemX)-x, float64(candidate.ppemY)-y)
+								dist = fastHypot(float64(candidate.ppemX)-x, float64(candidate.ppemY)-y)
 							}
 							if best < 0 || dist < bestDist {
 								best, bestDist = i, dist
@@ -2410,7 +2410,7 @@ func geometryArcExtremaInto(dst []Point, start Point, s GeometrySegment) ([]Poin
 	axes := [2][2]float64{{ax, bx}, {ay, by}}
 	signs := [2]float64{1, -1}
 	for axis, coefficients := range axes {
-		support := math.Hypot(coefficients[0], coefficients[1])
+		support := fastHypot(coefficients[0], coefficients[1])
 		if !finite1(support) {
 			return nil, fmt.Errorf("%w: arc axis radius exceeds finite float64 range", ErrLimit)
 		}
@@ -2491,7 +2491,7 @@ func geometryArcRatios(x, rx, y, ry float64) (float64, float64, float64, int) {
 		exponent = ex
 	}
 	u, v := math.Ldexp(mx/mrx, ex-exponent), math.Ldexp(my/mry, ey-exponent)
-	norm := math.Hypot(u, v)
+	norm := fastHypot(u, v)
 	return u / norm, v / norm, norm, exponent
 }
 
@@ -3021,7 +3021,7 @@ func (b *geometryFillBuilder) bezier(points [4]Point, n, depth int) error {
 		if points[0] != points[n-1] {
 			chord = Point{geometryLinearCombination(0, 1-t, points[0].X, t, points[n-1].X), geometryLinearCombination(0, 1-t, points[0].Y, t, points[n-1].Y)}
 		}
-		if math.Hypot(points[i].X-chord.X, points[i].Y-chord.Y) > b.tolerance {
+		if fastHypot(points[i].X-chord.X, points[i].Y-chord.Y) > b.tolerance {
 			flat = false
 			break
 		}
@@ -3138,7 +3138,7 @@ func (b *geometryFillBuilder) arc(start Point, s GeometrySegment, m Matrix, firs
 		return err
 	}
 	maxCoord := max(math.Abs(first.X), math.Abs(first.Y), math.Abs(last.X), math.Abs(last.Y), scale)
-	if math.Hypot(computed.X-last.X, computed.Y-last.Y) > max(b.tolerance/2, 1e-9*max(1, maxCoord)) {
+	if fastHypot(computed.X-last.X, computed.Y-last.Y) > max(b.tolerance/2, 1e-9*max(1, maxCoord)) {
 		return fmt.Errorf("%w: fill arc endpoint precision exceeds tolerance", ErrLimit)
 	}
 	previous := first

@@ -40,6 +40,9 @@ import (
 // hexUpperDigits 定义大写十六进制颜色查表字符
 const hexUpperDigits = "0123456789ABCDEF"
 
+// numberDigitPairs 保存00到99的两位十进制查找表，供零分配紧凑数值格式化使用
+const numberDigitPairs = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
 // CompressionOriginal 等常量表示写出ZIP条目时的压缩策略枚举
 const (
 	// CompressionOriginal 表示写出时保留原有压缩载荷与方式
@@ -3618,20 +3621,8 @@ func (p *pageEncoder) relative(target string) (string, error) {
 // 入参: dst 目标缓冲, value 有限数值
 // 返回: []byte 追加后的缓冲
 func appendNumber(dst []byte, value float64) []byte {
-	if value == 0 {
-		return append(dst, '0')
-	}
-	if value >= -999999 && value <= 999999 {
-		iv := int64(value)
-		if float64(iv) == value {
-			return strconv.AppendInt(dst, iv, 10)
-		}
-		if value > -10000 && value < 10000 {
-			n := int64(math.Round(value * 100))
-			if n != 0 && float64(n)/100 == value {
-				return appendShortFixed2(dst, n)
-			}
-		}
+	if out, ok := appendFixed6(dst, value, 0.0001); ok {
+		return out
 	}
 	return strconv.AppendFloat(dst, value, 'g', -1, 64)
 }
@@ -3640,42 +3631,111 @@ func appendNumber(dst []byte, value float64) []byte {
 // 入参: dst 目标缓冲, value 有限数值
 // 返回: []byte 追加后的缓冲
 func appendDecimal(dst []byte, value float64) []byte {
-	if value == 0 {
-		return append(dst, '0')
+	if out, ok := appendFixed6(dst, value, 0); ok {
+		return out
 	}
 	if value >= -9007199254740991 && value <= 9007199254740991 {
 		iv := int64(value)
 		if float64(iv) == value {
 			return strconv.AppendInt(dst, iv, 10)
 		}
-		if value > -10000 && value < 10000 {
-			n := int64(math.Round(value * 100))
-			if n != 0 && float64(n)/100 == value {
-				return appendShortFixed2(dst, n)
-			}
-		}
 	}
 	return strconv.AppendFloat(dst, value, 'f', -1, 64)
 }
 
-// appendShortFixed2 将已验证精确对应百分位小数的整数n/100按去尾零十进制格式追加至目标缓冲
-// 入参: dst 目标缓冲, n 非零百分位缩放整数
+// appendFixed6 尝试将(-1000000,1000000)内的有限实数按整数或最多6位小数零分配追加至目标缓冲，并将负零规范为零
+// 入参: dst 目标缓冲, value 有限数值, minFrac 允许6位小数快路的最小绝对值下界
+// 返回: []byte 追加后的缓冲, bool 是否命中快速路径
+func appendFixed6(dst []byte, value, minFrac float64) ([]byte, bool) {
+	neg := value < 0
+	abs := value
+	if neg {
+		abs = -value
+	}
+	if !(abs < 1000000) {
+		return dst, false
+	}
+	iv := uint32(abs)
+	if float64(iv) == abs {
+		if neg {
+			dst = append(dst, '-')
+		}
+		return appendUint6(dst, iv), true
+	}
+	if abs >= minFrac {
+		if n := uint64(abs*1000000 + 0.5); n != 0 && float64(n)/1000000 == abs {
+			if neg {
+				dst = append(dst, '-')
+			}
+			ip := uint32(n / 1000000)
+			dst = appendUint6(dst, ip)
+			if frac := uint32(n - uint64(ip)*1000000); frac != 0 {
+				dst = appendFrac6(dst, frac)
+			}
+			return dst, true
+		}
+	}
+	return dst, false
+}
+
+// appendUint6 将小于1000000的非负整数以两字符查表零分配追加至目标缓冲
+// 入参: dst 目标缓冲, v 小于1000000的无符号整数
 // 返回: []byte 追加后的缓冲
-func appendShortFixed2(dst []byte, n int64) []byte {
-	if n < 0 {
-		dst = append(dst, '-')
-		n = -n
+func appendUint6(dst []byte, v uint32) []byte {
+	if v < 10 {
+		return append(dst, byte('0'+v))
 	}
-	dst = strconv.AppendInt(dst, n/100, 10)
-	frac := n % 100
-	if frac == 0 {
-		return dst
+	if v < 100 {
+		o := v * 2
+		return append(dst, numberDigitPairs[o], numberDigitPairs[o+1])
 	}
-	dst = append(dst, '.')
-	if frac%10 == 0 {
-		return append(dst, byte('0'+frac/10))
+	if v < 1000 {
+		q := v / 100
+		o := (v - q*100) * 2
+		return append(dst, byte('0'+q), numberDigitPairs[o], numberDigitPairs[o+1])
 	}
-	return append(dst, byte('0'+frac/10), byte('0'+frac%10))
+	if v < 10000 {
+		q := v / 100
+		o1 := q * 2
+		o2 := (v - q*100) * 2
+		return append(dst, numberDigitPairs[o1], numberDigitPairs[o1+1], numberDigitPairs[o2], numberDigitPairs[o2+1])
+	}
+	if v < 100000 {
+		q := v / 10000
+		rem := v - q*10000
+		m := rem / 100
+		o1 := m * 2
+		o2 := (rem - m*100) * 2
+		return append(dst, byte('0'+q), numberDigitPairs[o1], numberDigitPairs[o1+1], numberDigitPairs[o2], numberDigitPairs[o2+1])
+	}
+	q := v / 10000
+	rem := v - q*10000
+	m := rem / 100
+	o0 := q * 2
+	o1 := m * 2
+	o2 := (rem - m*100) * 2
+	return append(dst, numberDigitPairs[o0], numberDigitPairs[o0+1], numberDigitPairs[o1], numberDigitPairs[o1+1], numberDigitPairs[o2], numberDigitPairs[o2+1])
+}
+
+// appendFrac6 将百万分位小数部分按去尾零十进制格式零分配追加至目标缓冲
+// 入参: dst 目标缓冲, frac 取值[1,999999]的小数部分
+// 返回: []byte 追加后的缓冲
+func appendFrac6(dst []byte, frac uint32) []byte {
+	var buf [7]byte
+	buf[0] = '.'
+	hi := frac / 10000
+	rem := frac - hi*10000
+	mid := rem / 100
+	lo := rem - mid*100
+	o0, o1, o2 := hi*2, mid*2, lo*2
+	buf[1], buf[2] = numberDigitPairs[o0], numberDigitPairs[o0+1]
+	buf[3], buf[4] = numberDigitPairs[o1], numberDigitPairs[o1+1]
+	buf[5], buf[6] = numberDigitPairs[o2], numberDigitPairs[o2+1]
+	end := 7
+	for end > 2 && buf[end-1] == '0' {
+		end--
+	}
+	return append(dst, buf[:end]...)
 }
 
 // appendPoint 将标准二维点坐标零分配追加至目标缓冲

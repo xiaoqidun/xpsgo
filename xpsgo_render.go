@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -155,10 +156,15 @@ type deviceRenderState struct {
 
 // renderSurface 保存统一工作空间中的预乘像素，用于图块及隔离合成，不承担页面遍历
 type renderSurface struct {
-	bounds   image.Rectangle
-	space    renderColorSpace
-	pixels   []renderColor
-	reserved int
+	bounds    image.Rectangle
+	space     renderColorSpace
+	pixels    []renderColor
+	reserved  int
+	minY      int
+	lazy      bool
+	rowShift  uint8
+	dirtyRows uint32
+	uniform   renderColor
 }
 
 // sceneColorCache 复用单次绘制的配置文件和渲染意图转换，不跨阅读器共享状态
@@ -303,13 +309,14 @@ type rasterAliasedCrossing struct {
 
 // rasterScratch 保存单工作Goroutine独占的可复用扫描线缓冲，减少重复堆分配
 type rasterScratch struct {
-	prepared   []rasterEdge
-	active     []rasterEdge
-	aliased    []rasterAliasedCrossing
-	band       []rasterBandEdge
-	divisions  []float64
-	difference []float64
-	winding    []int
+	prepared    []rasterEdge
+	preparedBuf []rasterEdge
+	active      []rasterEdge
+	aliased     []rasterAliasedCrossing
+	band        []rasterBandEdge
+	divisions   []float64
+	difference  []float64
+	winding     []int
 }
 
 // rasterAreaBoundary 保存横向线性边界的精确积分参数，端点按横坐标排序
@@ -905,11 +912,19 @@ func validateRenderSurface(bounds image.Rectangle, space renderColorSpace, maxPi
 // 入参: bounds 像素坐标范围, space 合成空间, count 已校验的表面像素总数
 // 返回: *renderSurface 独立透明表面
 func allocRenderSurface(bounds image.Rectangle, space renderColorSpace, count int) *renderSurface {
+	surface := allocRenderSurfaceRaw(bounds, space, count)
+	clear(surface.pixels)
+	return surface
+}
+
+// allocRenderSurfaceRaw 按已校验尺寸从对象池或堆分配未预清零渲染表面，调用方须以resetUniform初始化后再读写
+// 入参: bounds 像素坐标范围, space 合成空间, count 已校验的表面像素总数
+// 返回: *renderSurface 独立渲染表面
+func allocRenderSurfaceRaw(bounds image.Rectangle, space renderColorSpace, count int) *renderSurface {
 	var pixels []renderColor
 	if count > 0 && count <= renderSurfacePoolMax {
 		if pooled, ok := renderSurfacePool.Get().(*[]renderColor); ok && pooled != nil && cap(*pooled) >= count {
 			pixels = (*pooled)[:count]
-			clear(pixels)
 		}
 	}
 	if pixels == nil {
@@ -930,6 +945,120 @@ func releaseRenderSurface(s *renderSurface) {
 	}
 	s.pixels = nil
 	s.reserved = 0
+	s.lazy = false
+	s.dirtyRows = 0
+}
+
+// resetUniform 将渲染表面重置为纯色惰性基态，标准采样率与图块高度下跳过整块清零填充
+// 入参: c 初始纯色, samples 线性采样倍率
+func (s *renderSurface) resetUniform(c renderColor, samples int) {
+	h := s.bounds.Dy()
+	if h <= 0 || s.bounds.Dx() <= 0 {
+		s.lazy = false
+		s.dirtyRows = 0
+		return
+	}
+	if samples == 1 || samples == 2 || samples == 4 || samples == 8 {
+		shift := uint8(bits.TrailingZeros(uint(samples)))
+		if (h+(1<<shift)-1)>>shift <= 32 {
+			s.minY = s.bounds.Min.Y
+			s.lazy = true
+			s.rowShift = shift
+			s.dirtyRows = 0
+			s.uniform = c
+			return
+		}
+	}
+	s.lazy = false
+	s.dirtyRows = 0
+	if c != (renderColor{}) {
+		fillRenderColor(s.pixels, c)
+	} else {
+		clear(s.pixels)
+	}
+}
+
+// materializeBlock 将指定输出行块从纯色基态物化到像素缓冲并置脏位
+// 入参: b 相对表面起点的输出行块索引
+func (s *renderSurface) materializeBlock(b int) {
+	bit := uint32(1) << uint(b)
+	if !s.lazy || s.dirtyRows&bit != 0 {
+		return
+	}
+	stride := s.bounds.Dx()
+	y0 := b << s.rowShift
+	y1 := min(y0+(1<<s.rowShift), s.bounds.Dy())
+	seg := s.pixels[y0*stride : y1*stride]
+	if s.uniform == (renderColor{}) {
+		clear(seg)
+	} else {
+		fillRenderColor(seg, s.uniform)
+	}
+	s.dirtyRows |= bit
+}
+
+// materializeRow 确保指定子像素纵坐标所属行块已物化，调用方须确认表面处于惰性模式
+// 入参: y 全局子像素纵坐标
+func (s *renderSurface) materializeRow(y int) {
+	if b := (y - s.minY) >> s.rowShift; s.dirtyRows>>b&1 == 0 {
+		s.materializeBlock(b)
+	}
+}
+
+// materializeRows 将半开子像素纵坐标区间覆盖的未物化行块批量合并填充到像素缓冲
+// 入参: minY 起始子像素纵坐标, maxY 结束子像素纵坐标
+func (s *renderSurface) materializeRows(minY, maxY int) {
+	if !s.lazy || minY >= maxY {
+		return
+	}
+	b0 := uint(minY-s.bounds.Min.Y) >> s.rowShift
+	b1 := uint(maxY-1-s.bounds.Min.Y) >> s.rowShift
+	mask := uint32((uint64(1)<<(b1-b0+1) - 1) << b0)
+	missing := mask &^ s.dirtyRows
+	if missing == 0 {
+		return
+	}
+	stride := s.bounds.Dx()
+	height := s.bounds.Dy()
+	isZero := s.uniform == (renderColor{})
+	for missing != 0 {
+		bStart := uint(bits.TrailingZeros32(missing))
+		shifted := missing >> bStart
+		runLen := uint(bits.TrailingZeros32(^shifted))
+		y0 := int(bStart) << s.rowShift
+		y1 := min(int(bStart+runLen)<<s.rowShift, height)
+		seg := s.pixels[y0*stride : y1*stride]
+		if isZero {
+			clear(seg)
+		} else {
+			fillRenderColor(seg, s.uniform)
+		}
+		missing &^= uint32((uint64(1)<<runLen - 1) << bStart)
+	}
+	s.dirtyRows |= mask
+}
+
+// materializeAll 将整个惰性表面的未物化行块全部物化到像素缓冲
+func (s *renderSurface) materializeAll() {
+	s.materializeRows(s.bounds.Min.Y, s.bounds.Max.Y)
+}
+
+// maskRowNonZero 以字长步进快速判断二值覆盖掩模行是否包含任意非零像素
+// 入参: row 二值掩模行切片
+// 返回: bool 是否存在非零覆盖
+func maskRowNonZero(row []byte) bool {
+	i := 0
+	for ; i+8 <= len(row); i += 8 {
+		if binary.LittleEndian.Uint64(row[i:]) != 0 {
+			return true
+		}
+	}
+	for ; i < len(row); i++ {
+		if row[i] != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // paintBinarySolid 以二值覆盖掩模快速合成已校验纯色画刷，逐比特保持source-over公式
@@ -952,32 +1081,52 @@ func (s *renderSurface) paintBinarySolid(mask *image.Alpha, fg renderColor) erro
 		if fg.a == 1 {
 			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 				mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+				maskRow := mask.Pix[mOff : mOff+width]
+				if s.lazy {
+					if !maskRowNonZero(maskRow) {
+						continue
+					}
+					s.materializeRow(y)
+				}
 				sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-				paintBinarySolidRowOpaque(s.pixels[sOff:sOff+width], mask.Pix[mOff:mOff+width], fg)
+				paintBinarySolidRowOpaque(s.pixels[sOff:sOff+width], maskRow, fg)
 			}
 			return nil
 		}
 		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 			mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+			maskRow := mask.Pix[mOff : mOff+width]
+			if s.lazy {
+				if !maskRowNonZero(maskRow) {
+					continue
+				}
+				s.materializeRow(y)
+			}
 			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-			paintBinarySolidRowBlendSRGB(s.pixels[sOff:sOff+width], mask.Pix[mOff:mOff+width], fg, rem)
+			paintBinarySolidRowBlendSRGB(s.pixels[sOff:sOff+width], maskRow, fg, rem)
 		}
 		return nil
 	}
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
-		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
 		maskRow := mask.Pix[mOff : mOff+width]
+		if s.lazy {
+			if !maskRowNonZero(maskRow) {
+				continue
+			}
+			s.materializeRow(y)
+		}
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
 		dstRow := s.pixels[sOff : sOff+width]
 		for col, alpha := range maskRow {
 			if alpha == 0 {
 				continue
 			}
 			d := dstRow[col]
-			r := fg.r + d.r*rem
-			g := fg.g + d.g*rem
-			b := fg.b + d.b*rem
-			a := fg.a + d.a*rem
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
 			if !finite4(r, g, b, a) {
 				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
 			}
@@ -1001,10 +1150,16 @@ func (s *renderSurface) paintBinaryGradient(mask *image.Alpha, scale float64, sa
 	maskColOff := bounds.Min.X - mask.Rect.Min.X
 	isSRGB := s.space == renderSRGB
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		py := (float64(y) + 0.5) / scale
 		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
-		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
 		maskRow := mask.Pix[mOff : mOff+width]
+		if s.lazy {
+			if !maskRowNonZero(maskRow) {
+				continue
+			}
+			s.materializeRow(y)
+		}
+		py := (float64(y) + 0.5) / scale
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
 		dstRow := s.pixels[sOff : sOff+width]
 		for col, alpha := range maskRow {
 			if alpha == 0 {
@@ -1020,10 +1175,10 @@ func (s *renderSurface) paintBinaryGradient(mask *image.Alpha, scale float64, sa
 			}
 			rem := 1 - fg.a
 			d := dstRow[col]
-			r := fg.r + d.r*rem
-			g := fg.g + d.g*rem
-			b := fg.b + d.b*rem
-			a := fg.a + d.a*rem
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
 			if !isSRGB && !finite4(r, g, b, a) {
 				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
 			}
@@ -1048,11 +1203,17 @@ func (s *renderSurface) paintBinaryImage(mask *image.Alpha, scale float64, sampl
 	maskColOff := bounds.Min.X - mask.Rect.Min.X
 	isSRGB := s.space == renderSRGB
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+		maskRow := mask.Pix[mOff : mOff+width]
+		if s.lazy {
+			if !maskRowNonZero(maskRow) {
+				continue
+			}
+			s.materializeRow(y)
+		}
 		py := (float64(y) + 0.5) / scale
 		cy := math.Floor(py) + 0.5
-		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
 		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		maskRow := mask.Pix[mOff : mOff+width]
 		dstRow := s.pixels[sOff : sOff+width]
 		for col, alpha := range maskRow {
 			if alpha == 0 {
@@ -1068,10 +1229,10 @@ func (s *renderSurface) paintBinaryImage(mask *image.Alpha, scale float64, sampl
 			}
 			rem := 1 - fg.a
 			d := dstRow[col]
-			r := fg.r + d.r*rem
-			g := fg.g + d.g*rem
-			b := fg.b + d.b*rem
-			a := fg.a + d.a*rem
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
 			if !isSRGB && !finite4(r, g, b, a) {
 				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
 			}
@@ -1102,11 +1263,17 @@ func (s *renderSurface) paintBinarySample(mask *image.Alpha, scale float64, samp
 	surfColOff := bounds.Min.X - s.bounds.Min.X
 	maskColOff := bounds.Min.X - mask.Rect.Min.X
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+		maskRow := mask.Pix[mOff : mOff+width]
+		if s.lazy {
+			if !maskRowNonZero(maskRow) {
+				continue
+			}
+			s.materializeRow(y)
+		}
 		py := (float64(y) + 0.5) / scale
 		cy := math.Floor(py) + 0.5
-		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
 		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		maskRow := mask.Pix[mOff : mOff+width]
 		dstRow := s.pixels[sOff : sOff+width]
 		for col, alpha := range maskRow {
 			if alpha == 0 {
@@ -1158,11 +1325,17 @@ func (s *renderSurface) paintBinarySampleCached(mask *image.Alpha, scale float64
 	surfColOff := bounds.Min.X - s.bounds.Min.X
 	maskColOff := bounds.Min.X - mask.Rect.Min.X
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+		maskRow := mask.Pix[mOff : mOff+width]
+		if s.lazy {
+			if !maskRowNonZero(maskRow) {
+				continue
+			}
+			s.materializeRow(y)
+		}
 		py := (float64(y) + 0.5) / scale
 		cy := math.Floor(py) + 0.5
-		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
 		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		maskRow := mask.Pix[mOff : mOff+width]
 		dstRow := s.pixels[sOff : sOff+width]
 		for col, alpha := range maskRow {
 			if alpha == 0 {
@@ -1205,7 +1378,46 @@ func (s *renderSurface) fillRectSolid(rect image.Rectangle, fg renderColor) erro
 	if width <= 0 || bounds.Dy() <= 0 {
 		return nil
 	}
+	if s.lazy && bounds == s.bounds {
+		if fg.a == 1 && (s.space == renderSRGB || !math.Signbit(fg.r) && !math.Signbit(fg.g) && !math.Signbit(fg.b)) {
+			s.uniform = fg
+			s.dirtyRows = 0
+			return nil
+		}
+		if s.dirtyRows == 0 {
+			rem := 1 - fg.a
+			d := s.uniform
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
+			if s.space != renderSRGB && !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			s.uniform = renderColor{r, g, b, a}
+			return nil
+		}
+	}
 	surfStride := s.bounds.Dx()
+	if s.lazy && fg.a == 1 && s.space == renderSRGB && bounds.Min.X == s.bounds.Min.X && bounds.Max.X == s.bounds.Max.X {
+		blockH := 1 << s.rowShift
+		relY0 := bounds.Min.Y - s.bounds.Min.Y
+		relY1 := bounds.Max.Y - s.bounds.Min.Y
+		if relY0&(blockH-1) != 0 {
+			s.materializeRow(bounds.Min.Y)
+		}
+		if relY1 < s.bounds.Dy() && relY1&(blockH-1) != 0 {
+			s.materializeRow(bounds.Max.Y - 1)
+		}
+		b0 := uint(relY0) >> s.rowShift
+		b1 := uint(relY1-1) >> s.rowShift
+		s.dirtyRows |= uint32((uint64(1)<<(b1-b0+1) - 1) << b0)
+		fillRenderColor(s.pixels[relY0*surfStride:relY1*surfStride], fg)
+		return nil
+	}
+	if s.lazy {
+		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
+	}
 	surfColOff := bounds.Min.X - s.bounds.Min.X
 	rem := 1 - fg.a
 	if s.space == renderSRGB {
@@ -1226,10 +1438,10 @@ func (s *renderSurface) fillRectSolid(rect image.Rectangle, fg renderColor) erro
 		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
 		dstRow := s.pixels[sOff : sOff+width]
 		for col, d := range dstRow {
-			r := fg.r + d.r*rem
-			g := fg.g + d.g*rem
-			b := fg.b + d.b*rem
-			a := fg.a + d.a*rem
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
 			if !finite4(r, g, b, a) {
 				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
 			}
@@ -1247,6 +1459,9 @@ func (s *renderSurface) fillRectGradient(rect image.Rectangle, scale float64, sa
 	width := bounds.Dx()
 	if width <= 0 || bounds.Dy() <= 0 {
 		return nil
+	}
+	if s.lazy {
+		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
 	}
 	surfStride := s.bounds.Dx()
 	surfColOff := bounds.Min.X - s.bounds.Min.X
@@ -1266,10 +1481,10 @@ func (s *renderSurface) fillRectGradient(rect image.Rectangle, scale float64, sa
 			}
 			rem := 1 - fg.a
 			d := dstRow[col]
-			r := fg.r + d.r*rem
-			g := fg.g + d.g*rem
-			b := fg.b + d.b*rem
-			a := fg.a + d.a*rem
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
 			if !isSRGB && !finite4(r, g, b, a) {
 				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
 			}
@@ -1287,6 +1502,9 @@ func (s *renderSurface) fillRectImage(rect image.Rectangle, scale float64, sampl
 	width := bounds.Dx()
 	if width <= 0 || bounds.Dy() <= 0 {
 		return nil
+	}
+	if s.lazy {
+		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
 	}
 	cache.valid = false
 	surfStride := s.bounds.Dx()
@@ -1308,10 +1526,10 @@ func (s *renderSurface) fillRectImage(rect image.Rectangle, scale float64, sampl
 			}
 			rem := 1 - fg.a
 			d := dstRow[col]
-			r := fg.r + d.r*rem
-			g := fg.g + d.g*rem
-			b := fg.b + d.b*rem
-			a := fg.a + d.a*rem
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
 			if !isSRGB && !finite4(r, g, b, a) {
 				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
 			}
@@ -1329,6 +1547,9 @@ func (s *renderSurface) fillRectSample(rect image.Rectangle, scale float64, samp
 	width := bounds.Dx()
 	if width <= 0 || bounds.Dy() <= 0 {
 		return nil
+	}
+	if s.lazy {
+		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
 	}
 	if lock != nil {
 		lock.Lock()
@@ -1371,6 +1592,9 @@ func (s *renderSurface) fillRectSampleCached(rect image.Rectangle, scale float64
 	width := bounds.Dx()
 	if width <= 0 || bounds.Dy() <= 0 {
 		return nil
+	}
+	if s.lazy {
+		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
 	}
 	if lock != nil {
 		lock.Lock()
@@ -1430,6 +1654,7 @@ func (s *renderSurface) fillRectVisualTile(rect image.Rectangle, scale float64, 
 		tileWF, tileHF := float64(tileW), float64(tileH)
 		vx, vw := sampler.viewport.X, sampler.viewport.Width
 		vy, vh := sampler.viewport.Y, sampler.viewport.Height
+		hasRowEmpty := len(sampler.rowEmpty) == tileH
 		for col := range width {
 			px := (float64(bounds.Min.X+col) + 0.5) / scale
 			u := (inv.A*px + inv.E - vx) / vw
@@ -1456,6 +1681,136 @@ func (s *renderSurface) fillRectVisualTile(rect image.Rectangle, scale float64, 
 		srcBuf := srcStack[:]
 		if width > len(srcBuf) {
 			srcBuf = make([]renderColor, width)
+		}
+		if s.lazy && isSRGB {
+			b0 := uint(bounds.Min.Y-s.bounds.Min.Y) >> s.rowShift
+			b1 := uint(bounds.Max.Y-1-s.bounds.Min.Y) >> s.rowShift
+			surfH := s.bounds.Dy()
+			d := s.uniform
+			dZero := d == (renderColor{})
+			var tyBuf [8]int
+			for b := b0; b <= b1; b++ {
+				by0 := s.bounds.Min.Y + int(b)<<s.rowShift
+				by1 := s.bounds.Min.Y + min(int(b+1)<<s.rowShift, surfH)
+				ry0 := max(bounds.Min.Y, by0)
+				ry1 := min(bounds.Max.Y, by1)
+				anyNonEmpty := false
+				for y := ry0; y < ry1; y++ {
+					if sampler.renderer.concurrent {
+						if sampler.renderer.cancelled.Load() {
+							return context.Canceled
+						}
+					} else if sampler.renderer.options.context != nil {
+						if err := sampler.renderer.options.context.Err(); err != nil {
+							return err
+						}
+					}
+					py := (float64(y) + 0.5) / scale
+					v := (inv.D*py + inv.F - vy) / vh
+					if !finite1(v) {
+						return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+					}
+					if math.Abs(v) >= 1<<52 {
+						return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
+					}
+					rowIdx := math.Floor(v)
+					v -= rowIdx
+					if flipY && int64(rowIdx)&1 != 0 {
+						v = 1 - v
+					}
+					ty := int(math.Floor(v * tileHF))
+					if ty < 0 {
+						ty = 0
+					} else if ty >= tileH {
+						ty = tileH - 1
+					}
+					tyBuf[y-ry0] = ty
+					if !hasRowEmpty || !sampler.rowEmpty[ty] {
+						anyNonEmpty = true
+					}
+				}
+				if !anyNonEmpty {
+					continue
+				}
+				bit := uint32(1) << b
+				if s.dirtyRows&bit == 0 && width == surfStride && ry0 == by0 && ry1 == by1 {
+					prevTy := -1
+					var prevRow []renderColor
+					for y := ry0; y < ry1; y++ {
+						ty := tyBuf[y-ry0]
+						sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+						dstRow := s.pixels[sOff : sOff+width]
+						if hasRowEmpty && sampler.rowEmpty[ty] {
+							if dZero {
+								clear(dstRow)
+							} else {
+								fillRenderColor(dstRow, d)
+							}
+							continue
+						}
+						if ty == prevTy {
+							copy(dstRow, prevRow)
+							continue
+						}
+						cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
+						if dZero {
+							for col := range width {
+								fg := cellRow[txMap[col]]
+								if fg.a == 0 {
+									dstRow[col] = d
+								} else {
+									dstRow[col] = fg
+								}
+							}
+						} else {
+							var lastFg, lastRes renderColor
+							hasLast := false
+							for col := range width {
+								fg := cellRow[txMap[col]]
+								if fg.a == 0 {
+									dstRow[col] = d
+									continue
+								}
+								if fg.a == 1 {
+									dstRow[col] = fg
+									continue
+								}
+								if hasLast && fg == lastFg {
+									dstRow[col] = lastRes
+									continue
+								}
+								rem := 1 - fg.a
+								res := renderColor{fg.r + float64(d.r*rem), fg.g + float64(d.g*rem), fg.b + float64(d.b*rem), fg.a + float64(d.a*rem)}
+								lastFg = fg
+								lastRes = res
+								hasLast = true
+								dstRow[col] = res
+							}
+						}
+						prevTy = ty
+						prevRow = dstRow
+					}
+					s.dirtyRows |= bit
+					continue
+				}
+				if s.dirtyRows&bit == 0 {
+					s.materializeBlock(int(b))
+				}
+				for y := ry0; y < ry1; y++ {
+					ty := tyBuf[y-ry0]
+					if hasRowEmpty && sampler.rowEmpty[ty] {
+						continue
+					}
+					cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
+					sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+					dstRow := s.pixels[sOff : sOff+width]
+					for col := range width {
+						srcBuf[col] = cellRow[txMap[col]]
+					}
+					sourceOverRowSRGB(dstRow, srcBuf[:width])
+				}
+			}
+			return nil
 		}
 		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 			if sampler.renderer.concurrent {
@@ -1486,6 +1841,12 @@ func (s *renderSurface) fillRectVisualTile(rect image.Rectangle, scale float64, 
 			} else if ty >= tileH {
 				ty = tileH - 1
 			}
+			if hasRowEmpty && sampler.rowEmpty[ty] {
+				continue
+			}
+			if s.lazy {
+				s.materializeRow(y)
+			}
 			cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
 			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
 			dstRow := s.pixels[sOff : sOff+width]
@@ -1507,10 +1868,10 @@ func (s *renderSurface) fillRectVisualTile(rect image.Rectangle, scale float64, 
 				}
 				rem := 1 - fg.a
 				d := dstRow[col]
-				r := fg.r + d.r*rem
-				g := fg.g + d.g*rem
-				b := fg.b + d.b*rem
-				a := fg.a + d.a*rem
+				r := fg.r + float64(d.r*rem)
+				g := fg.g + float64(d.g*rem)
+				b := fg.b + float64(d.b*rem)
+				a := fg.a + float64(d.a*rem)
 				if !finite4(r, g, b, a) {
 					return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
 				}
@@ -1518,6 +1879,9 @@ func (s *renderSurface) fillRectVisualTile(rect image.Rectangle, scale float64, 
 			}
 		}
 		return nil
+	}
+	if s.lazy {
+		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
 	}
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		py := (float64(y) + 0.5) / scale
@@ -1535,10 +1899,10 @@ func (s *renderSurface) fillRectVisualTile(rect image.Rectangle, scale float64, 
 			}
 			rem := 1 - fg.a
 			d := dstRow[col]
-			r := fg.r + d.r*rem
-			g := fg.g + d.g*rem
-			b := fg.b + d.b*rem
-			a := fg.a + d.a*rem
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
 			if !isSRGB && !finite4(r, g, b, a) {
 				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
 			}
@@ -1574,6 +1938,7 @@ func (s *renderSurface) paintBinaryVisualTile(mask *image.Alpha, scale float64, 
 		tileWF, tileHF := float64(tileW), float64(tileH)
 		vx, vw := sampler.viewport.X, sampler.viewport.Width
 		vy, vh := sampler.viewport.Y, sampler.viewport.Height
+		hasRowEmpty := len(sampler.rowEmpty) == tileH
 		for col := range width {
 			px := (float64(bounds.Min.X+col) + 0.5) / scale
 			u := (inv.A*px + inv.E - vx) / vw
@@ -1625,10 +1990,19 @@ func (s *renderSurface) paintBinaryVisualTile(mask *image.Alpha, scale float64, 
 			} else if ty >= tileH {
 				ty = tileH - 1
 			}
-			cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
+			if hasRowEmpty && sampler.rowEmpty[ty] {
+				continue
+			}
 			mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
-			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
 			maskRow := mask.Pix[mOff : mOff+width]
+			if s.lazy {
+				if !maskRowNonZero(maskRow) {
+					continue
+				}
+				s.materializeRow(y)
+			}
+			cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
+			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
 			dstRow := s.pixels[sOff : sOff+width]
 			for col, alpha := range maskRow {
 				if alpha == 0 {
@@ -1644,10 +2018,10 @@ func (s *renderSurface) paintBinaryVisualTile(mask *image.Alpha, scale float64, 
 				}
 				rem := 1 - fg.a
 				d := dstRow[col]
-				r := fg.r + d.r*rem
-				g := fg.g + d.g*rem
-				b := fg.b + d.b*rem
-				a := fg.a + d.a*rem
+				r := fg.r + float64(d.r*rem)
+				g := fg.g + float64(d.g*rem)
+				b := fg.b + float64(d.b*rem)
+				a := fg.a + float64(d.a*rem)
 				if !isSRGB && !finite4(r, g, b, a) {
 					return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
 				}
@@ -1657,11 +2031,17 @@ func (s *renderSurface) paintBinaryVisualTile(mask *image.Alpha, scale float64, 
 		return nil
 	}
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+		maskRow := mask.Pix[mOff : mOff+width]
+		if s.lazy {
+			if !maskRowNonZero(maskRow) {
+				continue
+			}
+			s.materializeRow(y)
+		}
 		py := (float64(y) + 0.5) / scale
 		cy := math.Floor(py) + 0.5
-		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
 		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		maskRow := mask.Pix[mOff : mOff+width]
 		dstRow := s.pixels[sOff : sOff+width]
 		for col, alpha := range maskRow {
 			if alpha == 0 {
@@ -1677,10 +2057,10 @@ func (s *renderSurface) paintBinaryVisualTile(mask *image.Alpha, scale float64, 
 			}
 			rem := 1 - fg.a
 			d := dstRow[col]
-			r := fg.r + d.r*rem
-			g := fg.g + d.g*rem
-			b := fg.b + d.b*rem
-			a := fg.a + d.a*rem
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
 			if !isSRGB && !finite4(r, g, b, a) {
 				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
 			}
@@ -2041,7 +2421,7 @@ func (r *sceneRenderer) glyphBitmapStrike(source *fontSource, glyphs *Glyphs, tr
 	if r.options.bitmapDensity != nil {
 		transform = strokePathCompose(*r.options.bitmapDensity, transform)
 	}
-	x, y := math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D)
+	x, y := fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D)
 	if glyphs.IsSideways {
 		x, y = y, x
 	}
@@ -2735,7 +3115,7 @@ func (r *sceneRenderer) boldGlyphRunParallel(source *fontSource, glyphs []positi
 		if err := r.geometryWork(geometry); err != nil {
 			return nil, err
 		}
-		scale := math.Hypot(math.Hypot(matrix.A, matrix.B), math.Hypot(matrix.C, matrix.D))
+		scale := fastHypot(fastHypot(matrix.A, matrix.B), fastHypot(matrix.C, matrix.D))
 		if !finite1(scale) || scale == 0 {
 			return nil, fmt.Errorf("%w: bold geometry scale", ErrLimit)
 		}
@@ -2848,7 +3228,7 @@ func (r *sceneRenderer) bold(geometry *Geometry, radius float64, transform Matri
 	if err := r.geometryWork(geometry); err != nil {
 		return rasterRegion{}, err
 	}
-	scale := math.Hypot(math.Hypot(transform.A, transform.B), math.Hypot(transform.C, transform.D))
+	scale := fastHypot(fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D))
 	if !finite1(scale) || scale == 0 {
 		return rasterRegion{}, fmt.Errorf("%w: bold geometry scale", ErrLimit)
 	}
@@ -3576,6 +3956,8 @@ func rasterRegionsCoverageBudgetIndexed(regions []rasterRegion, indices []*raste
 	empty := false
 	sorted := true
 	prevFirst := -1
+	minFirst := rows
+	maxFirst := -1
 	minYFloat, maxYFloat := float64(bounds.Min.Y), float64(bounds.Max.Y)
 	for index, region := range regions {
 		before := len(prepared)
@@ -3610,6 +3992,12 @@ func rasterRegionsCoverageBudgetIndexed(regions []rasterRegion, indices []*raste
 							sorted = false
 						}
 						prevFirst = first
+						if first < minFirst {
+							minFirst = first
+						}
+						if first > maxFirst {
+							maxFirst = first
+						}
 						prepared = append(prepared, rasterEdge{e.a, e.b, first, last, e.direction, index})
 					}
 				}
@@ -3648,6 +4036,12 @@ func rasterRegionsCoverageBudgetIndexed(regions []rasterRegion, indices []*raste
 					sorted = false
 				}
 				prevFirst = first
+				if first < minFirst {
+					minFirst = first
+				}
+				if first > maxFirst {
+					maxFirst = first
+				}
 				prepared = append(prepared, rasterEdge{a, b, first, last, direction, index})
 			}
 		}
@@ -3684,6 +4078,46 @@ func rasterRegionsCoverageBudgetIndexed(regions []rasterRegion, indices []*raste
 					j--
 				}
 				prepared[j+1] = item
+			}
+		} else if span := maxFirst - minFirst + 1; span > 1 && span <= 512 {
+			var counts [512]int
+			for _, e := range prepared {
+				counts[e.first-minFirst]++
+			}
+			total := 0
+			for i := range span {
+				c := counts[i]
+				counts[i] = total
+				total += c
+			}
+			var stackBuf [64]rasterEdge
+			if len(prepared) <= len(stackBuf) {
+				dstEdges := stackBuf[:len(prepared)]
+				for _, e := range prepared {
+					idx := e.first - minFirst
+					pos := counts[idx]
+					dstEdges[pos] = e
+					counts[idx] = pos + 1
+				}
+				copy(prepared, dstEdges)
+			} else {
+				var dstEdges []rasterEdge
+				if scratch != nil && cap(scratch.preparedBuf) >= len(prepared) {
+					dstEdges = scratch.preparedBuf[:len(prepared)]
+				} else {
+					dstEdges = make([]rasterEdge, len(prepared))
+				}
+				for _, e := range prepared {
+					idx := e.first - minFirst
+					pos := counts[idx]
+					dstEdges[pos] = e
+					counts[idx] = pos + 1
+				}
+				if scratch != nil {
+					scratch.preparedBuf = prepared[:0]
+					scratch.prepared = dstEdges[:0]
+				}
+				prepared = dstEdges
 			}
 		} else {
 			slices.SortFunc(prepared, func(a, b rasterEdge) int { return cmp.Compare(a.first, b.first) })
@@ -4551,18 +4985,48 @@ func rasterBandSpans(active []rasterEdge, band []rasterBandEdge, lo, hi float64,
 			if order > 0 {
 				band[0], band[1] = band[1], band[0]
 			}
-		} else if len(band) > 2 {
-			var sortErr error
-			slices.SortFunc(band, func(a, b rasterBandEdge) int {
-				if sortErr != nil {
-					return cmp.Compare(a.lo, b.lo)
+		} else if len(band) > 2 && len(band) <= 32 {
+			for i := 1; i < len(band); i++ {
+				item := band[i]
+				j := i - 1
+				for j >= 0 {
+					order, err := rasterBandCompare(band[j], item, lower, upper, exact)
+					if err != nil {
+						return err
+					}
+					if order <= 0 {
+						break
+					}
+					band[j+1] = band[j]
+					j--
 				}
-				order, err := rasterBandCompare(a, b, lower, upper, exact)
-				sortErr = err
-				return order
-			})
-			if sortErr != nil {
-				return sortErr
+				band[j+1] = item
+			}
+		} else if len(band) > 32 {
+			bandSorted := true
+			for i := 1; i < len(band); i++ {
+				order, err := rasterBandCompare(band[i-1], band[i], lower, upper, exact)
+				if err != nil {
+					return err
+				}
+				if order > 0 {
+					bandSorted = false
+					break
+				}
+			}
+			if !bandSorted {
+				var sortErr error
+				slices.SortFunc(band, func(a, b rasterBandEdge) int {
+					if sortErr != nil {
+						return cmp.Compare(a.lo, b.lo)
+					}
+					order, err := rasterBandCompare(a, b, lower, upper, exact)
+					sortErr = err
+					return order
+				})
+				if sortErr != nil {
+					return sortErr
+				}
 			}
 		}
 		next := upper
