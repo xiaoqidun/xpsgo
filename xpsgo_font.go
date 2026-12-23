@@ -164,9 +164,12 @@ type fontCacheKey struct {
 	index uint32
 }
 
-// fontCache 保存单次处理的字体数据及字体面，不跨阅读器或请求共享可变缓存
+// fontCache 保存单次处理的字体数据、字体面预算与可选跨页共享阅读器字体缓存引用
 type fontCache struct {
 	pkg       *packageReader
+	reader    *Reader
+	ctx       context.Context
+	locked    bool
 	data      map[string][]byte
 	faces     map[fontCacheKey]*fontSource
 	remaining int64
@@ -463,60 +466,6 @@ type type2Interpreter struct {
 	engine    cffType2Engine
 }
 
-// String 返回字体嵌入许可级别的文本表示
-// 返回: string 嵌入许可名称
-func (p FontEmbeddingPermission) String() string {
-	switch p {
-	case FontEmbeddingUnknown:
-		return "Unknown"
-	case FontEmbeddingInstallable:
-		return "Installable"
-	case FontEmbeddingRestricted:
-		return "Restricted"
-	case FontEmbeddingPreviewPrint:
-		return "PreviewPrint"
-	case FontEmbeddingEditable:
-		return "Editable"
-	default:
-		return fmt.Sprintf("FontEmbeddingPermission(%d)", p)
-	}
-}
-
-// Font 按包内字体URI读取并解析字体资源，支持ODTTF自动解混淆、TTC集合索引及跨页只读字体缓存复用
-// 入参: ctx 取消Context，nil采用Background, fontURI 相对或包根字体URI，可附#index集合索引
-// 返回: *FontResource 独立只读字体资源, error URI、读取、格式、权限或取消错误
-func (r *Reader) Font(ctx context.Context, fontURI string) (*FontResource, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	maxPartBytes := r.pkg.limits.MaxPartBytes
-	r.mu.RUnlock()
-	partURI, collectionIndex, hasCollectionIndex, err := ParseFontURI(strings.Trim(fontURI, " \t\r\n"))
-	if err != nil {
-		return nil, err
-	}
-	part, err := resolvePart("/", partURI)
-	if err != nil {
-		return nil, err
-	}
-	source, obfuscated, err := r.loadCachedFontSource(ctx, part, collectionIndex, maxPartBytes)
-	if err != nil {
-		return nil, err
-	}
-	face := source.face
-	fsType, permission, _ := fontResourceEmbedding(source.metrics.os2)
-	names := parseFontResourceNames(face)
-	style := fontResourceStyle(face, source.metrics)
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	return buildFontResource(part, collectionIndex, hasCollectionIndex, obfuscated, face, source, bytes.Clone(face.data), names, style, fsType, permission), nil
-}
-
 // ExtractFontFace 从单面SFNT或TTC/OTC字体集合中无损提取指定索引的独立单面TTF/OTF字节
 // 集合提取时跳过失效的DSIG表，按OpenType规范重排表目录、四字节零填充对齐并重算全部表校验和及head校验和调整值
 // 容忍打印流子集字体缺失cmap、OS/2、post、name等非轮廓必需表，且不受OS/2 NoSubsetting标志阻断
@@ -533,233 +482,6 @@ func ExtractFontFace(data []byte, collectionIndex uint32) ([]byte, error) {
 	tags := slices.Sorted(maps.Keys(face.tables))
 	tags = slices.DeleteFunc(tags, func(tag string) bool { return tag == "DSIG" })
 	return assembleSFNT(nil, face, tags, nil, 0, 12)
-}
-
-// StandaloneData 提取当前字体资源可直接嵌入的独立单面非混淆TTF/OTF字节
-// 入参: ctx 取消Context，nil采用Background
-// 返回: []byte 独立单面SFNT深拷贝字节, error 空资源、提取或取消错误
-func (f *FontResource) StandaloneData(ctx context.Context) ([]byte, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if f == nil || len(f.Data) == 0 {
-		return nil, fmt.Errorf("%w: empty font resource", ErrInvalid)
-	}
-	output, err := ExtractFontFace(f.Data, f.CollectionIndex)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	return output, nil
-}
-
-// IsRestricted 报告字体是否禁止编辑、禁止子集化或禁止矢量轮廓嵌入
-// 返回: bool 是否受限，nil资源返回false
-func (f *FontResource) IsRestricted() bool {
-	if f == nil {
-		return false
-	}
-	if f.source != nil && f.source.metrics != nil {
-		_, _, restricted := fontResourceEmbedding(f.source.metrics.os2)
-		return restricted
-	}
-	if f.Permission == FontEmbeddingRestricted || f.Permission == FontEmbeddingPreviewPrint {
-		return true
-	}
-	return f.EmbeddingPermission&0x302 != 0
-}
-
-// HasCmap 报告字体面是否包含cmap字符映射表
-// 返回: bool 是否包含cmap表，nil或空资源返回false
-func (f *FontResource) HasCmap() bool {
-	face := fontFaceForResource(f)
-	if face == nil {
-		return false
-	}
-	_, ok := face.tables["cmap"]
-	return ok
-}
-
-// IsBitmapOnly 报告字体面是否为仅含嵌入位图表且无矢量轮廓表的纯位图字体
-// 返回: bool 是否为纯位图字体，nil或空资源返回false
-func (f *FontResource) IsBitmapOnly() bool {
-	return fontIsBitmapOnly(fontFaceForResource(f))
-}
-
-// CanEmbedPreviewPrint 报告字体是否允许以预览与打印、可编辑或可安装许可嵌入矢量轮廓
-// 返回: bool 是否允许预览打印级别及以上嵌入，仅受限、仅位图嵌入或未知资源返回false
-func (f *FontResource) CanEmbedPreviewPrint() bool {
-	if f == nil {
-		return false
-	}
-	if f.source != nil && f.source.metrics != nil {
-		if f.source.metrics.os2 == nil {
-			return true
-		}
-		rights, err := fontEmbeddingRights(f.source.metrics.os2)
-		return err == nil && rights&0x0202 == 0
-	}
-	switch f.Permission {
-	case FontEmbeddingInstallable, FontEmbeddingEditable, FontEmbeddingPreviewPrint:
-		return f.EmbeddingPermission&0x0202 == 0
-	default:
-		return false
-	}
-}
-
-// CanSubset 报告字体是否同时允许嵌入矢量轮廓且未声明NoSubsetting限制
-// 返回: bool 是否允许子集化嵌入，受限、禁止子集化或未知资源返回false
-func (f *FontResource) CanSubset() bool {
-	if !f.CanEmbedPreviewPrint() {
-		return false
-	}
-	if f.source != nil && f.source.metrics != nil && f.source.metrics.os2 != nil {
-		rights, err := fontEmbeddingRights(f.source.metrics.os2)
-		return err == nil && rights&0x0100 == 0
-	}
-	return f.EmbeddingPermission&0x0100 == 0
-}
-
-// BitmapEmbeddingOnly 报告字体OS/2表是否声明了仅位图嵌入限制位
-// 返回: bool 是否设置了仅位图嵌入标志，nil资源返回false
-func (f *FontResource) BitmapEmbeddingOnly() bool {
-	if f == nil {
-		return false
-	}
-	if f.source != nil && f.source.metrics != nil && f.source.metrics.os2 != nil {
-		rights, err := fontEmbeddingRights(f.source.metrics.os2)
-		if err == nil {
-			return rights&0x0200 != 0
-		}
-	}
-	return f.EmbeddingPermission&0x0200 != 0
-}
-
-// GlyphOutline 提取指定字形在设计单位下的矢量轮廓几何，纵轴向上且已按水平原点归一化
-// 入参: glyph 字形编号
-// 返回: *Geometry 独立轮廓几何, error 索引、格式或不支持的轮廓类型错误
-func (f *FontResource) GlyphOutline(glyph uint16) (*Geometry, error) {
-	if f == nil || f.source == nil {
-		return nil, fmt.Errorf("%w: empty font resource", ErrInvalid)
-	}
-	outline, err := f.source.glyphOutline(glyph)
-	if err != nil {
-		return nil, err
-	}
-	return &outline, nil
-}
-
-// GlyphBoldOutline 提取指定字形在设计单位下经粗体向量扩张后的闭合矢量轮廓几何
-// radius小于等于0时默认采用ECMA-388规范的1% em半径
-// 入参: gid 字形编号, radius 设计单位扩张半径，小于等于0时采用UnitsPerEm的1%
-// 返回: *Geometry 独立加粗矢量轮廓几何, error 空资源、参数、字形、轮廓或预算错误
-func (f *FontResource) GlyphBoldOutline(gid uint16, radius float64) (*Geometry, error) {
-	if f == nil || f.source == nil || f.source.metrics == nil || f.UnitsPerEm == 0 {
-		return nil, fmt.Errorf("%w: empty font resource", ErrInvalid)
-	}
-	if !finite1(radius) {
-		return nil, fmt.Errorf("%w: invalid bold radius", ErrInvalid)
-	}
-	if radius <= 0 {
-		radius = float64(f.UnitsPerEm) * 0.01
-	}
-	outline, err := f.source.glyphBoldOutline(gid, radius)
-	if err != nil {
-		return nil, err
-	}
-	return &outline, nil
-}
-
-// GlyphBitmapOutline 将位图字体指定字形的像素行程按UnitsPerEm设计单位坐标系导出为闭合矢量几何
-// ppem为0时按方向优先选择最大分辨率strike，否则按精确EBLC、EBSC代用与最近欧氏距离依次回退选择
-// 入参: gid 字形编号, ppem 请求的像素字号，0表示选择最大默认strike, vertical 是否按竖排方向选择strike与度量
-// 返回: *Geometry 设计单位闭合矢量几何，空字形返回空Geometry, error 空资源、越界、缺位图表或解码错误
-func (f *FontResource) GlyphBitmapOutline(gid uint16, ppem uint16, vertical bool) (*Geometry, error) {
-	if f == nil || f.source == nil || f.source.face == nil || f.source.metrics == nil || f.UnitsPerEm == 0 {
-		return nil, fmt.Errorf("%w: empty font resource", ErrInvalid)
-	}
-	return f.source.glyphBitmapOutline(gid, ppem, vertical)
-}
-
-// GlyphRunes 通过源字体cmap反向映射查找映射到指定字形编号的升序去重Unicode码点列表
-// 入参: gid 字形编号
-// 返回: []rune 升序去重的独立Unicode码点切片，无cmap、gid为0或无映射时返回nil
-func (f *FontResource) GlyphRunes(gid uint16) []rune {
-	if f == nil || f.source == nil {
-		return nil
-	}
-	runes := f.source.glyphRunes(gid)
-	if f.source.cmapReady.Load() && f.source.cmapErr == nil {
-		f.source.flushCmapWarnings()
-	}
-	return runes
-}
-
-// GlyphAdvance 返回指定字形以em为单位归一化的水平步进宽度
-// 入参: glyph 字形编号
-// 返回: float64 归一化水平步进宽度，即原始设计步进除以UnitsPerEm, error 空资源或字形越界错误
-func (f *FontResource) GlyphAdvance(glyph uint16) (float64, error) {
-	if f == nil || f.source == nil || f.source.metrics == nil || f.UnitsPerEm == 0 {
-		return 0, fmt.Errorf("%w: empty font resource", ErrInvalid)
-	}
-	advance, _, err := f.source.metrics.horizontal(glyph)
-	if err != nil {
-		return 0, err
-	}
-	return float64(advance) / float64(f.UnitsPerEm), nil
-}
-
-// GlyphVerticalAdvance 返回指定字形以em为单位归一化的竖向步进高度，缺vmtx表时回落至OS/2或hhea升降部之和
-// 入参: glyph 字形编号
-// 返回: float64 归一化竖向步进高度，即原始设计步进除以UnitsPerEm, error 空资源、字形越界或无效度量错误
-func (f *FontResource) GlyphVerticalAdvance(glyph uint16) (float64, error) {
-	if f == nil || f.source == nil || f.source.metrics == nil || f.UnitsPerEm == 0 {
-		return 0, fmt.Errorf("%w: empty font resource", ErrInvalid)
-	}
-	advance, err := f.source.metrics.verticalAdvance(glyph)
-	if err != nil {
-		return 0, err
-	}
-	return float64(advance) / float64(f.UnitsPerEm), nil
-}
-
-// RuneGlyph 按字体选定的cmap表查找Unicode码点对应的非零字形编号
-// 入参: r Unicode码点
-// 返回: uint16 字形编号, bool 是否命中有效非零字形
-func (f *FontResource) RuneGlyph(r rune) (uint16, bool) {
-	if f == nil || f.source == nil {
-		return 0, false
-	}
-	gid, err := f.source.glyphIndex(r)
-	if err != nil {
-		return 0, false
-	}
-	f.source.flushCmapWarnings()
-	if gid == 0 {
-		return 0, false
-	}
-	return gid, true
-}
-
-// RuneVariationGlyph 按字体cmap Format 14变体序列子表查找Unicode码点与变体选择符对应的字形编号，支持默认与非默认UVS
-// 入参: r 基础Unicode码点, variationSelector 变体选择符Unicode码点
-// 返回: uint16 命中的字形编号, bool 是否命中有效非零UVS字形
-func (f *FontResource) RuneVariationGlyph(r, variationSelector rune) (uint16, bool) {
-	if f == nil || f.source == nil {
-		return 0, false
-	}
-	gid, found, err := f.source.variationGlyphIndex(r, variationSelector)
-	if err != nil {
-		return 0, false
-	}
-	f.source.flushCmapWarnings()
-	if !found || gid == 0 {
-		return 0, false
-	}
-	return gid, true
 }
 
 // ParseFontURI 分离包内字体URI与TrueType Collection的零基字体索引，拒绝外部地址、查询与空片段
@@ -902,15 +624,6 @@ func DeobfuscateFont(fontURI string, data []byte) ([]byte, error) {
 	return xorFontHeader(fontURI, data)
 }
 
-// FontUsage 汇总所有固定布局及资源字典中的字体与字形使用，遇到未支持保留标记或外部字体时返回错误
-// 遍历期间检查ctx取消信号及options资源上限，返回按部件名和字体面索引排序的独立结果
-// 入参: ctx 取消Context，nil采用Background, options 累计资源上限，nil采用阅读器上限
-// 返回: []FontUsage 按部件名和字体面索引排列的独立结果，失败为nil, error 标记、字体、资源或取消错误
-func (r *Reader) FontUsage(ctx context.Context, options *OptimizationOptions) ([]FontUsage, error) {
-	usage, _, err := collectFontUsage(normalizeContext(ctx), r, options, false)
-	return usage, err
-}
-
 // ResolveGlyphClusters 严格按ECMA-388 5.1解析Glyphs的ClusterMap、已去转义文本与Indices并输出结构化字形簇
 // 视Glyphs.Text为已按ECMA-388 [M5.7]完成前导{}去转义的逻辑Unicode文本，正确处理UTF-16代理对，各字形Origin为相对Glyphs.Origin的局部偏移
 // 入参: ctx 取消Context，nil采用Background, glyphs 待解算字形元素, font 关联字体资源
@@ -1027,60 +740,6 @@ func ResolveGlyphClusters(ctx context.Context, glyphs *Glyphs, font *FontResourc
 	return clusters, nil
 }
 
-// readFontFaceLimit 按实际解压数据限制字体读取，不仅依赖ZIP声明的部件长度
-// 入参: part 字体部件URI, index 字体面索引, maximum 本次读取上限
-// 返回: *fontFace 已解除混淆的字体面, error 字体、封装或预算错误
-func (p *packageReader) readFontFaceLimit(part string, index uint32, maximum int64) (*fontFace, error) {
-	return p.readFontFaceLimitContext(nil, part, index, maximum)
-}
-
-// readFontFaceLimitContext 在取消Context保护下按实际解压数据限制字体读取，不仅依赖ZIP声明的部件长度
-// 入参: ctx 可选取消Context, part 字体部件URI, index 字体面索引, maximum 本次读取上限
-// 返回: *fontFace 已解除混淆的字体面, error 字体、封装、取消或预算错误
-func (p *packageReader) readFontFaceLimitContext(ctx context.Context, part string, index uint32, maximum int64) (*fontFace, error) {
-	face, _, err := p.readFontFaceInfo(ctx, part, index, maximum)
-	return face, err
-}
-
-// readFontFaceInfo 合并内容类型与部件规范化查表，按实际解压上限读取并解除混淆字体面
-// 入参: ctx 可选取消Context, part 字体部件URI, index 字体面索引, maximum 本次读取上限
-// 返回: *fontFace 已解除混淆的字体面, bool 原部件是否为ODTTF混淆字体, error 字体、封装、取消或预算错误
-func (p *packageReader) readFontFaceInfo(ctx context.Context, part string, index uint32, maximum int64) (*fontFace, bool, error) {
-	canonical, err := opcPartName(part)
-	if err != nil {
-		return nil, false, &PartError{Part: part, Err: err}
-	}
-	media, err := p.contentType(canonical)
-	if err != nil {
-		return nil, false, &PartError{Part: part, Err: err}
-	}
-	if !requiredResourceMedia(requiredFont, media) {
-		return nil, false, &PartError{Part: part, Err: fmt.Errorf("%w: unexpected font content type %q", ErrInvalid, media)}
-	}
-	data, err := p.readItemsContext(ctx, strings.ToLower(canonical), min(maximum, p.limits.MaxPartBytes))
-	if err != nil {
-		return nil, false, &PartError{Part: part, Err: err}
-	}
-	obfuscated := matchStandardContentType(FormatOpenXPS, media, "application/vnd.ms-package.obfuscated-opentype")
-	if obfuscated {
-		if len(data) < 32 {
-			return nil, false, &PartError{Part: part, Err: fmt.Errorf("%w: truncated obfuscated font", ErrInvalid)}
-		}
-		key, err := FontObfuscationKey(part)
-		if err != nil {
-			return nil, false, &PartError{Part: part, Err: err}
-		}
-		for i := range 32 {
-			data[i] ^= key[i%len(key)]
-		}
-	}
-	face, err := parseFontFace(data, index)
-	if err != nil {
-		return nil, false, &PartError{Part: part, Err: err}
-	}
-	return face, obfuscated, nil
-}
-
 // parseFontFace 解析OpenType字体面及TTC集合中的指定字体面目录，不解码表内容
 // 入参: data 完整字体部件数据, index 从零开始的字体面索引
 // 返回: *fontFace 字体面, error 封装或范围错误
@@ -1180,112 +839,6 @@ func fontFaceOffset(data []byte, index uint32) (uint32, uint64, bool, error) {
 	return offset, end, true, nil
 }
 
-// table 返回指定字体表的只读数据，缺表或越界时返回错误
-// 入参: tag 四字节字体表标识
-// 返回: []byte 字体表视图, error 表范围或缺失错误
-func (f *fontFace) table(tag string) ([]byte, error) {
-	if f == nil {
-		return nil, fmt.Errorf("%w: missing font face", ErrInvalid)
-	}
-	table, ok := f.tables[tag]
-	if !ok {
-		return nil, fmt.Errorf("%w: missing font table %q", ErrInvalid, tag)
-	}
-	end := uint64(table.offset) + uint64(table.length)
-	if end > uint64(len(f.data)) {
-		return nil, fmt.Errorf("%w: font table %q exceeds input", ErrInvalid, tag)
-	}
-	return f.data[table.offset:end], nil
-}
-
-// validateDirectory 核对目录、表校验和、尾部填充及表范围重叠，不验证表内容或数字签名
-// 返回: []fontIssue 按表标识稳定排序的封装问题
-func (f *fontFace) validateDirectory() []fontIssue {
-	var work uint64
-	if !f.collection {
-		work = uint64(len(f.data))
-	}
-	for _, table := range f.tables {
-		if uint64(table.offset)+uint64(table.length) <= uint64(len(f.data)) {
-			work += uint64(table.length)
-		}
-	}
-	return f.validateDirectoryChecksums(newFontChecksums(f.data, work))
-}
-
-// validateDirectoryChecksums 共用同一字体资源的校验和索引，目录、范围和填充仍逐字体面核对
-// 入参: checksums 当前字体资源的只读求和视图
-// 返回: []fontIssue 按表标识排序的封装问题
-func (f *fontFace) validateDirectoryChecksums(checksums fontChecksums) []fontIssue {
-	issues := append([]fontIssue(nil), f.issues...)
-	tags := make([]string, 0, len(f.tables))
-	for tag := range f.tables {
-		tags = append(tags, tag)
-	}
-	slices.Sort(tags)
-	for _, tag := range tags {
-		table := f.tables[tag]
-		data, err := f.table(tag)
-		if err != nil {
-			issues = append(issues, fontIssue{table: tag, message: err.Error()})
-			continue
-		}
-		checksum := checksums.rangeSum(int(table.offset), int(uint64(table.offset)+uint64(table.length)))
-		if tag == "head" && len(data) >= 12 {
-			checksum -= binary.BigEndian.Uint32(data[8:])
-		}
-		if checksum != table.checksum {
-			issues = append(issues, fontIssue{table: tag, message: "table checksum mismatch"})
-		}
-		end := uint64(table.offset) + uint64(table.length)
-		padded := (end + 3) &^ uint64(3)
-		if padded > uint64(len(f.data)) {
-			issues = append(issues, fontIssue{table: tag, message: "missing table padding"})
-		} else {
-			for _, value := range f.data[end:padded] {
-				if value != 0 {
-					issues = append(issues, fontIssue{table: tag, message: "nonzero table padding"})
-					break
-				}
-			}
-		}
-	}
-	slices.SortFunc(tags, func(a, b string) int {
-		left, right := f.tables[a].offset, f.tables[b].offset
-		if left < right {
-			return -1
-		}
-		if left > right {
-			return 1
-		}
-		return cmp.Compare(a, b)
-	})
-	end := uint64(0)
-	for _, tag := range tags {
-		table := f.tables[tag]
-		if table.length == 0 {
-			continue
-		}
-		if uint64(table.offset) < end {
-			issues = append(issues, fontIssue{table: tag, message: "overlapping font tables"})
-		}
-		end = max(end, uint64(table.offset)+uint64(table.length))
-	}
-	if !f.collection && checksums.rangeSum(0, len(f.data)) != 0xb1b0afba {
-		issues = append(issues, fontIssue{message: "font checksum adjustment mismatch"})
-	}
-	slices.SortStableFunc(issues, func(a, b fontIssue) int {
-		if a.table < b.table {
-			return -1
-		}
-		if a.table > b.table {
-			return 1
-		}
-		return 0
-	})
-	return issues
-}
-
 // newFontChecksums 按预计扫描量按需构建分块校验和前缀索引
 // 入参: data 只读字体数据, work 所有有效表及独立字体整文件校验的总字节数
 // 返回: fontChecksums 本次校验专用的求和视图
@@ -1306,34 +859,6 @@ func newFontChecksums(data []byte, work uint64) fontChecksums {
 		s.prefix[block] = sum
 	}
 	return s
-}
-
-// lanes 返回结束位置之前按绝对字节位置模四累加的前缀值
-// 入参: end 已校验且不超过输入长度的结束位置
-// 返回: [4]uint32 四路模二的三十二次方字节和
-func (s fontChecksums) lanes(end int) [4]uint32 {
-	block := end / fontChecksumBlock
-	sum := s.prefix[block]
-	for i := block * fontChecksumBlock; i < end; i++ {
-		sum[i&3] += uint32(s.data[i])
-	}
-	return sum
-}
-
-// rangeSum 计算已校验半开区间的校验和，尾部只作逻辑补零
-// 入参: start 相对完整字体部件的区间起点, end 相对完整字体部件的区间终点
-// 返回: uint32 以区间起点为四字节边界的校验和
-func (s fontChecksums) rangeSum(start, end int) uint32 {
-	if len(s.prefix) == 0 || start/fontChecksumBlock == end/fontChecksumBlock {
-		return fontChecksum(s.data[start:end])
-	}
-	left, right := s.lanes(start), s.lanes(end)
-	var sum uint32
-	for i := range 4 {
-		lane := (start + i) & 3
-		sum += (right[lane] - left[lane]) << uint(24-8*i)
-	}
-	return sum
 }
 
 // fontChecksum 按大端四字节求和，最后不足四字节时补零
@@ -1372,82 +897,6 @@ func fontEmbeddingRights(metrics *fontOS2Metrics) (uint16, error) {
 		permission = 4
 	}
 	return rights&0x300 | permission, nil
-}
-
-// validateCreated 校验生产者字体封装和元数据，共享集合校验索引，每个字体面仅检查一次
-// 入参: key 字体部件及集合索引, face 本次缓存中的只读字体面
-// 返回: error 封装、元数据或格式能力错误
-func (c *fontCache) validateCreated(key fontCacheKey, face *fontFace) error {
-	if c.created[key] {
-		return nil
-	}
-	if err := validateCreatedFontMetadata(face); err != nil {
-		return err
-	}
-	checksums, reused := c.checksums[key.part]
-	if !reused {
-		checksums = fontChecksums{data: face.data}
-	} else if face.collection && len(checksums.prefix) == 0 {
-		checksums = newFontChecksums(face.data, 2*uint64(len(face.data))+1)
-	}
-	if issues := face.validateDirectoryChecksums(checksums); len(issues) != 0 {
-		return fmt.Errorf("%w: producer font directory %s: %s", ErrInvalid, issues[0].table, issues[0].message)
-	}
-	if c.checksums == nil {
-		c.checksums = make(map[string]fontChecksums)
-	}
-	if c.created == nil {
-		c.created = make(map[fontCacheKey]bool)
-	}
-	c.checksums[key.part], c.created[key] = checksums, true
-	return nil
-}
-
-// load 按字体预算加载并缓存解混淆后的只读字体访问器，同集合字体面共享底层数据
-// 入参: glyphs 已解析并绑定字体部件的字形元素
-// 返回: *fontSource 只读字体访问器, error 字体或资源预算错误
-func (c *fontCache) load(glyphs *Glyphs) (*fontSource, error) {
-	part, err := opcPartName(glyphs.FontPart)
-	if err != nil {
-		return nil, err
-	}
-	key := fontCacheKey{strings.ToLower(part), glyphs.CollectionIndex}
-	if face := c.faces[key]; face != nil {
-		return face, nil
-	}
-	if len(c.faces) >= c.maxFaces {
-		return nil, fmt.Errorf("%w: font face budget", ErrLimit)
-	}
-	var face *fontFace
-	if data, ok := c.data[key.part]; ok {
-		face, err = parseFontFace(data, key.index)
-	} else {
-		var size uint64
-		size, err = c.pkg.partSize(key.part)
-		if err != nil {
-			return nil, &PartError{Part: part, Err: err}
-		}
-		if c.remaining < 0 || size > uint64(c.remaining) {
-			return nil, &PartError{Part: part, Err: fmt.Errorf("%w: font byte budget", ErrLimit)}
-		}
-		face, err = c.pkg.readFontFaceLimit(part, key.index, c.remaining)
-		if err == nil {
-			c.remaining -= int64(len(face.data))
-			c.data[key.part] = face.data
-		}
-	}
-	if err != nil {
-		if problem, ok := err.(*PartError); ok && strings.EqualFold(problem.Part, part) {
-			return nil, err
-		}
-		return nil, &PartError{Part: part, Err: err}
-	}
-	source, err := newFontSourceWithWarning(face, part, c.pkg.warning)
-	if err != nil {
-		return nil, &PartError{Part: part, Err: err}
-	}
-	c.faces[key] = source
-	return source, nil
 }
 
 // buildFontResource 汇总已解析字体面、度量、名称、样式与嵌入权限构造FontResource
@@ -2214,28 +1663,6 @@ func parseFontVerticalOrigins(face *fontFace, glyphs uint16) ([]byte, error) {
 	return data, nil
 }
 
-// horizontal 返回指定字形的原始横向步进宽度及左侧边距
-// 入参: gid 字形索引
-// 返回: uint16 横向步进宽度, int16 左侧边距, error 字形范围错误
-func (m *fontMetrics) horizontal(gid uint16) (advance uint16, bearing int16, err error) {
-	if m == nil || gid >= m.numGlyphs {
-		return 0, 0, fmt.Errorf("%w: horizontal glyph index %d", ErrInvalid, gid)
-	}
-	advance, bearing = fontMetricAt(m.hmtx, m.hhea.longMetrics, gid)
-	return advance, bearing, nil
-}
-
-// vertical 返回指定字形的原始竖向步进高度及顶部边距，不合成缺失的vmtx
-// 入参: gid 字形索引
-// 返回: uint16 竖向步进高度, int16 顶部边距, error 缺表或字形范围错误
-func (m *fontMetrics) vertical(gid uint16) (advance uint16, bearing int16, err error) {
-	if m == nil || gid >= m.numGlyphs || m.vhea == nil {
-		return 0, 0, fmt.Errorf("%w: missing vertical metrics or invalid glyph index %d", ErrInvalid, gid)
-	}
-	advance, bearing = fontMetricAt(m.vmtx, m.vhea.longMetrics, gid)
-	return advance, bearing, nil
-}
-
 // fontMetricAt 从长记录及尾部边距数组读取已校验的单个度量
 // 入参: data 度量数组, count 长记录数, gid 字形索引
 // 返回: uint16 步进距离, int16 边距
@@ -2245,71 +1672,6 @@ func fontMetricAt(data []byte, count, gid uint16) (uint16, int16) {
 		return binary.BigEndian.Uint16(data[4*i:]), int16(binary.BigEndian.Uint16(data[4*i+2:]))
 	}
 	return binary.BigEndian.Uint16(data[4*(n-1):]), int16(binary.BigEndian.Uint16(data[4*n+2*(i-n):]))
-}
-
-// needsGlyphYMax 判断垂直起点是否需要调用方提供字形顶部，CFF需提供实际曲线极值
-// 返回: bool 是否需要字形顶部
-func (m *fontMetrics) needsGlyphYMax() bool {
-	return m != nil && m.vhea != nil && m.vorg == nil
-}
-
-// verticalOrigin 计算未旋转字形的竖向顶部起点
-// 入参: gid 字形索引, glyphYMax 字体设计单位的字形顶部，仅needsGlyphYMax为真时使用
-// 返回: Point 未缩放且未旋转的顶部起点, error 字形范围或非有限坐标错误
-func (m *fontMetrics) verticalOrigin(gid uint16, glyphYMax float64) (Point, error) {
-	advance, _, err := m.horizontal(gid)
-	if err != nil {
-		return Point{}, err
-	}
-	origin := Point{X: float64(advance) / 2}
-	switch {
-	case m.vorg != nil:
-		origin.Y = float64(int16(binary.BigEndian.Uint16(m.vorg[4:])))
-		count := int(binary.BigEndian.Uint16(m.vorg[6:]))
-		i := sort.Search(count, func(i int) bool { return binary.BigEndian.Uint16(m.vorg[8+4*i:]) >= gid })
-		if i < count && binary.BigEndian.Uint16(m.vorg[8+4*i:]) == gid {
-			origin.Y = float64(int16(binary.BigEndian.Uint16(m.vorg[10+4*i:])))
-		}
-	case m.vhea != nil:
-		_, bearing, err := m.vertical(gid)
-		if err != nil {
-			return Point{}, err
-		}
-		origin.Y = glyphYMax + float64(bearing)
-	case m.os2 != nil && (m.os2.typoAscender != 0 || m.os2.typoDescender != 0):
-		origin.Y = float64(m.os2.typoAscender)
-	default:
-		origin.Y = float64(m.hhea.ascender)
-	}
-	if math.IsNaN(origin.Y) || math.IsInf(origin.Y, 0) {
-		return Point{}, fmt.Errorf("%w: non-finite vertical origin", ErrInvalid)
-	}
-	return origin, nil
-}
-
-// verticalAdvance 计算默认竖向步进高度，优先采用vmtx，否则采用非零OS/2排版上下行高度，若OS/2缺失或sTypoAscender与sTypoDescender均为零则回落hhea且不计行间距
-// 入参: gid 字形索引
-// 返回: uint16 字体设计单位的步进高度, error 字形范围或负步进高度错误
-func (m *fontMetrics) verticalAdvance(gid uint16) (uint16, error) {
-	if m == nil || gid >= m.numGlyphs {
-		return 0, fmt.Errorf("%w: vertical glyph index %d", ErrInvalid, gid)
-	}
-	if m.vhea != nil {
-		advance, _, err := m.vertical(gid)
-		return advance, err
-	}
-	ascender, descender := int32(m.hhea.ascender), int32(m.hhea.descender)
-	if m.os2 != nil && (m.os2.typoAscender != 0 || m.os2.typoDescender != 0) {
-		ascender, descender = int32(m.os2.typoAscender), int32(m.os2.typoDescender)
-	}
-	if descender < 0 {
-		descender = -descender
-	}
-	advance := ascender + descender
-	if advance < 0 {
-		return 0, fmt.Errorf("%w: negative default vertical advance", ErrInvalid)
-	}
-	return uint16(advance), nil
 }
 
 // resolveGlyphRunWithStep 在每个字形定位前检查调用方预算或取消信号，不改变既有字形顺序与度量
@@ -2590,71 +1952,6 @@ func glyphRunCount(glyphs *Glyphs, limit int) (int, error) {
 	return count, nil
 }
 
-// placeGlyph 计算单字形的逻辑步进和仿射矩阵，不生成或修改字体轮廓
-// 入参: p 待填充的定位记录, entry 原始字形条目, metrics 已校验的度量, scale 设计单位缩放, metricScale 百分之一em缩放, yMax 字形顶部查询
-// 返回: error 度量、回调或数值溢出错误
-func (run *glyphRun) placeGlyph(p *positionedGlyph, entry GlyphIndex, metrics *fontMetrics, scale, metricScale float64, yMax func(uint16) (float64, error)) error {
-	var anchor Point
-	if run.sideways {
-		var top float64
-		if metrics.needsGlyphYMax() {
-			if yMax == nil {
-				return fmt.Errorf("%w: sideways glyph bounds are unavailable", ErrUnsupported)
-			}
-			var err error
-			top, err = yMax(p.gid)
-			if err != nil {
-				return fmt.Errorf("glyph bounds: %w", err)
-			}
-		}
-		var err error
-		anchor, err = metrics.verticalOrigin(p.gid, top)
-		if err != nil {
-			return err
-		}
-		p.verticalOrigin = Point{X: anchor.X * scale, Y: anchor.Y * scale}
-	} else if run.rtl {
-		width, _, err := metrics.horizontal(p.gid)
-		if err != nil {
-			return err
-		}
-		anchor.X = float64(width)
-	}
-	if entry.HasAdvanceWidth {
-		p.advance = entry.AdvanceWidth * metricScale
-	} else {
-		var advance uint16
-		var err error
-		if run.sideways {
-			advance, err = metrics.verticalAdvance(p.gid)
-		} else {
-			advance, _, err = metrics.horizontal(p.gid)
-		}
-		if err != nil {
-			return err
-		}
-		p.advance = float64(advance) * scale
-		if run.bold {
-			p.advance += 2 * metricScale
-		}
-	}
-	shear := 0.0
-	if run.italic {
-		shear = math.Tan(math.Pi / 9)
-	}
-	m := Matrix{A: scale, C: scale * shear, D: -scale}
-	if run.sideways {
-		m = Matrix{A: scale * shear, B: -scale, C: -scale}
-	}
-	m.E = p.origin.X - (m.A*anchor.X + m.C*anchor.Y)
-	m.F = p.origin.Y - (m.B*anchor.X + m.D*anchor.Y)
-	if !(finite6(p.advance, p.verticalOrigin.X, p.verticalOrigin.Y, m.A, m.B, m.C) && finite3(m.D, m.E, m.F)) {
-		return fmt.Errorf("%w: glyph transform or advance overflow", ErrInvalid)
-	}
-	p.matrix = m
-	return nil
-}
-
 // collectFontUsage 单遍扫描固定布局及资源字典中的字体与字形使用，按需同步收集隐式cmap查表码点映射
 // 入参: ctx 已规范化取消Context, r 只读阅读器, options 累计资源上限，nil采用阅读器上限, collectImplicit 是否收集隐式码点映射
 // 返回: []FontUsage 按部件名和字体面索引排列的使用结果, map[string]map[uint32]map[rune]uint16 可选小写部件键到各面隐式码点映射, error 标记、字体、资源或取消错误
@@ -2678,7 +1975,7 @@ func collectFontUsage(ctx context.Context, r *Reader, options *OptimizationOptio
 	collect, flush := newWarningBuffer(r.pkg.warning)
 	pkg := *r.pkg
 	pkg.warning = collect
-	c := fontUsageCollector{reader: r, fonts: fontCache{pkg: &pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: configuration.MaxBytes, maxFaces: r.limits.MaxPartCount}, usage: make(map[fontCacheKey]map[uint16]bool), work: configuration.MaxWork, context: ctx}
+	c := fontUsageCollector{reader: r, fonts: fontCache{pkg: &pkg, reader: r, ctx: ctx, locked: true, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: configuration.MaxBytes, maxFaces: r.limits.MaxPartCount}, usage: make(map[fontCacheKey]map[uint16]bool), work: configuration.MaxWork, context: ctx}
 	if collectImplicit {
 		c.implicit = make(map[fontCacheKey]map[rune]uint16)
 	}
@@ -2774,220 +2071,6 @@ func collectFontUsage(ctx context.Context, r *Reader, options *OptimizationOptio
 	return result, implicitByPart, nil
 }
 
-// charge 在每个读取、节点或字形选择步骤前检查累计工作上限和取消信号
-// 入参: count 本次工作量
-// 返回: error 工作预算或取消错误
-func (c *fontUsageCollector) charge(count int) error {
-	if err := checkContext(c.context); err != nil {
-		return err
-	}
-	if count > c.work {
-		return fmt.Errorf("%w: font usage work budget", ErrLimit)
-	}
-	c.work -= count
-	return nil
-}
-
-// visit 在单遍XML词元遍历中同步执行MCE作用域追踪、AlternateContent结构校验与属性合法性检验
-// 入参: token 当前XML词元, node 当前元素节点
-// 返回: bool 是否跳过Glyphs收集, error MCE结构、属性或未支持命名空间错误
-func (m *fontUsageMCEChecker) visit(token xml.Token, node *xmlElement) (bool, error) {
-	if _, end := token.(xml.EndElement); end {
-		if m.tracker.ignoredDepth == 0 && len(m.alts) != 0 {
-			top := &m.alts[len(m.alts)-1]
-			if m.depth == top.depth {
-				choices, isRoot, rootElements := top.choices, top.isRoot, top.rootElements
-				m.alts = m.alts[:len(m.alts)-1]
-				m.depth--
-				_, _, err := m.tracker.visit(token, node)
-				if err != nil {
-					return false, err
-				}
-				if choices == 0 {
-					return false, fmt.Errorf("%w: AlternateContent requires a Choice", ErrInvalid)
-				}
-				if isRoot && rootElements != 1 {
-					return false, fmt.Errorf("%w: AlternateContent root must expand to one element", ErrInvalid)
-				}
-				return true, nil
-			}
-			if len(top.contentDepths) != 0 && m.depth == top.contentDepths[len(top.contentDepths)-1] {
-				top.contentDepths = top.contentDepths[:len(top.contentDepths)-1]
-			}
-			if top.branchActive && len(top.branchDepths) != 0 && m.depth == top.branchDepths[len(top.branchDepths)-1] {
-				top.branchDepths = top.branchDepths[:len(top.branchDepths)-1]
-				if len(top.branchDepths) == 0 {
-					top.branchActive = false
-				}
-			}
-		}
-		m.depth--
-		_, _, err := m.tracker.visit(token, node)
-		return true, err
-	}
-	if data, ok := token.(xml.CharData); ok {
-		if m.tracker.ignoredDepth == 0 && len(m.alts) != 0 {
-			top := &m.alts[len(m.alts)-1]
-			if m.depth == top.contentDepths[len(top.contentDepths)-1] && len(compatibilityWords(string(data))) != 0 {
-				return false, fmt.Errorf("%w: text directly inside AlternateContent", ErrInvalid)
-			}
-		}
-		_, _, err := m.tracker.visit(token, node)
-		return true, err
-	}
-	if _, start := token.(xml.StartElement); !start {
-		_, _, err := m.tracker.visit(token, node)
-		return true, err
-	}
-	parentDepth := m.depth
-	wasIgnored := m.tracker.ignoredDepth > 0
-	skip, scope, err := m.tracker.visit(token, node)
-	if err != nil {
-		return false, err
-	}
-	m.depth++
-	if wasIgnored {
-		return skip, nil
-	}
-	if m.depth == 1 && node.Name != (xml.Name{Space: mcNamespace, Local: "AlternateContent"}) && skip {
-		return false, fmt.Errorf("%w: root element removed by MCE", ErrInvalid)
-	}
-	if len(m.alts) != 0 {
-		top := &m.alts[len(m.alts)-1]
-		if parentDepth == top.contentDepths[len(top.contentDepths)-1] {
-			if node.Name.Space == mcNamespace && (node.Name.Local == "Choice" || node.Name.Local == "Fallback") {
-				if top.fallbackSeen {
-					return false, fmt.Errorf("%w: misplaced %s inside AlternateContent", ErrInvalid, node.Name.Local)
-				}
-				if err := compatibilityNoXMLContext(node); err != nil {
-					return false, err
-				}
-				if err := m.tracker.processor.validateAttributes(node, scope, true); err != nil {
-					return false, err
-				}
-				if node.Name.Local == "Choice" {
-					top.choices++
-				} else {
-					top.fallbackSeen = true
-				}
-				if top.isRoot && !top.selected {
-					top.selected = true
-					top.branchActive = true
-					top.branchDepths = []int{m.depth}
-				}
-				return true, nil
-			}
-			if skip && m.tracker.ignoredDepth == 0 {
-				top.contentDepths = append(top.contentDepths, m.depth)
-				return true, nil
-			}
-			return false, fmt.Errorf("%w: unexpected child %s inside AlternateContent", ErrInvalid, node.Name.Local)
-		}
-		if top.isRoot && top.branchActive && parentDepth == top.branchDepths[len(top.branchDepths)-1] {
-			if skip && m.tracker.ignoredDepth == 0 {
-				top.branchDepths = append(top.branchDepths, m.depth)
-			} else if !skip {
-				top.rootElements++
-			}
-		}
-	}
-	if node.Name.Space == mcNamespace {
-		if node.Name.Local != "AlternateContent" {
-			return false, fmt.Errorf("%w: unexpected MCE element %s", ErrInvalid, node.Name.Local)
-		}
-		if err := compatibilityNoXMLContext(node); err != nil {
-			return false, err
-		}
-		if err := m.tracker.processor.validateAttributes(node, scope, true); err != nil {
-			return false, err
-		}
-		m.alts = append(m.alts, fontUsageAltState{depth: m.depth, contentDepths: []int{m.depth}, isRoot: m.depth == 1})
-		return true, nil
-	}
-	if !skip {
-		if err := m.tracker.processor.validateAttributes(node, scope, false); err != nil {
-			return false, err
-		}
-	}
-	return skip, nil
-}
-
-// element 校验Glyphs原始属性并汇总字形，不过滤兼容分支或不可见内容
-// 入参: part 标记所属部件, node 原始节点
-// 返回: error 未理解标记或字形选择错误
-func (c *fontUsageCollector) element(part string, node *xmlElement) error {
-	namespace := formatNamespace(c.reader.format)
-	if node.Name != (xml.Name{Space: namespace, Local: "Glyphs"}) {
-		return nil
-	}
-	keyNS := namespace + "/resourcedictionary-key"
-	for _, attr := range node.Attr {
-		if attr.Name.Space != "" && attr.Name.Space != xmlnsNamespace && attr.Name.Space != namespace && attr.Name.Space != keyNS && attr.Name.Space != mcNamespace && attr.Name.Space != xmlNamespace {
-			return fmt.Errorf("%w: ignorable extension attribute %s", ErrUnsupported, attr.Name.Local)
-		}
-	}
-	value := *node
-	value.Children = nil
-	value.Attr = slices.DeleteFunc(slices.Clone(node.Attr), func(attr xml.Attr) bool { return attr.Name.Space == mcNamespace })
-	attrs, err := visualAttributes(&value, c.reader.format)
-	if err != nil {
-		return err
-	}
-	if err := validateGlyphAttributes(attrs, c.reader.format); err != nil {
-		return err
-	}
-	uri, face, present, err := ParseFontURI(strings.Trim(attrs["FontUri"], " \t\r\n"))
-	if err != nil {
-		return err
-	}
-	fontPart, err := resolvePart(part, uri)
-	if err != nil {
-		return err
-	}
-	unescaped, err := UnescapeUnicodeString(attrs["UnicodeString"])
-	if err != nil {
-		return err
-	}
-	glyphs := NewGlyphs("", 0, unescaped)
-	glyphs.FontPart, glyphs.CollectionIndex, glyphs.HasCollectionIndex = fontPart, face, present
-	glyphs.FontRenderingEmSize, _ = xmlNumber(attrs["FontRenderingEmSize"])
-	glyphs.Indices, _ = ParseGlyphIndices(attrs["Indices"])
-	count, err := glyphRunCount(glyphs, c.work)
-	if err != nil {
-		return err
-	}
-	font, err := c.fonts.load(glyphs)
-	if err != nil {
-		return err
-	}
-	key := fontCacheKey{part: strings.ToLower(fontPart), index: face}
-	indices := c.usage[key]
-	if indices == nil {
-		indices = map[uint16]bool{0: true}
-		c.usage[key] = indices
-	}
-	if err := c.charge(count); err != nil {
-		return err
-	}
-	return walkGlyphRun(glyphs, func(entry GlyphIndex, character rune, start, end, cluster int) error {
-		if err := checkContext(c.context); err != nil {
-			return err
-		}
-		gid, err := glyphRunIndex(entry, character, font.metrics.numGlyphs, font.glyphIndex)
-		if err != nil {
-			return err
-		}
-		indices[gid] = true
-		if c.implicit != nil && !entry.HasIndex && gid != 0 {
-			if c.implicit[key] == nil {
-				c.implicit[key] = make(map[rune]uint16)
-			}
-			c.implicit[key][character] = gid
-		}
-		return nil
-	})
-}
-
 // fontUsageElement 判断已支持的固定布局元素，不因命名空间已知就忽略未知元素的字形依赖
 // 入参: name 元素本地名称
 // 返回: bool 是否理解元素类型
@@ -3003,37 +2086,6 @@ func fontUsageElement(name string) bool {
 		return true
 	}
 	return false
-}
-
-// resolveGlyphRun 结合字形顶部缓存与取消检查解算Glyphs排布，纯位图字体按位图度量回退，其余不支持轮廓yMax时回退零值
-// 入参: ctx 取消Context, glyphs 字形元素
-// 返回: *glyphRun 已排布字形运行, error 解算或取消错误
-func (s *fontSource) resolveGlyphRun(ctx context.Context, glyphs *Glyphs) (*glyphRun, error) {
-	yMaxCache := make(map[uint16]float64)
-	yMax := func(gid uint16) (float64, error) {
-		if v, ok := yMaxCache[gid]; ok {
-			return v, nil
-		}
-		v, err := s.glyphYMax(gid)
-		if err != nil {
-			if errors.Is(err, ErrUnsupported) {
-				if s.face != nil && s.face.tables["EBLC"] != (fontTable{}) {
-					if bv, bErr := s.bitmapGlyphYMax(gid); bErr == nil {
-						yMaxCache[gid] = bv
-						return bv, nil
-					} else if !errors.Is(bErr, ErrUnsupported) {
-						return 0, bErr
-					}
-				}
-				yMaxCache[gid] = 0
-				return 0, nil
-			}
-			return 0, err
-		}
-		yMaxCache[gid] = v
-		return v, nil
-	}
-	return resolveGlyphRunWithStep(glyphs, s.metrics, s.glyphIndex, yMax, fontGlyphClusterMax, func() error { return checkContext(ctx) })
 }
 
 // fontUsageMarkup 区分字体标记和已知非布局元数据，拒绝猜测自定义XML的字体语义
@@ -3286,18 +2338,6 @@ func cffReal(data []byte, position int) (float64, int, error) {
 	return 0, 0, fmt.Errorf("%w: unterminated CFF DICT real", ErrInvalid)
 }
 
-// value 查找字典最后一次声明的指定操作符，不改变原始条目
-// 入参: operator 操作符编码，双字节操作符以前缀0x0c00表示
-// 返回: []cffOperand 操作数, bool 是否存在
-func (d cffDict) value(operator uint16) ([]cffOperand, bool) {
-	for i := len(d) - 1; i >= 0; i-- {
-		if d[i].operator == operator {
-			return d[i].operands, true
-		}
-	}
-	return nil, false
-}
-
 // cffInteger 读取单个整数字典操作数并检查取值范围
 // 入参: operands 操作数列表, minimum 最小值, maximum 最大值
 // 返回: int64 整数, error 数量、类型或范围错误
@@ -3491,17 +2531,6 @@ func parseCFFCharset(data []byte, offset uint32, glyphs int, strings int, cid bo
 	return charset, nil
 }
 
-// glyph 反查SID或CID对应的字形，标识零对应隐式.notdef
-// 入参: value 字符串标识或CID
-// 返回: uint16 字形编号, bool 标识是否存在
-func (charset *cffCharset) glyph(value uint16) (uint16, bool) {
-	if charset == nil {
-		return 0, false
-	}
-	gid, ok := charset.byValue[value]
-	return gid, ok
-}
-
 // parseCFFEncoding 解析CFF1单字节编码表，零值表示未编码字形
 // 入参: data 完整CFF数据, offset 预定义编码编号或数据偏移, charset 已解析的具名字符集
 // 返回: *[256]uint16 字符码到GID映射, error 格式、重复编码或字形引用错误
@@ -3603,6 +2632,1103 @@ func cffType2SubrBias(count int) int {
 		return 1131
 	}
 	return 107
+}
+
+// parseType2 执行CFF1的Type2字形程序并生成设计单位轮廓，不执行hint网格调整或FontMatrix变换
+// 入参: data 字形charstring, context 当前字体字典Type2执行Context
+// 返回: *type2Glyph 完整轮廓及待外部解析的seac, error 数据、能力或执行限制错误
+func parseType2(data []byte, context type2Context) (*type2Glyph, error) {
+	if context.maxOperations < 0 || !finite2(context.defaultWidth, context.nominalWidth) {
+		return nil, fmt.Errorf("%w: invalid Type2 context", ErrInvalid)
+	}
+	if len(context.globalSubr) > 65536 || len(context.localSubr) > 65536 {
+		return nil, fmt.Errorf("%w: Type2 subroutine count", ErrLimit)
+	}
+	budget := context.maxOperations
+	if budget == 0 {
+		budget = 1 << 20
+	}
+	seed := uint32(0x6d2b79f5)
+	if context.randomSeed != 0 {
+		seed = uint32(context.randomSeed)
+	}
+	p := &type2Interpreter{context: context, remaining: budget}
+	p.glyph.width = context.defaultWidth
+	p.glyph.geometry.FillRule = GeometryNonZero
+	p.engine = cffType2Engine{
+		globalSubr:  context.globalSubr,
+		localSubr:   context.localSubr,
+		randomState: seed,
+		strictHints: true,
+		callbacks: cffType2Callbacks{
+			spend:     p.spend,
+			onWidth:   p.setWidth,
+			onPath:    p.path,
+			onFlex:    p.flex,
+			onEndChar: p.endChar,
+		},
+	}
+	ended, err := p.engine.execute(data, 0, 0)
+	if err != nil {
+		return nil, err
+	}
+	if !ended {
+		return nil, fmt.Errorf("%w: Type2 missing endchar", ErrInvalid)
+	}
+	return &p.glyph, nil
+}
+
+// type2Number 解码Type2整数、shortint及有符号16.16定点数
+// 入参: first 首字节, data 后续字节
+// 返回: float64 数值, int 后续消耗字节数, error 截断错误
+func type2Number(first byte, data []byte) (float64, int, error) {
+	count := 0
+	switch {
+	case first == 28:
+		count = 2
+	case first == 255:
+		count = 4
+	case first >= 247:
+		count = 1
+	}
+	if len(data) < count {
+		return 0, 0, fmt.Errorf("%w: truncated Type2 number", ErrInvalid)
+	}
+	switch {
+	case first == 28:
+		return float64(int16(binary.BigEndian.Uint16(data))), count, nil
+	case first == 255:
+		return float64(int32(binary.BigEndian.Uint32(data))) / 65536, count, nil
+	case first >= 251:
+		return float64(-256*(int(first)-251) - int(data[0]) - 108), count, nil
+	case first >= 247:
+		return float64(256*(int(first)-247) + int(data[0]) + 108), count, nil
+	default:
+		return float64(int(first) - 139), 0, nil
+	}
+}
+
+// type2Integer 检查可安全转换为有界int的整数值
+// 入参: value 数值, minimum 下界, maximum 上界
+// 返回: bool 是否为范围内的有限整数
+func type2Integer(value float64, minimum, maximum int) bool {
+	return finite1(value) && value >= float64(minimum) && value <= float64(maximum) && math.Trunc(value) == value
+}
+
+// type2Arguments 生成操作数数量或位置错误
+// 入参: op 操作符编号
+// 返回: error 可识别的无效数据错误
+func type2Arguments(op byte) error {
+	return fmt.Errorf("%w: Type2 operator %d operands or placement", ErrInvalid, op)
+}
+
+// String 返回字体嵌入许可级别的文本表示
+// 返回: string 嵌入许可名称
+func (p FontEmbeddingPermission) String() string {
+	switch p {
+	case FontEmbeddingUnknown:
+		return "Unknown"
+	case FontEmbeddingInstallable:
+		return "Installable"
+	case FontEmbeddingRestricted:
+		return "Restricted"
+	case FontEmbeddingPreviewPrint:
+		return "PreviewPrint"
+	case FontEmbeddingEditable:
+		return "Editable"
+	default:
+		return fmt.Sprintf("FontEmbeddingPermission(%d)", p)
+	}
+}
+
+// Font 按包内字体URI读取并解析字体资源，支持ODTTF自动解混淆、TTC集合索引及跨页只读字体缓存复用
+// 入参: ctx 取消Context，nil采用Background, fontURI 相对或包根字体URI，可附#index集合索引
+// 返回: *FontResource 独立只读字体资源, error URI、读取、格式、权限或取消错误
+func (r *Reader) Font(ctx context.Context, fontURI string) (*FontResource, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	maxPartBytes := r.pkg.limits.MaxPartBytes
+	r.mu.RUnlock()
+	partURI, collectionIndex, hasCollectionIndex, err := ParseFontURI(strings.Trim(fontURI, " \t\r\n"))
+	if err != nil {
+		return nil, err
+	}
+	part, err := resolvePart("/", partURI)
+	if err != nil {
+		return nil, err
+	}
+	source, obfuscated, err := r.loadCachedFontSource(ctx, part, collectionIndex, maxPartBytes)
+	if err != nil {
+		return nil, err
+	}
+	face := source.face
+	fsType, permission, _ := fontResourceEmbedding(source.metrics.os2)
+	names := parseFontResourceNames(face)
+	style := fontResourceStyle(face, source.metrics)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	return buildFontResource(part, collectionIndex, hasCollectionIndex, obfuscated, face, source, bytes.Clone(face.data), names, style, fsType, permission), nil
+}
+
+// FontUsage 汇总所有固定布局及资源字典中的字体与字形使用，遇到未支持保留标记或外部字体时返回错误
+// 遍历期间检查ctx取消信号及options资源上限，返回按部件名和字体面索引排序的独立结果
+// 入参: ctx 取消Context，nil采用Background, options 累计资源上限，nil采用阅读器上限
+// 返回: []FontUsage 按部件名和字体面索引排列的独立结果，失败为nil, error 标记、字体、资源或取消错误
+func (r *Reader) FontUsage(ctx context.Context, options *OptimizationOptions) ([]FontUsage, error) {
+	usage, _, err := collectFontUsage(normalizeContext(ctx), r, options, false)
+	return usage, err
+}
+
+// StandaloneData 提取当前字体资源可直接嵌入的独立单面非混淆TTF/OTF字节
+// 入参: ctx 取消Context，nil采用Background
+// 返回: []byte 独立单面SFNT深拷贝字节, error 空资源、提取或取消错误
+func (f *FontResource) StandaloneData(ctx context.Context) ([]byte, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if f == nil || len(f.Data) == 0 {
+		return nil, fmt.Errorf("%w: empty font resource", ErrInvalid)
+	}
+	output, err := ExtractFontFace(f.Data, f.CollectionIndex)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	return output, nil
+}
+
+// IsRestricted 报告字体是否禁止编辑、禁止子集化或禁止矢量轮廓嵌入
+// 返回: bool 是否受限，nil资源返回false
+func (f *FontResource) IsRestricted() bool {
+	if f == nil {
+		return false
+	}
+	if f.source != nil && f.source.metrics != nil {
+		_, _, restricted := fontResourceEmbedding(f.source.metrics.os2)
+		return restricted
+	}
+	if f.Permission == FontEmbeddingRestricted || f.Permission == FontEmbeddingPreviewPrint {
+		return true
+	}
+	return f.EmbeddingPermission&0x302 != 0
+}
+
+// HasCmap 报告字体面是否包含cmap字符映射表
+// 返回: bool 是否包含cmap表，nil或空资源返回false
+func (f *FontResource) HasCmap() bool {
+	face := fontFaceForResource(f)
+	if face == nil {
+		return false
+	}
+	_, ok := face.tables["cmap"]
+	return ok
+}
+
+// IsBitmapOnly 报告字体面是否为仅含嵌入位图表且无矢量轮廓表的纯位图字体
+// 返回: bool 是否为纯位图字体，nil或空资源返回false
+func (f *FontResource) IsBitmapOnly() bool {
+	return fontIsBitmapOnly(fontFaceForResource(f))
+}
+
+// CanEmbedPreviewPrint 报告字体是否允许以预览与打印、可编辑或可安装许可嵌入矢量轮廓
+// 返回: bool 是否允许预览打印级别及以上嵌入，仅受限、仅位图嵌入或未知资源返回false
+func (f *FontResource) CanEmbedPreviewPrint() bool {
+	if f == nil {
+		return false
+	}
+	if f.source != nil && f.source.metrics != nil {
+		if f.source.metrics.os2 == nil {
+			return true
+		}
+		rights, err := fontEmbeddingRights(f.source.metrics.os2)
+		return err == nil && rights&0x0202 == 0
+	}
+	switch f.Permission {
+	case FontEmbeddingInstallable, FontEmbeddingEditable, FontEmbeddingPreviewPrint:
+		return f.EmbeddingPermission&0x0202 == 0
+	default:
+		return false
+	}
+}
+
+// CanSubset 报告字体是否同时允许嵌入矢量轮廓且未声明NoSubsetting限制
+// 返回: bool 是否允许子集化嵌入，受限、禁止子集化或未知资源返回false
+func (f *FontResource) CanSubset() bool {
+	if !f.CanEmbedPreviewPrint() {
+		return false
+	}
+	if f.source != nil && f.source.metrics != nil && f.source.metrics.os2 != nil {
+		rights, err := fontEmbeddingRights(f.source.metrics.os2)
+		return err == nil && rights&0x0100 == 0
+	}
+	return f.EmbeddingPermission&0x0100 == 0
+}
+
+// BitmapEmbeddingOnly 报告字体OS/2表是否声明了仅位图嵌入限制位
+// 返回: bool 是否设置了仅位图嵌入标志，nil资源返回false
+func (f *FontResource) BitmapEmbeddingOnly() bool {
+	if f == nil {
+		return false
+	}
+	if f.source != nil && f.source.metrics != nil && f.source.metrics.os2 != nil {
+		rights, err := fontEmbeddingRights(f.source.metrics.os2)
+		if err == nil {
+			return rights&0x0200 != 0
+		}
+	}
+	return f.EmbeddingPermission&0x0200 != 0
+}
+
+// GlyphOutline 提取指定字形在设计单位下的矢量轮廓几何，纵轴向上且已按水平原点归一化
+// 入参: glyph 字形编号
+// 返回: *Geometry 独立轮廓几何, error 索引、格式或不支持的轮廓类型错误
+func (f *FontResource) GlyphOutline(glyph uint16) (*Geometry, error) {
+	if f == nil || f.source == nil {
+		return nil, fmt.Errorf("%w: empty font resource", ErrInvalid)
+	}
+	outline, err := f.source.glyphOutline(glyph)
+	if err != nil {
+		return nil, err
+	}
+	return &outline, nil
+}
+
+// GlyphBoldOutline 提取指定字形在设计单位下经粗体向量扩张后的闭合矢量轮廓几何
+// radius小于等于0时默认采用ECMA-388规范的1%em半径
+// 入参: gid 字形编号, radius 设计单位扩张半径，小于等于0时采用UnitsPerEm的1%
+// 返回: *Geometry 独立加粗矢量轮廓几何, error 空资源、参数、字形、轮廓或预算错误
+func (f *FontResource) GlyphBoldOutline(gid uint16, radius float64) (*Geometry, error) {
+	if f == nil || f.source == nil || f.source.metrics == nil || f.UnitsPerEm == 0 {
+		return nil, fmt.Errorf("%w: empty font resource", ErrInvalid)
+	}
+	if !finite1(radius) {
+		return nil, fmt.Errorf("%w: invalid bold radius", ErrInvalid)
+	}
+	if radius <= 0 {
+		radius = float64(f.UnitsPerEm) * 0.01
+	}
+	outline, err := f.source.glyphBoldOutline(gid, radius)
+	if err != nil {
+		return nil, err
+	}
+	return &outline, nil
+}
+
+// GlyphBitmapOutline 将位图字体指定字形的像素行程按UnitsPerEm设计单位坐标系导出为闭合矢量几何
+// ppem为0时按方向优先选择最大分辨率strike，否则按精确EBLC、EBSC代用与最近欧氏距离依次回退选择
+// 入参: gid 字形编号, ppem 请求的像素字号，0表示选择最大默认strike, vertical 是否按竖排方向选择strike与度量
+// 返回: *Geometry 设计单位闭合矢量几何，空字形返回空Geometry, error 空资源、越界、缺位图表或解码错误
+func (f *FontResource) GlyphBitmapOutline(gid uint16, ppem uint16, vertical bool) (*Geometry, error) {
+	if f == nil || f.source == nil || f.source.face == nil || f.source.metrics == nil || f.UnitsPerEm == 0 {
+		return nil, fmt.Errorf("%w: empty font resource", ErrInvalid)
+	}
+	return f.source.glyphBitmapOutline(gid, ppem, vertical)
+}
+
+// GlyphRunes 通过源字体cmap反向映射查找映射到指定字形编号的升序去重Unicode码点列表
+// 入参: gid 字形编号
+// 返回: []rune 升序去重的独立Unicode码点切片，无cmap、gid为0或无映射时返回nil
+func (f *FontResource) GlyphRunes(gid uint16) []rune {
+	if f == nil || f.source == nil {
+		return nil
+	}
+	runes := f.source.glyphRunes(gid)
+	if f.source.cmapReady.Load() && f.source.cmapErr == nil {
+		f.source.flushCmapWarnings()
+	}
+	return runes
+}
+
+// GlyphAdvance 返回指定字形以em为单位归一化的水平步进宽度
+// 入参: glyph 字形编号
+// 返回: float64 归一化水平步进宽度，即原始设计步进除以UnitsPerEm, error 空资源或字形越界错误
+func (f *FontResource) GlyphAdvance(glyph uint16) (float64, error) {
+	if f == nil || f.source == nil || f.source.metrics == nil || f.UnitsPerEm == 0 {
+		return 0, fmt.Errorf("%w: empty font resource", ErrInvalid)
+	}
+	advance, _, err := f.source.metrics.horizontal(glyph)
+	if err != nil {
+		return 0, err
+	}
+	return float64(advance) / float64(f.UnitsPerEm), nil
+}
+
+// GlyphVerticalAdvance 返回指定字形以em为单位归一化的竖向步进高度，缺vmtx表时回落至OS/2或hhea升降部之和
+// 入参: glyph 字形编号
+// 返回: float64 归一化竖向步进高度，即原始设计步进除以UnitsPerEm, error 空资源、字形越界或无效度量错误
+func (f *FontResource) GlyphVerticalAdvance(glyph uint16) (float64, error) {
+	if f == nil || f.source == nil || f.source.metrics == nil || f.UnitsPerEm == 0 {
+		return 0, fmt.Errorf("%w: empty font resource", ErrInvalid)
+	}
+	advance, err := f.source.metrics.verticalAdvance(glyph)
+	if err != nil {
+		return 0, err
+	}
+	return float64(advance) / float64(f.UnitsPerEm), nil
+}
+
+// RuneGlyph 按字体选定的cmap表查找Unicode码点对应的非零字形编号
+// 入参: r Unicode码点
+// 返回: uint16 字形编号, bool 是否命中有效非零字形
+func (f *FontResource) RuneGlyph(r rune) (uint16, bool) {
+	if f == nil || f.source == nil {
+		return 0, false
+	}
+	gid, err := f.source.glyphIndex(r)
+	if err != nil {
+		return 0, false
+	}
+	f.source.flushCmapWarnings()
+	if gid == 0 {
+		return 0, false
+	}
+	return gid, true
+}
+
+// RuneVariationGlyph 按字体cmap Format 14变体序列子表查找Unicode码点与变体选择符对应的字形编号，支持默认与非默认UVS
+// 入参: r 基础Unicode码点, variationSelector 变体选择符Unicode码点
+// 返回: uint16 命中的字形编号, bool 是否命中有效非零UVS字形
+func (f *FontResource) RuneVariationGlyph(r, variationSelector rune) (uint16, bool) {
+	if f == nil || f.source == nil {
+		return 0, false
+	}
+	gid, found, err := f.source.variationGlyphIndex(r, variationSelector)
+	if err != nil {
+		return 0, false
+	}
+	f.source.flushCmapWarnings()
+	if !found || gid == 0 {
+		return 0, false
+	}
+	return gid, true
+}
+
+// readFontFaceLimit 按实际解压数据限制字体读取，不仅依赖ZIP声明的部件长度
+// 入参: part 字体部件URI, index 字体面索引, maximum 本次读取上限
+// 返回: *fontFace 已解除混淆的字体面, error 字体、封装或预算错误
+func (p *packageReader) readFontFaceLimit(part string, index uint32, maximum int64) (*fontFace, error) {
+	return p.readFontFaceLimitContext(nil, part, index, maximum)
+}
+
+// readFontFaceLimitContext 在取消Context保护下按实际解压数据限制字体读取，不仅依赖ZIP声明的部件长度
+// 入参: ctx 可选取消Context, part 字体部件URI, index 字体面索引, maximum 本次读取上限
+// 返回: *fontFace 已解除混淆的字体面, error 字体、封装、取消或预算错误
+func (p *packageReader) readFontFaceLimitContext(ctx context.Context, part string, index uint32, maximum int64) (*fontFace, error) {
+	face, _, err := p.readFontFaceInfo(ctx, part, index, maximum)
+	return face, err
+}
+
+// readFontFaceInfo 合并内容类型与部件规范化查表，按实际解压上限读取并解除混淆字体面
+// 入参: ctx 可选取消Context, part 字体部件URI, index 字体面索引, maximum 本次读取上限
+// 返回: *fontFace 已解除混淆的字体面, bool 原部件是否为ODTTF混淆字体, error 字体、封装、取消或预算错误
+func (p *packageReader) readFontFaceInfo(ctx context.Context, part string, index uint32, maximum int64) (*fontFace, bool, error) {
+	canonical, err := opcPartName(part)
+	if err != nil {
+		return nil, false, &PartError{Part: part, Err: err}
+	}
+	media, err := p.contentType(canonical)
+	if err != nil {
+		return nil, false, &PartError{Part: part, Err: err}
+	}
+	if !requiredResourceMedia(requiredFont, media) {
+		return nil, false, &PartError{Part: part, Err: fmt.Errorf("%w: unexpected font content type %q", ErrInvalid, media)}
+	}
+	data, err := p.readItemsContext(ctx, strings.ToLower(canonical), min(maximum, p.limits.MaxPartBytes))
+	if err != nil {
+		return nil, false, &PartError{Part: part, Err: err}
+	}
+	obfuscated := matchStandardContentType(FormatOpenXPS, media, "application/vnd.ms-package.obfuscated-opentype")
+	if obfuscated {
+		if len(data) < 32 {
+			return nil, false, &PartError{Part: part, Err: fmt.Errorf("%w: truncated obfuscated font", ErrInvalid)}
+		}
+		key, err := FontObfuscationKey(part)
+		if err != nil {
+			return nil, false, &PartError{Part: part, Err: err}
+		}
+		for i := range 32 {
+			data[i] ^= key[i%len(key)]
+		}
+	}
+	face, err := parseFontFace(data, index)
+	if err != nil {
+		return nil, false, &PartError{Part: part, Err: err}
+	}
+	return face, obfuscated, nil
+}
+
+// table 返回指定字体表的只读数据，缺表或越界时返回错误
+// 入参: tag 四字节字体表标识
+// 返回: []byte 字体表视图, error 表范围或缺失错误
+func (f *fontFace) table(tag string) ([]byte, error) {
+	if f == nil {
+		return nil, fmt.Errorf("%w: missing font face", ErrInvalid)
+	}
+	table, ok := f.tables[tag]
+	if !ok {
+		return nil, fmt.Errorf("%w: missing font table %q", ErrInvalid, tag)
+	}
+	end := uint64(table.offset) + uint64(table.length)
+	if end > uint64(len(f.data)) {
+		return nil, fmt.Errorf("%w: font table %q exceeds input", ErrInvalid, tag)
+	}
+	return f.data[table.offset:end], nil
+}
+
+// validateDirectory 核对目录、表校验和、尾部填充及表范围重叠，不验证表内容或数字签名
+// 返回: []fontIssue 按表标识稳定排序的封装问题
+func (f *fontFace) validateDirectory() []fontIssue {
+	var work uint64
+	if !f.collection {
+		work = uint64(len(f.data))
+	}
+	for _, table := range f.tables {
+		if uint64(table.offset)+uint64(table.length) <= uint64(len(f.data)) {
+			work += uint64(table.length)
+		}
+	}
+	return f.validateDirectoryChecksums(newFontChecksums(f.data, work))
+}
+
+// validateDirectoryChecksums 共用同一字体资源的校验和索引，目录、范围和填充仍逐字体面核对
+// 入参: checksums 当前字体资源的只读求和视图
+// 返回: []fontIssue 按表标识排序的封装问题
+func (f *fontFace) validateDirectoryChecksums(checksums fontChecksums) []fontIssue {
+	issues := append([]fontIssue(nil), f.issues...)
+	tags := make([]string, 0, len(f.tables))
+	for tag := range f.tables {
+		tags = append(tags, tag)
+	}
+	slices.Sort(tags)
+	for _, tag := range tags {
+		table := f.tables[tag]
+		data, err := f.table(tag)
+		if err != nil {
+			issues = append(issues, fontIssue{table: tag, message: err.Error()})
+			continue
+		}
+		checksum := checksums.rangeSum(int(table.offset), int(uint64(table.offset)+uint64(table.length)))
+		if tag == "head" && len(data) >= 12 {
+			checksum -= binary.BigEndian.Uint32(data[8:])
+		}
+		if checksum != table.checksum {
+			issues = append(issues, fontIssue{table: tag, message: "table checksum mismatch"})
+		}
+		end := uint64(table.offset) + uint64(table.length)
+		padded := (end + 3) &^ uint64(3)
+		if padded > uint64(len(f.data)) {
+			issues = append(issues, fontIssue{table: tag, message: "missing table padding"})
+		} else {
+			for _, value := range f.data[end:padded] {
+				if value != 0 {
+					issues = append(issues, fontIssue{table: tag, message: "nonzero table padding"})
+					break
+				}
+			}
+		}
+	}
+	slices.SortFunc(tags, func(a, b string) int {
+		left, right := f.tables[a].offset, f.tables[b].offset
+		if left < right {
+			return -1
+		}
+		if left > right {
+			return 1
+		}
+		return cmp.Compare(a, b)
+	})
+	end := uint64(0)
+	for _, tag := range tags {
+		table := f.tables[tag]
+		if table.length == 0 {
+			continue
+		}
+		if uint64(table.offset) < end {
+			issues = append(issues, fontIssue{table: tag, message: "overlapping font tables"})
+		}
+		end = max(end, uint64(table.offset)+uint64(table.length))
+	}
+	if !f.collection && checksums.rangeSum(0, len(f.data)) != 0xb1b0afba {
+		issues = append(issues, fontIssue{message: "font checksum adjustment mismatch"})
+	}
+	slices.SortStableFunc(issues, func(a, b fontIssue) int {
+		if a.table < b.table {
+			return -1
+		}
+		if a.table > b.table {
+			return 1
+		}
+		return 0
+	})
+	return issues
+}
+
+// lanes 返回结束位置之前按绝对字节位置模四累加的前缀值
+// 入参: end 已校验且不超过输入长度的结束位置
+// 返回: [4]uint32 四路模二的三十二次方字节和
+func (s fontChecksums) lanes(end int) [4]uint32 {
+	block := end / fontChecksumBlock
+	sum := s.prefix[block]
+	for i := block * fontChecksumBlock; i < end; i++ {
+		sum[i&3] += uint32(s.data[i])
+	}
+	return sum
+}
+
+// rangeSum 计算已校验半开区间的校验和，尾部只作逻辑补零
+// 入参: start 相对完整字体部件的区间起点, end 相对完整字体部件的区间终点
+// 返回: uint32 以区间起点为四字节边界的校验和
+func (s fontChecksums) rangeSum(start, end int) uint32 {
+	if len(s.prefix) == 0 || start/fontChecksumBlock == end/fontChecksumBlock {
+		return fontChecksum(s.data[start:end])
+	}
+	left, right := s.lanes(start), s.lanes(end)
+	var sum uint32
+	for i := range 4 {
+		lane := (start + i) & 3
+		sum += (right[lane] - left[lane]) << uint(24-8*i)
+	}
+	return sum
+}
+
+// validateCreated 校验生产者字体封装和元数据，共享集合校验索引，每个字体面仅检查一次
+// 入参: key 字体部件及集合索引, face 本次缓存中的只读字体面
+// 返回: error 封装、元数据或格式能力错误
+func (c *fontCache) validateCreated(key fontCacheKey, face *fontFace) error {
+	if c.created[key] {
+		return nil
+	}
+	if err := validateCreatedFontMetadata(face); err != nil {
+		return err
+	}
+	checksums, reused := c.checksums[key.part]
+	if !reused {
+		checksums = fontChecksums{data: face.data}
+	} else if face.collection && len(checksums.prefix) == 0 {
+		checksums = newFontChecksums(face.data, 2*uint64(len(face.data))+1)
+	}
+	if issues := face.validateDirectoryChecksums(checksums); len(issues) != 0 {
+		return fmt.Errorf("%w: producer font directory %s: %s", ErrInvalid, issues[0].table, issues[0].message)
+	}
+	if c.checksums == nil {
+		c.checksums = make(map[string]fontChecksums)
+	}
+	if c.created == nil {
+		c.created = make(map[fontCacheKey]bool)
+	}
+	c.checksums[key.part], c.created[key] = checksums, true
+	return nil
+}
+
+// load 按字体预算加载并缓存解混淆后的只读字体访问器，优先复用Reader跨页共享LRU字体缓存并严格执行本次预算
+// 入参: glyphs 已解析并绑定字体部件的字形元素
+// 返回: *fontSource 只读字体访问器, error 字体或资源预算错误
+func (c *fontCache) load(glyphs *Glyphs) (*fontSource, error) {
+	part, err := opcPartName(glyphs.FontPart)
+	if err != nil {
+		return nil, err
+	}
+	key := fontCacheKey{strings.ToLower(part), glyphs.CollectionIndex}
+	if face := c.faces[key]; face != nil {
+		return face, nil
+	}
+	if len(c.faces) >= c.maxFaces {
+		return nil, fmt.Errorf("%w: font face budget", ErrLimit)
+	}
+	if c.reader != nil && c.reader.fontCache != nil && c.pkg != nil && c.pkg.beforeRead == nil && c.pkg.open == nil && c.pkg.cache == nil {
+		_, charged := c.data[key.part]
+		limit := int64(-1)
+		if !charged {
+			if c.remaining < 0 {
+				return nil, &PartError{Part: part, Err: fmt.Errorf("%w: font byte budget", ErrLimit)}
+			}
+			limit = c.remaining
+		}
+		source, _, loadErr := c.reader.loadCachedFontSourceMode(normalizeContext(c.ctx), part, key.index, limit, c.locked)
+		if loadErr != nil {
+			if problem, ok := loadErr.(*PartError); ok && strings.EqualFold(problem.Part, part) {
+				return nil, loadErr
+			}
+			return nil, &PartError{Part: part, Err: loadErr}
+		}
+		if !charged {
+			c.remaining -= int64(len(source.face.data))
+			c.data[key.part] = source.face.data
+		}
+		c.faces[key] = source
+		return source, nil
+	}
+	var face *fontFace
+	if data, ok := c.data[key.part]; ok {
+		face, err = parseFontFace(data, key.index)
+	} else {
+		var size uint64
+		size, err = c.pkg.partSize(key.part)
+		if err != nil {
+			return nil, &PartError{Part: part, Err: err}
+		}
+		if c.remaining < 0 || size > uint64(c.remaining) {
+			return nil, &PartError{Part: part, Err: fmt.Errorf("%w: font byte budget", ErrLimit)}
+		}
+		face, err = c.pkg.readFontFaceLimit(part, key.index, c.remaining)
+		if err == nil {
+			c.remaining -= int64(len(face.data))
+			c.data[key.part] = face.data
+		}
+	}
+	if err != nil {
+		if problem, ok := err.(*PartError); ok && strings.EqualFold(problem.Part, part) {
+			return nil, err
+		}
+		return nil, &PartError{Part: part, Err: err}
+	}
+	source, err := newFontSourceWithWarning(face, part, c.pkg.warning)
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	c.faces[key] = source
+	return source, nil
+}
+
+// replayWarnings 将本次操作经跨页共享字体缓存触发的延迟cmap非标准警告回放至本次警告回调
+func (c *fontCache) replayWarnings() {
+	if c == nil || c.pkg == nil || c.pkg.warning == nil {
+		return
+	}
+	for _, src := range c.faces {
+		if src != nil {
+			src.replayCmapWarnings(c.pkg.warning)
+		}
+	}
+}
+
+// horizontal 返回指定字形的原始横向步进宽度及左侧边距
+// 入参: gid 字形索引
+// 返回: uint16 横向步进宽度, int16 左侧边距, error 字形范围错误
+func (m *fontMetrics) horizontal(gid uint16) (advance uint16, bearing int16, err error) {
+	if m == nil || gid >= m.numGlyphs {
+		return 0, 0, fmt.Errorf("%w: horizontal glyph index %d", ErrInvalid, gid)
+	}
+	advance, bearing = fontMetricAt(m.hmtx, m.hhea.longMetrics, gid)
+	return advance, bearing, nil
+}
+
+// vertical 返回指定字形的原始竖向步进高度及顶部边距，不合成缺失的vmtx
+// 入参: gid 字形索引
+// 返回: uint16 竖向步进高度, int16 顶部边距, error 缺表或字形范围错误
+func (m *fontMetrics) vertical(gid uint16) (advance uint16, bearing int16, err error) {
+	if m == nil || gid >= m.numGlyphs || m.vhea == nil {
+		return 0, 0, fmt.Errorf("%w: missing vertical metrics or invalid glyph index %d", ErrInvalid, gid)
+	}
+	advance, bearing = fontMetricAt(m.vmtx, m.vhea.longMetrics, gid)
+	return advance, bearing, nil
+}
+
+// needsGlyphYMax 判断垂直起点是否需要调用方提供字形顶部，CFF需提供实际曲线极值
+// 返回: bool 是否需要字形顶部
+func (m *fontMetrics) needsGlyphYMax() bool {
+	return m != nil && m.vhea != nil && m.vorg == nil
+}
+
+// verticalOrigin 计算未旋转字形的竖向顶部起点
+// 入参: gid 字形索引, glyphYMax 字体设计单位的字形顶部，仅needsGlyphYMax为真时使用
+// 返回: Point 未缩放且未旋转的顶部起点, error 字形范围或非有限坐标错误
+func (m *fontMetrics) verticalOrigin(gid uint16, glyphYMax float64) (Point, error) {
+	advance, _, err := m.horizontal(gid)
+	if err != nil {
+		return Point{}, err
+	}
+	origin := Point{X: float64(advance) / 2}
+	switch {
+	case m.vorg != nil:
+		origin.Y = float64(int16(binary.BigEndian.Uint16(m.vorg[4:])))
+		count := int(binary.BigEndian.Uint16(m.vorg[6:]))
+		i := sort.Search(count, func(i int) bool { return binary.BigEndian.Uint16(m.vorg[8+4*i:]) >= gid })
+		if i < count && binary.BigEndian.Uint16(m.vorg[8+4*i:]) == gid {
+			origin.Y = float64(int16(binary.BigEndian.Uint16(m.vorg[10+4*i:])))
+		}
+	case m.vhea != nil:
+		_, bearing, err := m.vertical(gid)
+		if err != nil {
+			return Point{}, err
+		}
+		origin.Y = glyphYMax + float64(bearing)
+	case m.os2 != nil && (m.os2.typoAscender != 0 || m.os2.typoDescender != 0):
+		origin.Y = float64(m.os2.typoAscender)
+	default:
+		origin.Y = float64(m.hhea.ascender)
+	}
+	if math.IsNaN(origin.Y) || math.IsInf(origin.Y, 0) {
+		return Point{}, fmt.Errorf("%w: non-finite vertical origin", ErrInvalid)
+	}
+	return origin, nil
+}
+
+// verticalAdvance 计算默认竖向步进高度，优先采用vmtx，否则采用非零OS/2排版上下行高度，若OS/2缺失或sTypoAscender与sTypoDescender均为零则回落hhea且不计行间距
+// 入参: gid 字形索引
+// 返回: uint16 字体设计单位的步进高度, error 字形范围或负步进高度错误
+func (m *fontMetrics) verticalAdvance(gid uint16) (uint16, error) {
+	if m == nil || gid >= m.numGlyphs {
+		return 0, fmt.Errorf("%w: vertical glyph index %d", ErrInvalid, gid)
+	}
+	if m.vhea != nil {
+		advance, _, err := m.vertical(gid)
+		return advance, err
+	}
+	ascender, descender := int32(m.hhea.ascender), int32(m.hhea.descender)
+	if m.os2 != nil && (m.os2.typoAscender != 0 || m.os2.typoDescender != 0) {
+		ascender, descender = int32(m.os2.typoAscender), int32(m.os2.typoDescender)
+	}
+	if descender < 0 {
+		descender = -descender
+	}
+	advance := ascender + descender
+	if advance < 0 {
+		return 0, fmt.Errorf("%w: negative default vertical advance", ErrInvalid)
+	}
+	return uint16(advance), nil
+}
+
+// placeGlyph 计算单字形的逻辑步进和仿射矩阵，不生成或修改字体轮廓
+// 入参: p 待填充的定位记录, entry 原始字形条目, metrics 已校验的度量, scale 设计单位缩放, metricScale 百分之一em缩放, yMax 字形顶部查询
+// 返回: error 度量、回调或数值溢出错误
+func (run *glyphRun) placeGlyph(p *positionedGlyph, entry GlyphIndex, metrics *fontMetrics, scale, metricScale float64, yMax func(uint16) (float64, error)) error {
+	var anchor Point
+	if run.sideways {
+		var top float64
+		if metrics.needsGlyphYMax() {
+			if yMax == nil {
+				return fmt.Errorf("%w: sideways glyph bounds are unavailable", ErrUnsupported)
+			}
+			var err error
+			top, err = yMax(p.gid)
+			if err != nil {
+				return fmt.Errorf("glyph bounds: %w", err)
+			}
+		}
+		var err error
+		anchor, err = metrics.verticalOrigin(p.gid, top)
+		if err != nil {
+			return err
+		}
+		p.verticalOrigin = Point{X: anchor.X * scale, Y: anchor.Y * scale}
+	} else if run.rtl {
+		width, _, err := metrics.horizontal(p.gid)
+		if err != nil {
+			return err
+		}
+		anchor.X = float64(width)
+	}
+	if entry.HasAdvanceWidth {
+		p.advance = entry.AdvanceWidth * metricScale
+	} else {
+		var advance uint16
+		var err error
+		if run.sideways {
+			advance, err = metrics.verticalAdvance(p.gid)
+		} else {
+			advance, _, err = metrics.horizontal(p.gid)
+		}
+		if err != nil {
+			return err
+		}
+		p.advance = float64(advance) * scale
+		if run.bold {
+			p.advance += 2 * metricScale
+		}
+	}
+	shear := 0.0
+	if run.italic {
+		shear = math.Tan(math.Pi / 9)
+	}
+	m := Matrix{A: scale, C: scale * shear, D: -scale}
+	if run.sideways {
+		m = Matrix{A: scale * shear, B: -scale, C: -scale}
+	}
+	m.E = p.origin.X - (m.A*anchor.X + m.C*anchor.Y)
+	m.F = p.origin.Y - (m.B*anchor.X + m.D*anchor.Y)
+	if !(finite6(p.advance, p.verticalOrigin.X, p.verticalOrigin.Y, m.A, m.B, m.C) && finite3(m.D, m.E, m.F)) {
+		return fmt.Errorf("%w: glyph transform or advance overflow", ErrInvalid)
+	}
+	p.matrix = m
+	return nil
+}
+
+// charge 在每个读取、节点或字形选择步骤前检查累计工作上限和取消信号
+// 入参: count 本次工作量
+// 返回: error 工作预算或取消错误
+func (c *fontUsageCollector) charge(count int) error {
+	if err := checkContext(c.context); err != nil {
+		return err
+	}
+	if count > c.work {
+		return fmt.Errorf("%w: font usage work budget", ErrLimit)
+	}
+	c.work -= count
+	return nil
+}
+
+// element 校验Glyphs原始属性并汇总字形，不过滤兼容分支或不可见内容
+// 入参: part 标记所属部件, node 原始节点
+// 返回: error 未理解标记或字形选择错误
+func (c *fontUsageCollector) element(part string, node *xmlElement) error {
+	namespace := formatNamespace(c.reader.format)
+	if node.Name != (xml.Name{Space: namespace, Local: "Glyphs"}) {
+		return nil
+	}
+	keyNS := namespace + "/resourcedictionary-key"
+	for _, attr := range node.Attr {
+		if attr.Name.Space != "" && attr.Name.Space != xmlnsNamespace && attr.Name.Space != namespace && attr.Name.Space != keyNS && attr.Name.Space != mcNamespace && attr.Name.Space != xmlNamespace {
+			return fmt.Errorf("%w: ignorable extension attribute %s", ErrUnsupported, attr.Name.Local)
+		}
+	}
+	value := *node
+	value.Children = nil
+	value.Attr = slices.DeleteFunc(slices.Clone(node.Attr), func(attr xml.Attr) bool { return attr.Name.Space == mcNamespace })
+	attrs, err := visualAttributes(&value, c.reader.format)
+	if err != nil {
+		return err
+	}
+	if err := validateGlyphAttributes(attrs, c.reader.format); err != nil {
+		return err
+	}
+	uri, face, present, err := ParseFontURI(strings.Trim(attrs["FontUri"], " \t\r\n"))
+	if err != nil {
+		return err
+	}
+	fontPart, err := resolvePart(part, uri)
+	if err != nil {
+		return err
+	}
+	unescaped, err := UnescapeUnicodeString(attrs["UnicodeString"])
+	if err != nil {
+		return err
+	}
+	glyphs := NewGlyphs("", 0, unescaped)
+	glyphs.FontPart, glyphs.CollectionIndex, glyphs.HasCollectionIndex = fontPart, face, present
+	glyphs.FontRenderingEmSize, _ = xmlNumber(attrs["FontRenderingEmSize"])
+	glyphs.Indices, _ = ParseGlyphIndices(attrs["Indices"])
+	count, err := glyphRunCount(glyphs, c.work)
+	if err != nil {
+		return err
+	}
+	font, err := c.fonts.load(glyphs)
+	if err != nil {
+		return err
+	}
+	key := fontCacheKey{part: strings.ToLower(fontPart), index: face}
+	indices := c.usage[key]
+	if indices == nil {
+		indices = map[uint16]bool{0: true}
+		c.usage[key] = indices
+	}
+	if err := c.charge(count); err != nil {
+		return err
+	}
+	return walkGlyphRun(glyphs, func(entry GlyphIndex, character rune, start, end, cluster int) error {
+		if err := checkContext(c.context); err != nil {
+			return err
+		}
+		gid, err := glyphRunIndex(entry, character, font.metrics.numGlyphs, font.glyphIndex)
+		if err != nil {
+			return err
+		}
+		indices[gid] = true
+		if c.implicit != nil && !entry.HasIndex && gid != 0 {
+			if c.implicit[key] == nil {
+				c.implicit[key] = make(map[rune]uint16)
+			}
+			c.implicit[key][character] = gid
+		}
+		return nil
+	})
+}
+
+// visit 在单遍XML词元遍历中同步执行MCE作用域追踪、AlternateContent结构校验与属性合法性检验
+// 入参: token 当前XML词元, node 当前元素节点
+// 返回: bool 是否跳过Glyphs收集, error MCE结构、属性或未支持命名空间错误
+func (m *fontUsageMCEChecker) visit(token xml.Token, node *xmlElement) (bool, error) {
+	if _, end := token.(xml.EndElement); end {
+		if m.tracker.ignoredDepth == 0 && len(m.alts) != 0 {
+			top := &m.alts[len(m.alts)-1]
+			if m.depth == top.depth {
+				choices, isRoot, rootElements := top.choices, top.isRoot, top.rootElements
+				m.alts = m.alts[:len(m.alts)-1]
+				m.depth--
+				_, _, err := m.tracker.visit(token, node)
+				if err != nil {
+					return false, err
+				}
+				if choices == 0 {
+					return false, fmt.Errorf("%w: AlternateContent requires a Choice", ErrInvalid)
+				}
+				if isRoot && rootElements != 1 {
+					return false, fmt.Errorf("%w: AlternateContent root must expand to one element", ErrInvalid)
+				}
+				return true, nil
+			}
+			if len(top.contentDepths) != 0 && m.depth == top.contentDepths[len(top.contentDepths)-1] {
+				top.contentDepths = top.contentDepths[:len(top.contentDepths)-1]
+			}
+			if top.branchActive && len(top.branchDepths) != 0 && m.depth == top.branchDepths[len(top.branchDepths)-1] {
+				top.branchDepths = top.branchDepths[:len(top.branchDepths)-1]
+				if len(top.branchDepths) == 0 {
+					top.branchActive = false
+				}
+			}
+		}
+		m.depth--
+		_, _, err := m.tracker.visit(token, node)
+		return true, err
+	}
+	if data, ok := token.(xml.CharData); ok {
+		if m.tracker.ignoredDepth == 0 && len(m.alts) != 0 {
+			top := &m.alts[len(m.alts)-1]
+			if m.depth == top.contentDepths[len(top.contentDepths)-1] && len(compatibilityWords(string(data))) != 0 {
+				return false, fmt.Errorf("%w: text directly inside AlternateContent", ErrInvalid)
+			}
+		}
+		_, _, err := m.tracker.visit(token, node)
+		return true, err
+	}
+	if _, start := token.(xml.StartElement); !start {
+		_, _, err := m.tracker.visit(token, node)
+		return true, err
+	}
+	parentDepth := m.depth
+	wasIgnored := m.tracker.ignoredDepth > 0
+	skip, scope, err := m.tracker.visit(token, node)
+	if err != nil {
+		return false, err
+	}
+	m.depth++
+	if wasIgnored {
+		return skip, nil
+	}
+	if m.depth == 1 && node.Name != (xml.Name{Space: mcNamespace, Local: "AlternateContent"}) && skip {
+		return false, fmt.Errorf("%w: root element removed by MCE", ErrInvalid)
+	}
+	if len(m.alts) != 0 {
+		top := &m.alts[len(m.alts)-1]
+		if parentDepth == top.contentDepths[len(top.contentDepths)-1] {
+			if node.Name.Space == mcNamespace && (node.Name.Local == "Choice" || node.Name.Local == "Fallback") {
+				if top.fallbackSeen {
+					return false, fmt.Errorf("%w: misplaced %s inside AlternateContent", ErrInvalid, node.Name.Local)
+				}
+				if err := compatibilityNoXMLContext(node); err != nil {
+					return false, err
+				}
+				if err := m.tracker.processor.validateAttributes(node, scope, true); err != nil {
+					return false, err
+				}
+				if node.Name.Local == "Choice" {
+					top.choices++
+				} else {
+					top.fallbackSeen = true
+				}
+				if top.isRoot && !top.selected {
+					top.selected = true
+					top.branchActive = true
+					top.branchDepths = []int{m.depth}
+				}
+				return true, nil
+			}
+			if skip && m.tracker.ignoredDepth == 0 {
+				top.contentDepths = append(top.contentDepths, m.depth)
+				return true, nil
+			}
+			return false, fmt.Errorf("%w: unexpected child %s inside AlternateContent", ErrInvalid, node.Name.Local)
+		}
+		if top.isRoot && top.branchActive && parentDepth == top.branchDepths[len(top.branchDepths)-1] {
+			if skip && m.tracker.ignoredDepth == 0 {
+				top.branchDepths = append(top.branchDepths, m.depth)
+			} else if !skip {
+				top.rootElements++
+			}
+		}
+	}
+	if node.Name.Space == mcNamespace {
+		if node.Name.Local != "AlternateContent" {
+			return false, fmt.Errorf("%w: unexpected MCE element %s", ErrInvalid, node.Name.Local)
+		}
+		if err := compatibilityNoXMLContext(node); err != nil {
+			return false, err
+		}
+		if err := m.tracker.processor.validateAttributes(node, scope, true); err != nil {
+			return false, err
+		}
+		m.alts = append(m.alts, fontUsageAltState{depth: m.depth, contentDepths: []int{m.depth}, isRoot: m.depth == 1})
+		return true, nil
+	}
+	if !skip {
+		if err := m.tracker.processor.validateAttributes(node, scope, false); err != nil {
+			return false, err
+		}
+	}
+	return skip, nil
+}
+
+// resolveGlyphRun 结合字形顶部缓存与取消检查解算Glyphs排布，纯位图字体按位图度量回退，其余不支持轮廓yMax时回退零值
+// 入参: ctx 取消Context, glyphs 字形元素
+// 返回: *glyphRun 已排布字形序列, error 解算或取消错误
+func (s *fontSource) resolveGlyphRun(ctx context.Context, glyphs *Glyphs) (*glyphRun, error) {
+	yMaxCache := make(map[uint16]float64)
+	yMax := func(gid uint16) (float64, error) {
+		if v, ok := yMaxCache[gid]; ok {
+			return v, nil
+		}
+		v, err := s.glyphYMax(gid)
+		if err != nil {
+			if errors.Is(err, ErrUnsupported) {
+				if s.face != nil && s.face.tables["EBLC"] != (fontTable{}) {
+					if bv, bErr := s.bitmapGlyphYMax(gid); bErr == nil {
+						yMaxCache[gid] = bv
+						return bv, nil
+					} else if !errors.Is(bErr, ErrUnsupported) {
+						return 0, bErr
+					}
+				}
+				yMaxCache[gid] = 0
+				return 0, nil
+			}
+			return 0, err
+		}
+		yMaxCache[gid] = v
+		return v, nil
+	}
+	return resolveGlyphRunWithStep(glyphs, s.metrics, s.glyphIndex, yMax, fontGlyphClusterMax, func() error { return checkContext(ctx) })
+}
+
+// value 查找字典最后一次声明的指定操作符，不改变原始条目
+// 入参: operator 操作符编码，双字节操作符以前缀0x0c00表示
+// 返回: []cffOperand 操作数, bool 是否存在
+func (d cffDict) value(operator uint16) ([]cffOperand, bool) {
+	for i := len(d) - 1; i >= 0; i-- {
+		if d[i].operator == operator {
+			return d[i].operands, true
+		}
+	}
+	return nil, false
+}
+
+// glyph 反查SID或CID对应的字形，标识零对应隐式.notdef
+// 入参: value 字符串标识或CID
+// 返回: uint16 字形编号, bool 标识是否存在
+func (charset *cffCharset) glyph(value uint16) (uint16, bool) {
+	if charset == nil {
+		return 0, false
+	}
+	gid, ok := charset.byValue[value]
+	return gid, ok
 }
 
 // spend 扣减共享Type2执行内核的预算计数
@@ -3979,50 +4105,6 @@ func (e *cffType2Engine) execute(data []byte, progTag uint64, depth int) (bool, 
 	return false, fmt.Errorf("%w: unterminated Type2 program", ErrInvalid)
 }
 
-// parseType2 执行CFF1的Type2字形程序并生成设计单位轮廓，不执行hint网格调整或FontMatrix变换
-// 入参: data 字形charstring, context 当前字体字典Type2执行Context
-// 返回: *type2Glyph 完整轮廓及待外部解析的seac, error 数据、能力或执行限制错误
-func parseType2(data []byte, context type2Context) (*type2Glyph, error) {
-	if context.maxOperations < 0 || !finite2(context.defaultWidth, context.nominalWidth) {
-		return nil, fmt.Errorf("%w: invalid Type2 context", ErrInvalid)
-	}
-	if len(context.globalSubr) > 65536 || len(context.localSubr) > 65536 {
-		return nil, fmt.Errorf("%w: Type2 subroutine count", ErrLimit)
-	}
-	budget := context.maxOperations
-	if budget == 0 {
-		budget = 1 << 20
-	}
-	seed := uint32(0x6d2b79f5)
-	if context.randomSeed != 0 {
-		seed = uint32(context.randomSeed)
-	}
-	p := &type2Interpreter{context: context, remaining: budget}
-	p.glyph.width = context.defaultWidth
-	p.glyph.geometry.FillRule = GeometryNonZero
-	p.engine = cffType2Engine{
-		globalSubr:  context.globalSubr,
-		localSubr:   context.localSubr,
-		randomState: seed,
-		strictHints: true,
-		callbacks: cffType2Callbacks{
-			spend:     p.spend,
-			onWidth:   p.setWidth,
-			onPath:    p.path,
-			onFlex:    p.flex,
-			onEndChar: p.endChar,
-		},
-	}
-	ended, err := p.engine.execute(data, 0, 0)
-	if err != nil {
-		return nil, err
-	}
-	if !ended {
-		return nil, fmt.Errorf("%w: Type2 missing endchar", ErrInvalid)
-	}
-	return &p.glyph, nil
-}
-
 // spend 在执行或读取掩码前扣减共享预算
 // 入参: count 执行单元数量
 // 返回: error 预算耗尽错误
@@ -4068,50 +4150,6 @@ func (p *type2Interpreter) endChar(a []float64) error {
 		p.glyph.seac = &type2Seac{offset: Point{a[0], a[1]}, base: uint8(a[2]), accent: uint8(a[3])}
 	}
 	return nil
-}
-
-// type2Number 解码Type2整数、shortint及有符号16.16定点数
-// 入参: first 首字节, data 后续字节
-// 返回: float64 数值, int 后续消耗字节数, error 截断错误
-func type2Number(first byte, data []byte) (float64, int, error) {
-	count := 0
-	switch {
-	case first == 28:
-		count = 2
-	case first == 255:
-		count = 4
-	case first >= 247:
-		count = 1
-	}
-	if len(data) < count {
-		return 0, 0, fmt.Errorf("%w: truncated Type2 number", ErrInvalid)
-	}
-	switch {
-	case first == 28:
-		return float64(int16(binary.BigEndian.Uint16(data))), count, nil
-	case first == 255:
-		return float64(int32(binary.BigEndian.Uint32(data))) / 65536, count, nil
-	case first >= 251:
-		return float64(-256*(int(first)-251) - int(data[0]) - 108), count, nil
-	case first >= 247:
-		return float64(256*(int(first)-247) + int(data[0]) + 108), count, nil
-	default:
-		return float64(int(first) - 139), 0, nil
-	}
-}
-
-// type2Integer 检查可安全转换为有界int的整数值
-// 入参: value 数值, minimum 下界, maximum 上界
-// 返回: bool 是否为范围内的有限整数
-func type2Integer(value float64, minimum, maximum int) bool {
-	return finite1(value) && value >= float64(minimum) && value <= float64(maximum) && math.Trunc(value) == value
-}
-
-// type2Arguments 生成操作数数量或位置错误
-// 入参: op 操作符编号
-// 返回: error 可识别的无效数据错误
-func type2Arguments(op byte) error {
-	return fmt.Errorf("%w: Type2 operator %d operands or placement", ErrInvalid, op)
 }
 
 // move 创建自动闭合的非零填充子路径，后续移动仍相对于上一实际终点

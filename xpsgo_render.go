@@ -48,7 +48,10 @@ const (
 )
 
 // renderSurfacePoolMax 定义标准渲染表面复用池的单缓冲区像素上限
-const renderSurfacePoolMax = 32 * 8 * 32 * 8
+const (
+	renderSurfacePoolMax   = 32 * 8 * 32 * 8
+	renderSurfaceU8PoolMax = renderSurfacePoolMax * 4
+)
 
 // rasterMaxDimension 等常量规定扫描线光栅化的尺寸、边数、工作量与数值容差上限
 const (
@@ -68,7 +71,7 @@ const (
 	rasterAtOrRightEps = 0x1p-49
 )
 
-// renderSurfacePool 复用隔离合成与图块光栅化所需的像素缓冲
+// renderSurfacePool 复用隔离合成与图块光栅化所需的渲染表面及其子像素缓冲
 var renderSurfacePool sync.Pool
 
 // boldScratchPool 复用粗体轮廓提取与扩张所需的扁平工作缓冲，消除跨字形与跨页大块堆分配
@@ -156,21 +159,33 @@ type deviceRenderState struct {
 
 // renderSurface 保存统一工作空间中的预乘像素，用于图块及隔离合成，不承担页面遍历
 type renderSurface struct {
-	bounds    image.Rectangle
-	space     renderColorSpace
-	pixels    []renderColor
-	reserved  int
-	minY      int
-	lazy      bool
-	rowShift  uint8
-	dirtyRows uint32
-	uniform   renderColor
+	bounds     image.Rectangle
+	space      renderColorSpace
+	pixels     []renderColor
+	reserved   int
+	minY       int
+	lazy       bool
+	rowShift   uint8
+	dirtyRows  uint32
+	uniform    renderColor
+	pixelMode  bool
+	compactU8  bool
+	coarseMinX int
+	coarseMinY int
+	coarseW    int
+	coarseH    int
+	coarse     []renderColor
+	coarseBuf  [256]renderColor
+	subMask    [32]uint32
+	pixU8      []byte
 }
 
-// sceneColorCache 复用单次绘制的配置文件和渲染意图转换，不跨阅读器共享状态
+// sceneColorCache 复用单次绘制的配置文件和渲染意图转换，并优先接入Reader跨页共享只读色彩缓存
 type sceneColorCache struct {
 	mu              sync.Mutex
 	pkg             *packageReader
+	shared          *readerColorCache
+	sharedKeys      map[string]string
 	profiles        map[string]*iccProfile
 	profileErrors   map[string]error
 	transforms      map[string][4]*iccTransform
@@ -362,23 +377,11 @@ type rasterRegionYIndex struct {
 	prefixMaxY []float64
 }
 
-// String 返回ICC渲染意图的名称
-// 返回: string 渲染意图名称
-func (i RenderingIntent) String() string {
-	switch i {
-	case IntentDefault:
-		return "Default"
-	case IntentPerceptual:
-		return "Perceptual"
-	case IntentRelativeColorimetric:
-		return "RelativeColorimetric"
-	case IntentSaturation:
-		return "Saturation"
-	case IntentAbsoluteColorimetric:
-		return "AbsoluteColorimetric"
-	default:
-		return fmt.Sprintf("RenderingIntent(%d)", i)
-	}
+// rasterRegionYSpan 缓存单个填充区域在当前图块Y区间内的预二分索引切片边界，避免预算计费与扫描重复二分
+type rasterRegionYSpan struct {
+	start int
+	end   int
+	valid bool
 }
 
 // DefaultRenderLimits 返回默认的单次绘制资源上限
@@ -393,255 +396,6 @@ func DefaultRenderLimits() RenderLimits {
 func DefaultRenderOptions() RenderOptions {
 	o := defaultSceneRenderOptions()
 	return RenderOptions{DPI: 96, Background: color.White, ColorSpace: ColorSRGB, Samples: o.samples, Tolerance: o.tolerance, Limits: DefaultRenderLimits()}
-}
-
-// Render 绘制指定页面，支持并发调用；关闭阅读器会等待绘制结束
-// 错误或取消时不返回部分图像，Context在绘制步骤检查取消且不承诺中断底层ReaderAt正在进行的读取
-// 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的页面序号, options 绘制参数，nil表示默认配置
-// 返回: *image.NRGBA 独立页面图像，Bounds保留设备坐标, error 读取、参数、绘制或取消错误
-func (r *Reader) Render(ctx context.Context, pageIndex int, options *RenderOptions) (*image.NRGBA, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	view, flush := r.bufferedWarningView()
-	img, err := view.renderSelectedPage(ctx, options, pageIndex, "", nil)
-	if err != nil {
-		return nil, err
-	}
-	flush()
-	return img, nil
-}
-
-// RenderPart 按包内部件URI绘制固定页面（含主索引外辅助页），并发安全并沿用Render的参数与预算
-// 错误或取消时不返回部分图像，Context在绘制步骤检查取消且不中断底层ReaderAt读取
-// 入参: ctx 取消Context，nil采用Background, part 页面部件的包根URI，不含查询或片段, options 绘制参数，nil采用默认值
-// 返回: *image.NRGBA 独立页面图像，Bounds保留设备坐标, error 状态、URI、读取、绘制或取消错误
-func (r *Reader) RenderPart(ctx context.Context, part string, options *RenderOptions) (*image.NRGBA, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	view, flush := r.bufferedWarningView()
-	img, err := view.renderSelectedPage(ctx, options, -1, part, nil)
-	if err != nil {
-		return nil, err
-	}
-	flush()
-	return img, nil
-}
-
-// RenderDevice 按显式目标ICC绘制页面，不经过八位sRGB预览或提交打印作业
-// ColorSpace未指定时采用scRGB合成以保留扩展色域，显式sRGB仍采用现有sRGB合成策略
-// 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的页面序号, device 必需的目标配置, options 绘制参数
-// 返回: *DeviceImage 独立设备分量，失败为nil, error 参数、资源、转换或取消错误
-func (r *Reader) RenderDevice(ctx context.Context, pageIndex int, device *DeviceColorTarget, options *RenderOptions) (*DeviceImage, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	configuration := deviceRenderConfiguration(options)
-	state, err := newDeviceRenderStateMode(ctx, device, configuration, false)
-	if err != nil {
-		return nil, err
-	}
-	view, flush := r.bufferedWarningView()
-	_, err = view.renderSelectedPage(ctx, &configuration, pageIndex, "", state)
-	result, err := state.output(err)
-	if err != nil {
-		return nil, err
-	}
-	flush()
-	return result, nil
-}
-
-// RenderPartDevice 按包内部件URI绘制辅助页面，与RenderDevice共用目标编码及预算
-// 入参: ctx 取消Context，nil采用Background, part 页面包根URI, device 必需的目标配置, options 绘制参数
-// 返回: *DeviceImage 独立设备分量，失败为nil, error 状态、资源、转换或取消错误
-func (r *Reader) RenderPartDevice(ctx context.Context, part string, device *DeviceColorTarget, options *RenderOptions) (*DeviceImage, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	configuration := deviceRenderConfiguration(options)
-	state, err := newDeviceRenderStateMode(ctx, device, configuration, false)
-	if err != nil {
-		return nil, err
-	}
-	view, flush := r.bufferedWarningView()
-	_, err = view.renderSelectedPage(ctx, &configuration, -1, part, state)
-	result, err := state.output(err)
-	if err != nil {
-		return nil, err
-	}
-	flush()
-	return result, nil
-}
-
-// renderSelectedPage 在分配像素前验证页面头和输出范围，优先借用无指针扁平XML表与页级sceneArena共用绘制流程
-// 入参: ctx 取消Context, options 公开绘制参数, pageIndex 全局零基页号（负值按part加载）, part 可选页面部件URI, device 可选设备输出状态
-// 返回: *image.NRGBA 独立图像，失败为nil, error 参数、读取、预算、绘制或取消错误
-func (r *Reader) renderSelectedPage(ctx context.Context, options *RenderOptions, pageIndex int, part string, device *deviceRenderState) (*image.NRGBA, error) {
-	if r.closed {
-		return nil, ErrClosed
-	}
-	configuration := RenderOptions{}
-	if options != nil {
-		configuration = *options
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	settings, transform, err := configuration.settings(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if device != nil {
-		if err := device.apply(&settings); err != nil {
-			return nil, err
-		}
-	}
-	page, doc, err := r.readPageHeaderFlatOrXML(settings.context, pageIndex, part)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		releaseFlatXMLDoc(doc)
-	}()
-	var bounds image.Rectangle
-	if configuration.Region != nil {
-		bounds = *configuration.Region
-	} else {
-		bounds, err = renderPageBounds(page, transform, settings.samples)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if _, err := validateSceneOutput(bounds, transform, settings); err != nil {
-		return nil, err
-	}
-	if configuration.Limits.MaxWork == 0 {
-		settings.work = defaultScaledSceneWork(bounds, settings.samples, settings.work)
-	}
-	sceneArena := acquireSceneArena()
-	defer releaseSceneArena(sceneArena)
-	if doc != nil {
-		page, err = r.completeFlatPageScene(settings.context, page, doc, true, true, sceneArena)
-		releaseFlatXMLDoc(doc)
-		doc = nil
-	} else {
-		page, err = r.readPageSceneContentModeWithArena(page, false, true, true, nil, sceneArena, settings.context)
-	}
-	if err != nil {
-		return nil, err
-	}
-	result, err := r.renderLoadedPage(page, transform, bounds, settings)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-// settings 规范化公开绘制参数并建立页面到设备的变换，不分配像素表面
-// 入参: ctx 取消Context
-// 返回: sceneRenderOptions 内部绘制参数, Matrix 有效变换, error 参数或数值范围错误
-func (o RenderOptions) settings(ctx context.Context) (sceneRenderOptions, Matrix, error) {
-	settings := defaultSceneRenderOptions()
-	settings.context = normalizeContext(ctx)
-	dpi := o.DPI
-	if dpi == 0 {
-		dpi = 96
-	}
-	if !finite3(dpi, o.Tolerance, o.HDRPeakNits) || dpi < 0 || o.Tolerance < 0 || o.HDRPeakNits < 0 || o.Workers < 0 || o.Samples != 0 && o.Samples != 1 && o.Samples != 2 && o.Samples != 4 && o.Samples != 8 {
-		return settings, Matrix{}, fmt.Errorf("%w: render resolution or sampling", ErrInvalid)
-	}
-	settings.workers = o.Workers
-	settings.hdrPeakNits = o.HDRPeakNits
-	if o.Samples != 0 {
-		settings.samples = o.Samples
-	}
-	if o.Tolerance != 0 {
-		settings.tolerance = o.Tolerance
-	}
-	switch o.ColorSpace {
-	case ColorUnknown, ColorSRGB:
-	case ColorScRGB:
-		settings.space = renderScRGB
-	default:
-		return settings, Matrix{}, fmt.Errorf("%w: render blend color space", ErrInvalid)
-	}
-	if err := o.Limits.apply(&settings); err != nil {
-		return settings, Matrix{}, err
-	}
-	bg := o.Background
-	if bg == nil {
-		bg = color.White
-	}
-	pixel := color.NRGBA64Model.Convert(bg).(color.NRGBA64)
-	if pixel.A != 0 {
-		background := Color{Space: ColorSRGB, Alpha: float64(pixel.A) / 65535, Components: []float64{float64(pixel.R) / 65535, float64(pixel.G) / 65535, float64(pixel.B) / 65535}}
-		value, err := renderColorFromColor(background, settings.space)
-		if err != nil {
-			return settings, Matrix{}, err
-		}
-		settings.background = value
-	}
-	transform := Matrix{A: dpi / 96, D: dpi / 96}
-	if transform.A == 0 {
-		return settings, Matrix{}, fmt.Errorf("%w: render resolution precision", ErrLimit)
-	}
-	if o.Transform != nil {
-		if !geometryFillMatrixFinite(*o.Transform) {
-			return settings, Matrix{}, fmt.Errorf("%w: render transform", ErrInvalid)
-		}
-		transform = transform.Mul(*o.Transform)
-	}
-	if !geometryFillMatrixFinite(transform) {
-		return settings, Matrix{}, fmt.Errorf("%w: render transform range", ErrLimit)
-	}
-	return settings, transform, nil
-}
-
-// apply 将非零公开资源上限应用到独立绘制配置，负值不得替代默认值
-// 入参: options 内部绘制配置
-// 返回: error 无效资源上限错误
-func (limits RenderLimits) apply(options *sceneRenderOptions) error {
-	for _, field := range []struct {
-		value int
-		to    *int
-	}{{limits.MaxPixels, &options.pixels}, {limits.MaxElements, &options.elements}, {limits.MaxEdges, &options.edges}, {limits.MaxGlyphs, &options.glyphs}, {limits.MaxFonts, &options.fonts}, {limits.MaxImages, &options.images}, {limits.MaxProfiles, &options.profiles}} {
-		if field.value < 0 {
-			return fmt.Errorf("%w: negative render resource limit", ErrInvalid)
-		}
-		if field.value != 0 {
-			*field.to = field.value
-		}
-	}
-	for _, field := range []struct {
-		value int64
-		to    *int64
-	}{{limits.MaxFontBytes, &options.fontBytes}, {limits.MaxImageBytes, &options.imageBytes}, {limits.MaxProfileBytes, &options.profileBytes}} {
-		if field.value < 0 {
-			return fmt.Errorf("%w: negative render byte limit", ErrInvalid)
-		}
-		if field.value != 0 {
-			*field.to = field.value
-		}
-	}
-	if limits.MaxWork != 0 {
-		options.work = limits.MaxWork
-	}
-	if limits.MaxImagePixels != 0 {
-		options.imagePixels = limits.MaxImagePixels
-	}
-	return nil
 }
 
 // renderPageBounds 取页面四角经有效变换后的最小整像素范围，转换为整数前检查设备坐标上限
@@ -663,19 +417,6 @@ func renderPageBounds(page *Page, transform Matrix, samples int) (image.Rectangl
 		return image.Rectangle{}, fmt.Errorf("%w: render device bounds", ErrLimit)
 	}
 	return image.Rect(int(x0), int(y0), int(x1), int(y1)), nil
-}
-
-// printDiagnostic 在单次设备输出中按元素及内容去重有限种颜色政策诊断
-// 入参: element 标准元素或执行阶段, message 固定政策说明
-func (s *deviceRenderState) printDiagnostic(element, message string) {
-	s.diagMu.Lock()
-	defer s.diagMu.Unlock()
-	for _, value := range s.diagnostics {
-		if value.Element == element && value.Message == message {
-			return
-		}
-	}
-	s.diagnostics = append(s.diagnostics, Diagnostic{Element: element, Message: message})
 }
 
 // deviceRenderConfiguration 复制绘制配置并为设备输出选择缺省线性合成空间
@@ -778,112 +519,6 @@ func iccTargetWork(target *iccTargetTransform) uint64 {
 	return work
 }
 
-// apply 将目标ICC占用计入共享profile预算，源资源仍使用同一绘制缓存及剩余额度
-// 入参: settings 本次绘制设置
-// 返回: error profile预算或取消错误
-func (s *deviceRenderState) apply(settings *sceneRenderOptions) error {
-	if err := checkContext(settings.context); err != nil {
-		return err
-	}
-	if settings.profiles < 1 || int64(len(s.target.profile.data)) > settings.profileBytes {
-		return fmt.Errorf("%w: device target profile budget", ErrLimit)
-	}
-	settings.profiles--
-	settings.profileBytes -= int64(len(s.target.profile.data))
-	if s.prepareWork > settings.work {
-		return fmt.Errorf("%w: device target preparation work", ErrLimit)
-	}
-	settings.work -= s.prepareWork
-	settings.device = s
-	return nil
-}
-
-// allocate 检查设备缓冲区字节数及整数容量后建立独立输出
-// 入参: bounds 已通过场景输出检查的设备范围
-// 返回: error 输出字节预算错误
-func (s *deviceRenderState) allocate(bounds image.Rectangle) error {
-	if err := s.validateBounds(bounds); err != nil {
-		return err
-	}
-	channels := s.target.profile.channels
-	count := uint64(bounds.Dx()) * uint64(bounds.Dy())
-	stride := uint64(bounds.Dx()) * uint64(channels+1)
-	words := count * uint64(channels+1)
-	s.result = &DeviceImage{Pix: make([]uint16, int(words)), Stride: int(stride), Rect: bounds, Channels: channels, Space: s.target.profile.space, Profile: s.target.profile.data}
-	return nil
-}
-
-// validateBounds 在场景资源加载前检查目标分量容量，不分配缓冲区
-// 入参: bounds 已通过尺寸及像素数检查的设备范围
-// 返回: error 输出字节或整数容量错误
-func (s *deviceRenderState) validateBounds(bounds image.Rectangle) error {
-	channels := uint64(s.target.profile.channels + 1)
-	count := uint64(bounds.Dx()) * uint64(bounds.Dy())
-	if count > uint64(s.maxBytes)/2/channels || count > uint64(^uint(0)>>1)/2/channels || uint64(bounds.Dx()) > uint64(^uint(0)>>1)/channels {
-		return fmt.Errorf("%w: device output byte budget", ErrLimit)
-	}
-	return nil
-}
-
-// pixel 将降采样后的高精度合成值直接连接至目标ICC，alpha不进入ICC管线
-// 入参: x, y 设备坐标, c 预乘工作颜色, space 合成空间, mode 打印颜色策略
-// 返回: error 非法颜色、数值或目标变换错误
-func (s *deviceRenderState) pixel(x, y int, c renderColor, space renderColorSpace, mode PrintColorMode) error {
-	if err := c.validate(); err != nil {
-		return err
-	}
-	offset := (y-s.result.Rect.Min.Y)*s.result.Stride + (x-s.result.Rect.Min.X)*(s.result.Channels+1)
-	alpha := uint16(math.Floor(c.a*65535 + 0.5))
-	if alpha == 0 {
-		return nil
-	}
-	linear := [3]float64{c.r / c.a, c.g / c.a, c.b / c.a}
-	if space == renderSRGB {
-		for axis := range 3 {
-			linear[axis] = renderSRGBToLinear(colorClamp(linear[axis]))
-		}
-	}
-	if mode == PrintColorGrayscale || mode == PrintColorMonochrome {
-		luminance := colorClamp(0.2126*linear[0] + 0.7152*linear[1] + 0.0722*linear[2])
-		if mode == PrintColorMonochrome {
-			if luminance < 0.5 {
-				luminance = 0
-			} else {
-				luminance = 1
-			}
-		}
-		linear = [3]float64{luminance, luminance, luminance}
-	}
-	value, err := s.target.fromXYZ(iccMatrixColor(iccPCSFromLinearRGB, linear))
-	if err != nil {
-		return err
-	}
-	for channel, sample := range value[:s.result.Channels] {
-		if !finite1(sample) {
-			return fmt.Errorf("%w: device output sample", ErrLimit)
-		}
-		s.result.Pix[offset+channel] = uint16(math.Floor(colorClamp(sample)*65535 + 0.5))
-	}
-	s.result.Pix[offset+s.result.Channels] = alpha
-	return nil
-}
-
-// output 只在完整绘制成功时交付设备图像，失败不暴露部分分量
-// 入参: err 共享绘制流程返回的错误
-// 返回: *DeviceImage 完整结果, error 绘制或内部状态错误
-func (s *deviceRenderState) output(err error) (*DeviceImage, error) {
-	if err != nil {
-		return nil, err
-	}
-	if s.result == nil {
-		return nil, fmt.Errorf("%w: missing device output", ErrInvalid)
-	}
-	s.diagMu.Lock()
-	s.result.Diagnostics = append([]Diagnostic(nil), s.diagnostics...)
-	s.diagMu.Unlock()
-	return s.result, nil
-}
-
 // validateRenderSurface 校验隔离表面的工作空间、坐标范围与像素预算
 // 入参: bounds 像素坐标范围, space 合成空间, maxPixels 本次允许的像素数
 // 返回: int 表面像素总数, error 参数或资源限制错误
@@ -921,126 +556,191 @@ func allocRenderSurface(bounds image.Rectangle, space renderColorSpace, count in
 // 入参: bounds 像素坐标范围, space 合成空间, count 已校验的表面像素总数
 // 返回: *renderSurface 独立渲染表面
 func allocRenderSurfaceRaw(bounds image.Rectangle, space renderColorSpace, count int) *renderSurface {
-	var pixels []renderColor
 	if count > 0 && count <= renderSurfacePoolMax {
-		if pooled, ok := renderSurfacePool.Get().(*[]renderColor); ok && pooled != nil && cap(*pooled) >= count {
-			pixels = (*pooled)[:count]
+		if pooled, ok := renderSurfacePool.Get().(*renderSurface); ok && pooled != nil && cap(pooled.pixels) >= count {
+			pooled.bounds = bounds
+			pooled.space = space
+			pooled.pixels = pooled.pixels[:count]
+			pooled.reserved = 0
+			pooled.lazy = false
+			pooled.dirtyRows = 0
+			pooled.pixelMode = false
+			pooled.compactU8 = false
+			return pooled
 		}
 	}
-	if pixels == nil {
-		pixels = make([]renderColor, count)
-	}
-	return &renderSurface{bounds: bounds, space: space, pixels: pixels}
+	return &renderSurface{bounds: bounds, space: space, pixels: make([]renderColor, count)}
 }
 
-// releaseRenderSurface 将常规尺寸图块表面的像素缓冲归还有界对象池，超大缓冲交由GC回收
+// releaseRenderSurface 将常规尺寸图块表面及其关联缓冲归还有界对象池，超大缓冲交由GC回收
 // 入参: s 不再使用的临时渲染表面
 func releaseRenderSurface(s *renderSurface) {
 	if s == nil || s.pixels == nil {
 		return
 	}
-	if cap(s.pixels) > 0 && cap(s.pixels) <= renderSurfacePoolMax {
-		buf := s.pixels[:cap(s.pixels)]
-		renderSurfacePool.Put(&buf)
+	canPool := cap(s.pixels) > 0 && cap(s.pixels) <= renderSurfacePoolMax
+	if cap(s.pixU8) > renderSurfaceU8PoolMax {
+		s.pixU8 = nil
 	}
-	s.pixels = nil
+	if cap(s.coarse) > len(s.coarseBuf) {
+		s.coarse = nil
+	}
 	s.reserved = 0
 	s.lazy = false
 	s.dirtyRows = 0
-}
-
-// resetUniform 将渲染表面重置为纯色惰性基态，标准采样率与图块高度下跳过整块清零填充
-// 入参: c 初始纯色, samples 线性采样倍率
-func (s *renderSurface) resetUniform(c renderColor, samples int) {
-	h := s.bounds.Dy()
-	if h <= 0 || s.bounds.Dx() <= 0 {
-		s.lazy = false
-		s.dirtyRows = 0
+	s.pixelMode = false
+	s.compactU8 = false
+	s.coarse = nil
+	s.subMask = [32]uint32{}
+	if canPool {
+		s.pixels = s.pixels[:cap(s.pixels)]
+		renderSurfacePool.Put(s)
 		return
 	}
-	if samples == 1 || samples == 2 || samples == 4 || samples == 8 {
-		shift := uint8(bits.TrailingZeros(uint(samples)))
-		if (h+(1<<shift)-1)>>shift <= 32 {
-			s.minY = s.bounds.Min.Y
-			s.lazy = true
-			s.rowShift = shift
-			s.dirtyRows = 0
-			s.uniform = c
-			return
+	s.pixels = nil
+	s.pixU8 = nil
+}
+
+// exactU8RenderColor 判断预乘颜色是否可由八位全不透明sRGB或全透明像素无损精确表示
+// 入参: c 预乘颜色
+// 返回: uint32 小端打包的RGBA字节, bool 是否可无损表示
+func exactU8RenderColor(c renderColor) (uint32, bool) {
+	if c == (renderColor{}) {
+		return 0, true
+	}
+	if c.a != 1 || c.r < 0 || c.r > 1 || c.g < 0 || c.g > 1 || c.b < 0 || c.b > 1 {
+		return 0, false
+	}
+	r8 := uint8(c.r*255 + 0.5)
+	g8 := uint8(c.g*255 + 0.5)
+	b8 := uint8(c.b*255 + 0.5)
+	if imageByteToUnit[r8] != c.r || imageByteToUnit[g8] != c.g || imageByteToUnit[b8] != c.b {
+		return 0, false
+	}
+	return uint32(r8) | uint32(g8)<<8 | uint32(b8)<<16 | 0xFF000000, true
+}
+
+// unpackU8RenderColor 将紧凑八位子像素字节还原为逐比特等价的预乘颜色
+// 入参: r 红色字节, g 绿色字节, b 蓝色字节, a 透明度字节(0或255)
+// 返回: renderColor 预乘颜色
+func unpackU8RenderColor(r, g, b, a uint8) renderColor {
+	if a == 0 {
+		return renderColor{}
+	}
+	return renderColor{imageByteToUnit[r], imageByteToUnit[g], imageByteToUnit[b], 1}
+}
+
+// downsampleCellU8ToRenderColor 按与向量降采样内核一致的二叉树顺序将紧凑八位子像素块降采样为预乘颜色
+// 入参: cell 块连续排布的RGBA子像素字节切片, samples 线性采样倍率(2/4/8)
+// 返回: renderColor 降采样后的预乘颜色
+func downsampleCellU8ToRenderColor(cell []byte, samples int) renderColor {
+	switch samples {
+	case 2:
+		_ = cell[15]
+		p0 := unpackU8RenderColor(cell[0], cell[1], cell[2], cell[3])
+		p1 := unpackU8RenderColor(cell[4], cell[5], cell[6], cell[7])
+		p2 := unpackU8RenderColor(cell[8], cell[9], cell[10], cell[11])
+		p3 := unpackU8RenderColor(cell[12], cell[13], cell[14], cell[15])
+		if p0 == p1 && p0 == p2 && p0 == p3 {
+			return p0
 		}
-	}
-	s.lazy = false
-	s.dirtyRows = 0
-	if c != (renderColor{}) {
-		fillRenderColor(s.pixels, c)
-	} else {
-		clear(s.pixels)
+		return renderColorScale(renderColorAdd(renderColorAdd(p0, p1), renderColorAdd(p2, p3)), 0.25)
+	case 4:
+		_ = cell[63]
+		var rs [4]renderColor
+		for j := range 4 {
+			off := j * 16
+			c0 := unpackU8RenderColor(cell[off], cell[off+1], cell[off+2], cell[off+3])
+			c1 := unpackU8RenderColor(cell[off+4], cell[off+5], cell[off+6], cell[off+7])
+			c2 := unpackU8RenderColor(cell[off+8], cell[off+9], cell[off+10], cell[off+11])
+			c3 := unpackU8RenderColor(cell[off+12], cell[off+13], cell[off+14], cell[off+15])
+			rs[j] = renderColorAdd(renderColorAdd(c0, c1), renderColorAdd(c2, c3))
+		}
+		return renderColorScale(renderColorAdd(renderColorAdd(rs[0], rs[1]), renderColorAdd(rs[2], rs[3])), 0.0625)
+	default:
+		_ = cell[255]
+		var rs [8]renderColor
+		for j := range 8 {
+			off := j * 32
+			c0 := unpackU8RenderColor(cell[off], cell[off+1], cell[off+2], cell[off+3])
+			c1 := unpackU8RenderColor(cell[off+4], cell[off+5], cell[off+6], cell[off+7])
+			c2 := unpackU8RenderColor(cell[off+8], cell[off+9], cell[off+10], cell[off+11])
+			c3 := unpackU8RenderColor(cell[off+12], cell[off+13], cell[off+14], cell[off+15])
+			c4 := unpackU8RenderColor(cell[off+16], cell[off+17], cell[off+18], cell[off+19])
+			c5 := unpackU8RenderColor(cell[off+20], cell[off+21], cell[off+22], cell[off+23])
+			c6 := unpackU8RenderColor(cell[off+24], cell[off+25], cell[off+26], cell[off+27])
+			c7 := unpackU8RenderColor(cell[off+28], cell[off+29], cell[off+30], cell[off+31])
+			lo := renderColorAdd(renderColorAdd(c0, c1), renderColorAdd(c2, c3))
+			hi := renderColorAdd(renderColorAdd(c4, c5), renderColorAdd(c6, c7))
+			rs[j] = renderColorAdd(lo, hi)
+		}
+		top := renderColorAdd(renderColorAdd(rs[0], rs[1]), renderColorAdd(rs[2], rs[3]))
+		bot := renderColorAdd(renderColorAdd(rs[4], rs[5]), renderColorAdd(rs[6], rs[7]))
+		return renderColorScale(renderColorAdd(top, bot), 0.015625)
 	}
 }
 
-// materializeBlock 将指定输出行块从纯色基态物化到像素缓冲并置脏位
-// 入参: b 相对表面起点的输出行块索引
-func (s *renderSurface) materializeBlock(b int) {
-	bit := uint32(1) << uint(b)
-	if !s.lazy || s.dirtyRows&bit != 0 {
-		return
+// downsample8x8CellU8ToNRGBA 对8x8紧凑八位子像素块执行整数累加快速降采样，对半整数边界与透明混合回退至精确树形求值确保逐比特等价
+// 入参: cell 长度不小于256字节的8x8块连续子像素切片
+// 返回: color.NRGBA 八位非预乘颜色, bool 是否全透明跳过写入
+func downsample8x8CellU8ToNRGBA(cell []byte) (color.NRGBA, bool) {
+	_ = cell[255]
+	var sumR, sumG, sumB, sumA uint32
+	for i := 0; i < 256; i += 4 {
+		sumR += uint32(cell[i])
+		sumG += uint32(cell[i+1])
+		sumB += uint32(cell[i+2])
+		sumA += uint32(cell[i+3])
 	}
-	stride := s.bounds.Dx()
-	y0 := b << s.rowShift
-	y1 := min(y0+(1<<s.rowShift), s.bounds.Dy())
-	seg := s.pixels[y0*stride : y1*stride]
-	if s.uniform == (renderColor{}) {
-		clear(seg)
-	} else {
-		fillRenderColor(seg, s.uniform)
+	if sumA == 0 {
+		return color.NRGBA{}, true
 	}
-	s.dirtyRows |= bit
-}
-
-// materializeRow 确保指定子像素纵坐标所属行块已物化，调用方须确认表面处于惰性模式
-// 入参: y 全局子像素纵坐标
-func (s *renderSurface) materializeRow(y int) {
-	if b := (y - s.minY) >> s.rowShift; s.dirtyRows>>b&1 == 0 {
-		s.materializeBlock(b)
+	if sumA == 64*255 && sumR&63 != 32 && sumG&63 != 32 && sumB&63 != 32 {
+		return color.NRGBA{
+			R: uint8((sumR + 32) >> 6),
+			G: uint8((sumG + 32) >> 6),
+			B: uint8((sumB + 32) >> 6),
+			A: 255,
+		}, false
 	}
-}
-
-// materializeRows 将半开子像素纵坐标区间覆盖的未物化行块批量合并填充到像素缓冲
-// 入参: minY 起始子像素纵坐标, maxY 结束子像素纵坐标
-func (s *renderSurface) materializeRows(minY, maxY int) {
-	if !s.lazy || minY >= maxY {
-		return
+	c := downsampleCellU8ToRenderColor(cell, 8)
+	if c == (renderColor{}) {
+		return color.NRGBA{}, true
 	}
-	b0 := uint(minY-s.bounds.Min.Y) >> s.rowShift
-	b1 := uint(maxY-1-s.bounds.Min.Y) >> s.rowShift
-	mask := uint32((uint64(1)<<(b1-b0+1) - 1) << b0)
-	missing := mask &^ s.dirtyRows
-	if missing == 0 {
-		return
+	alpha := uint8(math.Floor(c.a*255 + 0.5))
+	if alpha == 0 {
+		return color.NRGBA{}, true
 	}
-	stride := s.bounds.Dx()
-	height := s.bounds.Dy()
-	isZero := s.uniform == (renderColor{})
-	for missing != 0 {
-		bStart := uint(bits.TrailingZeros32(missing))
-		shifted := missing >> bStart
-		runLen := uint(bits.TrailingZeros32(^shifted))
-		y0 := int(bStart) << s.rowShift
-		y1 := min(int(bStart+runLen)<<s.rowShift, height)
-		seg := s.pixels[y0*stride : y1*stride]
-		if isZero {
-			clear(seg)
+	rv, gv, bv := c.r, c.g, c.b
+	if c.a != 1 {
+		if rv <= 0 {
+			rv = 0
+		} else if rv >= c.a {
+			rv = 1
 		} else {
-			fillRenderColor(seg, s.uniform)
+			rv /= c.a
 		}
-		missing &^= uint32((uint64(1)<<runLen - 1) << bStart)
+		if gv <= 0 {
+			gv = 0
+		} else if gv >= c.a {
+			gv = 1
+		} else {
+			gv /= c.a
+		}
+		if bv <= 0 {
+			bv = 0
+		} else if bv >= c.a {
+			bv = 1
+		} else {
+			bv /= c.a
+		}
 	}
-	s.dirtyRows |= mask
-}
-
-// materializeAll 将整个惰性表面的未物化行块全部物化到像素缓冲
-func (s *renderSurface) materializeAll() {
-	s.materializeRows(s.bounds.Min.Y, s.bounds.Max.Y)
+	return color.NRGBA{
+		R: uint8(math.Floor(colorClamp(rv)*255 + 0.5)),
+		G: uint8(math.Floor(colorClamp(gv)*255 + 0.5)),
+		B: uint8(math.Floor(colorClamp(bv)*255 + 0.5)),
+		A: alpha,
+	}, false
 }
 
 // maskRowNonZero 以字长步进快速判断二值覆盖掩模行是否包含任意非零像素
@@ -1061,1021 +761,78 @@ func maskRowNonZero(row []byte) bool {
 	return false
 }
 
-// paintBinarySolid 以二值覆盖掩模快速合成已校验纯色画刷，逐比特保持source-over公式
-// 入参: mask 仅含零与满覆盖的二值掩模, fg 已校验的预乘纯色
-// 返回: error 扩展空间溢出错误
-func (s *renderSurface) paintBinarySolid(mask *image.Alpha, fg renderColor) error {
-	if fg.a == 0 {
-		return nil
-	}
-	bounds := s.bounds.Intersect(mask.Bounds())
-	width := bounds.Dx()
-	if width <= 0 || bounds.Dy() <= 0 {
-		return nil
-	}
-	surfStride := s.bounds.Dx()
-	surfColOff := bounds.Min.X - s.bounds.Min.X
-	maskColOff := bounds.Min.X - mask.Rect.Min.X
-	rem := 1 - fg.a
-	if s.space == renderSRGB {
-		if fg.a == 1 {
-			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-				mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
-				maskRow := mask.Pix[mOff : mOff+width]
-				if s.lazy {
-					if !maskRowNonZero(maskRow) {
-						continue
-					}
-					s.materializeRow(y)
-				}
-				sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-				paintBinarySolidRowOpaque(s.pixels[sOff:sOff+width], maskRow, fg)
-			}
-			return nil
-		}
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
-			maskRow := mask.Pix[mOff : mOff+width]
-			if s.lazy {
-				if !maskRowNonZero(maskRow) {
-					continue
-				}
-				s.materializeRow(y)
-			}
-			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-			paintBinarySolidRowBlendSRGB(s.pixels[sOff:sOff+width], maskRow, fg, rem)
-		}
-		return nil
-	}
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
-		maskRow := mask.Pix[mOff : mOff+width]
-		if s.lazy {
-			if !maskRowNonZero(maskRow) {
-				continue
-			}
-			s.materializeRow(y)
-		}
-		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		dstRow := s.pixels[sOff : sOff+width]
-		for col, alpha := range maskRow {
-			if alpha == 0 {
-				continue
-			}
-			d := dstRow[col]
-			r := fg.r + float64(d.r*rem)
-			g := fg.g + float64(d.g*rem)
-			b := fg.b + float64(d.b*rem)
-			a := fg.a + float64(d.a*rem)
-			if !finite4(r, g, b, a) {
-				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
-			}
-			dstRow[col] = renderColor{r, g, b, a}
-		}
-	}
-	return nil
+// rectAxisMask 返回半开子像素区间[lo,hi)对应的低位可见掩模
+// 入参: lo 起始子像素偏移, hi 结束子像素偏移
+// 返回: uint8 对应子像素位掩模
+func rectAxisMask(lo, hi int) uint8 {
+	return uint8(((1 << uint(hi-lo)) - 1) << uint(lo))
 }
 
-// paintBinaryGradient 以二值覆盖掩模零分配采样并合成渐变画刷
-// 入参: mask 二值覆盖掩模, scale 子像素缩放倍率, sampler 只读渐变采样器
-// 返回: error 采样或合成错误
-func (s *renderSurface) paintBinaryGradient(mask *image.Alpha, scale float64, sampler *gradientSampler) error {
-	bounds := s.bounds.Intersect(mask.Bounds())
-	width := bounds.Dx()
-	if width <= 0 || bounds.Dy() <= 0 {
-		return nil
+// axisProductBitMask 将单像素X与Y子像素掩模外积为按sy*samples+sx排布的64位覆盖位图
+// 入参: xMask X轴子像素掩模, yMask Y轴子像素掩模, samples 线性采样倍率(2/4/8)
+// 返回: uint64 64位子像素覆盖位图
+func axisProductBitMask(xMask, yMask uint8, samples int) uint64 {
+	if xMask == 0 || yMask == 0 {
+		return 0
 	}
-	surfStride := s.bounds.Dx()
-	surfColOff := bounds.Min.X - s.bounds.Min.X
-	maskColOff := bounds.Min.X - mask.Rect.Min.X
-	isSRGB := s.space == renderSRGB
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
-		maskRow := mask.Pix[mOff : mOff+width]
-		if s.lazy {
-			if !maskRowNonZero(maskRow) {
-				continue
-			}
-			s.materializeRow(y)
-		}
-		py := (float64(y) + 0.5) / scale
-		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		dstRow := s.pixels[sOff : sOff+width]
-		for col, alpha := range maskRow {
-			if alpha == 0 {
-				continue
-			}
-			px := (float64(bounds.Min.X+col) + 0.5) / scale
-			fg, err := sampler.sampleRenderColor(Point{px, py}, s.space)
-			if err != nil {
-				return err
-			}
-			if fg.a == 0 {
-				continue
-			}
-			rem := 1 - fg.a
-			d := dstRow[col]
-			r := fg.r + float64(d.r*rem)
-			g := fg.g + float64(d.g*rem)
-			b := fg.b + float64(d.b*rem)
-			a := fg.a + float64(d.a*rem)
-			if !isSRGB && !finite4(r, g, b, a) {
-				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
-			}
-			dstRow[col] = renderColor{r, g, b, a}
-		}
+	if samples == 8 && xMask == 0xFF && yMask == 0xFF {
+		return ^uint64(0)
 	}
-	return nil
+	var out uint64
+	m := yMask
+	for m != 0 {
+		sy := bits.TrailingZeros8(m)
+		m &= m - 1
+		out |= uint64(xMask) << uint(sy*samples)
+	}
+	return out
 }
 
-// paintBinaryImage 以二值覆盖掩模与独占缓存采样并合成图像画刷，支持多核并发零竞争运行
-// 入参: mask 二值覆盖掩模, scale 子像素缩放倍率, sampler 图像画刷采样器, cache 工作Goroutine独占缓存, concurrent 是否并发阶段
-// 返回: error 采样或合成错误
-func (s *renderSurface) paintBinaryImage(mask *image.Alpha, scale float64, sampler *imageSampler, cache *imageSampleCache, concurrent bool) error {
-	bounds := s.bounds.Intersect(mask.Bounds())
-	width := bounds.Dx()
-	if width <= 0 || bounds.Dy() <= 0 {
-		return nil
-	}
-	cache.valid = false
-	surfStride := s.bounds.Dx()
-	surfColOff := bounds.Min.X - s.bounds.Min.X
-	maskColOff := bounds.Min.X - mask.Rect.Min.X
-	isSRGB := s.space == renderSRGB
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
-		maskRow := mask.Pix[mOff : mOff+width]
-		if s.lazy {
-			if !maskRowNonZero(maskRow) {
-				continue
-			}
-			s.materializeRow(y)
+// maskCellBitMask 读取二值覆盖掩模在单个输出像素子区间内的64位覆盖位图
+// 入参: mask 二值覆盖掩模, gx0 输出像素子像素起点X, gy0 输出像素子像素起点Y, bounds 有效子像素裁剪范围, samples 线性采样倍率(2/4/8)
+// 返回: uint64 按sy*samples+sx排布的覆盖位图
+func maskCellBitMask(mask *image.Alpha, gx0, gy0 int, bounds image.Rectangle, samples int) uint64 {
+	if samples == 8 && gx0 >= bounds.Min.X && gx0+8 <= bounds.Max.X && gy0 >= bounds.Min.Y && gy0+8 <= bounds.Max.Y {
+		mBase := (gy0-mask.Rect.Min.Y)*mask.Stride + (gx0 - mask.Rect.Min.X)
+		ms := mask.Stride
+		w0 := binary.LittleEndian.Uint64(mask.Pix[mBase:])
+		w1 := binary.LittleEndian.Uint64(mask.Pix[mBase+ms:])
+		w2 := binary.LittleEndian.Uint64(mask.Pix[mBase+ms*2:])
+		w3 := binary.LittleEndian.Uint64(mask.Pix[mBase+ms*3:])
+		w4 := binary.LittleEndian.Uint64(mask.Pix[mBase+ms*4:])
+		w5 := binary.LittleEndian.Uint64(mask.Pix[mBase+ms*5:])
+		w6 := binary.LittleEndian.Uint64(mask.Pix[mBase+ms*6:])
+		w7 := binary.LittleEndian.Uint64(mask.Pix[mBase+ms*7:])
+		if w0|w1|w2|w3|w4|w5|w6|w7 == 0 {
+			return 0
 		}
-		py := (float64(y) + 0.5) / scale
-		cy := math.Floor(py) + 0.5
-		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		dstRow := s.pixels[sOff : sOff+width]
-		for col, alpha := range maskRow {
-			if alpha == 0 {
-				continue
+		if w0&w1&w2&w3&w4&w5&w6&w7 == ^uint64(0) {
+			return ^uint64(0)
+		}
+		return (((w0 & 0x0101010101010101) * 0x0102040810204080) >> 56) |
+			((((w1 & 0x0101010101010101) * 0x0102040810204080) >> 56) << 8) |
+			((((w2 & 0x0101010101010101) * 0x0102040810204080) >> 56) << 16) |
+			((((w3 & 0x0101010101010101) * 0x0102040810204080) >> 56) << 24) |
+			((((w4 & 0x0101010101010101) * 0x0102040810204080) >> 56) << 32) |
+			((((w5 & 0x0101010101010101) * 0x0102040810204080) >> 56) << 40) |
+			((((w6 & 0x0101010101010101) * 0x0102040810204080) >> 56) << 48) |
+			((((w7 & 0x0101010101010101) * 0x0102040810204080) >> 56) << 56)
+	}
+	subX0 := max(bounds.Min.X, gx0) - gx0
+	subX1 := min(bounds.Max.X, gx0+samples) - gx0
+	subY0 := max(bounds.Min.Y, gy0) - gy0
+	subY1 := min(bounds.Max.Y, gy0+samples) - gy0
+	var out uint64
+	for sy := subY0; sy < subY1; sy++ {
+		rowOff := (gy0+sy-mask.Rect.Min.Y)*mask.Stride + (gx0 - mask.Rect.Min.X)
+		rowBase := uint(sy * samples)
+		for sx := subX0; sx < subX1; sx++ {
+			if mask.Pix[rowOff+sx] != 0 {
+				out |= 1 << (rowBase + uint(sx))
 			}
-			px := (float64(bounds.Min.X+col) + 0.5) / scale
-			fg, err := sampler.sampleAtCached(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, cache, concurrent)
-			if err != nil {
-				return err
-			}
-			if fg.a == 0 {
-				continue
-			}
-			rem := 1 - fg.a
-			d := dstRow[col]
-			r := fg.r + float64(d.r*rem)
-			g := fg.g + float64(d.g*rem)
-			b := fg.b + float64(d.b*rem)
-			a := fg.a + float64(d.a*rem)
-			if !isSRGB && !finite4(r, g, b, a) {
-				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
-			}
-			dstRow[col] = renderColor{r, g, b, a}
 		}
 	}
-	return nil
-}
-
-// paintBinarySample 以二值覆盖掩模采样通用画刷并合成，可选互斥锁在整块首次有效采样前加锁保护非并发安全画刷
-// 入参: mask 二值覆盖掩模, scale 子像素缩放倍率, sample 颜色采样器, lock 可选并发保护锁
-// 返回: error 采样或合成错误
-func (s *renderSurface) paintBinarySample(mask *image.Alpha, scale float64, sample sceneSample, lock *sync.Mutex) error {
-	bounds := s.bounds.Intersect(mask.Bounds())
-	width := bounds.Dx()
-	if width <= 0 || bounds.Dy() <= 0 {
-		return nil
-	}
-	locked := false
-	if lock != nil {
-		defer func() {
-			if locked {
-				lock.Unlock()
-			}
-		}()
-	}
-	surfStride := s.bounds.Dx()
-	surfColOff := bounds.Min.X - s.bounds.Min.X
-	maskColOff := bounds.Min.X - mask.Rect.Min.X
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
-		maskRow := mask.Pix[mOff : mOff+width]
-		if s.lazy {
-			if !maskRowNonZero(maskRow) {
-				continue
-			}
-			s.materializeRow(y)
-		}
-		py := (float64(y) + 0.5) / scale
-		cy := math.Floor(py) + 0.5
-		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		dstRow := s.pixels[sOff : sOff+width]
-		for col, alpha := range maskRow {
-			if alpha == 0 {
-				continue
-			}
-			if lock != nil && !locked {
-				lock.Lock()
-				locked = true
-			}
-			px := (float64(bounds.Min.X+col) + 0.5) / scale
-			fg, err := sample(Point{px, py}, Point{math.Floor(px) + 0.5, cy})
-			if err != nil {
-				return err
-			}
-			if err := fg.validate(); err != nil {
-				return err
-			}
-			if fg.a == 0 {
-				continue
-			}
-			pixel, err := renderSourceOver(fg, dstRow[col])
-			if err != nil {
-				return err
-			}
-			dstRow[col] = pixel
-		}
-	}
-	return nil
-}
-
-// paintBinarySampleCached 以二值覆盖掩模和工作Goroutine独占缓存采样通用画刷并合成
-// 入参: mask 二值覆盖掩模, scale 子像素缩放倍率, sample 带缓存的颜色采样器, cache 工作Goroutine独占缓存, lock 可选并发保护锁
-// 返回: error 采样或合成错误
-func (s *renderSurface) paintBinarySampleCached(mask *image.Alpha, scale float64, sample sceneSampleCached, cache *imageSampleCache, lock *sync.Mutex) error {
-	bounds := s.bounds.Intersect(mask.Bounds())
-	width := bounds.Dx()
-	if width <= 0 || bounds.Dy() <= 0 {
-		return nil
-	}
-	locked := false
-	if lock != nil {
-		defer func() {
-			if locked {
-				lock.Unlock()
-			}
-		}()
-	}
-	surfStride := s.bounds.Dx()
-	surfColOff := bounds.Min.X - s.bounds.Min.X
-	maskColOff := bounds.Min.X - mask.Rect.Min.X
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
-		maskRow := mask.Pix[mOff : mOff+width]
-		if s.lazy {
-			if !maskRowNonZero(maskRow) {
-				continue
-			}
-			s.materializeRow(y)
-		}
-		py := (float64(y) + 0.5) / scale
-		cy := math.Floor(py) + 0.5
-		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		dstRow := s.pixels[sOff : sOff+width]
-		for col, alpha := range maskRow {
-			if alpha == 0 {
-				continue
-			}
-			if lock != nil && !locked {
-				lock.Lock()
-				locked = true
-			}
-			px := (float64(bounds.Min.X+col) + 0.5) / scale
-			fg, err := sample(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, cache)
-			if err != nil {
-				return err
-			}
-			if err := fg.validate(); err != nil {
-				return err
-			}
-			if fg.a == 0 {
-				continue
-			}
-			pixel, err := renderSourceOver(fg, dstRow[col])
-			if err != nil {
-				return err
-			}
-			dstRow[col] = pixel
-		}
-	}
-	return nil
-}
-
-// fillRectSolid 对轴对齐子像素矩形无掩模直接填充或源叠合成已校验纯色画刷
-// 入参: rect 子像素填充范围, fg 已校验的预乘纯色
-// 返回: error 扩展空间溢出错误
-func (s *renderSurface) fillRectSolid(rect image.Rectangle, fg renderColor) error {
-	if fg.a == 0 {
-		return nil
-	}
-	bounds := s.bounds.Intersect(rect)
-	width := bounds.Dx()
-	if width <= 0 || bounds.Dy() <= 0 {
-		return nil
-	}
-	if s.lazy && bounds == s.bounds {
-		if fg.a == 1 && (s.space == renderSRGB || !math.Signbit(fg.r) && !math.Signbit(fg.g) && !math.Signbit(fg.b)) {
-			s.uniform = fg
-			s.dirtyRows = 0
-			return nil
-		}
-		if s.dirtyRows == 0 {
-			rem := 1 - fg.a
-			d := s.uniform
-			r := fg.r + float64(d.r*rem)
-			g := fg.g + float64(d.g*rem)
-			b := fg.b + float64(d.b*rem)
-			a := fg.a + float64(d.a*rem)
-			if s.space != renderSRGB && !finite4(r, g, b, a) {
-				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
-			}
-			s.uniform = renderColor{r, g, b, a}
-			return nil
-		}
-	}
-	surfStride := s.bounds.Dx()
-	if s.lazy && fg.a == 1 && s.space == renderSRGB && bounds.Min.X == s.bounds.Min.X && bounds.Max.X == s.bounds.Max.X {
-		blockH := 1 << s.rowShift
-		relY0 := bounds.Min.Y - s.bounds.Min.Y
-		relY1 := bounds.Max.Y - s.bounds.Min.Y
-		if relY0&(blockH-1) != 0 {
-			s.materializeRow(bounds.Min.Y)
-		}
-		if relY1 < s.bounds.Dy() && relY1&(blockH-1) != 0 {
-			s.materializeRow(bounds.Max.Y - 1)
-		}
-		b0 := uint(relY0) >> s.rowShift
-		b1 := uint(relY1-1) >> s.rowShift
-		s.dirtyRows |= uint32((uint64(1)<<(b1-b0+1) - 1) << b0)
-		fillRenderColor(s.pixels[relY0*surfStride:relY1*surfStride], fg)
-		return nil
-	}
-	if s.lazy {
-		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
-	}
-	surfColOff := bounds.Min.X - s.bounds.Min.X
-	rem := 1 - fg.a
-	if s.space == renderSRGB {
-		if fg.a == 1 {
-			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-				sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-				fillRenderColor(s.pixels[sOff:sOff+width], fg)
-			}
-			return nil
-		}
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-			blendSolidRowSRGB(s.pixels[sOff:sOff+width], fg, rem)
-		}
-		return nil
-	}
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		dstRow := s.pixels[sOff : sOff+width]
-		for col, d := range dstRow {
-			r := fg.r + float64(d.r*rem)
-			g := fg.g + float64(d.g*rem)
-			b := fg.b + float64(d.b*rem)
-			a := fg.a + float64(d.a*rem)
-			if !finite4(r, g, b, a) {
-				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
-			}
-			dstRow[col] = renderColor{r, g, b, a}
-		}
-	}
-	return nil
-}
-
-// fillRectGradient 对轴对齐子像素矩形无掩模采样并合成渐变画刷
-// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sampler 只读渐变采样器
-// 返回: error 采样或合成错误
-func (s *renderSurface) fillRectGradient(rect image.Rectangle, scale float64, sampler *gradientSampler) error {
-	bounds := s.bounds.Intersect(rect)
-	width := bounds.Dx()
-	if width <= 0 || bounds.Dy() <= 0 {
-		return nil
-	}
-	if s.lazy {
-		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
-	}
-	surfStride := s.bounds.Dx()
-	surfColOff := bounds.Min.X - s.bounds.Min.X
-	isSRGB := s.space == renderSRGB
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		py := (float64(y) + 0.5) / scale
-		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		dstRow := s.pixels[sOff : sOff+width]
-		for col := range width {
-			px := (float64(bounds.Min.X+col) + 0.5) / scale
-			fg, err := sampler.sampleRenderColor(Point{px, py}, s.space)
-			if err != nil {
-				return err
-			}
-			if fg.a == 0 {
-				continue
-			}
-			rem := 1 - fg.a
-			d := dstRow[col]
-			r := fg.r + float64(d.r*rem)
-			g := fg.g + float64(d.g*rem)
-			b := fg.b + float64(d.b*rem)
-			a := fg.a + float64(d.a*rem)
-			if !isSRGB && !finite4(r, g, b, a) {
-				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
-			}
-			dstRow[col] = renderColor{r, g, b, a}
-		}
-	}
-	return nil
-}
-
-// fillRectImage 对轴对齐子像素矩形无掩模采样并合成图像画刷
-// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sampler 图像画刷采样器, cache 工作Goroutine独占缓存, concurrent 是否并发阶段
-// 返回: error 采样或合成错误
-func (s *renderSurface) fillRectImage(rect image.Rectangle, scale float64, sampler *imageSampler, cache *imageSampleCache, concurrent bool) error {
-	bounds := s.bounds.Intersect(rect)
-	width := bounds.Dx()
-	if width <= 0 || bounds.Dy() <= 0 {
-		return nil
-	}
-	if s.lazy {
-		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
-	}
-	cache.valid = false
-	surfStride := s.bounds.Dx()
-	surfColOff := bounds.Min.X - s.bounds.Min.X
-	isSRGB := s.space == renderSRGB
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		py := (float64(y) + 0.5) / scale
-		cy := math.Floor(py) + 0.5
-		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		dstRow := s.pixels[sOff : sOff+width]
-		for col := range width {
-			px := (float64(bounds.Min.X+col) + 0.5) / scale
-			fg, err := sampler.sampleAtCached(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, cache, concurrent)
-			if err != nil {
-				return err
-			}
-			if fg.a == 0 {
-				continue
-			}
-			rem := 1 - fg.a
-			d := dstRow[col]
-			r := fg.r + float64(d.r*rem)
-			g := fg.g + float64(d.g*rem)
-			b := fg.b + float64(d.b*rem)
-			a := fg.a + float64(d.a*rem)
-			if !isSRGB && !finite4(r, g, b, a) {
-				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
-			}
-			dstRow[col] = renderColor{r, g, b, a}
-		}
-	}
-	return nil
-}
-
-// fillRectSample 对轴对齐子像素矩形无掩模采样通用画刷并合成
-// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sample 颜色采样器, lock 可选并发保护锁
-// 返回: error 采样或合成错误
-func (s *renderSurface) fillRectSample(rect image.Rectangle, scale float64, sample sceneSample, lock *sync.Mutex) error {
-	bounds := s.bounds.Intersect(rect)
-	width := bounds.Dx()
-	if width <= 0 || bounds.Dy() <= 0 {
-		return nil
-	}
-	if s.lazy {
-		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
-	}
-	if lock != nil {
-		lock.Lock()
-		defer lock.Unlock()
-	}
-	surfStride := s.bounds.Dx()
-	surfColOff := bounds.Min.X - s.bounds.Min.X
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		py := (float64(y) + 0.5) / scale
-		cy := math.Floor(py) + 0.5
-		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		dstRow := s.pixels[sOff : sOff+width]
-		for col := range width {
-			px := (float64(bounds.Min.X+col) + 0.5) / scale
-			fg, err := sample(Point{px, py}, Point{math.Floor(px) + 0.5, cy})
-			if err != nil {
-				return err
-			}
-			if err := fg.validate(); err != nil {
-				return err
-			}
-			if fg.a == 0 {
-				continue
-			}
-			pixel, err := renderSourceOver(fg, dstRow[col])
-			if err != nil {
-				return err
-			}
-			dstRow[col] = pixel
-		}
-	}
-	return nil
-}
-
-// fillRectSampleCached 对轴对齐子像素矩形无掩模并使用独占缓存采样通用画刷并合成
-// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sample 带缓存的颜色采样器, cache 工作Goroutine独占缓存, lock 可选并发保护锁
-// 返回: error 采样或合成错误
-func (s *renderSurface) fillRectSampleCached(rect image.Rectangle, scale float64, sample sceneSampleCached, cache *imageSampleCache, lock *sync.Mutex) error {
-	bounds := s.bounds.Intersect(rect)
-	width := bounds.Dx()
-	if width <= 0 || bounds.Dy() <= 0 {
-		return nil
-	}
-	if s.lazy {
-		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
-	}
-	if lock != nil {
-		lock.Lock()
-		defer lock.Unlock()
-	}
-	surfStride := s.bounds.Dx()
-	surfColOff := bounds.Min.X - s.bounds.Min.X
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		py := (float64(y) + 0.5) / scale
-		cy := math.Floor(py) + 0.5
-		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		dstRow := s.pixels[sOff : sOff+width]
-		for col := range width {
-			px := (float64(bounds.Min.X+col) + 0.5) / scale
-			fg, err := sample(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, cache)
-			if err != nil {
-				return err
-			}
-			if err := fg.validate(); err != nil {
-				return err
-			}
-			if fg.a == 0 {
-				continue
-			}
-			pixel, err := renderSourceOver(fg, dstRow[col])
-			if err != nil {
-				return err
-			}
-			dstRow[col] = pixel
-		}
-	}
-	return nil
-}
-
-// fillRectVisualTile 对轴对齐子像素矩形直接合成无锁预光栅化单瓦片视觉画刷，轴对齐逆变换按列预计算瓦片横坐标
-// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sampler 预光栅化单瓦片视觉采样器
-// 返回: error 坐标、取消或合成溢出错误
-func (s *renderSurface) fillRectVisualTile(rect image.Rectangle, scale float64, sampler *visualTileSampler) error {
-	bounds := s.bounds.Intersect(rect)
-	width := bounds.Dx()
-	if width <= 0 || bounds.Dy() <= 0 {
-		return nil
-	}
-	inv := sampler.inverse
-	surfStride := s.bounds.Dx()
-	surfColOff := bounds.Min.X - s.bounds.Min.X
-	isSRGB := s.space == renderSRGB
-	if inv.B == 0 && inv.C == 0 {
-		var txStack [256]int
-		txMap := txStack[:]
-		if width > len(txMap) {
-			txMap = make([]int, width)
-		}
-		flipX := sampler.tile == TileFlipX || sampler.tile == TileFlipXY
-		flipY := sampler.tile == TileFlipY || sampler.tile == TileFlipXY
-		tileW, tileH := sampler.tileW, sampler.tileH
-		tileWF, tileHF := float64(tileW), float64(tileH)
-		vx, vw := sampler.viewport.X, sampler.viewport.Width
-		vy, vh := sampler.viewport.Y, sampler.viewport.Height
-		hasRowEmpty := len(sampler.rowEmpty) == tileH
-		for col := range width {
-			px := (float64(bounds.Min.X+col) + 0.5) / scale
-			u := (inv.A*px + inv.E - vx) / vw
-			if !finite1(u) {
-				return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
-			}
-			if math.Abs(u) >= 1<<52 {
-				return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
-			}
-			c := math.Floor(u)
-			u -= c
-			if flipX && int64(c)&1 != 0 {
-				u = 1 - u
-			}
-			tx := int(math.Floor(u * tileWF))
-			if tx < 0 {
-				tx = 0
-			} else if tx >= tileW {
-				tx = tileW - 1
-			}
-			txMap[col] = tx
-		}
-		var srcStack [256]renderColor
-		srcBuf := srcStack[:]
-		if width > len(srcBuf) {
-			srcBuf = make([]renderColor, width)
-		}
-		if s.lazy && isSRGB {
-			b0 := uint(bounds.Min.Y-s.bounds.Min.Y) >> s.rowShift
-			b1 := uint(bounds.Max.Y-1-s.bounds.Min.Y) >> s.rowShift
-			surfH := s.bounds.Dy()
-			d := s.uniform
-			dZero := d == (renderColor{})
-			var tyBuf [8]int
-			for b := b0; b <= b1; b++ {
-				by0 := s.bounds.Min.Y + int(b)<<s.rowShift
-				by1 := s.bounds.Min.Y + min(int(b+1)<<s.rowShift, surfH)
-				ry0 := max(bounds.Min.Y, by0)
-				ry1 := min(bounds.Max.Y, by1)
-				anyNonEmpty := false
-				for y := ry0; y < ry1; y++ {
-					if sampler.renderer.concurrent {
-						if sampler.renderer.cancelled.Load() {
-							return context.Canceled
-						}
-					} else if sampler.renderer.options.context != nil {
-						if err := sampler.renderer.options.context.Err(); err != nil {
-							return err
-						}
-					}
-					py := (float64(y) + 0.5) / scale
-					v := (inv.D*py + inv.F - vy) / vh
-					if !finite1(v) {
-						return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
-					}
-					if math.Abs(v) >= 1<<52 {
-						return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
-					}
-					rowIdx := math.Floor(v)
-					v -= rowIdx
-					if flipY && int64(rowIdx)&1 != 0 {
-						v = 1 - v
-					}
-					ty := int(math.Floor(v * tileHF))
-					if ty < 0 {
-						ty = 0
-					} else if ty >= tileH {
-						ty = tileH - 1
-					}
-					tyBuf[y-ry0] = ty
-					if !hasRowEmpty || !sampler.rowEmpty[ty] {
-						anyNonEmpty = true
-					}
-				}
-				if !anyNonEmpty {
-					continue
-				}
-				bit := uint32(1) << b
-				if s.dirtyRows&bit == 0 && width == surfStride && ry0 == by0 && ry1 == by1 {
-					prevTy := -1
-					var prevRow []renderColor
-					for y := ry0; y < ry1; y++ {
-						ty := tyBuf[y-ry0]
-						sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-						dstRow := s.pixels[sOff : sOff+width]
-						if hasRowEmpty && sampler.rowEmpty[ty] {
-							if dZero {
-								clear(dstRow)
-							} else {
-								fillRenderColor(dstRow, d)
-							}
-							continue
-						}
-						if ty == prevTy {
-							copy(dstRow, prevRow)
-							continue
-						}
-						cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
-						if dZero {
-							for col := range width {
-								fg := cellRow[txMap[col]]
-								if fg.a == 0 {
-									dstRow[col] = d
-								} else {
-									dstRow[col] = fg
-								}
-							}
-						} else {
-							var lastFg, lastRes renderColor
-							hasLast := false
-							for col := range width {
-								fg := cellRow[txMap[col]]
-								if fg.a == 0 {
-									dstRow[col] = d
-									continue
-								}
-								if fg.a == 1 {
-									dstRow[col] = fg
-									continue
-								}
-								if hasLast && fg == lastFg {
-									dstRow[col] = lastRes
-									continue
-								}
-								rem := 1 - fg.a
-								res := renderColor{fg.r + float64(d.r*rem), fg.g + float64(d.g*rem), fg.b + float64(d.b*rem), fg.a + float64(d.a*rem)}
-								lastFg = fg
-								lastRes = res
-								hasLast = true
-								dstRow[col] = res
-							}
-						}
-						prevTy = ty
-						prevRow = dstRow
-					}
-					s.dirtyRows |= bit
-					continue
-				}
-				if s.dirtyRows&bit == 0 {
-					s.materializeBlock(int(b))
-				}
-				for y := ry0; y < ry1; y++ {
-					ty := tyBuf[y-ry0]
-					if hasRowEmpty && sampler.rowEmpty[ty] {
-						continue
-					}
-					cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
-					sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-					dstRow := s.pixels[sOff : sOff+width]
-					for col := range width {
-						srcBuf[col] = cellRow[txMap[col]]
-					}
-					sourceOverRowSRGB(dstRow, srcBuf[:width])
-				}
-			}
-			return nil
-		}
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			if sampler.renderer.concurrent {
-				if sampler.renderer.cancelled.Load() {
-					return context.Canceled
-				}
-			} else if sampler.renderer.options.context != nil {
-				if err := sampler.renderer.options.context.Err(); err != nil {
-					return err
-				}
-			}
-			py := (float64(y) + 0.5) / scale
-			v := (inv.D*py + inv.F - vy) / vh
-			if !finite1(v) {
-				return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
-			}
-			if math.Abs(v) >= 1<<52 {
-				return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
-			}
-			rowIdx := math.Floor(v)
-			v -= rowIdx
-			if flipY && int64(rowIdx)&1 != 0 {
-				v = 1 - v
-			}
-			ty := int(math.Floor(v * tileHF))
-			if ty < 0 {
-				ty = 0
-			} else if ty >= tileH {
-				ty = tileH - 1
-			}
-			if hasRowEmpty && sampler.rowEmpty[ty] {
-				continue
-			}
-			if s.lazy {
-				s.materializeRow(y)
-			}
-			cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
-			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-			dstRow := s.pixels[sOff : sOff+width]
-			if isSRGB {
-				for col := range width {
-					srcBuf[col] = cellRow[txMap[col]]
-				}
-				sourceOverRowSRGB(dstRow, srcBuf[:width])
-				continue
-			}
-			for col := range width {
-				fg := cellRow[txMap[col]]
-				if fg.a == 0 {
-					continue
-				}
-				if fg.a == 1 {
-					dstRow[col] = fg
-					continue
-				}
-				rem := 1 - fg.a
-				d := dstRow[col]
-				r := fg.r + float64(d.r*rem)
-				g := fg.g + float64(d.g*rem)
-				b := fg.b + float64(d.b*rem)
-				a := fg.a + float64(d.a*rem)
-				if !finite4(r, g, b, a) {
-					return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
-				}
-				dstRow[col] = renderColor{r, g, b, a}
-			}
-		}
-		return nil
-	}
-	if s.lazy {
-		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
-	}
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		py := (float64(y) + 0.5) / scale
-		cy := math.Floor(py) + 0.5
-		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		dstRow := s.pixels[sOff : sOff+width]
-		for col := range width {
-			px := (float64(bounds.Min.X+col) + 0.5) / scale
-			fg, err := sampler.sampleCached(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, nil)
-			if err != nil {
-				return err
-			}
-			if fg.a == 0 {
-				continue
-			}
-			rem := 1 - fg.a
-			d := dstRow[col]
-			r := fg.r + float64(d.r*rem)
-			g := fg.g + float64(d.g*rem)
-			b := fg.b + float64(d.b*rem)
-			a := fg.a + float64(d.a*rem)
-			if !isSRGB && !finite4(r, g, b, a) {
-				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
-			}
-			dstRow[col] = renderColor{r, g, b, a}
-		}
-	}
-	return nil
-}
-
-// paintBinaryVisualTile 以二值覆盖掩模直接合成无锁预光栅化单瓦片视觉画刷，消除重复颜色校验与闭包开销
-// 入参: mask 二值覆盖掩模, scale 子像素缩放倍率, sampler 预光栅化单瓦片视觉采样器
-// 返回: error 坐标、取消或合成溢出错误
-func (s *renderSurface) paintBinaryVisualTile(mask *image.Alpha, scale float64, sampler *visualTileSampler) error {
-	bounds := s.bounds.Intersect(mask.Bounds())
-	width := bounds.Dx()
-	if width <= 0 || bounds.Dy() <= 0 {
-		return nil
-	}
-	inv := sampler.inverse
-	surfStride := s.bounds.Dx()
-	surfColOff := bounds.Min.X - s.bounds.Min.X
-	maskColOff := bounds.Min.X - mask.Rect.Min.X
-	isSRGB := s.space == renderSRGB
-	if inv.B == 0 && inv.C == 0 {
-		var txStack [256]int
-		txMap := txStack[:]
-		if width > len(txMap) {
-			txMap = make([]int, width)
-		}
-		flipX := sampler.tile == TileFlipX || sampler.tile == TileFlipXY
-		flipY := sampler.tile == TileFlipY || sampler.tile == TileFlipXY
-		tileW, tileH := sampler.tileW, sampler.tileH
-		tileWF, tileHF := float64(tileW), float64(tileH)
-		vx, vw := sampler.viewport.X, sampler.viewport.Width
-		vy, vh := sampler.viewport.Y, sampler.viewport.Height
-		hasRowEmpty := len(sampler.rowEmpty) == tileH
-		for col := range width {
-			px := (float64(bounds.Min.X+col) + 0.5) / scale
-			u := (inv.A*px + inv.E - vx) / vw
-			if !finite1(u) {
-				return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
-			}
-			if math.Abs(u) >= 1<<52 {
-				return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
-			}
-			c := math.Floor(u)
-			u -= c
-			if flipX && int64(c)&1 != 0 {
-				u = 1 - u
-			}
-			tx := int(math.Floor(u * tileWF))
-			if tx < 0 {
-				tx = 0
-			} else if tx >= tileW {
-				tx = tileW - 1
-			}
-			txMap[col] = tx
-		}
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			if sampler.renderer.concurrent {
-				if sampler.renderer.cancelled.Load() {
-					return context.Canceled
-				}
-			} else if sampler.renderer.options.context != nil {
-				if err := sampler.renderer.options.context.Err(); err != nil {
-					return err
-				}
-			}
-			py := (float64(y) + 0.5) / scale
-			v := (inv.D*py + inv.F - vy) / vh
-			if !finite1(v) {
-				return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
-			}
-			if math.Abs(v) >= 1<<52 {
-				return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
-			}
-			rowIdx := math.Floor(v)
-			v -= rowIdx
-			if flipY && int64(rowIdx)&1 != 0 {
-				v = 1 - v
-			}
-			ty := int(math.Floor(v * tileHF))
-			if ty < 0 {
-				ty = 0
-			} else if ty >= tileH {
-				ty = tileH - 1
-			}
-			if hasRowEmpty && sampler.rowEmpty[ty] {
-				continue
-			}
-			mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
-			maskRow := mask.Pix[mOff : mOff+width]
-			if s.lazy {
-				if !maskRowNonZero(maskRow) {
-					continue
-				}
-				s.materializeRow(y)
-			}
-			cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
-			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-			dstRow := s.pixels[sOff : sOff+width]
-			for col, alpha := range maskRow {
-				if alpha == 0 {
-					continue
-				}
-				fg := cellRow[txMap[col]]
-				if fg.a == 0 {
-					continue
-				}
-				if fg.a == 1 {
-					dstRow[col] = fg
-					continue
-				}
-				rem := 1 - fg.a
-				d := dstRow[col]
-				r := fg.r + float64(d.r*rem)
-				g := fg.g + float64(d.g*rem)
-				b := fg.b + float64(d.b*rem)
-				a := fg.a + float64(d.a*rem)
-				if !isSRGB && !finite4(r, g, b, a) {
-					return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
-				}
-				dstRow[col] = renderColor{r, g, b, a}
-			}
-		}
-		return nil
-	}
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
-		maskRow := mask.Pix[mOff : mOff+width]
-		if s.lazy {
-			if !maskRowNonZero(maskRow) {
-				continue
-			}
-			s.materializeRow(y)
-		}
-		py := (float64(y) + 0.5) / scale
-		cy := math.Floor(py) + 0.5
-		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
-		dstRow := s.pixels[sOff : sOff+width]
-		for col, alpha := range maskRow {
-			if alpha == 0 {
-				continue
-			}
-			px := (float64(bounds.Min.X+col) + 0.5) / scale
-			fg, err := sampler.sampleCached(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, nil)
-			if err != nil {
-				return err
-			}
-			if fg.a == 0 {
-				continue
-			}
-			rem := 1 - fg.a
-			d := dstRow[col]
-			r := fg.r + float64(d.r*rem)
-			g := fg.g + float64(d.g*rem)
-			b := fg.b + float64(d.b*rem)
-			a := fg.a + float64(d.a*rem)
-			if !isSRGB && !finite4(r, g, b, a) {
-				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
-			}
-			dstRow[col] = renderColor{r, g, b, a}
-		}
-	}
-	return nil
-}
-
-// profile 按定义部件解析ICC引用，在解压前检查内容类型和字节预算
-// 入参: part 定义部件, uri 配置文件引用
-// 返回: *iccProfile 只读配置文件, error 引用、封装或资源错误
-func (c *sceneColorCache) profile(part, uri string) (result *iccProfile, err error) {
-	result, _, err = c.profileUsability(part, uri, nil)
-	return result, err
+	return out
 }
 
 // colorProfileUnusable 仅分类完整ICC数据的解析或转换错误，不用于包读取及引用错误
@@ -2083,653 +840,6 @@ func (c *sceneColorCache) profile(part, uri string) (result *iccProfile, err err
 // 返回: bool 是否为不可用配置文件，预算和取消始终不可回退
 func colorProfileUnusable(err error) bool {
 	return !errors.Is(err, ErrLimit) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && (errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported))
-}
-
-// cacheProfile 将已读ICC字节计入预算并缓存解析结果，失败也占用配置文件名额
-// 入参: key 已规范化缓存键, data 已通过字节预算检查的完整ICC
-// 返回: *iccProfile 只读配置文件, error 原始ICC解析错误
-func (c *sceneColorCache) cacheProfile(key string, data []byte) (*iccProfile, error) {
-	c.bytes -= int64(len(data))
-	profile, err := parseICCProfile(data)
-	if err != nil {
-		if c.profileErrors == nil {
-			c.profileErrors = make(map[string]error)
-		}
-		c.profileErrors[key] = err
-		return nil, err
-	}
-	c.profiles[key] = profile
-	return profile, nil
-}
-
-// profileUsability 共用关联ICC的引用、预算、缓存和读取路径，仅对ICC解析失败标记不可用
-// 入参: part 定义部件, uri 配置文件引用, ctx 可选取消Context
-// 返回: *iccProfile 只读配置文件, bool 是否为ICC内容不可用, error 引用、读取或解析错误
-func (c *sceneColorCache) profileUsability(part, uri string, ctx context.Context) (result *iccProfile, unusable bool, err error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, false, err
-	}
-	part, err = resolvePart(part, uri)
-	if err != nil {
-		return nil, false, err
-	}
-	return c.profileResolved(part, ctx)
-}
-
-// profileResolved 按已规范化部件名称读取并缓存ICC，供配置查询与转换查找复用
-// 入参: part 已解析的规范化部件名, ctx 可选取消Context
-// 返回: *iccProfile 只读配置文件, bool 是否为ICC内容不可用, error 读取或解析错误
-func (c *sceneColorCache) profileResolved(part string, ctx context.Context) (result *iccProfile, unusable bool, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	defer func() {
-		if err != nil {
-			err = wrapPartError(part, "", err)
-		}
-	}()
-	key := strings.ToLower(part)
-	if value := c.profiles[key]; value != nil {
-		return value, false, nil
-	}
-	if err := c.profileErrors[key]; err != nil {
-		return nil, colorProfileUnusable(err), err
-	}
-	if len(c.profiles)+len(c.profileErrors) >= c.maxProfiles {
-		return nil, false, fmt.Errorf("%w: render color profile count", ErrLimit)
-	}
-	size, err := c.pkg.partSize(key)
-	if err != nil {
-		return nil, false, err
-	}
-	if c.bytes < 0 || size > uint64(c.bytes) {
-		return nil, false, fmt.Errorf("%w: render color profile byte budget", ErrLimit)
-	}
-	media, err := c.pkg.contentType(part)
-	if err != nil {
-		return nil, false, err
-	}
-	if !requiredResourceMedia(requiredProfile, media) {
-		return nil, false, fmt.Errorf("%w: color profile content type %q", ErrInvalid, media)
-	}
-	data, err := c.pkg.readPart(part)
-	if err != nil {
-		return nil, false, err
-	}
-	if err := checkContext(ctx); err != nil {
-		c.bytes -= int64(len(data))
-		return nil, false, err
-	}
-	profile, err := c.cacheProfile(key, data)
-	if err != nil {
-		return nil, colorProfileUnusable(err), err
-	}
-	return profile, false, nil
-}
-
-// cachedProfileData 按缓存键读取或计费缓存嵌入ICC数据，在互斥锁保护下完成查询与写入
-// 入参: key 规范化缓存键, data 完整ICC字节, charge 扣费回调
-// 返回: *iccProfile 只读配置文件, error 预算、取消或解析错误
-func (c *sceneColorCache) cachedProfileData(key string, data []byte, charge func(uint64) error) (*iccProfile, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if p := c.profiles[key]; p != nil {
-		return p, nil
-	}
-	if charge != nil {
-		if err := charge(uint64(len(data))); err != nil {
-			return nil, err
-		}
-	}
-	if len(c.profiles)+len(c.profileErrors) >= c.maxProfiles || int64(len(data)) > c.bytes {
-		return nil, fmt.Errorf("%w: print ICC budget", ErrLimit)
-	}
-	return c.cacheProfile(key, data)
-}
-
-// hasCachedProfile 判断规范化缓存键对应的配置文件是否已加载，供扣费判定使用
-// 入参: key 小写部件缓存键
-// 返回: bool 是否已缓存
-func (c *sceneColorCache) hasCachedProfile(key string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.profiles[key] != nil
-}
-
-// transform 选择并缓存指定意图的源转换，部件身份按OPC规则忽略大小写
-// 入参: part 定义部件, uri 配置文件引用, intent ICC渲染意图
-// 返回: *iccTransform 只读转换, error 配置文件、能力或意图错误
-func (c *sceneColorCache) transform(part, uri string, intent uint32) (*iccTransform, error) {
-	part, err := resolvePart(part, uri)
-	if err != nil {
-		return nil, err
-	}
-	profile, _, err := c.profileResolved(part, nil)
-	if err != nil {
-		return nil, err
-	}
-	value, err := c.profileTransform(strings.ToLower(part), profile, intent)
-	if err != nil {
-		return nil, wrapPartError(part, "", err)
-	}
-	return value, nil
-}
-
-// profileTransform 缓存各渲染意图的转换或确定性失败，避免关联和内嵌配置文件被重复解析
-// 入参: key 配置文件缓存键, profile 只读配置文件, intent ICC渲染意图
-// 返回: *iccTransform 只读转换, error 配置文件、能力或意图错误
-func (c *sceneColorCache) profileTransform(key string, profile *iccProfile, intent uint32) (*iccTransform, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.sourceIntent != IntentDefault {
-		intent = uint32(c.sourceIntent - 1)
-	}
-	if intent > 3 {
-		return nil, fmt.Errorf("%w: render color intent", ErrInvalid)
-	}
-	values := c.transforms[key]
-	if values[intent] != nil {
-		return values[intent], nil
-	}
-	if err := c.transformErrors[key][intent]; err != nil {
-		return nil, err
-	}
-	value, err := prepareICCTransform(profile, intent)
-	if err != nil {
-		if c.transformErrors == nil {
-			c.transformErrors = make(map[string][4]error)
-		}
-		failures := c.transformErrors[key]
-		failures[intent] = err
-		c.transformErrors[key] = failures
-		return nil, err
-	}
-	values[intent] = value
-	c.transforms[key] = values
-	return value, nil
-}
-
-// vector 将ContextColor按矢量内容的缺省相对色度意图转换为非预乘scRGB
-// 入参: part 颜色定义部件, value 非预乘源颜色
-// 返回: Color 线性RGB颜色, error 配置文件、通道或数值错误
-func (c *sceneColorCache) vector(part string, value Color) (Color, error) {
-	if value.Space != ColorContext {
-		return value, nil
-	}
-	if !finite1(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
-		return Color{}, fmt.Errorf("%w: context color alpha", ErrInvalid)
-	}
-	transform, err := c.transform(part, value.ProfileURI, 1)
-	if err != nil {
-		return Color{}, err
-	}
-	input := value.Components
-	var scaled [iccMaxChannels]float64
-	if transform.pipeline != nil && transform.pipeline.inputPrecision != 0 {
-		if len(input) != transform.profile.channels || len(input) > len(scaled) {
-			return Color{}, fmt.Errorf("%w: context color channel count", ErrInvalid)
-		}
-		scale := 255.0
-		if transform.pipeline.inputPrecision == 2 {
-			scale = 65535
-		}
-		for i, component := range input {
-			if !finite1(component) {
-				return Color{}, fmt.Errorf("%w: context color value", ErrInvalid)
-			}
-			scaled[i] = math.Floor(colorClamp(component)*scale+0.5) / scale
-		}
-		input = scaled[:len(input)]
-	}
-	rgb, err := transform.linearRGB(input, false)
-	if err != nil {
-		return Color{}, err
-	}
-	return Color{Space: ColorScRGB, Alpha: value.Alpha, Components: []float64{rgb[0], rgb[1], rgb[2]}}, nil
-}
-
-// color 保持普通RGB颜色不变，仅对配置文件颜色调用本次绘制的转换器
-// 入参: part 颜色定义部件, value 源颜色
-// 返回: Color 可供合成的RGB颜色, error 颜色转换或能力错误
-func (r *sceneRenderer) color(part string, value Color) (Color, error) {
-	if value.Space != ColorContext {
-		return value, nil
-	}
-	if r.options.color == nil {
-		return Color{}, fmt.Errorf("%w: scene color source is unavailable", ErrUnsupported)
-	}
-	return r.options.color(part, value)
-}
-
-// gradientBrush 仅在存在配置文件颜色时复制停靠点，保留共享画刷和源颜色
-// 入参: brush 源渐变画刷
-// 返回: *Brush 转换后的独立画刷或原画刷, error 颜色转换错误
-func (r *sceneRenderer) gradientBrush(brush *Brush) (*Brush, error) {
-	var converted *Brush
-	for i, stop := range brush.Stops {
-		if stop.Color.Space != ColorContext {
-			continue
-		}
-		if converted == nil {
-			value := *brush
-			value.Stops = append([]GradientStop(nil), brush.Stops...)
-			converted = &value
-		}
-		color, err := r.color(brush.Part, stop.Color)
-		if err != nil {
-			return nil, fmt.Errorf("gradient stop %d: %w", i, err)
-		}
-		converted.Stops[i].Color = color
-	}
-	if converted != nil {
-		return converted, nil
-	}
-	return brush, nil
-}
-
-// glyphPaint 定位字形并按独立填充规则合并为单次文字绘制，遵循ECMA-388不改变粗体基线原点
-// 入参: glyphs 字形元素, transform 有效设备变换, aliased 是否按输出像素中心判断归属, depth 当前元素深度
-// 返回: []scenePaint 字形并集及画刷, error 字体、几何或能力错误
-func (r *sceneRenderer) glyphPaint(glyphs *Glyphs, transform Matrix, aliased bool, depth int) ([]scenePaint, error) {
-	if glyphs.Fill == nil || glyphs.FontRenderingEmSize == 0 {
-		return nil, nil
-	}
-	count, err := glyphRunCount(glyphs, r.glyphs)
-	if err != nil {
-		return nil, err
-	}
-	if err := r.charge(uint64(count)); err != nil {
-		return nil, err
-	}
-	if r.options.font == nil {
-		return nil, fmt.Errorf("%w: scene font source is unavailable", ErrUnsupported)
-	}
-	source, err := r.options.font(glyphs)
-	if err != nil {
-		return nil, err
-	}
-	if source == nil || source.metrics == nil || source.face == nil {
-		return nil, fmt.Errorf("%w: missing scene font", ErrInvalid)
-	}
-	selection, bitmap, err := r.glyphBitmapStrike(source, glyphs, transform)
-	if err != nil {
-		return nil, err
-	}
-	if bitmap {
-		return r.glyphBitmapPaint(source, glyphs, selection, transform, aliased, depth, count)
-	}
-	run, err := resolveGlyphRunWithStep(glyphs, source.metrics, source.glyphIndex, source.glyphYMax, r.glyphs, func() error { return r.charge(1) })
-	if err != nil {
-		return nil, err
-	}
-	r.glyphs -= count
-	sample, err := r.brush(glyphs.Fill, transform, aliased, depth)
-	if err != nil {
-		return nil, err
-	}
-	meta := r.brushMeta
-	paint := scenePaint{sample: sample, sampleCached: meta.sampleCached, aliased: aliased, native: r.nativeSample, solid: meta.solid, solidColor: meta.solidColor, gradient: meta.gradient, image: meta.image, visualTile: meta.visualTile, visual: meta.visual}
-	if run.bold && len(run.glyphs) >= 2 && resolveXPSWorkers(r.options.workers, len(run.glyphs)) > 1 {
-		regions, err := r.boldGlyphRunParallel(source, run.glyphs, run.boldRadius, transform, aliased)
-		if err != nil {
-			return nil, err
-		}
-		if len(regions) == 0 {
-			return nil, nil
-		}
-		paint.regions = regions
-		return []scenePaint{paint}, nil
-	}
-	for _, glyph := range run.glyphs {
-		if err := r.charge(0); err != nil {
-			return nil, err
-		}
-		geometry, err := source.glyphOutlineCached(glyph.gid)
-		if err != nil {
-			return nil, err
-		}
-		local := glyph.matrix
-		matrix := strokePathCompose(transform, local)
-		if !geometryFillMatrixFinite(matrix) {
-			return nil, fmt.Errorf("%w: scene glyph transform range", ErrLimit)
-		}
-		var region rasterRegion
-		if run.bold {
-			region, err = r.bold(geometry, run.boldRadius, matrix, aliased)
-		} else {
-			region, err = r.fill(geometry, matrix, aliased)
-		}
-		if err != nil {
-			return nil, err
-		}
-		if len(region.edges) != 0 {
-			paint.regions = append(paint.regions, region)
-		}
-	}
-	if len(paint.regions) == 0 {
-		return nil, nil
-	}
-	return []scenePaint{paint}, nil
-}
-
-// glyphBitmapStrike 为纯位图字体优先选择精确或EBSC代用strike，无匹配时按欧氏距离选取最近strike
-// 入参: source 已加载字体, glyphs 字形元素, transform 元素到设备的有效变换
-// 返回: fontBitmapSelection 选中的strike与比例, bool 是否使用位图, error 尺寸、字体、预算或取消错误
-func (r *sceneRenderer) glyphBitmapStrike(source *fontSource, glyphs *Glyphs, transform Matrix) (fontBitmapSelection, bool, error) {
-	if !fontIsBitmapOnly(source.face) {
-		return fontBitmapSelection{}, false, nil
-	}
-	if r.options.bitmapDensity != nil {
-		transform = strokePathCompose(*r.options.bitmapDensity, transform)
-	}
-	x, y := fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D)
-	if glyphs.IsSideways {
-		x, y = y, x
-	}
-	x, y = x*glyphs.FontRenderingEmSize, y*glyphs.FontRenderingEmSize
-	if !finite2(x, y) || x <= 0 || y <= 0 {
-		return fontBitmapSelection{}, false, fmt.Errorf("%w: bitmap glyph requires positive finite device ppem", ErrUnsupported)
-	}
-	if err := r.charge(uint64(source.face.tables["EBLC"].length) + uint64(source.face.tables["EBSC"].length) + 1); err != nil {
-		return fontBitmapSelection{}, false, err
-	}
-	selection, present, err := source.selectBitmapStrikeNearest(x, y, glyphs.IsSideways, r.charge)
-	if err != nil {
-		return fontBitmapSelection{}, false, err
-	}
-	if !present {
-		return fontBitmapSelection{}, false, fmt.Errorf("%w: no matching page bitmap strike", ErrUnsupported)
-	}
-	return selection, true, nil
-}
-
-// glyphBitmapPaint 解码位图字形并合并覆盖索引，按单次覆盖结果采样画刷
-// 入参: source 字体, glyphs 字形元素, selection 所选strike, transform 设备变换, aliased 像素中心模式, depth 元素深度, count 字形数量
-// 返回: []scenePaint 单次覆盖绘制或空白结果, error 定位、解码、画刷、预算或取消错误
-func (r *sceneRenderer) glyphBitmapPaint(source *fontSource, glyphs *Glyphs, selection fontBitmapSelection, transform Matrix, aliased bool, depth, count int) ([]scenePaint, error) {
-	capacity := min(fontBitmapMaxPixels, max(0, r.options.pixels-r.live), int(min(r.work/2, uint64(^uint(0)>>1))))
-	components := min(fontBitmapMaxComponents, int(min(r.work/2, uint64(^uint(0)>>1))))
-	decoder := fontBitmapDecode{font: source.bitmaps, strike: &source.bitmaps.strikes[selection.strike], path: make(map[uint16]bool), cache: make(map[uint16]fontBitmapDecoded), components: components, pixels: capacity}
-	bitmapLive := 0
-	committed := false
-	defer func() {
-		if !committed && bitmapLive != 0 {
-			r.releaseLive(bitmapLive)
-		}
-	}()
-	decode := func(gid uint16) (fontBitmapDecoded, error) {
-		if err := r.charge(0); err != nil {
-			return fontBitmapDecoded{}, err
-		}
-		allowance := int(min(r.work/2, uint64(^uint(0)>>1)))
-		decoder.components = min(decoder.components, allowance)
-		decoder.pixels = min(decoder.pixels, allowance, max(0, r.options.pixels-r.live))
-		beforeComponents, beforePixels := decoder.components, decoder.pixels
-		decoded, present, err := decoder.decode(gid)
-		consumed := beforePixels - decoder.pixels
-		r.live += consumed
-		bitmapLive += consumed
-		if charged := r.charge(uint64(beforeComponents-decoder.components) + uint64(consumed)); charged != nil {
-			return fontBitmapDecoded{}, charged
-		}
-		if err != nil {
-			return fontBitmapDecoded{}, err
-		}
-		if !present {
-			return fontBitmapDecoded{}, fmt.Errorf("%w: selected page bitmap glyph %d is absent", ErrUnsupported, gid)
-		}
-		return decoded, nil
-	}
-	yMax := func(gid uint16) (float64, error) {
-		decoded, err := decode(gid)
-		if err != nil {
-			return 0, err
-		}
-		if decoded.mask == nil || decoded.mask.Rect.Empty() || decoded.metrics.width == 0 || decoded.metrics.height == 0 {
-			return 0, nil
-		}
-		if decoded.metrics.hasVertical {
-			return 0, nil
-		}
-		if !decoded.metrics.hasHorizontal {
-			return 0, fmt.Errorf("%w: bitmap glyph has no positioning metrics", ErrUnsupported)
-		}
-		return math.Round(float64(decoded.metrics.horizontal.bearingY)*selection.scaleY) * float64(source.metrics.unitsPerEm) / float64(selection.ppemY), nil
-	}
-	run, err := resolveGlyphRunWithStep(glyphs, source.metrics, source.glyphIndex, yMax, r.glyphs, func() error { return r.charge(1) })
-	if err != nil {
-		return nil, err
-	}
-	r.glyphs -= count
-	brush, err := r.brush(glyphs.Fill, transform, aliased, depth)
-	if err != nil {
-		return nil, err
-	}
-	brushMeta := r.brushMeta
-	paint := scenePaint{aliased: aliased, visual: brushMeta.visual}
-	native := r.nativeSample
-	var bitmaps []sceneBitmapGlyph
-	for _, glyph := range run.glyphs {
-		decoded, err := decode(glyph.gid)
-		if err != nil {
-			return nil, err
-		}
-		metrics := decoded.metrics
-		if decoded.mask == nil || decoded.mask.Rect.Empty() || metrics.width == 0 || metrics.height == 0 {
-			continue
-		}
-		axis := metrics.horizontal
-		local := glyph.matrix
-		vertical := run.sideways && metrics.hasVertical
-		if vertical {
-			axis = metrics.vertical
-			local.E, local.F = glyph.origin.X, glyph.origin.Y
-		} else if !metrics.hasHorizontal {
-			return nil, fmt.Errorf("%w: bitmap glyph has no horizontal bearing", ErrUnsupported)
-		}
-		width := int(math.Round(float64(metrics.width) * selection.scaleX))
-		height := int(math.Round(float64(metrics.height) * selection.scaleY))
-		if width == 0 || height == 0 {
-			continue
-		}
-		unitsX := float64(source.metrics.unitsPerEm) / float64(selection.ppemX)
-		unitsY := float64(source.metrics.unitsPerEm) / float64(selection.ppemY)
-		bearingY := math.Round(float64(axis.bearingY) * selection.scaleY)
-		if vertical {
-			bearingY = -bearingY
-		}
-		pixels := Matrix{A: unitsX, D: -unitsY, E: math.Round(float64(axis.bearingX)*selection.scaleX) * unitsX, F: bearingY * unitsY}
-		matrix := strokePathCompose(transform, strokePathCompose(local, pixels))
-		if !geometryFillMatrixFinite(matrix) {
-			return nil, fmt.Errorf("%w: page bitmap transform range", ErrLimit)
-		}
-		inverse, err := matrix.Inverse()
-		if err != nil {
-			return nil, err
-		}
-		bitmap := sceneBitmapGlyph{mask: decoded.mask, inverse: inverse, width: width, height: height}
-		if run.bold {
-			bitmap.radiusX, bitmap.radiusY = float64(selection.ppemX)/100, float64(selection.ppemY)/100
-		}
-		box := Rect{X: -bitmap.radiusX, Y: -bitmap.radiusY, Width: float64(width) + 2*bitmap.radiusX, Height: float64(height) + 2*bitmap.radiusY}
-		region, err := r.fill(renderBoxGeometry(box), matrix, aliased)
-		if err != nil {
-			return nil, err
-		}
-		bitmap.bounds = r.regionBounds(region, aliased)
-		paint.regions = append(paint.regions, region)
-		bitmaps = append(bitmaps, bitmap)
-	}
-	if len(bitmaps) == 0 {
-		return nil, nil
-	}
-	if len(bitmaps) > int(^uint(0)>>1)/2 {
-		return nil, fmt.Errorf("%w: bitmap index node count", ErrLimit)
-	}
-	levels := uint64(bits.Len(uint(len(bitmaps))) + 1)
-	if uint64(len(bitmaps)) > r.work/(levels*(levels+1)) {
-		return nil, fmt.Errorf("%w: bitmap index build work", ErrLimit)
-	}
-	if err := r.charge(2 * uint64(len(bitmaps))); err != nil {
-		return nil, err
-	}
-	index := sceneBitmapIndex{glyphs: bitmaps, nodes: make([]sceneBitmapNode, 0, 2*len(bitmaps)-1)}
-	if _, err := index.build(r, 0, len(bitmaps)); err != nil {
-		return nil, err
-	}
-	paint.sample = func(point, center Point) (renderColor, error) {
-		position := point
-		if aliased {
-			position = center
-		}
-		alpha, err := index.coverage(r, 0, position)
-		if err != nil {
-			return renderColor{}, err
-		}
-		if alpha == 0 {
-			return renderColor{}, nil
-		}
-		color, err := brush(point, center)
-		if err != nil {
-			return renderColor{}, err
-		}
-		return renderColorModulate(color, 1, float64(alpha)/255)
-	}
-	if brushMeta.sampleCached != nil {
-		brushCached := brushMeta.sampleCached
-		paint.sampleCached = func(point, center Point, cache *imageSampleCache) (renderColor, error) {
-			position := point
-			if aliased {
-				position = center
-			}
-			alpha, err := index.coverage(r, 0, position)
-			if err != nil {
-				return renderColor{}, err
-			}
-			if alpha == 0 {
-				return renderColor{}, nil
-			}
-			color, err := brushCached(point, center, cache)
-			if err != nil {
-				return renderColor{}, err
-			}
-			return renderColorModulate(color, 1, float64(alpha)/255)
-		}
-	}
-	if native != nil {
-		paint.native = func(point, center Point) (printNativeColor, error) {
-			position := point
-			if aliased {
-				position = center
-			}
-			alpha, err := index.coverage(r, 0, position)
-			if err != nil || alpha == 0 {
-				return printNativeColor{}, err
-			}
-			value, err := native(point, center)
-			value.alpha *= float64(alpha) / 255
-			return value, err
-		}
-	}
-	committed = true
-	if bitmapLive != 0 {
-		reserved := bitmapLive
-		r.registerCleanup(func() { r.releaseLive(reserved) })
-	}
-	return []scenePaint{paint}, nil
-}
-
-// build 按当前最长轴的中位数建立平衡树，排序和包围盒工作在执行前预留预算
-// 入参: r 当前绘制器, start 字形起始位置, end 字形结束位置，不包含该位置
-// 返回: int 当前节点位置, error 工作预算或取消错误
-func (s *sceneBitmapIndex) build(r *sceneRenderer, start, end int) (int, error) {
-	count := end - start
-	if err := r.charge(uint64(count) * uint64(1+2*bits.Len(uint(count)))); err != nil {
-		return 0, err
-	}
-	bounds := s.glyphs[start].bounds
-	for i := start + 1; i < end; i++ {
-		bounds = bounds.Union(s.glyphs[i].bounds)
-	}
-	node := len(s.nodes)
-	s.nodes = append(s.nodes, sceneBitmapNode{bounds: bounds, left: -1, right: -1, glyph: start})
-	if count == 1 {
-		return node, nil
-	}
-	glyphs := s.glyphs[start:end]
-	sort.Slice(glyphs, func(i, j int) bool {
-		a, b := glyphs[i].bounds, glyphs[j].bounds
-		if bounds.Dx() >= bounds.Dy() {
-			return int64(a.Min.X)+int64(a.Max.X) < int64(b.Min.X)+int64(b.Max.X)
-		}
-		return int64(a.Min.Y)+int64(a.Max.Y) < int64(b.Min.Y)+int64(b.Max.Y)
-	})
-	middle := start + count/2
-	left, err := s.build(r, start, middle)
-	if err != nil {
-		return 0, err
-	}
-	right, err := s.build(r, middle, end)
-	if err != nil {
-		return 0, err
-	}
-	s.nodes[node].left, s.nodes[node].right = left, right
-	return node, nil
-}
-
-// coverage 查询命中当前包围盒的候选字形并合并覆盖，完全不透明时提前结束
-// 入参: r 当前绘制器, node 索引节点位置, point 已选定采样模式的设备位置
-// 返回: uint8 候选覆盖的最大等级, error 工作预算或取消错误
-func (s *sceneBitmapIndex) coverage(r *sceneRenderer, node int, point Point) (uint8, error) {
-	if err := r.charge(1); err != nil {
-		return 0, err
-	}
-	n := s.nodes[node]
-	if point.X < float64(n.bounds.Min.X) || point.Y < float64(n.bounds.Min.Y) || point.X >= float64(n.bounds.Max.X) || point.Y >= float64(n.bounds.Max.Y) {
-		return 0, nil
-	}
-	if n.left < 0 {
-		return s.glyphs[n.glyph].coverage(r, point)
-	}
-	left, err := s.coverage(r, n.left, point)
-	if err != nil || left == 255 {
-		return left, err
-	}
-	right, err := s.coverage(r, n.right, point)
-	return max(left, right), err
-}
-
-// coverage 在设备采样点查询位图字形覆盖等级，粗体模式下按设计空间半径扩张采样
-// 入参: r 当前场景绘制器, point 设备空间覆盖采样位置
-// 返回: uint8 当前覆盖等级, error 变换、工作预算或取消错误
-func (b sceneBitmapGlyph) coverage(r *sceneRenderer, point Point) (uint8, error) {
-	if err := r.charge(1); err != nil {
-		return 0, err
-	}
-	p := b.inverse.Transform(point)
-	if !finite2(p.X, p.Y) {
-		return 0, fmt.Errorf("%w: bitmap sample coordinates", ErrLimit)
-	}
-	if p.X < -b.radiusX || p.Y < -b.radiusY || p.X >= float64(b.width)+b.radiusX || p.Y >= float64(b.height)+b.radiusY {
-		return 0, nil
-	}
-	if b.radiusX == 0 {
-		x, y := int(math.Floor(p.X)), int(math.Floor(p.Y))
-		return b.mask.AlphaAt((2*x+1)*b.mask.Rect.Dx()/(2*b.width), (2*y+1)*b.mask.Rect.Dy()/(2*b.height)).A, nil
-	}
-	alpha := uint8(0)
-	for y := max(0, int(math.Floor(p.Y-b.radiusY))); y < min(b.height, int(math.Ceil(p.Y+b.radiusY))); y++ {
-		for x := max(0, int(math.Floor(p.X-b.radiusX))); x < min(b.width, int(math.Ceil(p.X+b.radiusX))); x++ {
-			if err := r.charge(1); err != nil {
-				return 0, err
-			}
-			dx := max(float64(x)-p.X, 0, p.X-float64(x+1)) / b.radiusX
-			dy := max(float64(y)-p.Y, 0, p.Y-float64(y+1)) / b.radiusY
-			if dx*dx+dy*dy <= 1 {
-				alpha = max(alpha, b.mask.AlphaAt((2*x+1)*b.mask.Rect.Dx()/(2*b.width), (2*y+1)*b.mask.Rect.Dy()/(2*b.height)).A)
-			}
-		}
-	}
-	return alpha, nil
 }
 
 // acquireBoldScratch 从复用池借用粗体展开扁平工作缓冲
@@ -3072,213 +1182,6 @@ func boldExpandContours(ctx context.Context, contours [][]Point, radius float64,
 	return rasterRegion{edges: owned, rule: GeometryNonZero}, usedWork, nil
 }
 
-// boldGlyphRunParallel 在单次字形串含多个粗体模拟字形时确定性并发执行设计空间去共边与外扩抵消，严格保持原顺序与预算语义
-// 入参: source 已加载字体, glyphs 已定位字形序列, radius 设计单位扩张半径, transform 有效设备变换, aliased 是否保留输出像素坐标
-// 返回: []rasterRegion 非空粗体区域列表, error 几何、数值、取消或预算错误
-func (r *sceneRenderer) boldGlyphRunParallel(source *fontSource, glyphs []positionedGlyph, radius float64, transform Matrix, aliased bool) ([]rasterRegion, error) {
-	if !finite1(radius) || radius <= 0 {
-		return nil, fmt.Errorf("%w: bold geometry parameters", ErrInvalid)
-	}
-	type boldGlyphTask struct {
-		geometry  *Geometry
-		matrix    Matrix
-		tolerance float64
-		key       boldContourKey
-		contours  [][]Point
-		region    rasterRegion
-		workUsed  uint64
-		err       error
-	}
-	type contourJob struct {
-		geometry  *Geometry
-		tolerance float64
-		key       boldContourKey
-		entry     boldContourEntry
-		exactUsed int
-		err       error
-	}
-	tasks := make([]boldGlyphTask, len(glyphs))
-	var jobs []contourJob
-	seenMissing := make(map[boldContourKey]int)
-	for i, glyph := range glyphs {
-		if err := r.charge(0); err != nil {
-			return nil, err
-		}
-		geometry, err := source.glyphOutlineCached(glyph.gid)
-		if err != nil {
-			return nil, err
-		}
-		matrix := strokePathCompose(transform, glyph.matrix)
-		if !geometryFillMatrixFinite(matrix) {
-			return nil, fmt.Errorf("%w: scene glyph transform range", ErrLimit)
-		}
-		if err := r.geometryWork(geometry); err != nil {
-			return nil, err
-		}
-		scale := fastHypot(fastHypot(matrix.A, matrix.B), fastHypot(matrix.C, matrix.D))
-		if !finite1(scale) || scale == 0 {
-			return nil, fmt.Errorf("%w: bold geometry scale", ErrLimit)
-		}
-		tol := r.options.tolerance / scale / 2
-		if !finite1(tol) || tol <= 0 {
-			return nil, fmt.Errorf("%w: bold geometry tolerance", ErrLimit)
-		}
-		key := boldContourKey{geometry: geometry, tolerance: math.Float64bits(tol)}
-		tasks[i] = boldGlyphTask{geometry: geometry, matrix: matrix, tolerance: tol, key: key}
-		if _, cached := r.boldContours[key]; !cached {
-			if _, queued := seenMissing[key]; !queued {
-				seenMissing[key] = len(jobs)
-				jobs = append(jobs, contourJob{geometry: geometry, tolerance: tol, key: key})
-			}
-		}
-	}
-	maxWorkers := min(resolveXPSWorkers(r.options.workers, len(tasks)), 8)
-	for len(r.boldWorkers) < maxWorkers {
-		r.boldWorkers = append(r.boldWorkers, acquireBoldScratch())
-	}
-	if len(jobs) > 0 {
-		workers := min(maxWorkers, len(jobs))
-		maxEdges, maxWork, maxExact := r.edges, r.work, r.exact
-		_ = runXPSWorkerSlots(r.options.context, workers, len(jobs), func(runCtx context.Context, slot, idx int) error {
-			entry, exactUsed, err := boldComputeContours(runCtx, jobs[idx].geometry, jobs[idx].tolerance, maxEdges, maxWork, maxExact, r.boldWorkers[slot])
-			jobs[idx].entry = entry
-			jobs[idx].exactUsed = exactUsed
-			jobs[idx].err = err
-			return nil
-		})
-		if r.boldContours == nil {
-			r.boldContours = make(map[boldContourKey]boldContourEntry, len(jobs))
-		}
-		for i := range jobs {
-			if jobs[i].err != nil {
-				return nil, jobs[i].err
-			}
-			r.boldContours[jobs[i].key] = jobs[i].entry
-		}
-		jobExact := make([]int, len(jobs))
-		for i := range jobs {
-			jobExact[i] = jobs[i].exactUsed
-		}
-		for i := range tasks {
-			entry := r.boldContours[tasks[i].key]
-			if entry.srcEdges > r.edges {
-				return nil, fmt.Errorf("%w: geometry edge budget", ErrLimit)
-			}
-			if idx, ok := seenMissing[tasks[i].key]; ok && jobExact[idx] > 0 {
-				if jobExact[idx] > r.exact {
-					return nil, fmt.Errorf("%w: raster exact arithmetic work", ErrLimit)
-				}
-				r.exact -= jobExact[idx]
-				jobExact[idx] = 0
-			}
-			if err := r.charge(entry.phase1Work); err != nil {
-				return nil, err
-			}
-			tasks[i].contours = entry.contours
-		}
-	} else {
-		for i := range tasks {
-			entry := r.boldContours[tasks[i].key]
-			if entry.srcEdges > r.edges {
-				return nil, fmt.Errorf("%w: geometry edge budget", ErrLimit)
-			}
-			if err := r.charge(entry.phase1Work); err != nil {
-				return nil, err
-			}
-			tasks[i].contours = entry.contours
-		}
-	}
-	workers := min(maxWorkers, len(tasks))
-	maxWork := r.work
-	tol := r.options.tolerance
-	samples := r.options.samples
-	_ = runXPSWorkerSlots(r.options.context, workers, len(tasks), func(runCtx context.Context, slot, idx int) error {
-		region, used, err := boldExpandContours(runCtx, tasks[idx].contours, radius, tasks[idx].matrix, tol, samples, aliased, maxWork, r.boldWorkers[slot])
-		tasks[idx].region = region
-		tasks[idx].workUsed = used
-		tasks[idx].err = err
-		return nil
-	})
-	regions := make([]rasterRegion, 0, len(tasks))
-	for i := range tasks {
-		if tasks[i].err != nil {
-			return nil, tasks[i].err
-		}
-		if err := r.charge(tasks[i].workUsed); err != nil {
-			return nil, err
-		}
-		if len(tasks[i].region.edges) > r.edges {
-			return nil, fmt.Errorf("%w: bold output edge budget", ErrLimit)
-		}
-		r.edges -= len(tasks[i].region.edges)
-		if len(tasks[i].region.edges) != 0 {
-			regions = append(regions, tasks[i].region)
-		}
-	}
-	return regions, nil
-}
-
-// bold 消除原填充区域内部共边后向外扩张粗体边界并应用斜体与设备变换
-// 入参: geometry 字体设计单位轮廓, radius 设计单位扩张半径, transform 有效设备变换, aliased 是否保留设备像素坐标
-// 返回: rasterRegion 独立粗体区域, error 几何、数值或资源错误
-func (r *sceneRenderer) bold(geometry *Geometry, radius float64, transform Matrix, aliased bool) (rasterRegion, error) {
-	if !finite1(radius) || radius <= 0 || !geometryFillMatrixFinite(transform) {
-		return rasterRegion{}, fmt.Errorf("%w: bold geometry parameters", ErrInvalid)
-	}
-	if err := r.geometryWork(geometry); err != nil {
-		return rasterRegion{}, err
-	}
-	scale := fastHypot(fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D))
-	if !finite1(scale) || scale == 0 {
-		return rasterRegion{}, fmt.Errorf("%w: bold geometry scale", ErrLimit)
-	}
-	tolerance := r.options.tolerance / scale / 2
-	if !finite1(tolerance) || tolerance <= 0 {
-		return rasterRegion{}, fmt.Errorf("%w: bold geometry tolerance", ErrLimit)
-	}
-	if r.boldScratch == nil {
-		r.boldScratch = acquireBoldScratch()
-	}
-	sc := r.boldScratch
-	key := boldContourKey{geometry: geometry, tolerance: math.Float64bits(tolerance)}
-	var contours [][]Point
-	if entry, ok := r.boldContours[key]; ok {
-		if entry.srcEdges > r.edges {
-			return rasterRegion{}, fmt.Errorf("%w: geometry edge budget", ErrLimit)
-		}
-		if err := r.charge(entry.phase1Work); err != nil {
-			return rasterRegion{}, err
-		}
-		contours = entry.contours
-	} else {
-		entry, exactUsed, err := boldComputeContours(r.options.context, geometry, tolerance, r.edges, r.work, r.exact, sc)
-		if err != nil {
-			return rasterRegion{}, err
-		}
-		r.exact -= exactUsed
-		if err := r.charge(entry.phase1Work); err != nil {
-			return rasterRegion{}, err
-		}
-		if r.boldContours == nil {
-			r.boldContours = make(map[boldContourKey]boldContourEntry, 16)
-		}
-		r.boldContours[key] = entry
-		contours = entry.contours
-	}
-	region, usedWork, err := boldExpandContours(r.options.context, contours, radius, transform, r.options.tolerance, r.options.samples, aliased, r.work, sc)
-	if err != nil {
-		return rasterRegion{}, err
-	}
-	if err := r.charge(usedWork); err != nil {
-		return rasterRegion{}, err
-	}
-	if len(region.edges) > r.edges {
-		return rasterRegion{}, fmt.Errorf("%w: bold output edge budget", ErrLimit)
-	}
-	r.edges -= len(region.edges)
-	return region, nil
-}
-
 // cmpGeometryEdge 比较两条几何边的字典序，用于扁平事件排序与边抵消分组
 // 入参: a 左边, b 右边
 // 返回: int 比较结果(-1, 0, 1)
@@ -3578,60 +1481,6 @@ func boldFlatContours(sc *boldScratch, exactPos map[float64]rasterBandPosition, 
 	return contours, nil
 }
 
-// boldOutline 沿闭合填充轮廓向外生成半笔宽条带与凸角圆弧并加入粗体区域
-// 入参: points 实心区域位于左侧的闭合轮廓，不重复首点
-// 返回: error 坐标、圆弧或预算错误
-func (b *strokeOutlineBuilder) boldOutline(points []Point) error {
-	if len(points) < 3 {
-		return fmt.Errorf("%w: bold boundary contour", ErrInvalid)
-	}
-	previous := strokeOutlineDirection(points[len(points)-1], points[0])
-	firstCenter, err := b.outlinePoint(points[0], Point{}, 1)
-	if err != nil {
-		return err
-	}
-	center := firstCenter
-	for i, p := range points {
-		nextIdx := i + 1
-		var q, end Point
-		if nextIdx < len(points) {
-			q = points[nextIdx]
-			end, err = b.outlinePoint(q, Point{}, 1)
-			if err != nil {
-				return err
-			}
-		} else {
-			q = points[0]
-			end = firstCenter
-		}
-		direction := strokeOutlineDirection(p, q)
-		normal := Point{direction.Y, -direction.X}
-		outer, err := b.outlinePoint(p, normal, b.radius)
-		if err != nil {
-			return err
-		}
-		outerEnd, err := b.outlinePoint(q, normal, b.radius)
-		if err != nil {
-			return err
-		}
-		if err := b.fill.edge(center, end); err != nil {
-			return err
-		}
-		poly := [4]Point{center, outer, outerEnd, end}
-		if err := b.devicePolygon(poly[:]); err != nil {
-			return err
-		}
-		if strokeOutlineTriangleSign([3]Point{{}, previous, direction}) > 0 {
-			if err := b.round(p, Point{previous.Y, -previous.X}, normal); err != nil {
-				return err
-			}
-		}
-		previous = direction
-		center = end
-	}
-	return nil
-}
-
 // boldCancelEdges 抵消完全重合的反向边，保留绕数及稳定的输出顺序，不焊接近似坐标
 // 入参: edges 有限有向边, charge 工作量及取消检查函数
 // 返回: []geometryEdge 复用原缓冲区的边, error 预算或取消错误
@@ -3736,157 +1585,6 @@ func boldCanonicalZero(v float64) float64 {
 	return v
 }
 
-// recordEdgeX 记录斜边在指定纵坐标处的交点横坐标，若同边同纵坐标因近似与精确分支产生差异则统一升级为精确有理数交点
-// 入参: edge 扫描边, pos 扫描带纵坐标, y 浮点纵坐标, x 当前横坐标, exact 精确有理数预算
-// 返回: error 精确计算预算不足错误
-func (b *boldBoundary) recordEdgeX(edge rasterEdge, pos rasterBandPosition, y, x float64, exact *int) error {
-	key := boldEdgeY{line: geometryEdge{edge.start, edge.end}, y: y}
-	prev, ok := b.edgeX[key]
-	if !ok {
-		b.edgeX[key] = x
-		return nil
-	}
-	if prev == x {
-		return nil
-	}
-	if b.conflicts == nil {
-		b.conflicts = make(map[boldEdgeY]struct{})
-	}
-	if _, resolved := b.conflicts[key]; !resolved {
-		exactX, err := rasterBandExactFloat(edge, pos, exact)
-		if err != nil {
-			return err
-		}
-		b.edgeX[key] = boldCanonicalZero(exactX)
-		b.conflicts[key] = struct{}{}
-	}
-	return nil
-}
-
-// add 加入实心梯形边界，沿同一原始直线保留端点事件，避免扫描带引入额外转角
-// 入参: lo 上端纵坐标, hi 下端纵坐标, left 左侧有向原边及交点, right 右侧有向原边及交点
-// 返回: error 中间边数超限错误
-func (b *boldBoundary) add(lo, hi float64, left, right rasterBandEdge) error {
-	if b.count > b.limit-4 {
-		return fmt.Errorf("%w: bold boundary edge budget", ErrLimit)
-	}
-	b.count += 4
-	leftLine := geometryEdge{left.edge.start, left.edge.end}
-	rightLine := geometryEdge{right.edge.start, right.edge.end}
-	b.horizontal[lo] = append(b.horizontal[lo], boldBoundaryEvent{value: left.lo, point: Point{left.lo, lo}, delta: 1, line: leftLine}, boldBoundaryEvent{value: right.lo, point: Point{right.lo, lo}, delta: -1, line: rightLine})
-	b.horizontal[hi] = append(b.horizontal[hi], boldBoundaryEvent{value: left.hi, point: Point{left.hi, hi}, delta: -1, line: leftLine}, boldBoundaryEvent{value: right.hi, point: Point{right.hi, hi}, delta: 1, line: rightLine})
-	b.lines[leftLine] = append(b.lines[leftLine], boldBoundaryEvent{value: lo, point: Point{left.lo, lo}, delta: -1, line: leftLine}, boldBoundaryEvent{value: hi, point: Point{left.hi, hi}, delta: 1, line: leftLine})
-	b.lines[rightLine] = append(b.lines[rightLine], boldBoundaryEvent{value: lo, point: Point{right.lo, lo}, delta: 1, line: rightLine}, boldBoundaryEvent{value: hi, point: Point{right.hi, hi}, delta: -1, line: rightLine})
-	return nil
-}
-
-// contours 将消除内部边后的有向边连接为闭合轮廓，分支按左侧实心区域选取转向
-// 入参: charge 工作量及取消检查函数
-// 返回: [][]Point 闭合轮廓，不重复末尾首点, error 边界、预算或取消错误
-func (b *boldBoundary) contours(charge func(uint64) error) ([][]Point, error) {
-	if len(b.conflicts) != 0 {
-		for line, events := range b.lines {
-			for i := range events {
-				key := boldEdgeY{line: line, y: events[i].value}
-				if _, hit := b.conflicts[key]; hit {
-					events[i].point.X = b.edgeX[key]
-				}
-			}
-		}
-		for y, events := range b.horizontal {
-			for i := range events {
-				key := boldEdgeY{line: events[i].line, y: y}
-				if _, hit := b.conflicts[key]; hit {
-					cx := b.edgeX[key]
-					events[i].value = cx
-					events[i].point.X = cx
-				}
-			}
-		}
-	}
-	outgoing := make(map[Point][]Point)
-	add := func(a, c Point, direction int) {
-		if direction < 0 {
-			a, c = c, a
-		}
-		outgoing[a] = append(outgoing[a], c)
-	}
-	collect := func(events []boldBoundaryEvent) error {
-		if err := charge(uint64(len(events)) * uint64(1+bits.Len(uint(len(events))))); err != nil {
-			return err
-		}
-		slices.SortFunc(events, func(a, c boldBoundaryEvent) int { return cmp.Compare(a.value, c.value) })
-		winding := 0
-		var start Point
-		for i := 0; i < len(events); {
-			value, point, before := events[i].value, events[i].point, winding
-			for i < len(events) && events[i].value == value {
-				winding += events[i].delta
-				i++
-			}
-			if winding != before {
-				if before != 0 {
-					add(start, point, before)
-				}
-				start = point
-			}
-		}
-		if winding != 0 {
-			return fmt.Errorf("%w: open bold boundary interval", ErrInvalid)
-		}
-		return nil
-	}
-	for _, events := range b.lines {
-		if err := collect(events); err != nil {
-			return nil, err
-		}
-	}
-	for _, events := range b.horizontal {
-		if err := collect(events); err != nil {
-			return nil, err
-		}
-	}
-	var contours [][]Point
-	for start, next := range outgoing {
-		for len(next) != 0 {
-			if err := charge(1); err != nil {
-				return nil, err
-			}
-			previous, current := start, next[len(next)-1]
-			outgoing[start] = next[:len(next)-1]
-			points := []Point{start}
-			for current != start {
-				points = append(points, current)
-				candidates := outgoing[current]
-				if err := charge(uint64(len(candidates) + 1)); err != nil {
-					return nil, err
-				}
-				if len(candidates) == 0 {
-					return nil, fmt.Errorf("%w: open bold boundary", ErrInvalid)
-				}
-				chosen, angle := 0, math.Inf(-1)
-				incoming := strokeOutlineDirection(previous, current)
-				for i, candidate := range candidates {
-					direction := strokeOutlineDirection(current, candidate)
-					turn := math.Atan2(incoming.X*direction.Y-incoming.Y*direction.X, incoming.X*direction.X+incoming.Y*direction.Y)
-					if turn > angle {
-						chosen, angle = i, turn
-					}
-				}
-				following := candidates[chosen]
-				candidates[chosen] = candidates[len(candidates)-1]
-				outgoing[current] = candidates[:len(candidates)-1]
-				previous, current = current, following
-			}
-			if len(points) >= 3 {
-				contours = append(contours, points)
-			}
-			next = outgoing[start]
-		}
-	}
-	return contours, nil
-}
-
 // makeRasterFullMaskRow 预构建全满覆盖字节块，用于快速填充整段二值掩模
 // 返回: [256]byte 全为255的常量填充块
 func makeRasterFullMaskRow() [256]byte {
@@ -3915,13 +1613,45 @@ func rasterFillOnes(dst []byte) {
 // 入参: regions 非空独立区域列表, bounds 输出像素范围, aliased 是否禁用抗锯齿, required 所需命中区域数, maxPixels 最大像素预算, maxEdges 最大边数预算, maxWork 最大扫描工作量, dst 可选复用输出掩模, scratch 可选复用工作区
 // 返回: *image.Alpha 覆盖率图像, error 参数、闭合性或资源限制错误，失败时不返回部分图像
 func rasterRegionsCoverageBudget(regions []rasterRegion, bounds image.Rectangle, aliased bool, required int, maxPixels uint64, maxEdges int, maxWork uint64, dst *image.Alpha, scratch *rasterScratch) (*image.Alpha, error) {
-	return rasterRegionsCoverageBudgetIndexed(regions, nil, bounds, aliased, required, maxPixels, maxEdges, maxWork, dst, scratch)
+	return rasterRegionsCoverageBudgetIndexed(regions, nil, nil, bounds, aliased, required, maxPixels, maxEdges, maxWork, dst, scratch)
 }
 
-// rasterRegionsCoverageBudgetIndexed 利用可选预建Y轴区间索引执行区域扫描，消除图块重复全边Y过滤与排序
-// 入参: regions 非空独立区域列表, indices 与regions对齐的可选Y轴区间索引切片, bounds 输出像素范围, aliased 是否禁用抗锯齿, required 所需命中区域数, maxPixels 最大像素预算, maxEdges 最大边数预算, maxWork 最大扫描工作量, dst 可选复用输出掩模, scratch 可选复用工作区
+// rasterRegionIndexBounds 以内联无闭包二分查找计算Y轴排序索引在半开区间[minY,maxY)上的候选边范围
+// 入参: idx Y轴区间索引, minY 下界, maxY 上界
+// 返回: int 起始索引, int 结束索引
+func rasterRegionIndexBounds(idx *rasterRegionYIndex, minY, maxY float64) (int, int) {
+	if idx == nil || idx.maxY <= minY || idx.minY >= maxY {
+		return 0, 0
+	}
+	edges := idx.edges
+	prefix := idx.prefixMaxY
+	n := len(edges)
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if prefix[mid] <= minY {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	start := lo
+	lo, hi = start, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if edges[mid].a.Y < maxY {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return start, lo
+}
+
+// rasterRegionsCoverageBudgetIndexed 利用可选预建Y轴区间索引与预查边界执行区域扫描，消除图块重复全边Y过滤与二分查找
+// 入参: regions 非空独立区域列表, indices 与regions对齐的可选Y轴区间索引切片, spans 与regions对齐的可选预查区间切片, bounds 输出像素范围, aliased 是否禁用抗锯齿, required 所需命中区域数, maxPixels 最大像素预算, maxEdges 最大边数预算, maxWork 最大扫描工作量, dst 可选复用输出掩模, scratch 可选复用工作区
 // 返回: *image.Alpha 覆盖率图像, error 参数、闭合性或资源限制错误，失败时不返回部分图像
-func rasterRegionsCoverageBudgetIndexed(regions []rasterRegion, indices []*rasterRegionYIndex, bounds image.Rectangle, aliased bool, required int, maxPixels uint64, maxEdges int, maxWork uint64, dst *image.Alpha, scratch *rasterScratch) (*image.Alpha, error) {
+func rasterRegionsCoverageBudgetIndexed(regions []rasterRegion, indices []*rasterRegionYIndex, spans []rasterRegionYSpan, bounds image.Rectangle, aliased bool, required int, maxPixels uint64, maxEdges int, maxWork uint64, dst *image.Alpha, scratch *rasterScratch) (*image.Alpha, error) {
 	if len(regions) == 0 || bounds.Min.X > bounds.Max.X || bounds.Min.Y > bounds.Max.Y || maxEdges < 0 {
 		return nil, fmt.Errorf("%w: raster regions or bounds", ErrInvalid)
 	}
@@ -3966,10 +1696,14 @@ func rasterRegionsCoverageBudgetIndexed(regions []rasterRegion, indices []*raste
 			idx = indices[index]
 		}
 		if idx != nil {
-			if idx.maxY > minYFloat && idx.minY < maxYFloat {
+			var start, end int
+			if index < len(spans) && spans[index].valid {
+				start, end = spans[index].start, spans[index].end
+			} else {
+				start, end = rasterRegionIndexBounds(idx, minYFloat, maxYFloat)
+			}
+			if start < end {
 				edges := idx.edges
-				start := sort.Search(len(edges), func(i int) bool { return idx.prefixMaxY[i] > minYFloat })
-				end := sort.Search(len(edges), func(i int) bool { return edges[i].a.Y >= maxYFloat })
 				for i := start; i < end; i++ {
 					e := edges[i]
 					if e.b.Y <= minYFloat {
@@ -4849,37 +2583,6 @@ func rasterAreaFloatIntegral(low, high, x float64) rasterAreaInterval {
 	return numerator.quo(upper.sub(lower))
 }
 
-// add 包围两个区间的和
-// 入参: other 加数区间
-// 返回: rasterAreaInterval 向外舍入的结果
-func (v rasterAreaInterval) add(other rasterAreaInterval) rasterAreaInterval {
-	return rasterAreaInterval{math.Nextafter(v.low+other.low, math.Inf(-1)), math.Nextafter(v.high+other.high, math.Inf(1))}
-}
-
-// sub 包围两个区间的差
-// 入参: other 减数区间
-// 返回: rasterAreaInterval 向外舍入的结果
-func (v rasterAreaInterval) sub(other rasterAreaInterval) rasterAreaInterval {
-	return rasterAreaInterval{math.Nextafter(v.low-other.high, math.Inf(-1)), math.Nextafter(v.high-other.low, math.Inf(1))}
-}
-
-// mul 包围已知非负量的乘积，区间与非负域相交不丢失精确结果
-// 入参: other 已知非负乘数的区间
-// 返回: rasterAreaInterval 向外舍入的结果
-func (v rasterAreaInterval) mul(other rasterAreaInterval) rasterAreaInterval {
-	return rasterAreaInterval{max(0, math.Nextafter(max(0, v.low)*max(0, other.low), math.Inf(-1))), math.Nextafter(v.high*other.high, math.Inf(1))}
-}
-
-// quo 包围已知非负分子的商，无法证明除数严格为正时标记为不可用区间
-// 入参: other 正除数的区间
-// 返回: rasterAreaInterval 向外舍入的结果，非法除数区间返回非有限值
-func (v rasterAreaInterval) quo(other rasterAreaInterval) rasterAreaInterval {
-	if other.low <= 0 || !finite2(other.low, other.high) {
-		return rasterAreaInterval{math.NaN(), math.NaN()}
-	}
-	return rasterAreaInterval{max(0, math.Nextafter(max(0, v.low)/other.high, math.Inf(-1))), math.Nextafter(v.high/other.low, math.Inf(1))}
-}
-
 // rasterAreaAdd 更新差分区间两端，仅读取待改元素，不扫描整行
 // 入参: difference 差分行, start 起始索引, end 结束索引, area 单位像素覆盖面积
 // 返回: error 原值非法或累加溢出错误
@@ -4896,56 +2599,6 @@ func rasterAreaAdd(difference []float64, start, end int, area float64) error {
 	}
 	difference[start], difference[end] = a, b
 	return nil
-}
-
-// init 以浮点输入的精确有理数值初始化边界，允许端点差超过浮点上限
-// 入参: low 横坐标最小值, high 横坐标最大值
-func (b *rasterAreaBoundary) init(low, high float64) {
-	b.low.SetFloat64(low)
-	b.high.SetFloat64(high)
-	b.width.Sub(&b.high, &b.low)
-}
-
-// integral 精确计算整个单位参数带内clamp(edge(t)-x,0,1)的积分
-// 入参: result 结果接收值, x 像素左边界
-func (b *rasterAreaBoundary) integral(result *big.Rat, x int64) {
-	var start, end, low, high, value, term big.Rat
-	start.SetInt64(x)
-	end.SetInt64(x + 1)
-	result.SetInt64(0)
-	if b.high.Cmp(&start) <= 0 {
-		return
-	}
-	if b.low.Cmp(&end) >= 0 {
-		result.SetInt64(1)
-		return
-	}
-	if b.width.Sign() == 0 {
-		result.Sub(&b.low, &start)
-		return
-	}
-	low.Set(&b.low)
-	if low.Cmp(&start) < 0 {
-		low.Set(&start)
-	}
-	high.Set(&b.high)
-	if high.Cmp(&end) > 0 {
-		high.Set(&end)
-	}
-	if high.Cmp(&low) > 0 {
-		value.Sub(&high, &low)
-		term.Sub(&low, &start)
-		high.Sub(&high, &start)
-		term.Add(&term, &high)
-		value.Mul(&value, &term)
-		term.SetInt64(2)
-		result.Quo(&value, &term)
-	}
-	if b.high.Cmp(&end) > 0 {
-		value.Sub(&b.high, &end)
-		result.Add(result, &value)
-	}
-	result.Quo(result, &b.width)
 }
 
 // rasterBandSpans 在指定扫描工作上限内按精确交叉事件划分扫描带，输出满足填充规则的非交叉梯形
@@ -5128,36 +2781,6 @@ func rasterBandIntersection(edge rasterEdge, y rasterBandPosition, exact *int) (
 	return rasterIntersection(edge.start, edge.end, y.value, exact)
 }
 
-// rational 返回纵坐标的只读精确值，普通顶点按需转换
-// 返回: *big.Rat 不可由调用方修改的纵坐标
-func (p rasterBandPosition) rational() *big.Rat {
-	if p.exact != nil {
-		return p.exact
-	}
-	return new(big.Rat).SetFloat64(p.value)
-}
-
-// compare 精确比较扫描带纵坐标，不把交叉事件舍入到邻近顶点
-// 入参: other 待比较纵坐标
-// 返回: int 比较结果
-func (p rasterBandPosition) compare(other rasterBandPosition) int {
-	if p.exact == nil && other.exact == nil {
-		return cmp.Compare(p.value, other.value)
-	}
-	return p.rational().Cmp(other.rational())
-}
-
-// distance 将两个精确纵坐标的差舍入为面积积分所需的高度
-// 入参: lower 扫描带起点
-// 返回: float64 非负扫描带高度
-func (p rasterBandPosition) distance(lower rasterBandPosition) float64 {
-	if p.exact == nil && lower.exact == nil {
-		return p.value - lower.value
-	}
-	value, _ := new(big.Rat).Sub(p.rational(), lower.rational()).Float64()
-	return value
-}
-
 // rasterBandExactFloat 在精确扫描带纵坐标处计算交点，最后才舍入横坐标
 // 入参: edge 纵向递增边, position 扫描带纵坐标, exact 剩余精确计算次数
 // 返回: float64 交点横坐标, error 精确计算预算不足错误
@@ -5255,4 +2878,3377 @@ func rasterSweepCharge(work *uint64, cost, maxWork uint64) error {
 	}
 	*work += cost
 	return nil
+}
+
+// String 返回ICC渲染意图的名称
+// 返回: string 渲染意图名称
+func (i RenderingIntent) String() string {
+	switch i {
+	case IntentDefault:
+		return "Default"
+	case IntentPerceptual:
+		return "Perceptual"
+	case IntentRelativeColorimetric:
+		return "RelativeColorimetric"
+	case IntentSaturation:
+		return "Saturation"
+	case IntentAbsoluteColorimetric:
+		return "AbsoluteColorimetric"
+	default:
+		return fmt.Sprintf("RenderingIntent(%d)", i)
+	}
+}
+
+// Render 绘制指定页面，支持并发调用；关闭阅读器会等待绘制结束
+// 错误或取消时不返回部分图像，Context在绘制步骤检查取消且不承诺中断底层ReaderAt正在进行的读取
+// 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的页面序号, options 绘制参数，nil表示默认配置
+// 返回: *image.NRGBA 独立页面图像，Bounds保留设备坐标, error 读取、参数、绘制或取消错误
+func (r *Reader) Render(ctx context.Context, pageIndex int, options *RenderOptions) (*image.NRGBA, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	view, flush := r.bufferedWarningView()
+	img, err := view.renderSelectedPage(ctx, options, pageIndex, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return img, nil
+}
+
+// RenderPart 按包内部件URI绘制固定页面（含主索引外辅助页），并发安全并沿用Render的参数与预算
+// 错误或取消时不返回部分图像，Context在绘制步骤检查取消且不中断底层ReaderAt读取
+// 入参: ctx 取消Context，nil采用Background, part 页面部件的包根URI，不含查询或片段, options 绘制参数，nil采用默认值
+// 返回: *image.NRGBA 独立页面图像，Bounds保留设备坐标, error 状态、URI、读取、绘制或取消错误
+func (r *Reader) RenderPart(ctx context.Context, part string, options *RenderOptions) (*image.NRGBA, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	view, flush := r.bufferedWarningView()
+	img, err := view.renderSelectedPage(ctx, options, -1, part, nil)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return img, nil
+}
+
+// RenderDevice 按显式目标ICC绘制页面，不经过八位sRGB预览或提交打印作业
+// ColorSpace未指定时采用scRGB合成以保留扩展色域，显式sRGB仍采用现有sRGB合成策略
+// 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的页面序号, device 必需的目标配置, options 绘制参数
+// 返回: *DeviceImage 独立设备分量，失败为nil, error 参数、资源、转换或取消错误
+func (r *Reader) RenderDevice(ctx context.Context, pageIndex int, device *DeviceColorTarget, options *RenderOptions) (*DeviceImage, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	configuration := deviceRenderConfiguration(options)
+	state, err := newDeviceRenderStateMode(ctx, device, configuration, false)
+	if err != nil {
+		return nil, err
+	}
+	view, flush := r.bufferedWarningView()
+	_, err = view.renderSelectedPage(ctx, &configuration, pageIndex, "", state)
+	result, err := state.output(err)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return result, nil
+}
+
+// RenderPartDevice 按包内部件URI绘制辅助页面，与RenderDevice共用目标编码及预算
+// 入参: ctx 取消Context，nil采用Background, part 页面包根URI, device 必需的目标配置, options 绘制参数
+// 返回: *DeviceImage 独立设备分量，失败为nil, error 状态、资源、转换或取消错误
+func (r *Reader) RenderPartDevice(ctx context.Context, part string, device *DeviceColorTarget, options *RenderOptions) (*DeviceImage, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	configuration := deviceRenderConfiguration(options)
+	state, err := newDeviceRenderStateMode(ctx, device, configuration, false)
+	if err != nil {
+		return nil, err
+	}
+	view, flush := r.bufferedWarningView()
+	_, err = view.renderSelectedPage(ctx, &configuration, -1, part, state)
+	result, err := state.output(err)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return result, nil
+}
+
+// renderSelectedPage 在分配像素前验证页面头和输出范围，优先借用无指针扁平XML表与页级sceneArena共用绘制流程
+// 入参: ctx 取消Context, options 公开绘制参数, pageIndex 全局零基页号（负值按part加载）, part 可选页面部件URI, device 可选设备输出状态
+// 返回: *image.NRGBA 独立图像，失败为nil, error 参数、读取、预算、绘制或取消错误
+func (r *Reader) renderSelectedPage(ctx context.Context, options *RenderOptions, pageIndex int, part string, device *deviceRenderState) (*image.NRGBA, error) {
+	if r.closed {
+		return nil, ErrClosed
+	}
+	configuration := RenderOptions{}
+	if options != nil {
+		configuration = *options
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	settings, transform, err := configuration.settings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if device != nil {
+		if err := device.apply(&settings); err != nil {
+			return nil, err
+		}
+	}
+	page, doc, err := r.readPageHeaderFlatOrXML(settings.context, pageIndex, part)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		releaseFlatXMLDoc(doc)
+	}()
+	var bounds image.Rectangle
+	if configuration.Region != nil {
+		bounds = *configuration.Region
+	} else {
+		bounds, err = renderPageBounds(page, transform, settings.samples)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if _, err := validateSceneOutput(bounds, transform, settings); err != nil {
+		return nil, err
+	}
+	if configuration.Limits.MaxWork == 0 {
+		settings.work = defaultScaledSceneWork(bounds, settings.samples, settings.work)
+	}
+	sceneArena := acquireSceneArena()
+	defer releaseSceneArena(sceneArena)
+	if doc != nil {
+		page, err = r.completeFlatPageScene(settings.context, page, doc, true, true, sceneArena)
+		releaseFlatXMLDoc(doc)
+		doc = nil
+	} else {
+		page, err = r.readPageSceneContentModeWithArena(page, false, true, true, nil, sceneArena, settings.context)
+	}
+	if err != nil {
+		return nil, err
+	}
+	result, err := r.renderLoadedPage(page, transform, bounds, settings)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// settings 规范化公开绘制参数并建立页面到设备的变换，不分配像素表面
+// 入参: ctx 取消Context
+// 返回: sceneRenderOptions 内部绘制参数, Matrix 有效变换, error 参数或数值范围错误
+func (o RenderOptions) settings(ctx context.Context) (sceneRenderOptions, Matrix, error) {
+	settings := defaultSceneRenderOptions()
+	settings.context = normalizeContext(ctx)
+	dpi := o.DPI
+	if dpi == 0 {
+		dpi = 96
+	}
+	if !finite3(dpi, o.Tolerance, o.HDRPeakNits) || dpi < 0 || o.Tolerance < 0 || o.HDRPeakNits < 0 || o.Workers < 0 || o.Samples != 0 && o.Samples != 1 && o.Samples != 2 && o.Samples != 4 && o.Samples != 8 {
+		return settings, Matrix{}, fmt.Errorf("%w: render resolution or sampling", ErrInvalid)
+	}
+	settings.workers = o.Workers
+	settings.hdrPeakNits = o.HDRPeakNits
+	if o.Samples != 0 {
+		settings.samples = o.Samples
+	}
+	if o.Tolerance != 0 {
+		settings.tolerance = o.Tolerance
+	}
+	switch o.ColorSpace {
+	case ColorUnknown, ColorSRGB:
+	case ColorScRGB:
+		settings.space = renderScRGB
+	default:
+		return settings, Matrix{}, fmt.Errorf("%w: render blend color space", ErrInvalid)
+	}
+	if err := o.Limits.apply(&settings); err != nil {
+		return settings, Matrix{}, err
+	}
+	bg := o.Background
+	if bg == nil {
+		bg = color.White
+	}
+	pixel := color.NRGBA64Model.Convert(bg).(color.NRGBA64)
+	if pixel.A != 0 {
+		background := Color{Space: ColorSRGB, Alpha: float64(pixel.A) / 65535, Components: []float64{float64(pixel.R) / 65535, float64(pixel.G) / 65535, float64(pixel.B) / 65535}}
+		value, err := renderColorFromColor(background, settings.space)
+		if err != nil {
+			return settings, Matrix{}, err
+		}
+		settings.background = value
+	}
+	transform := Matrix{A: dpi / 96, D: dpi / 96}
+	if transform.A == 0 {
+		return settings, Matrix{}, fmt.Errorf("%w: render resolution precision", ErrLimit)
+	}
+	if o.Transform != nil {
+		if !geometryFillMatrixFinite(*o.Transform) {
+			return settings, Matrix{}, fmt.Errorf("%w: render transform", ErrInvalid)
+		}
+		transform = transform.Mul(*o.Transform)
+	}
+	if !geometryFillMatrixFinite(transform) {
+		return settings, Matrix{}, fmt.Errorf("%w: render transform range", ErrLimit)
+	}
+	return settings, transform, nil
+}
+
+// apply 将非零公开资源上限应用到独立绘制配置，负值不得替代默认值
+// 入参: options 内部绘制配置
+// 返回: error 无效资源上限错误
+func (limits RenderLimits) apply(options *sceneRenderOptions) error {
+	for _, field := range []struct {
+		value int
+		to    *int
+	}{{limits.MaxPixels, &options.pixels}, {limits.MaxElements, &options.elements}, {limits.MaxEdges, &options.edges}, {limits.MaxGlyphs, &options.glyphs}, {limits.MaxFonts, &options.fonts}, {limits.MaxImages, &options.images}, {limits.MaxProfiles, &options.profiles}} {
+		if field.value < 0 {
+			return fmt.Errorf("%w: negative render resource limit", ErrInvalid)
+		}
+		if field.value != 0 {
+			*field.to = field.value
+		}
+	}
+	for _, field := range []struct {
+		value int64
+		to    *int64
+	}{{limits.MaxFontBytes, &options.fontBytes}, {limits.MaxImageBytes, &options.imageBytes}, {limits.MaxProfileBytes, &options.profileBytes}} {
+		if field.value < 0 {
+			return fmt.Errorf("%w: negative render byte limit", ErrInvalid)
+		}
+		if field.value != 0 {
+			*field.to = field.value
+		}
+	}
+	if limits.MaxWork != 0 {
+		options.work = limits.MaxWork
+	}
+	if limits.MaxImagePixels != 0 {
+		options.imagePixels = limits.MaxImagePixels
+	}
+	return nil
+}
+
+// printDiagnostic 在单次设备输出中按元素及内容去重有限种颜色政策诊断
+// 入参: element 标准元素或执行阶段, message 固定政策说明
+func (s *deviceRenderState) printDiagnostic(element, message string) {
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
+	for _, value := range s.diagnostics {
+		if value.Element == element && value.Message == message {
+			return
+		}
+	}
+	s.diagnostics = append(s.diagnostics, Diagnostic{Element: element, Message: message})
+}
+
+// apply 将目标ICC占用计入共享profile预算，源资源仍使用同一绘制缓存及剩余额度
+// 入参: settings 本次绘制设置
+// 返回: error profile预算或取消错误
+func (s *deviceRenderState) apply(settings *sceneRenderOptions) error {
+	if err := checkContext(settings.context); err != nil {
+		return err
+	}
+	if settings.profiles < 1 || int64(len(s.target.profile.data)) > settings.profileBytes {
+		return fmt.Errorf("%w: device target profile budget", ErrLimit)
+	}
+	settings.profiles--
+	settings.profileBytes -= int64(len(s.target.profile.data))
+	if s.prepareWork > settings.work {
+		return fmt.Errorf("%w: device target preparation work", ErrLimit)
+	}
+	settings.work -= s.prepareWork
+	settings.device = s
+	return nil
+}
+
+// allocate 检查设备缓冲区字节数及整数容量后建立独立输出
+// 入参: bounds 已通过场景输出检查的设备范围
+// 返回: error 输出字节预算错误
+func (s *deviceRenderState) allocate(bounds image.Rectangle) error {
+	if err := s.validateBounds(bounds); err != nil {
+		return err
+	}
+	channels := s.target.profile.channels
+	count := uint64(bounds.Dx()) * uint64(bounds.Dy())
+	stride := uint64(bounds.Dx()) * uint64(channels+1)
+	words := count * uint64(channels+1)
+	s.result = &DeviceImage{Pix: make([]uint16, int(words)), Stride: int(stride), Rect: bounds, Channels: channels, Space: s.target.profile.space, Profile: s.target.profile.data}
+	return nil
+}
+
+// validateBounds 在场景资源加载前检查目标分量容量，不分配缓冲区
+// 入参: bounds 已通过尺寸及像素数检查的设备范围
+// 返回: error 输出字节或整数容量错误
+func (s *deviceRenderState) validateBounds(bounds image.Rectangle) error {
+	channels := uint64(s.target.profile.channels + 1)
+	count := uint64(bounds.Dx()) * uint64(bounds.Dy())
+	if count > uint64(s.maxBytes)/2/channels || count > uint64(^uint(0)>>1)/2/channels || uint64(bounds.Dx()) > uint64(^uint(0)>>1)/channels {
+		return fmt.Errorf("%w: device output byte budget", ErrLimit)
+	}
+	return nil
+}
+
+// pixel 将降采样后的高精度合成值直接连接至目标ICC，alpha不进入ICC管线
+// 入参: x/y 设备坐标, c 预乘工作颜色, space 合成空间, mode 打印颜色策略
+// 返回: error 非法颜色、数值或目标变换错误
+func (s *deviceRenderState) pixel(x, y int, c renderColor, space renderColorSpace, mode PrintColorMode) error {
+	if err := c.validate(); err != nil {
+		return err
+	}
+	offset := (y-s.result.Rect.Min.Y)*s.result.Stride + (x-s.result.Rect.Min.X)*(s.result.Channels+1)
+	alpha := uint16(math.Floor(c.a*65535 + 0.5))
+	if alpha == 0 {
+		return nil
+	}
+	linear := [3]float64{c.r / c.a, c.g / c.a, c.b / c.a}
+	if space == renderSRGB {
+		for axis := range 3 {
+			linear[axis] = renderSRGBToLinear(colorClamp(linear[axis]))
+		}
+	}
+	if mode == PrintColorGrayscale || mode == PrintColorMonochrome {
+		luminance := colorClamp(0.2126*linear[0] + 0.7152*linear[1] + 0.0722*linear[2])
+		if mode == PrintColorMonochrome {
+			if luminance < 0.5 {
+				luminance = 0
+			} else {
+				luminance = 1
+			}
+		}
+		linear = [3]float64{luminance, luminance, luminance}
+	}
+	value, err := s.target.fromXYZ(iccMatrixColor(iccPCSFromLinearRGB, linear))
+	if err != nil {
+		return err
+	}
+	for channel, sample := range value[:s.result.Channels] {
+		if !finite1(sample) {
+			return fmt.Errorf("%w: device output sample", ErrLimit)
+		}
+		s.result.Pix[offset+channel] = uint16(math.Floor(colorClamp(sample)*65535 + 0.5))
+	}
+	s.result.Pix[offset+s.result.Channels] = alpha
+	return nil
+}
+
+// output 只在完整绘制成功时交付设备图像，失败不暴露部分分量
+// 入参: err 共享绘制流程返回的错误
+// 返回: *DeviceImage 完整结果, error 绘制或内部状态错误
+func (s *deviceRenderState) output(err error) (*DeviceImage, error) {
+	if err != nil {
+		return nil, err
+	}
+	if s.result == nil {
+		return nil, fmt.Errorf("%w: missing device output", ErrInvalid)
+	}
+	s.diagMu.Lock()
+	s.result.Diagnostics = append([]Diagnostic(nil), s.diagnostics...)
+	s.diagMu.Unlock()
+	return s.result, nil
+}
+
+// resetUniform 将渲染表面重置为纯色惰性基态，在对齐超采样图块上启用像素级均匀缓冲与紧凑八位子像素快路径
+// 入参: c 初始纯色, samples 线性采样倍率
+func (s *renderSurface) resetUniform(c renderColor, samples int) {
+	h := s.bounds.Dy()
+	w := s.bounds.Dx()
+	s.pixelMode = false
+	s.compactU8 = false
+	if h <= 0 || w <= 0 {
+		s.lazy = false
+		s.dirtyRows = 0
+		return
+	}
+	if samples == 1 || samples == 2 || samples == 4 || samples == 8 {
+		shift := uint8(bits.TrailingZeros(uint(samples)))
+		if (h+(1<<shift)-1)>>shift <= 32 {
+			s.minY = s.bounds.Min.Y
+			s.lazy = true
+			s.rowShift = shift
+			s.dirtyRows = 0
+			s.uniform = c
+			mask := samples - 1
+			if samples > 1 && s.bounds.Min.X&mask == 0 && s.bounds.Min.Y&mask == 0 && s.bounds.Max.X&mask == 0 && s.bounds.Max.Y&mask == 0 {
+				cw := w >> shift
+				ch := h >> shift
+				if cw <= 32 && ch <= 32 {
+					s.pixelMode = true
+					s.coarseMinX = s.bounds.Min.X >> shift
+					s.coarseMinY = s.bounds.Min.Y >> shift
+					s.coarseW = cw
+					s.coarseH = ch
+					need := cw * ch
+					if need <= len(s.coarseBuf) {
+						s.coarse = s.coarseBuf[:need]
+					} else if cap(s.coarse) >= need {
+						s.coarse = s.coarse[:need]
+					} else {
+						s.coarse = make([]renderColor, need)
+					}
+					clear(s.subMask[:ch])
+					if s.space == renderSRGB {
+						_, s.compactU8 = exactU8RenderColor(c)
+					}
+				}
+			}
+			return
+		}
+	}
+	s.lazy = false
+	s.dirtyRows = 0
+	if c != (renderColor{}) {
+		fillRenderColor(s.pixels, c)
+	} else {
+		clear(s.pixels)
+	}
+}
+
+// ensureCoarseRow 确保像素级均匀模式下指定输出行的粗像素行已初始化
+// 入参: cy 相对表面起点的输出像素行索引
+func (s *renderSurface) ensureCoarseRow(cy int) {
+	bit := uint32(1) << uint(cy)
+	if s.dirtyRows&bit != 0 {
+		return
+	}
+	row := s.coarse[cy*s.coarseW : (cy+1)*s.coarseW]
+	if s.uniform == (renderColor{}) {
+		clear(row)
+	} else {
+		fillRenderColor(row, s.uniform)
+	}
+	s.subMask[cy] = 0
+	s.dirtyRows |= bit
+}
+
+// ensurePixU8 按需分配块连续紧凑八位子像素缓冲，随渲染表面一起复用
+func (s *renderSurface) ensurePixU8() {
+	need := len(s.pixels) * 4
+	if cap(s.pixU8) >= need {
+		s.pixU8 = s.pixU8[:need]
+		return
+	}
+	s.pixU8 = make([]byte, need)
+}
+
+// cellU8Slice 返回指定输出像素在紧凑八位子像素缓冲中的连续字节块
+// 入参: cx 相对输出像素列索引, cy 相对输出像素行索引
+// 返回: []byte 长度为samples*samples*4的连续子像素切片
+func (s *renderSurface) cellU8Slice(cx, cy int) []byte {
+	cellBytes := 4 << (s.rowShift * 2)
+	off := (cy*s.coarseW + cx) * cellBytes
+	return s.pixU8[off : off+cellBytes]
+}
+
+// expandCellU8With 将单个均匀输出像素按给定打包八位颜色展开到紧凑子像素缓冲并置subMask
+// 入参: cx 相对输出像素列索引, cy 相对输出像素行索引, pack 小端打包的RGBA字节
+func (s *renderSurface) expandCellU8With(cx, cy int, pack uint32) {
+	s.ensurePixU8()
+	cell := s.cellU8Slice(cx, cy)
+	if pack == 0 {
+		clear(cell)
+	} else {
+		pair := uint64(pack) | uint64(pack)<<32
+		for i := 0; i < len(cell); i += 8 {
+			binary.LittleEndian.PutUint64(cell[i:], pair)
+		}
+	}
+	s.subMask[cy] |= uint32(1) << uint(cx)
+}
+
+// expandCellF64 将单个均匀输出像素展开到双精度子像素缓冲并置subMask
+// 入参: cx 相对输出像素列索引, cy 相对输出像素行索引
+func (s *renderSurface) expandCellF64(cx, cy int) {
+	c := s.coarse[cy*s.coarseW+cx]
+	samples := 1 << s.rowShift
+	stride := s.bounds.Dx()
+	baseY := cy << s.rowShift
+	baseX := cx << s.rowShift
+	isZero := c == (renderColor{})
+	for sy := range samples {
+		row := s.pixels[(baseY+sy)*stride+baseX : (baseY+sy)*stride+baseX+samples]
+		if isZero {
+			clear(row)
+		} else {
+			for sx := range samples {
+				row[sx] = c
+			}
+		}
+	}
+	s.subMask[cy] |= uint32(1) << uint(cx)
+}
+
+// promoteToFloat64 将紧凑八位子像素缓冲中的全部脏格无损提升至双精度子像素缓冲，保持像素级均匀模式不变
+func (s *renderSurface) promoteToFloat64() {
+	if !s.compactU8 {
+		return
+	}
+	samples := 1 << s.rowShift
+	stride := s.bounds.Dx()
+	dirty := s.dirtyRows
+	for dirty != 0 {
+		cy := bits.TrailingZeros32(dirty)
+		dirty &^= uint32(1) << uint(cy)
+		sm := s.subMask[cy]
+		for sm != 0 {
+			cx := bits.TrailingZeros32(sm)
+			sm &^= uint32(1) << uint(cx)
+			cell := s.cellU8Slice(cx, cy)
+			baseY := cy << s.rowShift
+			baseX := cx << s.rowShift
+			for sy := range samples {
+				dstRow := s.pixels[(baseY+sy)*stride+baseX : (baseY+sy)*stride+baseX+samples]
+				cOff := (sy << s.rowShift) * 4
+				for sx := range samples {
+					o := cOff + sx*4
+					dstRow[sx] = unpackU8RenderColor(cell[o], cell[o+1], cell[o+2], cell[o+3])
+				}
+			}
+		}
+	}
+	s.compactU8 = false
+}
+
+// leavePixelMode 将像素级均匀表面中的已脏行无损展开至双精度像素缓冲并退回行块惰性模式
+func (s *renderSurface) leavePixelMode() {
+	if !s.pixelMode {
+		return
+	}
+	if s.dirtyRows == 0 {
+		s.pixelMode = false
+		s.compactU8 = false
+		return
+	}
+	if s.compactU8 {
+		s.promoteToFloat64()
+	}
+	samples := 1 << s.rowShift
+	stride := s.bounds.Dx()
+	dirty := s.dirtyRows
+	for dirty != 0 {
+		cy := bits.TrailingZeros32(dirty)
+		dirty &^= uint32(1) << uint(cy)
+		sm := s.subMask[cy]
+		baseY := cy << s.rowShift
+		rowBase := cy * s.coarseW
+		for cx := range s.coarseW {
+			if sm&(uint32(1)<<uint(cx)) != 0 {
+				continue
+			}
+			c := s.coarse[rowBase+cx]
+			baseX := cx << s.rowShift
+			isZero := c == (renderColor{})
+			for sy := range samples {
+				dstRow := s.pixels[(baseY+sy)*stride+baseX : (baseY+sy)*stride+baseX+samples]
+				if isZero {
+					clear(dstRow)
+				} else {
+					for sx := range samples {
+						dstRow[sx] = c
+					}
+				}
+			}
+		}
+	}
+	s.pixelMode = false
+	s.compactU8 = false
+}
+
+// paintCellBitMask 在像素级均匀模式下按64位子像素覆盖位图向单个输出像素写入或源叠合成颜色，满格跳过64倍子像素展开
+// 入参: cx 相对输出像素列索引, cy 相对输出像素行索引, bitMask 按sy*samples+sx排布的覆盖位图, fg 已校验预乘前景色, fgIsU8 前景色是否可精确八位表示, fgPack 前景色小端打包字节
+// 返回: error 扩展空间算术溢出错误
+func (s *renderSurface) paintCellBitMask(cx, cy int, bitMask uint64, fg renderColor, fgIsU8 bool, fgPack uint32) error {
+	if bitMask == 0 || fg.a == 0 {
+		return nil
+	}
+	samples := 1 << s.rowShift
+	var fullMask uint64
+	if samples == 8 {
+		fullMask = ^uint64(0)
+	} else {
+		fullMask = (uint64(1) << uint(samples*samples)) - 1
+	}
+	s.ensureCoarseRow(cy)
+	cBit := uint32(1) << uint(cx)
+	cIdx := cy*s.coarseW + cx
+	isSRGB := s.space == renderSRGB
+	if bitMask == fullMask {
+		if fg.a == 1 && (isSRGB || !math.Signbit(fg.r) && !math.Signbit(fg.g) && !math.Signbit(fg.b)) {
+			s.coarse[cIdx] = fg
+			s.subMask[cy] &^= cBit
+			return nil
+		}
+		if s.subMask[cy]&cBit == 0 {
+			rem := 1 - fg.a
+			d := s.coarse[cIdx]
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
+			if !isSRGB && !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			s.coarse[cIdx] = renderColor{r, g, b, a}
+			return nil
+		}
+	}
+	if s.compactU8 && fgIsU8 {
+		if s.subMask[cy]&cBit == 0 {
+			if basePack, ok := exactU8RenderColor(s.coarse[cIdx]); ok {
+				s.expandCellU8With(cx, cy, basePack)
+			} else {
+				s.promoteToFloat64()
+			}
+		}
+		if s.compactU8 {
+			cell := s.cellU8Slice(cx, cy)
+			m := bitMask
+			for m != 0 {
+				idx := bits.TrailingZeros64(m)
+				m &= m - 1
+				binary.LittleEndian.PutUint32(cell[idx*4:], fgPack)
+			}
+			return nil
+		}
+	}
+	if s.compactU8 {
+		s.promoteToFloat64()
+	}
+	if s.subMask[cy]&cBit == 0 {
+		s.expandCellF64(cx, cy)
+	}
+	stride := s.bounds.Dx()
+	baseY := cy << s.rowShift
+	baseX := cx << s.rowShift
+	shift := s.rowShift
+	subMask := samples - 1
+	if fg.a == 1 && (isSRGB || !math.Signbit(fg.r) && !math.Signbit(fg.g) && !math.Signbit(fg.b)) {
+		m := bitMask
+		for m != 0 {
+			idx := bits.TrailingZeros64(m)
+			m &= m - 1
+			s.pixels[(baseY+(idx>>shift))*stride+baseX+(idx&subMask)] = fg
+		}
+		return nil
+	}
+	rem := 1 - fg.a
+	m := bitMask
+	for m != 0 {
+		idx := bits.TrailingZeros64(m)
+		m &= m - 1
+		off := (baseY+(idx>>shift))*stride + baseX + (idx & subMask)
+		d := s.pixels[off]
+		r := fg.r + float64(d.r*rem)
+		g := fg.g + float64(d.g*rem)
+		b := fg.b + float64(d.b*rem)
+		a := fg.a + float64(d.a*rem)
+		if !isSRGB && !finite4(r, g, b, a) {
+			return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+		}
+		s.pixels[off] = renderColor{r, g, b, a}
+	}
+	return nil
+}
+
+// materializeBlock 将指定输出行块从纯色基态物化到像素缓冲并置脏位
+// 入参: b 相对表面起点的输出行块索引
+func (s *renderSurface) materializeBlock(b int) {
+	if s.pixelMode {
+		s.leavePixelMode()
+	}
+	bit := uint32(1) << uint(b)
+	if !s.lazy || s.dirtyRows&bit != 0 {
+		return
+	}
+	stride := s.bounds.Dx()
+	y0 := b << s.rowShift
+	y1 := min(y0+(1<<s.rowShift), s.bounds.Dy())
+	seg := s.pixels[y0*stride : y1*stride]
+	if s.uniform == (renderColor{}) {
+		clear(seg)
+	} else {
+		fillRenderColor(seg, s.uniform)
+	}
+	s.dirtyRows |= bit
+}
+
+// materializeRow 确保指定子像素纵坐标所属行块已物化，调用方须确认表面处于惰性模式
+// 入参: y 全局子像素纵坐标
+func (s *renderSurface) materializeRow(y int) {
+	if s.pixelMode {
+		s.leavePixelMode()
+	}
+	if b := (y - s.minY) >> s.rowShift; s.dirtyRows>>b&1 == 0 {
+		s.materializeBlock(b)
+	}
+}
+
+// materializeRows 将半开子像素纵坐标区间覆盖的未物化行块批量合并填充到像素缓冲
+// 入参: minY 起始子像素纵坐标, maxY 结束子像素纵坐标
+func (s *renderSurface) materializeRows(minY, maxY int) {
+	if s.pixelMode {
+		s.leavePixelMode()
+	}
+	if !s.lazy || minY >= maxY {
+		return
+	}
+	b0 := uint(minY-s.bounds.Min.Y) >> s.rowShift
+	b1 := uint(maxY-1-s.bounds.Min.Y) >> s.rowShift
+	mask := uint32((uint64(1)<<(b1-b0+1) - 1) << b0)
+	missing := mask &^ s.dirtyRows
+	if missing == 0 {
+		return
+	}
+	stride := s.bounds.Dx()
+	height := s.bounds.Dy()
+	isZero := s.uniform == (renderColor{})
+	for missing != 0 {
+		bStart := uint(bits.TrailingZeros32(missing))
+		shifted := missing >> bStart
+		runLen := uint(bits.TrailingZeros32(^shifted))
+		y0 := int(bStart) << s.rowShift
+		y1 := min(int(bStart+runLen)<<s.rowShift, height)
+		seg := s.pixels[y0*stride : y1*stride]
+		if isZero {
+			clear(seg)
+		} else {
+			fillRenderColor(seg, s.uniform)
+		}
+		missing &^= uint32((uint64(1)<<runLen - 1) << bStart)
+	}
+	s.dirtyRows |= mask
+}
+
+// materializeAll 将整个惰性表面的未物化行块全部物化到像素缓冲
+func (s *renderSurface) materializeAll() {
+	s.materializeRows(s.bounds.Min.Y, s.bounds.Max.Y)
+}
+
+// paintBinarySolid 以二值覆盖掩模快速合成已校验纯色画刷，逐比特保持source-over公式
+// 入参: mask 仅含零与满覆盖的二值掩模, fg 已校验的预乘纯色
+// 返回: error 扩展空间溢出错误
+func (s *renderSurface) paintBinarySolid(mask *image.Alpha, fg renderColor) error {
+	if fg.a == 0 {
+		return nil
+	}
+	bounds := s.bounds.Intersect(mask.Bounds())
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	if s.pixelMode {
+		samples := 1 << s.rowShift
+		shift := s.rowShift
+		var fgPack uint32
+		fgIsU8 := false
+		if s.compactU8 {
+			fgPack, fgIsU8 = exactU8RenderColor(fg)
+		}
+		cy0 := (bounds.Min.Y - s.bounds.Min.Y) >> shift
+		cy1 := ((bounds.Max.Y - 1 - s.bounds.Min.Y) >> shift) + 1
+		cx0 := (bounds.Min.X - s.bounds.Min.X) >> shift
+		cx1 := ((bounds.Max.X - 1 - s.bounds.Min.X) >> shift) + 1
+		for cy := cy0; cy < cy1; cy++ {
+			gy0 := s.bounds.Min.Y + (cy << shift)
+			for cx := cx0; cx < cx1; cx++ {
+				gx0 := s.bounds.Min.X + (cx << shift)
+				bm := maskCellBitMask(mask, gx0, gy0, bounds, samples)
+				if bm == 0 {
+					continue
+				}
+				if err := s.paintCellBitMask(cx, cy, bm, fg, fgIsU8, fgPack); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	maskColOff := bounds.Min.X - mask.Rect.Min.X
+	rem := 1 - fg.a
+	if s.space == renderSRGB {
+		if fg.a == 1 {
+			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+				mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+				maskRow := mask.Pix[mOff : mOff+width]
+				if s.lazy {
+					if !maskRowNonZero(maskRow) {
+						continue
+					}
+					s.materializeRow(y)
+				}
+				sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+				paintBinarySolidRowOpaque(s.pixels[sOff:sOff+width], maskRow, fg)
+			}
+			return nil
+		}
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+			maskRow := mask.Pix[mOff : mOff+width]
+			if s.lazy {
+				if !maskRowNonZero(maskRow) {
+					continue
+				}
+				s.materializeRow(y)
+			}
+			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+			paintBinarySolidRowBlendSRGB(s.pixels[sOff:sOff+width], maskRow, fg, rem)
+		}
+		return nil
+	}
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+		maskRow := mask.Pix[mOff : mOff+width]
+		if s.lazy {
+			if !maskRowNonZero(maskRow) {
+				continue
+			}
+			s.materializeRow(y)
+		}
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col, alpha := range maskRow {
+			if alpha == 0 {
+				continue
+			}
+			d := dstRow[col]
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
+			if !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			dstRow[col] = renderColor{r, g, b, a}
+		}
+	}
+	return nil
+}
+
+// paintBinaryGradient 以二值覆盖掩模零分配采样并合成渐变画刷
+// 入参: mask 二值覆盖掩模, scale 子像素缩放倍率, sampler 只读渐变采样器
+// 返回: error 采样或合成错误
+func (s *renderSurface) paintBinaryGradient(mask *image.Alpha, scale float64, sampler *gradientSampler) error {
+	bounds := s.bounds.Intersect(mask.Bounds())
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	if s.pixelMode {
+		s.leavePixelMode()
+	}
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	maskColOff := bounds.Min.X - mask.Rect.Min.X
+	isSRGB := s.space == renderSRGB
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+		maskRow := mask.Pix[mOff : mOff+width]
+		if s.lazy {
+			if !maskRowNonZero(maskRow) {
+				continue
+			}
+			s.materializeRow(y)
+		}
+		py := (float64(y) + 0.5) / scale
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col, alpha := range maskRow {
+			if alpha == 0 {
+				continue
+			}
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sampler.sampleRenderColor(Point{px, py}, s.space)
+			if err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			rem := 1 - fg.a
+			d := dstRow[col]
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
+			if !isSRGB && !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			dstRow[col] = renderColor{r, g, b, a}
+		}
+	}
+	return nil
+}
+
+// paintBinaryImage 以二值覆盖掩模与独占缓存采样并合成图像画刷，支持多核并发零竞争运行
+// 入参: mask 二值覆盖掩模, scale 子像素缩放倍率, sampler 图像画刷采样器, cache 工作Goroutine独占缓存, concurrent 是否并发阶段
+// 返回: error 采样或合成错误
+func (s *renderSurface) paintBinaryImage(mask *image.Alpha, scale float64, sampler *imageSampler, cache *imageSampleCache, concurrent bool) error {
+	bounds := s.bounds.Intersect(mask.Bounds())
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	if s.pixelMode && !sampler.filterX && !sampler.filterY && sampler.convert == nil {
+		cache.valid = false
+		samples := 1 << s.rowShift
+		shift := s.rowShift
+		cy0 := (bounds.Min.Y - s.bounds.Min.Y) >> shift
+		cy1 := ((bounds.Max.Y - 1 - s.bounds.Min.Y) >> shift) + 1
+		cx0 := (bounds.Min.X - s.bounds.Min.X) >> shift
+		cx1 := ((bounds.Max.X - 1 - s.bounds.Min.X) >> shift) + 1
+		colCount := cx1 - cx0
+		var cellMasks [32]uint64
+		var rowColors [32]renderColor
+		var xMasks [32]uint8
+		var fullCellMask uint64
+		if samples == 8 {
+			fullCellMask = ^uint64(0)
+		} else {
+			fullCellMask = (uint64(1) << uint(samples*samples)) - 1
+		}
+		for cy := cy0; cy < cy1; cy++ {
+			gy0 := s.bounds.Min.Y + (cy << shift)
+			var activeCols uint32
+			for col := range colCount {
+				gx0 := s.bounds.Min.X + ((cx0 + col) << shift)
+				bm := maskCellBitMask(mask, gx0, gy0, bounds, samples)
+				cellMasks[col] = bm
+				if bm != 0 {
+					activeCols |= uint32(1) << uint(col)
+				}
+			}
+			if activeCols == 0 {
+				continue
+			}
+			if sampler.axisAligned {
+				yMask, anyVis, err := sampler.sampleCenterRowAxisAligned(s.coarseMinY+cy, s.coarseMinX+cx0, s.coarseMinX+cx1, samples, scale, activeCols, rowColors[:colCount], xMasks[:colCount], &cache.jxr)
+				if err != nil {
+					return err
+				}
+				if !anyVis || yMask == 0 {
+					continue
+				}
+				remCols := activeCols
+				for remCols != 0 {
+					col := bits.TrailingZeros32(remCols)
+					remCols &= remCols - 1
+					xm := xMasks[col]
+					if xm == 0 {
+						continue
+					}
+					fg := rowColors[col]
+					if fg.a == 0 {
+						continue
+					}
+					bm := cellMasks[col] & axisProductBitMask(xm, yMask, samples)
+					if bm == 0 {
+						continue
+					}
+					var fgPack uint32
+					fgIsU8 := false
+					if s.compactU8 && bm != fullCellMask {
+						fgPack, fgIsU8 = exactU8RenderColor(fg)
+					}
+					if err := s.paintCellBitMask(cx0+col, cy, bm, fg, fgIsU8, fgPack); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			remCols := activeCols
+			for remCols != 0 {
+				col := bits.TrailingZeros32(remCols)
+				remCols &= remCols - 1
+				fg, visMask, allVis, anyVis, err := sampler.sampleOutputPixelRotated(s.coarseMinX+cx0+col, s.coarseMinY+cy, samples, scale, &cache.jxr)
+				if err != nil {
+					return err
+				}
+				if !anyVis || fg.a == 0 {
+					continue
+				}
+				bm := cellMasks[col]
+				if !allVis {
+					bm &= visMask
+				}
+				if bm == 0 {
+					continue
+				}
+				var fgPack uint32
+				fgIsU8 := false
+				if s.compactU8 && bm != fullCellMask {
+					fgPack, fgIsU8 = exactU8RenderColor(fg)
+				}
+				if err := s.paintCellBitMask(cx0+col, cy, bm, fg, fgIsU8, fgPack); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if s.pixelMode {
+		s.leavePixelMode()
+	}
+	cache.valid = false
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	maskColOff := bounds.Min.X - mask.Rect.Min.X
+	isSRGB := s.space == renderSRGB
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+		maskRow := mask.Pix[mOff : mOff+width]
+		if s.lazy {
+			if !maskRowNonZero(maskRow) {
+				continue
+			}
+			s.materializeRow(y)
+		}
+		py := (float64(y) + 0.5) / scale
+		cy := math.Floor(py) + 0.5
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col, alpha := range maskRow {
+			if alpha == 0 {
+				continue
+			}
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sampler.sampleAtCached(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, cache, concurrent)
+			if err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			rem := 1 - fg.a
+			d := dstRow[col]
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
+			if !isSRGB && !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			dstRow[col] = renderColor{r, g, b, a}
+		}
+	}
+	return nil
+}
+
+// paintBinarySample 以二值覆盖掩模无锁采样通用画刷并合成
+// 入参: mask 二值覆盖掩模, scale 子像素缩放倍率, sample 颜色采样器
+// 返回: error 采样或合成错误
+func (s *renderSurface) paintBinarySample(mask *image.Alpha, scale float64, sample sceneSample) error {
+	bounds := s.bounds.Intersect(mask.Bounds())
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	if s.pixelMode {
+		s.leavePixelMode()
+	}
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	maskColOff := bounds.Min.X - mask.Rect.Min.X
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+		maskRow := mask.Pix[mOff : mOff+width]
+		if s.lazy {
+			if !maskRowNonZero(maskRow) {
+				continue
+			}
+			s.materializeRow(y)
+		}
+		py := (float64(y) + 0.5) / scale
+		cy := math.Floor(py) + 0.5
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col, alpha := range maskRow {
+			if alpha == 0 {
+				continue
+			}
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sample(Point{px, py}, Point{math.Floor(px) + 0.5, cy})
+			if err != nil {
+				return err
+			}
+			if err := fg.validate(); err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			pixel, err := renderSourceOver(fg, dstRow[col])
+			if err != nil {
+				return err
+			}
+			dstRow[col] = pixel
+		}
+	}
+	return nil
+}
+
+// paintBinarySampleCached 以二值覆盖掩模和工作Goroutine独占缓存无锁采样通用画刷并合成
+// 入参: mask 二值覆盖掩模, scale 子像素缩放倍率, sample 带缓存的颜色采样器, cache 工作Goroutine独占缓存
+// 返回: error 采样或合成错误
+func (s *renderSurface) paintBinarySampleCached(mask *image.Alpha, scale float64, sample sceneSampleCached, cache *imageSampleCache) error {
+	bounds := s.bounds.Intersect(mask.Bounds())
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	if s.pixelMode {
+		s.leavePixelMode()
+	}
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	maskColOff := bounds.Min.X - mask.Rect.Min.X
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+		maskRow := mask.Pix[mOff : mOff+width]
+		if s.lazy {
+			if !maskRowNonZero(maskRow) {
+				continue
+			}
+			s.materializeRow(y)
+		}
+		py := (float64(y) + 0.5) / scale
+		cy := math.Floor(py) + 0.5
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col, alpha := range maskRow {
+			if alpha == 0 {
+				continue
+			}
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sample(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, cache)
+			if err != nil {
+				return err
+			}
+			if err := fg.validate(); err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			pixel, err := renderSourceOver(fg, dstRow[col])
+			if err != nil {
+				return err
+			}
+			dstRow[col] = pixel
+		}
+	}
+	return nil
+}
+
+// fillRectSolid 对轴对齐子像素矩形无掩模直接填充或源叠合成已校验纯色画刷
+// 入参: rect 子像素填充范围, fg 已校验的预乘纯色
+// 返回: error 扩展空间溢出错误
+func (s *renderSurface) fillRectSolid(rect image.Rectangle, fg renderColor) error {
+	if fg.a == 0 {
+		return nil
+	}
+	bounds := s.bounds.Intersect(rect)
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	if s.lazy && bounds == s.bounds {
+		if fg.a == 1 && (s.space == renderSRGB || !math.Signbit(fg.r) && !math.Signbit(fg.g) && !math.Signbit(fg.b)) {
+			s.uniform = fg
+			s.dirtyRows = 0
+			if s.pixelMode && s.space == renderSRGB {
+				_, s.compactU8 = exactU8RenderColor(fg)
+			}
+			return nil
+		}
+		if s.dirtyRows == 0 {
+			rem := 1 - fg.a
+			d := s.uniform
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
+			if s.space != renderSRGB && !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			s.uniform = renderColor{r, g, b, a}
+			if s.pixelMode && s.space == renderSRGB {
+				_, s.compactU8 = exactU8RenderColor(s.uniform)
+			}
+			return nil
+		}
+	}
+	if s.pixelMode {
+		samples := 1 << s.rowShift
+		shift := s.rowShift
+		var fgPack uint32
+		fgIsU8 := false
+		if s.compactU8 {
+			fgPack, fgIsU8 = exactU8RenderColor(fg)
+		}
+		cy0 := (bounds.Min.Y - s.bounds.Min.Y) >> shift
+		cy1 := ((bounds.Max.Y - 1 - s.bounds.Min.Y) >> shift) + 1
+		cx0 := (bounds.Min.X - s.bounds.Min.X) >> shift
+		cx1 := ((bounds.Max.X - 1 - s.bounds.Min.X) >> shift) + 1
+		fullRowX := bounds.Min.X == s.bounds.Min.X && bounds.Max.X == s.bounds.Max.X
+		opaqueOverwrite := fg.a == 1 && (s.space == renderSRGB || !math.Signbit(fg.r) && !math.Signbit(fg.g) && !math.Signbit(fg.b))
+		for cy := cy0; cy < cy1; cy++ {
+			gy0 := s.bounds.Min.Y + (cy << shift)
+			sy0 := max(bounds.Min.Y, gy0) - gy0
+			sy1 := min(bounds.Max.Y, gy0+samples) - gy0
+			if sy0 == 0 && sy1 == samples && fullRowX && opaqueOverwrite {
+				fillRenderColor(s.coarse[cy*s.coarseW:(cy+1)*s.coarseW], fg)
+				s.subMask[cy] = 0
+				s.dirtyRows |= uint32(1) << uint(cy)
+				continue
+			}
+			yMask := rectAxisMask(sy0, sy1)
+			for cx := cx0; cx < cx1; cx++ {
+				gx0 := s.bounds.Min.X + (cx << shift)
+				sx0 := max(bounds.Min.X, gx0) - gx0
+				sx1 := min(bounds.Max.X, gx0+samples) - gx0
+				bm := axisProductBitMask(rectAxisMask(sx0, sx1), yMask, samples)
+				if err := s.paintCellBitMask(cx, cy, bm, fg, fgIsU8, fgPack); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	surfStride := s.bounds.Dx()
+	if s.lazy && fg.a == 1 && s.space == renderSRGB && bounds.Min.X == s.bounds.Min.X && bounds.Max.X == s.bounds.Max.X {
+		blockH := 1 << s.rowShift
+		relY0 := bounds.Min.Y - s.bounds.Min.Y
+		relY1 := bounds.Max.Y - s.bounds.Min.Y
+		if relY0&(blockH-1) != 0 {
+			s.materializeRow(bounds.Min.Y)
+		}
+		if relY1 < s.bounds.Dy() && relY1&(blockH-1) != 0 {
+			s.materializeRow(bounds.Max.Y - 1)
+		}
+		b0 := uint(relY0) >> s.rowShift
+		b1 := uint(relY1-1) >> s.rowShift
+		s.dirtyRows |= uint32((uint64(1)<<(b1-b0+1) - 1) << b0)
+		fillRenderColor(s.pixels[relY0*surfStride:relY1*surfStride], fg)
+		return nil
+	}
+	if s.lazy {
+		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
+	}
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	rem := 1 - fg.a
+	if s.space == renderSRGB {
+		if fg.a == 1 {
+			for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+				sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+				fillRenderColor(s.pixels[sOff:sOff+width], fg)
+			}
+			return nil
+		}
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+			blendSolidRowSRGB(s.pixels[sOff:sOff+width], fg, rem)
+		}
+		return nil
+	}
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col, d := range dstRow {
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
+			if !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			dstRow[col] = renderColor{r, g, b, a}
+		}
+	}
+	return nil
+}
+
+// fillRectGradient 对轴对齐子像素矩形无掩模采样并合成渐变画刷
+// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sampler 只读渐变采样器
+// 返回: error 采样或合成错误
+func (s *renderSurface) fillRectGradient(rect image.Rectangle, scale float64, sampler *gradientSampler) error {
+	bounds := s.bounds.Intersect(rect)
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	if s.pixelMode {
+		s.leavePixelMode()
+	}
+	if s.lazy {
+		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
+	}
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	isSRGB := s.space == renderSRGB
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		py := (float64(y) + 0.5) / scale
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col := range width {
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sampler.sampleRenderColor(Point{px, py}, s.space)
+			if err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			rem := 1 - fg.a
+			d := dstRow[col]
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
+			if !isSRGB && !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			dstRow[col] = renderColor{r, g, b, a}
+		}
+	}
+	return nil
+}
+
+// fillRectImage 对轴对齐子像素矩形无掩模采样并合成图像画刷
+// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sampler 图像画刷采样器, cache 工作Goroutine独占缓存, concurrent 是否并发阶段
+// 返回: error 采样或合成错误
+func (s *renderSurface) fillRectImage(rect image.Rectangle, scale float64, sampler *imageSampler, cache *imageSampleCache, concurrent bool) error {
+	bounds := s.bounds.Intersect(rect)
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	if s.pixelMode && !sampler.filterX && !sampler.filterY && sampler.convert == nil {
+		cache.valid = false
+		samples := 1 << s.rowShift
+		shift := s.rowShift
+		cy0 := (bounds.Min.Y - s.bounds.Min.Y) >> shift
+		cy1 := ((bounds.Max.Y - 1 - s.bounds.Min.Y) >> shift) + 1
+		cx0 := (bounds.Min.X - s.bounds.Min.X) >> shift
+		cx1 := ((bounds.Max.X - 1 - s.bounds.Min.X) >> shift) + 1
+		colCount := cx1 - cx0
+		var fullCellMask uint64
+		if samples == 8 {
+			fullCellMask = ^uint64(0)
+		} else {
+			fullCellMask = (uint64(1) << uint(samples*samples)) - 1
+		}
+		if sampler.axisAligned {
+			var rowColors [32]renderColor
+			var xMasks [32]uint8
+			activeCols := uint32((uint64(1) << uint(colCount)) - 1)
+			fullAxisMask := uint8((1 << uint(samples)) - 1)
+			fullRowX := bounds.Min.X == s.bounds.Min.X+(cx0<<shift) && bounds.Max.X == s.bounds.Min.X+(cx1<<shift)
+			for cy := cy0; cy < cy1; cy++ {
+				gy0 := s.bounds.Min.Y + (cy << shift)
+				sy0 := max(bounds.Min.Y, gy0) - gy0
+				sy1 := min(bounds.Max.Y, gy0+samples) - gy0
+				rectYMask := rectAxisMask(sy0, sy1)
+				yMask, anyVis, err := sampler.sampleCenterRowAxisAligned(s.coarseMinY+cy, s.coarseMinX+cx0, s.coarseMinX+cx1, samples, scale, activeCols, rowColors[:colCount], xMasks[:colCount], &cache.jxr)
+				if err != nil {
+					return err
+				}
+				if !anyVis {
+					continue
+				}
+				effY := yMask & rectYMask
+				if effY == 0 {
+					continue
+				}
+				if effY == fullAxisMask && fullRowX {
+					for col := range colCount {
+						xm := xMasks[col]
+						if xm == 0 {
+							continue
+						}
+						fg := rowColors[col]
+						if fg.a == 0 {
+							continue
+						}
+						cx := cx0 + col
+						if xm == fullAxisMask && fg.a == 1 && (s.space == renderSRGB || !math.Signbit(fg.r) && !math.Signbit(fg.g) && !math.Signbit(fg.b)) {
+							s.ensureCoarseRow(cy)
+							s.coarse[cy*s.coarseW+cx] = fg
+							s.subMask[cy] &^= uint32(1) << uint(cx)
+							continue
+						}
+						bm := axisProductBitMask(xm, effY, samples)
+						var fgPack uint32
+						fgIsU8 := false
+						if s.compactU8 && bm != fullCellMask {
+							fgPack, fgIsU8 = exactU8RenderColor(fg)
+						}
+						if err := s.paintCellBitMask(cx, cy, bm, fg, fgIsU8, fgPack); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+				for col := range colCount {
+					xm := xMasks[col]
+					if xm == 0 {
+						continue
+					}
+					fg := rowColors[col]
+					if fg.a == 0 {
+						continue
+					}
+					cx := cx0 + col
+					gx0 := s.bounds.Min.X + (cx << shift)
+					sx0 := max(bounds.Min.X, gx0) - gx0
+					sx1 := min(bounds.Max.X, gx0+samples) - gx0
+					effX := xm & rectAxisMask(sx0, sx1)
+					if effX == 0 {
+						continue
+					}
+					bm := axisProductBitMask(effX, effY, samples)
+					var fgPack uint32
+					fgIsU8 := false
+					if s.compactU8 && bm != fullCellMask {
+						fgPack, fgIsU8 = exactU8RenderColor(fg)
+					}
+					if err := s.paintCellBitMask(cx, cy, bm, fg, fgIsU8, fgPack); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		for cy := cy0; cy < cy1; cy++ {
+			gy0 := s.bounds.Min.Y + (cy << shift)
+			sy0 := max(bounds.Min.Y, gy0) - gy0
+			sy1 := min(bounds.Max.Y, gy0+samples) - gy0
+			rectYMask := rectAxisMask(sy0, sy1)
+			for cx := cx0; cx < cx1; cx++ {
+				fg, visMask, allVis, anyVis, err := sampler.sampleOutputPixelRotated(s.coarseMinX+cx, s.coarseMinY+cy, samples, scale, &cache.jxr)
+				if err != nil {
+					return err
+				}
+				if !anyVis || fg.a == 0 {
+					continue
+				}
+				gx0 := s.bounds.Min.X + (cx << shift)
+				sx0 := max(bounds.Min.X, gx0) - gx0
+				sx1 := min(bounds.Max.X, gx0+samples) - gx0
+				bm := axisProductBitMask(rectAxisMask(sx0, sx1), rectYMask, samples)
+				if !allVis {
+					bm &= visMask
+				}
+				if bm == 0 {
+					continue
+				}
+				var fgPack uint32
+				fgIsU8 := false
+				if s.compactU8 && bm != fullCellMask {
+					fgPack, fgIsU8 = exactU8RenderColor(fg)
+				}
+				if err := s.paintCellBitMask(cx, cy, bm, fg, fgIsU8, fgPack); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if s.pixelMode {
+		s.leavePixelMode()
+	}
+	if s.lazy {
+		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
+	}
+	cache.valid = false
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	isSRGB := s.space == renderSRGB
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		py := (float64(y) + 0.5) / scale
+		cy := math.Floor(py) + 0.5
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col := range width {
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sampler.sampleAtCached(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, cache, concurrent)
+			if err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			rem := 1 - fg.a
+			d := dstRow[col]
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
+			if !isSRGB && !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			dstRow[col] = renderColor{r, g, b, a}
+		}
+	}
+	return nil
+}
+
+// fillRectSample 对轴对齐子像素矩形无掩模无锁采样通用画刷并合成
+// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sample 颜色采样器
+// 返回: error 采样或合成错误
+func (s *renderSurface) fillRectSample(rect image.Rectangle, scale float64, sample sceneSample) error {
+	bounds := s.bounds.Intersect(rect)
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	if s.pixelMode {
+		s.leavePixelMode()
+	}
+	if s.lazy {
+		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
+	}
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		py := (float64(y) + 0.5) / scale
+		cy := math.Floor(py) + 0.5
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col := range width {
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sample(Point{px, py}, Point{math.Floor(px) + 0.5, cy})
+			if err != nil {
+				return err
+			}
+			if err := fg.validate(); err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			pixel, err := renderSourceOver(fg, dstRow[col])
+			if err != nil {
+				return err
+			}
+			dstRow[col] = pixel
+		}
+	}
+	return nil
+}
+
+// fillRectSampleCached 对轴对齐子像素矩形无掩模并使用独占缓存无锁采样通用画刷并合成
+// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sample 带缓存的颜色采样器, cache 工作Goroutine独占缓存
+// 返回: error 采样或合成错误
+func (s *renderSurface) fillRectSampleCached(rect image.Rectangle, scale float64, sample sceneSampleCached, cache *imageSampleCache) error {
+	bounds := s.bounds.Intersect(rect)
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	if s.pixelMode {
+		s.leavePixelMode()
+	}
+	if s.lazy {
+		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
+	}
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		py := (float64(y) + 0.5) / scale
+		cy := math.Floor(py) + 0.5
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col := range width {
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sample(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, cache)
+			if err != nil {
+				return err
+			}
+			if err := fg.validate(); err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			pixel, err := renderSourceOver(fg, dstRow[col])
+			if err != nil {
+				return err
+			}
+			dstRow[col] = pixel
+		}
+	}
+	return nil
+}
+
+// fillRectVisualTile 对轴对齐子像素矩形直接合成无锁预光栅化单瓦片视觉画刷，轴对齐逆变换按列预计算瓦片横坐标
+// 入参: rect 子像素填充范围, scale 子像素缩放倍率, sampler 预光栅化单瓦片视觉采样器
+// 返回: error 坐标、取消或合成溢出错误
+func (s *renderSurface) fillRectVisualTile(rect image.Rectangle, scale float64, sampler *visualTileSampler) error {
+	bounds := s.bounds.Intersect(rect)
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	if s.pixelMode {
+		s.leavePixelMode()
+	}
+	inv := sampler.inverse
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	isSRGB := s.space == renderSRGB
+	if inv.B == 0 && inv.C == 0 {
+		var txStack [256]int
+		txMap := txStack[:]
+		if width > len(txMap) {
+			txMap = make([]int, width)
+		}
+		flipX := sampler.tile == TileFlipX || sampler.tile == TileFlipXY
+		flipY := sampler.tile == TileFlipY || sampler.tile == TileFlipXY
+		tileW, tileH := sampler.tileW, sampler.tileH
+		tileWF, tileHF := float64(tileW), float64(tileH)
+		vx, vw := sampler.viewport.X, sampler.viewport.Width
+		vy, vh := sampler.viewport.Y, sampler.viewport.Height
+		hasRowEmpty := len(sampler.rowEmpty) == tileH
+		for col := range width {
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			u := (inv.A*px + inv.E - vx) / vw
+			if !finite1(u) {
+				return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+			}
+			if math.Abs(u) >= 1<<52 {
+				return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
+			}
+			c := math.Floor(u)
+			u -= c
+			if flipX && int64(c)&1 != 0 {
+				u = 1 - u
+			}
+			tx := int(math.Floor(u * tileWF))
+			if tx < 0 {
+				tx = 0
+			} else if tx >= tileW {
+				tx = tileW - 1
+			}
+			txMap[col] = tx
+		}
+		var srcStack [256]renderColor
+		srcBuf := srcStack[:]
+		if width > len(srcBuf) {
+			srcBuf = make([]renderColor, width)
+		}
+		if s.lazy && isSRGB {
+			b0 := uint(bounds.Min.Y-s.bounds.Min.Y) >> s.rowShift
+			b1 := uint(bounds.Max.Y-1-s.bounds.Min.Y) >> s.rowShift
+			surfH := s.bounds.Dy()
+			d := s.uniform
+			dZero := d == (renderColor{})
+			var tyBuf [8]int
+			for b := b0; b <= b1; b++ {
+				by0 := s.bounds.Min.Y + int(b)<<s.rowShift
+				by1 := s.bounds.Min.Y + min(int(b+1)<<s.rowShift, surfH)
+				ry0 := max(bounds.Min.Y, by0)
+				ry1 := min(bounds.Max.Y, by1)
+				anyNonEmpty := false
+				for y := ry0; y < ry1; y++ {
+					if sampler.renderer.concurrent {
+						if sampler.renderer.cancelled.Load() {
+							return context.Canceled
+						}
+					} else if sampler.renderer.options.context != nil {
+						if err := sampler.renderer.options.context.Err(); err != nil {
+							return err
+						}
+					}
+					py := (float64(y) + 0.5) / scale
+					v := (inv.D*py + inv.F - vy) / vh
+					if !finite1(v) {
+						return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+					}
+					if math.Abs(v) >= 1<<52 {
+						return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
+					}
+					rowIdx := math.Floor(v)
+					v -= rowIdx
+					if flipY && int64(rowIdx)&1 != 0 {
+						v = 1 - v
+					}
+					ty := int(math.Floor(v * tileHF))
+					if ty < 0 {
+						ty = 0
+					} else if ty >= tileH {
+						ty = tileH - 1
+					}
+					tyBuf[y-ry0] = ty
+					if !hasRowEmpty || !sampler.rowEmpty[ty] {
+						anyNonEmpty = true
+					}
+				}
+				if !anyNonEmpty {
+					continue
+				}
+				bit := uint32(1) << b
+				if s.dirtyRows&bit == 0 && width == surfStride && ry0 == by0 && ry1 == by1 {
+					prevTy := -1
+					var prevRow []renderColor
+					for y := ry0; y < ry1; y++ {
+						ty := tyBuf[y-ry0]
+						sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+						dstRow := s.pixels[sOff : sOff+width]
+						if hasRowEmpty && sampler.rowEmpty[ty] {
+							if dZero {
+								clear(dstRow)
+							} else {
+								fillRenderColor(dstRow, d)
+							}
+							continue
+						}
+						if ty == prevTy {
+							copy(dstRow, prevRow)
+							continue
+						}
+						cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
+						if dZero {
+							for col := range width {
+								fg := cellRow[txMap[col]]
+								if fg.a == 0 {
+									dstRow[col] = d
+								} else {
+									dstRow[col] = fg
+								}
+							}
+						} else {
+							var lastFg, lastRes renderColor
+							hasLast := false
+							for col := range width {
+								fg := cellRow[txMap[col]]
+								if fg.a == 0 {
+									dstRow[col] = d
+									continue
+								}
+								if fg.a == 1 {
+									dstRow[col] = fg
+									continue
+								}
+								if hasLast && fg == lastFg {
+									dstRow[col] = lastRes
+									continue
+								}
+								rem := 1 - fg.a
+								res := renderColor{fg.r + float64(d.r*rem), fg.g + float64(d.g*rem), fg.b + float64(d.b*rem), fg.a + float64(d.a*rem)}
+								lastFg = fg
+								lastRes = res
+								hasLast = true
+								dstRow[col] = res
+							}
+						}
+						prevTy = ty
+						prevRow = dstRow
+					}
+					s.dirtyRows |= bit
+					continue
+				}
+				if s.dirtyRows&bit == 0 {
+					s.materializeBlock(int(b))
+				}
+				for y := ry0; y < ry1; y++ {
+					ty := tyBuf[y-ry0]
+					if hasRowEmpty && sampler.rowEmpty[ty] {
+						continue
+					}
+					cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
+					sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+					dstRow := s.pixels[sOff : sOff+width]
+					for col := range width {
+						srcBuf[col] = cellRow[txMap[col]]
+					}
+					sourceOverRowSRGB(dstRow, srcBuf[:width])
+				}
+			}
+			return nil
+		}
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			if sampler.renderer.concurrent {
+				if sampler.renderer.cancelled.Load() {
+					return context.Canceled
+				}
+			} else if sampler.renderer.options.context != nil {
+				if err := sampler.renderer.options.context.Err(); err != nil {
+					return err
+				}
+			}
+			py := (float64(y) + 0.5) / scale
+			v := (inv.D*py + inv.F - vy) / vh
+			if !finite1(v) {
+				return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+			}
+			if math.Abs(v) >= 1<<52 {
+				return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
+			}
+			rowIdx := math.Floor(v)
+			v -= rowIdx
+			if flipY && int64(rowIdx)&1 != 0 {
+				v = 1 - v
+			}
+			ty := int(math.Floor(v * tileHF))
+			if ty < 0 {
+				ty = 0
+			} else if ty >= tileH {
+				ty = tileH - 1
+			}
+			if hasRowEmpty && sampler.rowEmpty[ty] {
+				continue
+			}
+			if s.lazy {
+				s.materializeRow(y)
+			}
+			cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
+			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+			dstRow := s.pixels[sOff : sOff+width]
+			if isSRGB {
+				for col := range width {
+					srcBuf[col] = cellRow[txMap[col]]
+				}
+				sourceOverRowSRGB(dstRow, srcBuf[:width])
+				continue
+			}
+			for col := range width {
+				fg := cellRow[txMap[col]]
+				if fg.a == 0 {
+					continue
+				}
+				if fg.a == 1 {
+					dstRow[col] = fg
+					continue
+				}
+				rem := 1 - fg.a
+				d := dstRow[col]
+				r := fg.r + float64(d.r*rem)
+				g := fg.g + float64(d.g*rem)
+				b := fg.b + float64(d.b*rem)
+				a := fg.a + float64(d.a*rem)
+				if !finite4(r, g, b, a) {
+					return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+				}
+				dstRow[col] = renderColor{r, g, b, a}
+			}
+		}
+		return nil
+	}
+	if s.lazy {
+		s.materializeRows(bounds.Min.Y, bounds.Max.Y)
+	}
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		py := (float64(y) + 0.5) / scale
+		cy := math.Floor(py) + 0.5
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col := range width {
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sampler.sampleCached(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, nil)
+			if err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			rem := 1 - fg.a
+			d := dstRow[col]
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
+			if !isSRGB && !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			dstRow[col] = renderColor{r, g, b, a}
+		}
+	}
+	return nil
+}
+
+// paintBinaryVisualTile 以二值覆盖掩模直接合成无锁预光栅化单瓦片视觉画刷，消除重复颜色校验与闭包开销
+// 入参: mask 二值覆盖掩模, scale 子像素缩放倍率, sampler 预光栅化单瓦片视觉采样器
+// 返回: error 坐标、取消或合成溢出错误
+func (s *renderSurface) paintBinaryVisualTile(mask *image.Alpha, scale float64, sampler *visualTileSampler) error {
+	bounds := s.bounds.Intersect(mask.Bounds())
+	width := bounds.Dx()
+	if width <= 0 || bounds.Dy() <= 0 {
+		return nil
+	}
+	if s.pixelMode {
+		s.leavePixelMode()
+	}
+	inv := sampler.inverse
+	surfStride := s.bounds.Dx()
+	surfColOff := bounds.Min.X - s.bounds.Min.X
+	maskColOff := bounds.Min.X - mask.Rect.Min.X
+	isSRGB := s.space == renderSRGB
+	if inv.B == 0 && inv.C == 0 {
+		var txStack [256]int
+		txMap := txStack[:]
+		if width > len(txMap) {
+			txMap = make([]int, width)
+		}
+		flipX := sampler.tile == TileFlipX || sampler.tile == TileFlipXY
+		flipY := sampler.tile == TileFlipY || sampler.tile == TileFlipXY
+		tileW, tileH := sampler.tileW, sampler.tileH
+		tileWF, tileHF := float64(tileW), float64(tileH)
+		vx, vw := sampler.viewport.X, sampler.viewport.Width
+		vy, vh := sampler.viewport.Y, sampler.viewport.Height
+		hasRowEmpty := len(sampler.rowEmpty) == tileH
+		for col := range width {
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			u := (inv.A*px + inv.E - vx) / vw
+			if !finite1(u) {
+				return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+			}
+			if math.Abs(u) >= 1<<52 {
+				return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
+			}
+			c := math.Floor(u)
+			u -= c
+			if flipX && int64(c)&1 != 0 {
+				u = 1 - u
+			}
+			tx := int(math.Floor(u * tileWF))
+			if tx < 0 {
+				tx = 0
+			} else if tx >= tileW {
+				tx = tileW - 1
+			}
+			txMap[col] = tx
+		}
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			if sampler.renderer.concurrent {
+				if sampler.renderer.cancelled.Load() {
+					return context.Canceled
+				}
+			} else if sampler.renderer.options.context != nil {
+				if err := sampler.renderer.options.context.Err(); err != nil {
+					return err
+				}
+			}
+			py := (float64(y) + 0.5) / scale
+			v := (inv.D*py + inv.F - vy) / vh
+			if !finite1(v) {
+				return fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+			}
+			if math.Abs(v) >= 1<<52 {
+				return fmt.Errorf("%w: visual tile phase precision", ErrLimit)
+			}
+			rowIdx := math.Floor(v)
+			v -= rowIdx
+			if flipY && int64(rowIdx)&1 != 0 {
+				v = 1 - v
+			}
+			ty := int(math.Floor(v * tileHF))
+			if ty < 0 {
+				ty = 0
+			} else if ty >= tileH {
+				ty = tileH - 1
+			}
+			if hasRowEmpty && sampler.rowEmpty[ty] {
+				continue
+			}
+			mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+			maskRow := mask.Pix[mOff : mOff+width]
+			if s.lazy {
+				if !maskRowNonZero(maskRow) {
+					continue
+				}
+				s.materializeRow(y)
+			}
+			cellRow := sampler.cells[ty*tileW : (ty+1)*tileW]
+			sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+			dstRow := s.pixels[sOff : sOff+width]
+			for col, alpha := range maskRow {
+				if alpha == 0 {
+					continue
+				}
+				fg := cellRow[txMap[col]]
+				if fg.a == 0 {
+					continue
+				}
+				if fg.a == 1 {
+					dstRow[col] = fg
+					continue
+				}
+				rem := 1 - fg.a
+				d := dstRow[col]
+				r := fg.r + float64(d.r*rem)
+				g := fg.g + float64(d.g*rem)
+				b := fg.b + float64(d.b*rem)
+				a := fg.a + float64(d.a*rem)
+				if !isSRGB && !finite4(r, g, b, a) {
+					return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+				}
+				dstRow[col] = renderColor{r, g, b, a}
+			}
+		}
+		return nil
+	}
+	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
+		maskRow := mask.Pix[mOff : mOff+width]
+		if s.lazy {
+			if !maskRowNonZero(maskRow) {
+				continue
+			}
+			s.materializeRow(y)
+		}
+		py := (float64(y) + 0.5) / scale
+		cy := math.Floor(py) + 0.5
+		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
+		dstRow := s.pixels[sOff : sOff+width]
+		for col, alpha := range maskRow {
+			if alpha == 0 {
+				continue
+			}
+			px := (float64(bounds.Min.X+col) + 0.5) / scale
+			fg, err := sampler.sampleCached(Point{px, py}, Point{math.Floor(px) + 0.5, cy}, nil)
+			if err != nil {
+				return err
+			}
+			if fg.a == 0 {
+				continue
+			}
+			rem := 1 - fg.a
+			d := dstRow[col]
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
+			if !isSRGB && !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			dstRow[col] = renderColor{r, g, b, a}
+		}
+	}
+	return nil
+}
+
+// profile 按定义部件解析ICC引用，在解压前检查内容类型和字节预算
+// 入参: part 定义部件, uri 配置文件引用
+// 返回: *iccProfile 只读配置文件, error 引用、封装或资源错误
+func (c *sceneColorCache) profile(part, uri string) (result *iccProfile, err error) {
+	result, _, err = c.profileUsability(part, uri, nil)
+	return result, err
+}
+
+// cacheProfile 将已读ICC字节计入预算并缓存解析结果，失败也占用配置文件名额
+// 入参: key 已规范化缓存键, data 已通过字节预算检查的完整ICC
+// 返回: *iccProfile 只读配置文件, error 原始ICC解析错误
+func (c *sceneColorCache) cacheProfile(key string, data []byte) (*iccProfile, error) {
+	c.bytes -= int64(len(data))
+	profile, err := parseICCProfile(data)
+	if err != nil {
+		if c.profileErrors == nil {
+			c.profileErrors = make(map[string]error)
+		}
+		c.profileErrors[key] = err
+		return nil, err
+	}
+	c.profiles[key] = profile
+	return profile, nil
+}
+
+// profileUsability 共用关联ICC的引用、预算、缓存和读取路径，仅对ICC解析失败标记不可用
+// 入参: part 定义部件, uri 配置文件引用, ctx 可选取消Context
+// 返回: *iccProfile 只读配置文件, bool 是否为ICC内容不可用, error 引用、读取或解析错误
+func (c *sceneColorCache) profileUsability(part, uri string, ctx context.Context) (result *iccProfile, unusable bool, err error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, false, err
+	}
+	part, err = resolvePart(part, uri)
+	if err != nil {
+		return nil, false, err
+	}
+	return c.profileResolved(part, ctx)
+}
+
+// profileResolved 按已规范化部件名称读取并缓存ICC，供配置查询与转换查找复用
+// 入参: part 已解析的规范化部件名, ctx 可选取消Context
+// 返回: *iccProfile 只读配置文件, bool 是否为ICC内容不可用, error 读取或解析错误
+func (c *sceneColorCache) profileResolved(part string, ctx context.Context) (result *iccProfile, unusable bool, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	defer func() {
+		if err != nil {
+			err = wrapPartError(part, "", err)
+		}
+	}()
+	key := strings.ToLower(part)
+	if value := c.profiles[key]; value != nil {
+		return value, false, nil
+	}
+	if err := c.profileErrors[key]; err != nil {
+		return nil, colorProfileUnusable(err), err
+	}
+	if len(c.profiles)+len(c.profileErrors) >= c.maxProfiles {
+		return nil, false, fmt.Errorf("%w: render color profile count", ErrLimit)
+	}
+	if c.shared != nil && c.pkg != nil && c.pkg.beforeRead == nil && c.pkg.open == nil && c.pkg.cache == nil {
+		entry, loadErr := c.shared.loadPart(ctx, c.pkg, part, c.bytes)
+		if loadErr != nil {
+			return nil, false, loadErr
+		}
+		c.bytes -= entry.rawBytes
+		if entry.profileErr != nil {
+			if c.profileErrors == nil {
+				c.profileErrors = make(map[string]error)
+			}
+			c.profileErrors[key] = entry.profileErr
+			return nil, entry.unusable, entry.profileErr
+		}
+		c.profiles[key] = entry.profile
+		return entry.profile, false, nil
+	}
+	size, err := c.pkg.partSize(key)
+	if err != nil {
+		return nil, false, err
+	}
+	if c.bytes < 0 || size > uint64(c.bytes) {
+		return nil, false, fmt.Errorf("%w: render color profile byte budget", ErrLimit)
+	}
+	media, err := c.pkg.contentType(part)
+	if err != nil {
+		return nil, false, err
+	}
+	if !requiredResourceMedia(requiredProfile, media) {
+		return nil, false, fmt.Errorf("%w: color profile content type %q", ErrInvalid, media)
+	}
+	data, err := c.pkg.readPart(part)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := checkContext(ctx); err != nil {
+		c.bytes -= int64(len(data))
+		return nil, false, err
+	}
+	profile, err := c.cacheProfile(key, data)
+	if err != nil {
+		return nil, colorProfileUnusable(err), err
+	}
+	return profile, false, nil
+}
+
+// cachedProfileData 按缓存键读取或计费缓存嵌入ICC数据，在互斥锁保护下完成查询与写入
+// 入参: key 规范化缓存键, data 完整ICC字节, charge 扣费回调
+// 返回: *iccProfile 只读配置文件, error 预算、取消或解析错误
+func (c *sceneColorCache) cachedProfileData(key string, data []byte, charge func(uint64) error) (*iccProfile, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if p := c.profiles[key]; p != nil {
+		return p, nil
+	}
+	if charge != nil {
+		if err := charge(uint64(len(data))); err != nil {
+			return nil, err
+		}
+	}
+	if len(c.profiles)+len(c.profileErrors) >= c.maxProfiles || int64(len(data)) > c.bytes {
+		return nil, fmt.Errorf("%w: print ICC budget", ErrLimit)
+	}
+	return c.cacheProfile(key, data)
+}
+
+// hasCachedProfile 判断规范化缓存键对应的配置文件是否已加载，供扣费判定使用
+// 入参: key 小写部件缓存键
+// 返回: bool 是否已缓存
+func (c *sceneColorCache) hasCachedProfile(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.profiles[key] != nil
+}
+
+// transform 选择并缓存指定意图的源转换，部件身份按OPC规则忽略大小写
+// 入参: part 定义部件, uri 配置文件引用, intent ICC渲染意图
+// 返回: *iccTransform 只读转换, error 配置文件、能力或意图错误
+func (c *sceneColorCache) transform(part, uri string, intent uint32) (*iccTransform, error) {
+	part, err := resolvePart(part, uri)
+	if err != nil {
+		return nil, err
+	}
+	profile, _, err := c.profileResolved(part, nil)
+	if err != nil {
+		return nil, err
+	}
+	value, err := c.profileTransform(strings.ToLower(part), profile, intent)
+	if err != nil {
+		return nil, wrapPartError(part, "", err)
+	}
+	return value, nil
+}
+
+// profileTransform 缓存各渲染意图的转换或确定性失败，避免关联和内嵌配置文件被重复解析
+// 入参: key 配置文件缓存键, profile 只读配置文件, intent ICC渲染意图
+// 返回: *iccTransform 只读转换, error 配置文件、能力或意图错误
+func (c *sceneColorCache) profileTransform(key string, profile *iccProfile, intent uint32) (*iccTransform, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sourceIntent != IntentDefault {
+		intent = uint32(c.sourceIntent - 1)
+	}
+	if intent > 3 {
+		return nil, fmt.Errorf("%w: render color intent", ErrInvalid)
+	}
+	values := c.transforms[key]
+	if values[intent] != nil {
+		return values[intent], nil
+	}
+	if err := c.transformErrors[key][intent]; err != nil {
+		return nil, err
+	}
+	var value *iccTransform
+	var err error
+	if c.shared != nil {
+		sharedKey := key
+		if mapped, ok := c.sharedKeys[key]; ok {
+			sharedKey = mapped
+		}
+		value, err = c.shared.transform(sharedKey, profile, intent)
+	} else {
+		value, err = prepareICCTransform(profile, intent)
+	}
+	if err != nil {
+		if c.transformErrors == nil {
+			c.transformErrors = make(map[string][4]error)
+		}
+		failures := c.transformErrors[key]
+		failures[intent] = err
+		c.transformErrors[key] = failures
+		return nil, err
+	}
+	values[intent] = value
+	c.transforms[key] = values
+	return value, nil
+}
+
+// vector 将ContextColor按矢量内容的缺省相对色度意图转换为非预乘scRGB
+// 入参: part 颜色定义部件, value 非预乘源颜色
+// 返回: Color 线性RGB颜色, error 配置文件、通道或数值错误
+func (c *sceneColorCache) vector(part string, value Color) (Color, error) {
+	if value.Space != ColorContext {
+		return value, nil
+	}
+	if !finite1(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
+		return Color{}, fmt.Errorf("%w: context color alpha", ErrInvalid)
+	}
+	transform, err := c.transform(part, value.ProfileURI, 1)
+	if err != nil {
+		return Color{}, err
+	}
+	input := value.Components
+	var scaled [iccMaxChannels]float64
+	if transform.pipeline != nil && transform.pipeline.inputPrecision != 0 {
+		if len(input) != transform.profile.channels || len(input) > len(scaled) {
+			return Color{}, fmt.Errorf("%w: context color channel count", ErrInvalid)
+		}
+		scale := 255.0
+		if transform.pipeline.inputPrecision == 2 {
+			scale = 65535
+		}
+		for i, component := range input {
+			if !finite1(component) {
+				return Color{}, fmt.Errorf("%w: context color value", ErrInvalid)
+			}
+			scaled[i] = math.Floor(colorClamp(component)*scale+0.5) / scale
+		}
+		input = scaled[:len(input)]
+	}
+	rgb, err := transform.linearRGB(input, false)
+	if err != nil {
+		return Color{}, err
+	}
+	return Color{Space: ColorScRGB, Alpha: value.Alpha, Components: []float64{rgb[0], rgb[1], rgb[2]}}, nil
+}
+
+// color 保持普通RGB颜色不变，仅对配置文件颜色调用本次绘制的转换器
+// 入参: part 颜色定义部件, value 源颜色
+// 返回: Color 可供合成的RGB颜色, error 颜色转换或能力错误
+func (r *sceneRenderer) color(part string, value Color) (Color, error) {
+	if value.Space != ColorContext {
+		return value, nil
+	}
+	if r.options.color == nil {
+		return Color{}, fmt.Errorf("%w: scene color source is unavailable", ErrUnsupported)
+	}
+	return r.options.color(part, value)
+}
+
+// gradientBrush 仅在存在配置文件颜色时复制停靠点，保留共享画刷和源颜色
+// 入参: brush 源渐变画刷
+// 返回: *Brush 转换后的独立画刷或原画刷, error 颜色转换错误
+func (r *sceneRenderer) gradientBrush(brush *Brush) (*Brush, error) {
+	var converted *Brush
+	for i, stop := range brush.Stops {
+		if stop.Color.Space != ColorContext {
+			continue
+		}
+		if converted == nil {
+			value := *brush
+			value.Stops = append([]GradientStop(nil), brush.Stops...)
+			converted = &value
+		}
+		color, err := r.color(brush.Part, stop.Color)
+		if err != nil {
+			return nil, fmt.Errorf("gradient stop %d: %w", i, err)
+		}
+		converted.Stops[i].Color = color
+	}
+	if converted != nil {
+		return converted, nil
+	}
+	return brush, nil
+}
+
+// glyphPaint 定位字形并按独立填充规则合并为单次文字绘制，遵循ECMA-388不改变粗体基线原点
+// 入参: glyphs 字形元素, transform 有效设备变换, aliased 是否按输出像素中心判断归属, depth 当前元素深度
+// 返回: []scenePaint 字形并集及画刷, error 字体、几何或能力错误
+func (r *sceneRenderer) glyphPaint(glyphs *Glyphs, transform Matrix, aliased bool, depth int) ([]scenePaint, error) {
+	if glyphs.Fill == nil || glyphs.FontRenderingEmSize == 0 {
+		return nil, nil
+	}
+	count, err := glyphRunCount(glyphs, r.glyphs)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.charge(uint64(count)); err != nil {
+		return nil, err
+	}
+	if r.options.font == nil {
+		return nil, fmt.Errorf("%w: scene font source is unavailable", ErrUnsupported)
+	}
+	source, err := r.options.font(glyphs)
+	if err != nil {
+		return nil, err
+	}
+	if source == nil || source.metrics == nil || source.face == nil {
+		return nil, fmt.Errorf("%w: missing scene font", ErrInvalid)
+	}
+	selection, bitmap, err := r.glyphBitmapStrike(source, glyphs, transform)
+	if err != nil {
+		return nil, err
+	}
+	if bitmap {
+		return r.glyphBitmapPaint(source, glyphs, selection, transform, aliased, depth, count)
+	}
+	run, err := resolveGlyphRunWithStep(glyphs, source.metrics, source.glyphIndex, source.glyphYMax, r.glyphs, func() error { return r.charge(1) })
+	if err != nil {
+		return nil, err
+	}
+	r.glyphs -= count
+	sample, err := r.brush(glyphs.Fill, transform, aliased, depth)
+	if err != nil {
+		return nil, err
+	}
+	meta := r.brushMeta
+	paint := scenePaint{sample: sample, sampleCached: meta.sampleCached, aliased: aliased, native: r.nativeSample, solid: meta.solid, solidColor: meta.solidColor, gradient: meta.gradient, image: meta.image, visualTile: meta.visualTile}
+	if run.bold && len(run.glyphs) >= 2 && resolveXPSWorkers(r.options.workers, len(run.glyphs)) > 1 {
+		regions, err := r.boldGlyphRunParallel(source, run.glyphs, run.boldRadius, transform, aliased)
+		if err != nil {
+			return nil, err
+		}
+		if len(regions) == 0 {
+			return nil, nil
+		}
+		paint.regions = regions
+		return []scenePaint{paint}, nil
+	}
+	scale := 1.0
+	if !aliased {
+		scale = float64(r.options.samples)
+	}
+	tolBits := flatFloatBits(r.options.tolerance)
+	var boldRadiusBits uint64
+	if run.bold {
+		boldRadiusBits = flatFloatBits(run.boldRadius)
+	}
+	var edgeSlab []geometryEdge
+	for _, glyph := range run.glyphs {
+		if err := r.charge(0); err != nil {
+			return nil, err
+		}
+		geometry, err := source.glyphOutlineCached(glyph.gid)
+		if err != nil {
+			return nil, err
+		}
+		local := glyph.matrix
+		matrix := strokePathCompose(transform, local)
+		if !geometryFillMatrixFinite(matrix) {
+			return nil, fmt.Errorf("%w: scene glyph transform range", ErrLimit)
+		}
+		var region rasterRegion
+		canCache := geometry.Transform == nil && math.Abs(matrix.E) <= 1e7 && math.Abs(matrix.F) <= 1e7
+		if canCache {
+			tx, ty := matrix.E*scale, matrix.F*scale
+			if !finite2(tx, ty) {
+				return nil, fmt.Errorf("%w: scene sampling coordinates", ErrLimit)
+			}
+			cacheKey := glyphFlatEdgeKey{
+				gid:        glyph.gid,
+				styleSim:   glyphs.StyleSimulations,
+				samples:    uint8(r.options.samples),
+				aliased:    aliased,
+				a:          flatFloatBits(matrix.A),
+				b:          flatFloatBits(matrix.B),
+				c:          flatFloatBits(matrix.C),
+				d:          flatFloatBits(matrix.D),
+				tol:        tolBits,
+				boldRadius: boldRadiusBits,
+			}
+			cached, hit := source.flatEdgeCache.get(cacheKey)
+			if !hit {
+				lin := Matrix{A: matrix.A, B: matrix.B, C: matrix.C, D: matrix.D}
+				workBefore := r.work
+				if run.bold {
+					region, err = r.bold(geometry, run.boldRadius, lin, aliased)
+				} else {
+					region, err = r.fill(geometry, lin, aliased)
+				}
+				if err != nil {
+					return nil, err
+				}
+				var usedWork uint64
+				if workBefore >= r.work {
+					usedWork = workBefore - r.work
+				}
+				var baseEdges []geometryEdge
+				if len(region.edges) > 0 {
+					baseEdges = make([]geometryEdge, len(region.edges))
+					copy(baseEdges, region.edges)
+				}
+				cached = cachedFlatGlyphEdges{edges: baseEdges, rule: region.rule, work: usedWork}
+				source.flatEdgeCache.put(cacheKey, cached)
+				if len(region.edges) > 0 && (tx != 0 || ty != 0) {
+					for i := range region.edges {
+						e := &region.edges[i]
+						e.start.X += tx
+						e.start.Y += ty
+						e.end.X += tx
+						e.end.Y += ty
+						if !finite4(e.start.X, e.start.Y, e.end.X, e.end.Y) {
+							return nil, fmt.Errorf("%w: scene sampling coordinates", ErrLimit)
+						}
+					}
+				}
+			} else {
+				if run.bold {
+					if err := r.charge(cached.work); err != nil {
+						return nil, err
+					}
+					if len(cached.edges) > r.edges {
+						return nil, fmt.Errorf("%w: bold output edge budget", ErrLimit)
+					}
+				} else {
+					if err := r.geometryWork(geometry); err != nil {
+						return nil, err
+					}
+					if len(cached.edges) > r.edges {
+						return nil, fmt.Errorf("%w: fill edge budget exceeded", ErrLimit)
+					}
+				}
+				r.edges -= len(cached.edges)
+				nEdges := len(cached.edges)
+				if nEdges > 0 {
+					if cap(edgeSlab)-len(edgeSlab) < nEdges {
+						edgeSlab = make([]geometryEdge, 0, max(nEdges*4, 512))
+					}
+					baseOff := len(edgeSlab)
+					dst := edgeSlab[baseOff : baseOff+nEdges]
+					edgeSlab = edgeSlab[:baseOff+nEdges]
+					for i, e := range cached.edges {
+						dst[i] = geometryEdge{
+							start: Point{e.start.X + tx, e.start.Y + ty},
+							end:   Point{e.end.X + tx, e.end.Y + ty},
+						}
+					}
+					region = rasterRegion{edges: dst[:nEdges:nEdges], rule: cached.rule}
+				} else {
+					region = rasterRegion{rule: cached.rule}
+				}
+			}
+		} else {
+			if run.bold {
+				region, err = r.bold(geometry, run.boldRadius, matrix, aliased)
+			} else {
+				region, err = r.fill(geometry, matrix, aliased)
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
+		if len(region.edges) != 0 {
+			paint.regions = append(paint.regions, region)
+		}
+	}
+	if len(paint.regions) == 0 {
+		return nil, nil
+	}
+	return []scenePaint{paint}, nil
+}
+
+// glyphBitmapStrike 为纯位图字体优先选择精确或EBSC代用strike，无匹配时按欧氏距离选取最近strike
+// 入参: source 已加载字体, glyphs 字形元素, transform 元素到设备的有效变换
+// 返回: fontBitmapSelection 选中的strike与比例, bool 是否使用位图, error 尺寸、字体、预算或取消错误
+func (r *sceneRenderer) glyphBitmapStrike(source *fontSource, glyphs *Glyphs, transform Matrix) (fontBitmapSelection, bool, error) {
+	if !fontIsBitmapOnly(source.face) {
+		return fontBitmapSelection{}, false, nil
+	}
+	if r.options.bitmapDensity != nil {
+		transform = strokePathCompose(*r.options.bitmapDensity, transform)
+	}
+	x, y := fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D)
+	if glyphs.IsSideways {
+		x, y = y, x
+	}
+	x, y = x*glyphs.FontRenderingEmSize, y*glyphs.FontRenderingEmSize
+	if !finite2(x, y) || x <= 0 || y <= 0 {
+		return fontBitmapSelection{}, false, fmt.Errorf("%w: bitmap glyph requires positive finite device ppem", ErrUnsupported)
+	}
+	if err := r.charge(uint64(source.face.tables["EBLC"].length) + uint64(source.face.tables["EBSC"].length) + 1); err != nil {
+		return fontBitmapSelection{}, false, err
+	}
+	selection, present, err := source.selectBitmapStrikeNearest(x, y, glyphs.IsSideways, r.charge)
+	if err != nil {
+		return fontBitmapSelection{}, false, err
+	}
+	if !present {
+		return fontBitmapSelection{}, false, fmt.Errorf("%w: no matching page bitmap strike", ErrUnsupported)
+	}
+	return selection, true, nil
+}
+
+// glyphBitmapPaint 解码位图字形并合并覆盖索引，按单次覆盖结果采样画刷
+// 入参: source 字体, glyphs 字形元素, selection 所选strike, transform 设备变换, aliased 像素中心模式, depth 元素深度, count 字形数量
+// 返回: []scenePaint 单次覆盖绘制或空白结果, error 定位、解码、画刷、预算或取消错误
+func (r *sceneRenderer) glyphBitmapPaint(source *fontSource, glyphs *Glyphs, selection fontBitmapSelection, transform Matrix, aliased bool, depth, count int) ([]scenePaint, error) {
+	capacity := min(fontBitmapMaxPixels, max(0, r.options.pixels-r.live), int(min(r.work/2, uint64(^uint(0)>>1))))
+	components := min(fontBitmapMaxComponents, int(min(r.work/2, uint64(^uint(0)>>1))))
+	decoder := fontBitmapDecode{font: source.bitmaps, strike: &source.bitmaps.strikes[selection.strike], path: make(map[uint16]bool), cache: make(map[uint16]fontBitmapDecoded), components: components, pixels: capacity}
+	bitmapLive := 0
+	committed := false
+	defer func() {
+		if !committed && bitmapLive != 0 {
+			r.releaseLive(bitmapLive)
+		}
+	}()
+	decode := func(gid uint16) (fontBitmapDecoded, error) {
+		if err := r.charge(0); err != nil {
+			return fontBitmapDecoded{}, err
+		}
+		allowance := int(min(r.work/2, uint64(^uint(0)>>1)))
+		decoder.components = min(decoder.components, allowance)
+		decoder.pixels = min(decoder.pixels, allowance, max(0, r.options.pixels-r.live))
+		beforeComponents, beforePixels := decoder.components, decoder.pixels
+		decoded, present, err := decoder.decode(gid)
+		consumed := beforePixels - decoder.pixels
+		r.live += consumed
+		bitmapLive += consumed
+		if charged := r.charge(uint64(beforeComponents-decoder.components) + uint64(consumed)); charged != nil {
+			return fontBitmapDecoded{}, charged
+		}
+		if err != nil {
+			return fontBitmapDecoded{}, err
+		}
+		if !present {
+			return fontBitmapDecoded{}, fmt.Errorf("%w: selected page bitmap glyph %d is absent", ErrUnsupported, gid)
+		}
+		return decoded, nil
+	}
+	yMax := func(gid uint16) (float64, error) {
+		decoded, err := decode(gid)
+		if err != nil {
+			return 0, err
+		}
+		if decoded.mask == nil || decoded.mask.Rect.Empty() || decoded.metrics.width == 0 || decoded.metrics.height == 0 {
+			return 0, nil
+		}
+		if decoded.metrics.hasVertical {
+			return 0, nil
+		}
+		if !decoded.metrics.hasHorizontal {
+			return 0, fmt.Errorf("%w: bitmap glyph has no positioning metrics", ErrUnsupported)
+		}
+		return math.Round(float64(decoded.metrics.horizontal.bearingY)*selection.scaleY) * float64(source.metrics.unitsPerEm) / float64(selection.ppemY), nil
+	}
+	run, err := resolveGlyphRunWithStep(glyphs, source.metrics, source.glyphIndex, yMax, r.glyphs, func() error { return r.charge(1) })
+	if err != nil {
+		return nil, err
+	}
+	r.glyphs -= count
+	brush, err := r.brush(glyphs.Fill, transform, aliased, depth)
+	if err != nil {
+		return nil, err
+	}
+	brushMeta := r.brushMeta
+	paint := scenePaint{aliased: aliased}
+	native := r.nativeSample
+	var bitmaps []sceneBitmapGlyph
+	for _, glyph := range run.glyphs {
+		decoded, err := decode(glyph.gid)
+		if err != nil {
+			return nil, err
+		}
+		metrics := decoded.metrics
+		if decoded.mask == nil || decoded.mask.Rect.Empty() || metrics.width == 0 || metrics.height == 0 {
+			continue
+		}
+		axis := metrics.horizontal
+		local := glyph.matrix
+		vertical := run.sideways && metrics.hasVertical
+		if vertical {
+			axis = metrics.vertical
+			local.E, local.F = glyph.origin.X, glyph.origin.Y
+		} else if !metrics.hasHorizontal {
+			return nil, fmt.Errorf("%w: bitmap glyph has no horizontal bearing", ErrUnsupported)
+		}
+		width := int(math.Round(float64(metrics.width) * selection.scaleX))
+		height := int(math.Round(float64(metrics.height) * selection.scaleY))
+		if width == 0 || height == 0 {
+			continue
+		}
+		unitsX := float64(source.metrics.unitsPerEm) / float64(selection.ppemX)
+		unitsY := float64(source.metrics.unitsPerEm) / float64(selection.ppemY)
+		bearingY := math.Round(float64(axis.bearingY) * selection.scaleY)
+		if vertical {
+			bearingY = -bearingY
+		}
+		pixels := Matrix{A: unitsX, D: -unitsY, E: math.Round(float64(axis.bearingX)*selection.scaleX) * unitsX, F: bearingY * unitsY}
+		matrix := strokePathCompose(transform, strokePathCompose(local, pixels))
+		if !geometryFillMatrixFinite(matrix) {
+			return nil, fmt.Errorf("%w: page bitmap transform range", ErrLimit)
+		}
+		inverse, err := matrix.Inverse()
+		if err != nil {
+			return nil, err
+		}
+		bitmap := sceneBitmapGlyph{mask: decoded.mask, inverse: inverse, width: width, height: height}
+		if run.bold {
+			bitmap.radiusX, bitmap.radiusY = float64(selection.ppemX)/100, float64(selection.ppemY)/100
+		}
+		box := Rect{X: -bitmap.radiusX, Y: -bitmap.radiusY, Width: float64(width) + 2*bitmap.radiusX, Height: float64(height) + 2*bitmap.radiusY}
+		region, err := r.fill(renderBoxGeometry(box), matrix, aliased)
+		if err != nil {
+			return nil, err
+		}
+		bitmap.bounds = r.regionBounds(region, aliased)
+		paint.regions = append(paint.regions, region)
+		bitmaps = append(bitmaps, bitmap)
+	}
+	if len(bitmaps) == 0 {
+		return nil, nil
+	}
+	if len(bitmaps) > int(^uint(0)>>1)/2 {
+		return nil, fmt.Errorf("%w: bitmap index node count", ErrLimit)
+	}
+	levels := uint64(bits.Len(uint(len(bitmaps))) + 1)
+	if uint64(len(bitmaps)) > r.work/(levels*(levels+1)) {
+		return nil, fmt.Errorf("%w: bitmap index build work", ErrLimit)
+	}
+	if err := r.charge(2 * uint64(len(bitmaps))); err != nil {
+		return nil, err
+	}
+	index := sceneBitmapIndex{glyphs: bitmaps, nodes: make([]sceneBitmapNode, 0, 2*len(bitmaps)-1)}
+	if _, err := index.build(r, 0, len(bitmaps)); err != nil {
+		return nil, err
+	}
+	paint.sample = func(point, center Point) (renderColor, error) {
+		position := point
+		if aliased {
+			position = center
+		}
+		alpha, err := index.coverage(r, 0, position)
+		if err != nil {
+			return renderColor{}, err
+		}
+		if alpha == 0 {
+			return renderColor{}, nil
+		}
+		color, err := brush(point, center)
+		if err != nil {
+			return renderColor{}, err
+		}
+		return renderColorModulate(color, 1, float64(alpha)/255)
+	}
+	if brushMeta.sampleCached != nil {
+		brushCached := brushMeta.sampleCached
+		paint.sampleCached = func(point, center Point, cache *imageSampleCache) (renderColor, error) {
+			position := point
+			if aliased {
+				position = center
+			}
+			alpha, err := index.coverage(r, 0, position)
+			if err != nil {
+				return renderColor{}, err
+			}
+			if alpha == 0 {
+				return renderColor{}, nil
+			}
+			color, err := brushCached(point, center, cache)
+			if err != nil {
+				return renderColor{}, err
+			}
+			return renderColorModulate(color, 1, float64(alpha)/255)
+		}
+	}
+	if native != nil {
+		paint.native = func(point, center Point) (printNativeColor, error) {
+			position := point
+			if aliased {
+				position = center
+			}
+			alpha, err := index.coverage(r, 0, position)
+			if err != nil || alpha == 0 {
+				return printNativeColor{}, err
+			}
+			value, err := native(point, center)
+			value.alpha *= float64(alpha) / 255
+			return value, err
+		}
+	}
+	committed = true
+	if bitmapLive != 0 {
+		reserved := bitmapLive
+		r.registerCleanup(func() { r.releaseLive(reserved) })
+	}
+	return []scenePaint{paint}, nil
+}
+
+// boldGlyphRunParallel 在单次字形串含多个粗体模拟字形时确定性并发执行设计空间去共边与外扩抵消，严格保持原顺序与预算语义
+// 入参: source 已加载字体, glyphs 已定位字形序列, radius 设计单位扩张半径, transform 有效设备变换, aliased 是否保留输出像素坐标
+// 返回: []rasterRegion 非空粗体区域列表, error 几何、数值、取消或预算错误
+func (r *sceneRenderer) boldGlyphRunParallel(source *fontSource, glyphs []positionedGlyph, radius float64, transform Matrix, aliased bool) ([]rasterRegion, error) {
+	if !finite1(radius) || radius <= 0 {
+		return nil, fmt.Errorf("%w: bold geometry parameters", ErrInvalid)
+	}
+	type boldGlyphTask struct {
+		geometry  *Geometry
+		matrix    Matrix
+		tolerance float64
+		key       boldContourKey
+		contours  [][]Point
+		region    rasterRegion
+		workUsed  uint64
+		err       error
+	}
+	type contourJob struct {
+		geometry  *Geometry
+		tolerance float64
+		key       boldContourKey
+		entry     boldContourEntry
+		exactUsed int
+		err       error
+	}
+	tasks := make([]boldGlyphTask, len(glyphs))
+	var jobs []contourJob
+	seenMissing := make(map[boldContourKey]int)
+	for i, glyph := range glyphs {
+		if err := r.charge(0); err != nil {
+			return nil, err
+		}
+		geometry, err := source.glyphOutlineCached(glyph.gid)
+		if err != nil {
+			return nil, err
+		}
+		matrix := strokePathCompose(transform, glyph.matrix)
+		if !geometryFillMatrixFinite(matrix) {
+			return nil, fmt.Errorf("%w: scene glyph transform range", ErrLimit)
+		}
+		if err := r.geometryWork(geometry); err != nil {
+			return nil, err
+		}
+		scale := fastHypot(fastHypot(matrix.A, matrix.B), fastHypot(matrix.C, matrix.D))
+		if !finite1(scale) || scale == 0 {
+			return nil, fmt.Errorf("%w: bold geometry scale", ErrLimit)
+		}
+		tol := r.options.tolerance / scale / 2
+		if !finite1(tol) || tol <= 0 {
+			return nil, fmt.Errorf("%w: bold geometry tolerance", ErrLimit)
+		}
+		key := boldContourKey{geometry: geometry, tolerance: math.Float64bits(tol)}
+		tasks[i] = boldGlyphTask{geometry: geometry, matrix: matrix, tolerance: tol, key: key}
+		if _, cached := r.boldContours[key]; !cached {
+			if _, queued := seenMissing[key]; !queued {
+				seenMissing[key] = len(jobs)
+				jobs = append(jobs, contourJob{geometry: geometry, tolerance: tol, key: key})
+			}
+		}
+	}
+	maxWorkers := min(resolveXPSWorkers(r.options.workers, len(tasks)), 8)
+	for len(r.boldWorkers) < maxWorkers {
+		r.boldWorkers = append(r.boldWorkers, acquireBoldScratch())
+	}
+	if len(jobs) > 0 {
+		workers := min(maxWorkers, len(jobs))
+		maxEdges, maxWork, maxExact := r.edges, r.work, r.exact
+		_ = runXPSWorkerSlots(r.options.context, workers, len(jobs), func(runCtx context.Context, slot, idx int) error {
+			entry, exactUsed, err := boldComputeContours(runCtx, jobs[idx].geometry, jobs[idx].tolerance, maxEdges, maxWork, maxExact, r.boldWorkers[slot])
+			jobs[idx].entry = entry
+			jobs[idx].exactUsed = exactUsed
+			jobs[idx].err = err
+			return nil
+		})
+		if r.boldContours == nil {
+			r.boldContours = make(map[boldContourKey]boldContourEntry, len(jobs))
+		}
+		for i := range jobs {
+			if jobs[i].err != nil {
+				return nil, jobs[i].err
+			}
+			r.boldContours[jobs[i].key] = jobs[i].entry
+		}
+		jobExact := make([]int, len(jobs))
+		for i := range jobs {
+			jobExact[i] = jobs[i].exactUsed
+		}
+		for i := range tasks {
+			entry := r.boldContours[tasks[i].key]
+			if entry.srcEdges > r.edges {
+				return nil, fmt.Errorf("%w: geometry edge budget", ErrLimit)
+			}
+			if idx, ok := seenMissing[tasks[i].key]; ok && jobExact[idx] > 0 {
+				if jobExact[idx] > r.exact {
+					return nil, fmt.Errorf("%w: raster exact arithmetic work", ErrLimit)
+				}
+				r.exact -= jobExact[idx]
+				jobExact[idx] = 0
+			}
+			if err := r.charge(entry.phase1Work); err != nil {
+				return nil, err
+			}
+			tasks[i].contours = entry.contours
+		}
+	} else {
+		for i := range tasks {
+			entry := r.boldContours[tasks[i].key]
+			if entry.srcEdges > r.edges {
+				return nil, fmt.Errorf("%w: geometry edge budget", ErrLimit)
+			}
+			if err := r.charge(entry.phase1Work); err != nil {
+				return nil, err
+			}
+			tasks[i].contours = entry.contours
+		}
+	}
+	workers := min(maxWorkers, len(tasks))
+	maxWork := r.work
+	tol := r.options.tolerance
+	samples := r.options.samples
+	_ = runXPSWorkerSlots(r.options.context, workers, len(tasks), func(runCtx context.Context, slot, idx int) error {
+		region, used, err := boldExpandContours(runCtx, tasks[idx].contours, radius, tasks[idx].matrix, tol, samples, aliased, maxWork, r.boldWorkers[slot])
+		tasks[idx].region = region
+		tasks[idx].workUsed = used
+		tasks[idx].err = err
+		return nil
+	})
+	regions := make([]rasterRegion, 0, len(tasks))
+	for i := range tasks {
+		if tasks[i].err != nil {
+			return nil, tasks[i].err
+		}
+		if err := r.charge(tasks[i].workUsed); err != nil {
+			return nil, err
+		}
+		if len(tasks[i].region.edges) > r.edges {
+			return nil, fmt.Errorf("%w: bold output edge budget", ErrLimit)
+		}
+		r.edges -= len(tasks[i].region.edges)
+		if len(tasks[i].region.edges) != 0 {
+			regions = append(regions, tasks[i].region)
+		}
+	}
+	return regions, nil
+}
+
+// bold 消除原填充区域内部共边后向外扩张粗体边界并应用斜体与设备变换
+// 入参: geometry 字体设计单位轮廓, radius 设计单位扩张半径, transform 有效设备变换, aliased 是否保留设备像素坐标
+// 返回: rasterRegion 独立粗体区域, error 几何、数值或资源错误
+func (r *sceneRenderer) bold(geometry *Geometry, radius float64, transform Matrix, aliased bool) (rasterRegion, error) {
+	if !finite1(radius) || radius <= 0 || !geometryFillMatrixFinite(transform) {
+		return rasterRegion{}, fmt.Errorf("%w: bold geometry parameters", ErrInvalid)
+	}
+	if err := r.geometryWork(geometry); err != nil {
+		return rasterRegion{}, err
+	}
+	scale := fastHypot(fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D))
+	if !finite1(scale) || scale == 0 {
+		return rasterRegion{}, fmt.Errorf("%w: bold geometry scale", ErrLimit)
+	}
+	tolerance := r.options.tolerance / scale / 2
+	if !finite1(tolerance) || tolerance <= 0 {
+		return rasterRegion{}, fmt.Errorf("%w: bold geometry tolerance", ErrLimit)
+	}
+	if r.boldScratch == nil {
+		r.boldScratch = acquireBoldScratch()
+	}
+	sc := r.boldScratch
+	key := boldContourKey{geometry: geometry, tolerance: math.Float64bits(tolerance)}
+	var contours [][]Point
+	if entry, ok := r.boldContours[key]; ok {
+		if entry.srcEdges > r.edges {
+			return rasterRegion{}, fmt.Errorf("%w: geometry edge budget", ErrLimit)
+		}
+		if err := r.charge(entry.phase1Work); err != nil {
+			return rasterRegion{}, err
+		}
+		contours = entry.contours
+	} else {
+		entry, exactUsed, err := boldComputeContours(r.options.context, geometry, tolerance, r.edges, r.work, r.exact, sc)
+		if err != nil {
+			return rasterRegion{}, err
+		}
+		r.exact -= exactUsed
+		if err := r.charge(entry.phase1Work); err != nil {
+			return rasterRegion{}, err
+		}
+		if r.boldContours == nil {
+			r.boldContours = make(map[boldContourKey]boldContourEntry, 16)
+		}
+		r.boldContours[key] = entry
+		contours = entry.contours
+	}
+	region, usedWork, err := boldExpandContours(r.options.context, contours, radius, transform, r.options.tolerance, r.options.samples, aliased, r.work, sc)
+	if err != nil {
+		return rasterRegion{}, err
+	}
+	if err := r.charge(usedWork); err != nil {
+		return rasterRegion{}, err
+	}
+	if len(region.edges) > r.edges {
+		return rasterRegion{}, fmt.Errorf("%w: bold output edge budget", ErrLimit)
+	}
+	r.edges -= len(region.edges)
+	return region, nil
+}
+
+// build 按当前最长轴的中位数建立平衡树，排序和包围盒工作在执行前预留预算
+// 入参: r 当前绘制器, start 字形起始位置, end 字形结束位置，不包含该位置
+// 返回: int 当前节点位置, error 工作预算或取消错误
+func (s *sceneBitmapIndex) build(r *sceneRenderer, start, end int) (int, error) {
+	count := end - start
+	if err := r.charge(uint64(count) * uint64(1+2*bits.Len(uint(count)))); err != nil {
+		return 0, err
+	}
+	bounds := s.glyphs[start].bounds
+	for i := start + 1; i < end; i++ {
+		bounds = bounds.Union(s.glyphs[i].bounds)
+	}
+	node := len(s.nodes)
+	s.nodes = append(s.nodes, sceneBitmapNode{bounds: bounds, left: -1, right: -1, glyph: start})
+	if count == 1 {
+		return node, nil
+	}
+	glyphs := s.glyphs[start:end]
+	sort.Slice(glyphs, func(i, j int) bool {
+		a, b := glyphs[i].bounds, glyphs[j].bounds
+		if bounds.Dx() >= bounds.Dy() {
+			return int64(a.Min.X)+int64(a.Max.X) < int64(b.Min.X)+int64(b.Max.X)
+		}
+		return int64(a.Min.Y)+int64(a.Max.Y) < int64(b.Min.Y)+int64(b.Max.Y)
+	})
+	middle := start + count/2
+	left, err := s.build(r, start, middle)
+	if err != nil {
+		return 0, err
+	}
+	right, err := s.build(r, middle, end)
+	if err != nil {
+		return 0, err
+	}
+	s.nodes[node].left, s.nodes[node].right = left, right
+	return node, nil
+}
+
+// coverage 查询命中当前包围盒的候选字形并合并覆盖，完全不透明时提前结束
+// 入参: r 当前绘制器, node 索引节点位置, point 已选定采样模式的设备位置
+// 返回: uint8 候选覆盖的最大等级, error 工作预算或取消错误
+func (s *sceneBitmapIndex) coverage(r *sceneRenderer, node int, point Point) (uint8, error) {
+	if err := r.charge(1); err != nil {
+		return 0, err
+	}
+	n := s.nodes[node]
+	if point.X < float64(n.bounds.Min.X) || point.Y < float64(n.bounds.Min.Y) || point.X >= float64(n.bounds.Max.X) || point.Y >= float64(n.bounds.Max.Y) {
+		return 0, nil
+	}
+	if n.left < 0 {
+		return s.glyphs[n.glyph].coverage(r, point)
+	}
+	left, err := s.coverage(r, n.left, point)
+	if err != nil || left == 255 {
+		return left, err
+	}
+	right, err := s.coverage(r, n.right, point)
+	return max(left, right), err
+}
+
+// coverage 在设备采样点查询位图字形覆盖等级，粗体模式下按设计空间半径扩张采样
+// 入参: r 当前场景绘制器, point 设备空间覆盖采样位置
+// 返回: uint8 当前覆盖等级, error 变换、工作预算或取消错误
+func (b sceneBitmapGlyph) coverage(r *sceneRenderer, point Point) (uint8, error) {
+	if err := r.charge(1); err != nil {
+		return 0, err
+	}
+	p := b.inverse.Transform(point)
+	if !finite2(p.X, p.Y) {
+		return 0, fmt.Errorf("%w: bitmap sample coordinates", ErrLimit)
+	}
+	if p.X < -b.radiusX || p.Y < -b.radiusY || p.X >= float64(b.width)+b.radiusX || p.Y >= float64(b.height)+b.radiusY {
+		return 0, nil
+	}
+	if b.radiusX == 0 {
+		x, y := int(math.Floor(p.X)), int(math.Floor(p.Y))
+		return b.mask.AlphaAt((2*x+1)*b.mask.Rect.Dx()/(2*b.width), (2*y+1)*b.mask.Rect.Dy()/(2*b.height)).A, nil
+	}
+	alpha := uint8(0)
+	for y := max(0, int(math.Floor(p.Y-b.radiusY))); y < min(b.height, int(math.Ceil(p.Y+b.radiusY))); y++ {
+		for x := max(0, int(math.Floor(p.X-b.radiusX))); x < min(b.width, int(math.Ceil(p.X+b.radiusX))); x++ {
+			if err := r.charge(1); err != nil {
+				return 0, err
+			}
+			dx := max(float64(x)-p.X, 0, p.X-float64(x+1)) / b.radiusX
+			dy := max(float64(y)-p.Y, 0, p.Y-float64(y+1)) / b.radiusY
+			if dx*dx+dy*dy <= 1 {
+				alpha = max(alpha, b.mask.AlphaAt((2*x+1)*b.mask.Rect.Dx()/(2*b.width), (2*y+1)*b.mask.Rect.Dy()/(2*b.height)).A)
+			}
+		}
+	}
+	return alpha, nil
+}
+
+// boldOutline 沿闭合填充轮廓向外生成半笔宽条带与凸角圆弧并加入粗体区域
+// 入参: points 实心区域位于左侧的闭合轮廓，不重复首点
+// 返回: error 坐标、圆弧或预算错误
+func (b *strokeOutlineBuilder) boldOutline(points []Point) error {
+	if len(points) < 3 {
+		return fmt.Errorf("%w: bold boundary contour", ErrInvalid)
+	}
+	previous := strokeOutlineDirection(points[len(points)-1], points[0])
+	firstCenter, err := b.outlinePoint(points[0], Point{}, 1)
+	if err != nil {
+		return err
+	}
+	center := firstCenter
+	for i, p := range points {
+		nextIdx := i + 1
+		var q, end Point
+		if nextIdx < len(points) {
+			q = points[nextIdx]
+			end, err = b.outlinePoint(q, Point{}, 1)
+			if err != nil {
+				return err
+			}
+		} else {
+			q = points[0]
+			end = firstCenter
+		}
+		direction := strokeOutlineDirection(p, q)
+		normal := Point{direction.Y, -direction.X}
+		outer, err := b.outlinePoint(p, normal, b.radius)
+		if err != nil {
+			return err
+		}
+		outerEnd, err := b.outlinePoint(q, normal, b.radius)
+		if err != nil {
+			return err
+		}
+		if err := b.fill.edge(center, end); err != nil {
+			return err
+		}
+		poly := [4]Point{center, outer, outerEnd, end}
+		if err := b.devicePolygon(poly[:]); err != nil {
+			return err
+		}
+		if strokeOutlineTriangleSign([3]Point{{}, previous, direction}) > 0 {
+			if err := b.round(p, Point{previous.Y, -previous.X}, normal); err != nil {
+				return err
+			}
+		}
+		previous = direction
+		center = end
+	}
+	return nil
+}
+
+// recordEdgeX 记录斜边在指定纵坐标处的交点横坐标，若同边同纵坐标因近似与精确分支产生差异则统一升级为精确有理数交点
+// 入参: edge 扫描边, pos 扫描带纵坐标, y 浮点纵坐标, x 当前横坐标, exact 精确有理数预算
+// 返回: error 精确计算预算不足错误
+func (b *boldBoundary) recordEdgeX(edge rasterEdge, pos rasterBandPosition, y, x float64, exact *int) error {
+	key := boldEdgeY{line: geometryEdge{edge.start, edge.end}, y: y}
+	prev, ok := b.edgeX[key]
+	if !ok {
+		b.edgeX[key] = x
+		return nil
+	}
+	if prev == x {
+		return nil
+	}
+	if b.conflicts == nil {
+		b.conflicts = make(map[boldEdgeY]struct{})
+	}
+	if _, resolved := b.conflicts[key]; !resolved {
+		exactX, err := rasterBandExactFloat(edge, pos, exact)
+		if err != nil {
+			return err
+		}
+		b.edgeX[key] = boldCanonicalZero(exactX)
+		b.conflicts[key] = struct{}{}
+	}
+	return nil
+}
+
+// add 加入实心梯形边界，沿同一原始直线保留端点事件，避免扫描带引入额外转角
+// 入参: lo 上端纵坐标, hi 下端纵坐标, left 左侧有向原边及交点, right 右侧有向原边及交点
+// 返回: error 中间边数超限错误
+func (b *boldBoundary) add(lo, hi float64, left, right rasterBandEdge) error {
+	if b.count > b.limit-4 {
+		return fmt.Errorf("%w: bold boundary edge budget", ErrLimit)
+	}
+	b.count += 4
+	leftLine := geometryEdge{left.edge.start, left.edge.end}
+	rightLine := geometryEdge{right.edge.start, right.edge.end}
+	b.horizontal[lo] = append(b.horizontal[lo], boldBoundaryEvent{value: left.lo, point: Point{left.lo, lo}, delta: 1, line: leftLine}, boldBoundaryEvent{value: right.lo, point: Point{right.lo, lo}, delta: -1, line: rightLine})
+	b.horizontal[hi] = append(b.horizontal[hi], boldBoundaryEvent{value: left.hi, point: Point{left.hi, hi}, delta: -1, line: leftLine}, boldBoundaryEvent{value: right.hi, point: Point{right.hi, hi}, delta: 1, line: rightLine})
+	b.lines[leftLine] = append(b.lines[leftLine], boldBoundaryEvent{value: lo, point: Point{left.lo, lo}, delta: -1, line: leftLine}, boldBoundaryEvent{value: hi, point: Point{left.hi, hi}, delta: 1, line: leftLine})
+	b.lines[rightLine] = append(b.lines[rightLine], boldBoundaryEvent{value: lo, point: Point{right.lo, lo}, delta: 1, line: rightLine}, boldBoundaryEvent{value: hi, point: Point{right.hi, hi}, delta: -1, line: rightLine})
+	return nil
+}
+
+// contours 将消除内部边后的有向边连接为闭合轮廓，分支按左侧实心区域选取转向
+// 入参: charge 工作量及取消检查函数
+// 返回: [][]Point 闭合轮廓，不重复末尾首点, error 边界、预算或取消错误
+func (b *boldBoundary) contours(charge func(uint64) error) ([][]Point, error) {
+	if len(b.conflicts) != 0 {
+		for line, events := range b.lines {
+			for i := range events {
+				key := boldEdgeY{line: line, y: events[i].value}
+				if _, hit := b.conflicts[key]; hit {
+					events[i].point.X = b.edgeX[key]
+				}
+			}
+		}
+		for y, events := range b.horizontal {
+			for i := range events {
+				key := boldEdgeY{line: events[i].line, y: y}
+				if _, hit := b.conflicts[key]; hit {
+					cx := b.edgeX[key]
+					events[i].value = cx
+					events[i].point.X = cx
+				}
+			}
+		}
+	}
+	outgoing := make(map[Point][]Point)
+	add := func(a, c Point, direction int) {
+		if direction < 0 {
+			a, c = c, a
+		}
+		outgoing[a] = append(outgoing[a], c)
+	}
+	collect := func(events []boldBoundaryEvent) error {
+		if err := charge(uint64(len(events)) * uint64(1+bits.Len(uint(len(events))))); err != nil {
+			return err
+		}
+		slices.SortFunc(events, func(a, c boldBoundaryEvent) int { return cmp.Compare(a.value, c.value) })
+		winding := 0
+		var start Point
+		for i := 0; i < len(events); {
+			value, point, before := events[i].value, events[i].point, winding
+			for i < len(events) && events[i].value == value {
+				winding += events[i].delta
+				i++
+			}
+			if winding != before {
+				if before != 0 {
+					add(start, point, before)
+				}
+				start = point
+			}
+		}
+		if winding != 0 {
+			return fmt.Errorf("%w: open bold boundary interval", ErrInvalid)
+		}
+		return nil
+	}
+	for _, events := range b.lines {
+		if err := collect(events); err != nil {
+			return nil, err
+		}
+	}
+	for _, events := range b.horizontal {
+		if err := collect(events); err != nil {
+			return nil, err
+		}
+	}
+	var contours [][]Point
+	for start, next := range outgoing {
+		for len(next) != 0 {
+			if err := charge(1); err != nil {
+				return nil, err
+			}
+			previous, current := start, next[len(next)-1]
+			outgoing[start] = next[:len(next)-1]
+			points := []Point{start}
+			for current != start {
+				points = append(points, current)
+				candidates := outgoing[current]
+				if err := charge(uint64(len(candidates) + 1)); err != nil {
+					return nil, err
+				}
+				if len(candidates) == 0 {
+					return nil, fmt.Errorf("%w: open bold boundary", ErrInvalid)
+				}
+				chosen, angle := 0, math.Inf(-1)
+				incoming := strokeOutlineDirection(previous, current)
+				for i, candidate := range candidates {
+					direction := strokeOutlineDirection(current, candidate)
+					turn := math.Atan2(incoming.X*direction.Y-incoming.Y*direction.X, incoming.X*direction.X+incoming.Y*direction.Y)
+					if turn > angle {
+						chosen, angle = i, turn
+					}
+				}
+				following := candidates[chosen]
+				candidates[chosen] = candidates[len(candidates)-1]
+				outgoing[current] = candidates[:len(candidates)-1]
+				previous, current = current, following
+			}
+			if len(points) >= 3 {
+				contours = append(contours, points)
+			}
+			next = outgoing[start]
+		}
+	}
+	return contours, nil
+}
+
+// add 包围两个区间的和
+// 入参: other 加数区间
+// 返回: rasterAreaInterval 向外舍入的结果
+func (v rasterAreaInterval) add(other rasterAreaInterval) rasterAreaInterval {
+	return rasterAreaInterval{math.Nextafter(v.low+other.low, math.Inf(-1)), math.Nextafter(v.high+other.high, math.Inf(1))}
+}
+
+// sub 包围两个区间的差
+// 入参: other 减数区间
+// 返回: rasterAreaInterval 向外舍入的结果
+func (v rasterAreaInterval) sub(other rasterAreaInterval) rasterAreaInterval {
+	return rasterAreaInterval{math.Nextafter(v.low-other.high, math.Inf(-1)), math.Nextafter(v.high-other.low, math.Inf(1))}
+}
+
+// mul 包围已知非负量的乘积，区间与非负域相交不丢失精确结果
+// 入参: other 已知非负乘数的区间
+// 返回: rasterAreaInterval 向外舍入的结果
+func (v rasterAreaInterval) mul(other rasterAreaInterval) rasterAreaInterval {
+	return rasterAreaInterval{max(0, math.Nextafter(max(0, v.low)*max(0, other.low), math.Inf(-1))), math.Nextafter(v.high*other.high, math.Inf(1))}
+}
+
+// quo 包围已知非负分子的商，无法证明除数严格为正时标记为不可用区间
+// 入参: other 正除数的区间
+// 返回: rasterAreaInterval 向外舍入的结果，非法除数区间返回非有限值
+func (v rasterAreaInterval) quo(other rasterAreaInterval) rasterAreaInterval {
+	if other.low <= 0 || !finite2(other.low, other.high) {
+		return rasterAreaInterval{math.NaN(), math.NaN()}
+	}
+	return rasterAreaInterval{max(0, math.Nextafter(max(0, v.low)/other.high, math.Inf(-1))), math.Nextafter(v.high/other.low, math.Inf(1))}
+}
+
+// init 以浮点输入的精确有理数值初始化边界，允许端点差超过浮点上限
+// 入参: low 横坐标最小值, high 横坐标最大值
+func (b *rasterAreaBoundary) init(low, high float64) {
+	b.low.SetFloat64(low)
+	b.high.SetFloat64(high)
+	b.width.Sub(&b.high, &b.low)
+}
+
+// integral 精确计算整个单位参数带内clamp(edge(t)-x,0,1)的积分
+// 入参: result 结果接收值, x 像素左边界
+func (b *rasterAreaBoundary) integral(result *big.Rat, x int64) {
+	var start, end, low, high, value, term big.Rat
+	start.SetInt64(x)
+	end.SetInt64(x + 1)
+	result.SetInt64(0)
+	if b.high.Cmp(&start) <= 0 {
+		return
+	}
+	if b.low.Cmp(&end) >= 0 {
+		result.SetInt64(1)
+		return
+	}
+	if b.width.Sign() == 0 {
+		result.Sub(&b.low, &start)
+		return
+	}
+	low.Set(&b.low)
+	if low.Cmp(&start) < 0 {
+		low.Set(&start)
+	}
+	high.Set(&b.high)
+	if high.Cmp(&end) > 0 {
+		high.Set(&end)
+	}
+	if high.Cmp(&low) > 0 {
+		value.Sub(&high, &low)
+		term.Sub(&low, &start)
+		high.Sub(&high, &start)
+		term.Add(&term, &high)
+		value.Mul(&value, &term)
+		term.SetInt64(2)
+		result.Quo(&value, &term)
+	}
+	if b.high.Cmp(&end) > 0 {
+		value.Sub(&b.high, &end)
+		result.Add(result, &value)
+	}
+	result.Quo(result, &b.width)
+}
+
+// rational 返回纵坐标的只读精确值，普通顶点按需转换
+// 返回: *big.Rat 不可由调用方修改的纵坐标
+func (p rasterBandPosition) rational() *big.Rat {
+	if p.exact != nil {
+		return p.exact
+	}
+	return new(big.Rat).SetFloat64(p.value)
+}
+
+// compare 精确比较扫描带纵坐标，不把交叉事件舍入到邻近顶点
+// 入参: other 待比较纵坐标
+// 返回: int 比较结果
+func (p rasterBandPosition) compare(other rasterBandPosition) int {
+	if p.exact == nil && other.exact == nil {
+		return cmp.Compare(p.value, other.value)
+	}
+	return p.rational().Cmp(other.rational())
+}
+
+// distance 将两个精确纵坐标的差舍入为面积积分所需的高度
+// 入参: lower 扫描带起点
+// 返回: float64 非负扫描带高度
+func (p rasterBandPosition) distance(lower rasterBandPosition) float64 {
+	if p.exact == nil && lower.exact == nil {
+		return p.value - lower.value
+	}
+	value, _ := new(big.Rat).Sub(p.rational(), lower.rational()).Float64()
+	return value
 }

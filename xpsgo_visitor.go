@@ -307,6 +307,324 @@ type sceneWalker struct {
 	ownedPage           bool
 }
 
+// DefaultWalkOptions 返回场景遍历器的默认配置，采用八层画刷上限、九十六DPI回退分辨率及默认资源上限
+// 返回: WalkOptions 场景遍历选项
+func DefaultWalkOptions() WalkOptions {
+	return WalkOptions{
+		MaxBrushDepth:     defaultWalkMaxBrushDepth,
+		RenderFallbackDPI: defaultWalkFallbackDPI,
+		Limits:            DefaultLimits(),
+	}
+}
+
+// newSceneWalker 创建单次遍历独占的场景遍历器状态
+// 入参: r 阅读器实例, visitor 事件回调集合, config 归一化配置
+// 返回: *sceneWalker 遍历器实例
+func newSceneWalker(r *Reader, visitor *SceneVisitor, config walkConfiguration) *sceneWalker {
+	if visitor == nil {
+		visitor = &SceneVisitor{}
+	}
+	fontBudget := min(int64(defaultWalkMaxFontBytes), config.limits.MaxPackageBytes)
+	boldDefaults := defaultSceneRenderOptions()
+	var warn func(Diagnostic)
+	if r != nil {
+		warn = r.warning
+	}
+	warnCollect, warnFlush := newWarningBuffer(warn)
+	return &sceneWalker{
+		reader:             r,
+		visitor:            visitor,
+		config:             config,
+		remainingElements:  min(defaultWalkMaxElements, config.limits.MaxXMLNodes),
+		remainingGlyphs:    defaultWalkMaxGlyphs,
+		remainingFontBytes: fontBudget,
+		remainingBoldEdges: boldDefaults.edges,
+		remainingBoldWork:  boldDefaults.work,
+		remainingBoldExact: rasterMaxExact,
+		maxFonts:           defaultWalkMaxFonts,
+		maxDepth:           config.limits.MaxXMLDepth,
+		warnCollect:        warnCollect,
+		warnFlush:          warnFlush,
+	}
+}
+
+// pathHasInvisibleMetadata 判断路径元素是否携带超链接、名称或无障碍属性元数据
+// 入参: path 路径元素, inheritedURI 当前有效超链接URI
+// 返回: bool 是否需要作为不可见逻辑热区或无障碍元素保留
+func pathHasInvisibleMetadata(path *Path, inheritedURI string) bool {
+	return inheritedURI != "" || path.Name != "" || path.AutomationName != "" || path.AutomationHelpText != ""
+}
+
+// walkBrushFallbackReasons 计算画刷自身引入的回退原因位掩码
+// 入参: brush 待分析画刷
+// 返回: FallbackReason 画刷对应的回退位掩码
+func walkBrushFallbackReasons(brush *Brush) FallbackReason {
+	if brush == nil {
+		return FallbackNone
+	}
+	switch brush.Kind {
+	case BrushVisual:
+		if brush.TileMode != TileNone {
+			return FallbackVisualBrushTile
+		}
+		return FallbackVisualBrush
+	case BrushImage:
+		if brush.TileMode != TileNone {
+			return FallbackImageTile
+		}
+		return FallbackNone
+	default:
+		return FallbackNone
+	}
+}
+
+// walkPlaceOneGlyph 无闭包单步计算字形编号、排版位置、Kahan累计进位与页面坐标定位
+// 入参: source 字体源, metrics 字体度量, yMax 竖排顶部回调, needsYMax 是否需查顶部, entry 字形条目, r 首码点, start 文本UTF-16起始位置, end 文本UTF-16结束位置, clusterIndex 簇号, runOrigin 起始原点, direction 行进方向, scale 设计单位缩放因子, metricScale 百分之一em缩放因子, baseA 基础矩阵A分量, baseB 基础矩阵B分量, baseC 基础矩阵C分量, baseD 基础矩阵D分量, rtl 是否从右向左, sideways 是否竖排侧置, bold 是否粗体模拟, transform 累计页面变换, total Kahan累计步进, compensation Kahan补偿值, usedCmap 是否触发cmap查询指针
+// 返回: GlyphPosition 页面坐标定位, float64 更新total, float64 更新compensation, error 定位/字体错误, error 页面数值范围错误
+func walkPlaceOneGlyph(source *fontSource, metrics *fontMetrics, yMax func(uint16) (float64, error), needsYMax bool, entry GlyphIndex, r rune, start, end, clusterIndex int, runOrigin Point, direction, scale, metricScale, baseA, baseB, baseC, baseD float64, rtl, sideways, bold bool, transform Matrix, total, compensation float64, usedCmap *bool) (GlyphPosition, float64, float64, error, error) {
+	gid := entry.Index
+	if !entry.HasIndex {
+		*usedCmap = true
+		var err error
+		gid, err = source.glyphIndex(r)
+		if err != nil {
+			return GlyphPosition{}, 0, 0, fmt.Errorf("glyph lookup: %w", err), nil
+		}
+	}
+	if gid >= metrics.numGlyphs {
+		return GlyphPosition{}, 0, 0, fmt.Errorf("%w: glyph index %d exceeds font glyph count", ErrInvalid, gid), nil
+	}
+	nominal := Point{X: runOrigin.X + direction*total, Y: runOrigin.Y}
+	origin := nominal
+	if entry.HasUOffset {
+		origin.X += direction * entry.UOffset * metricScale
+	}
+	if entry.HasVOffset {
+		origin.Y -= entry.VOffset * metricScale
+	}
+	var anchor Point
+	var verticalOriginX, verticalOriginY float64
+	if sideways {
+		var top float64
+		if needsYMax {
+			if yMax == nil {
+				return GlyphPosition{}, 0, 0, fmt.Errorf("%w: sideways glyph bounds are unavailable", ErrUnsupported), nil
+			}
+			var err error
+			top, err = yMax(gid)
+			if err != nil {
+				return GlyphPosition{}, 0, 0, fmt.Errorf("glyph bounds: %w", err), nil
+			}
+		}
+		var err error
+		anchor, err = metrics.verticalOrigin(gid, top)
+		if err != nil {
+			return GlyphPosition{}, 0, 0, err, nil
+		}
+		verticalOriginX, verticalOriginY = anchor.X*scale, anchor.Y*scale
+	} else if rtl {
+		width, _, err := metrics.horizontal(gid)
+		if err != nil {
+			return GlyphPosition{}, 0, 0, err, nil
+		}
+		anchor.X = float64(width)
+	}
+	var advance float64
+	if entry.HasAdvanceWidth {
+		advance = entry.AdvanceWidth * metricScale
+	} else {
+		var rawAdv uint16
+		var err error
+		if sideways {
+			rawAdv, err = metrics.verticalAdvance(gid)
+		} else {
+			rawAdv, _, err = metrics.horizontal(gid)
+		}
+		if err != nil {
+			return GlyphPosition{}, 0, 0, err, nil
+		}
+		advance = float64(rawAdv) * scale
+		if bold {
+			advance += 2 * metricScale
+		}
+	}
+	m := Matrix{A: baseA, B: baseB, C: baseC, D: baseD}
+	m.E = origin.X - (m.A*anchor.X + m.C*anchor.Y)
+	m.F = origin.Y - (m.B*anchor.X + m.D*anchor.Y)
+	if !(finite6(advance, verticalOriginX, verticalOriginY, m.A, m.B, m.C) && finite3(m.D, m.E, m.F)) {
+		return GlyphPosition{}, 0, 0, fmt.Errorf("%w: glyph transform or advance overflow", ErrInvalid), nil
+	}
+	adjusted := advance - compensation
+	nextTotal := total + adjusted
+	nextComp := (nextTotal - total) - adjusted
+	endX := runOrigin.X + direction*nextTotal
+	if !finite6(nextTotal, nextComp, endX, nominal.X, origin.X, origin.Y) {
+		return GlyphPosition{}, 0, 0, fmt.Errorf("%w: glyph run position overflow", ErrInvalid), nil
+	}
+	signedAdvance := advance
+	if rtl {
+		signedAdvance = -advance
+	}
+	pageNominal, err := geometryFillPoint(transform, nominal)
+	if err != nil {
+		return GlyphPosition{}, 0, 0, nil, err
+	}
+	pageOrigin, err := geometryFillPoint(transform, origin)
+	if err != nil {
+		return GlyphPosition{}, 0, 0, nil, err
+	}
+	vOrigin := 0.0
+	if sideways {
+		vOrigin = m.E - origin.X
+	}
+	pos := GlyphPosition{
+		Index:           gid,
+		Cluster:         clusterIndex,
+		TextStart:       start,
+		TextEnd:         end,
+		ExplicitIndex:   entry.HasIndex,
+		ExplicitAdvance: entry.HasAdvanceWidth,
+		Nominal:         pageNominal,
+		Origin:          pageOrigin,
+		LocalOrigin:     origin,
+		VerticalOrigin:  vOrigin,
+		Advance:         Point{X: transform.A * signedAdvance, Y: transform.B * signedAdvance},
+		Transform:       strokePathCompose(transform, m),
+	}
+	if !(finite6(pos.Nominal.X, pos.Nominal.Y, pos.Origin.X, pos.Origin.Y, pos.LocalOrigin.X, pos.LocalOrigin.Y) && finite3(pos.VerticalOrigin, pos.Advance.X, pos.Advance.Y)) || !geometryFillMatrixFinite(pos.Transform) {
+		return GlyphPosition{}, 0, 0, nil, fmt.Errorf("%w: content glyph position range", ErrLimit)
+	}
+	return pos, nextTotal, nextComp, nil, nil
+}
+
+// appendWalkClip 以写时复制语义追加单层裁切并截断容量，保证共享父切片与事件切片互不污染
+// 入参: parent 原只读裁切切片, item 新增裁切项
+// 返回: []WalkClip 独立且容量精确等于长度的裁切切片
+func appendWalkClip(parent []WalkClip, item WalkClip) []WalkClip {
+	n := len(parent) + 1
+	clips := make([]WalkClip, n)
+	copy(clips, parent)
+	clips[n-1] = item
+	return clips[:n:n]
+}
+
+// applyElementState 将当前元素的局部变换、裁切、不透明度、蒙版、语言和超链接合并到父状态
+// 入参: parent 父级累计状态, props 当前元素局部属性
+// 返回: WalkState 当前元素有效状态, error 数值范围或非法属性错误
+func applyElementState(parent WalkState, props *ElementProperties) (WalkState, error) {
+	if !finite1(props.Opacity) || props.Opacity < 0 || props.Opacity > 1 {
+		return WalkState{}, fmt.Errorf("%w: element opacity", ErrInvalid)
+	}
+	state := parent
+	state.Name = props.Name
+	state.OpacityMask = props.OpacityMask
+	state.Opacity = colorClamp(parent.Opacity * props.Opacity)
+	if props.Language != nil {
+		state.Language = *props.Language
+	}
+	if props.NavigateURI != nil {
+		state.NavigateURI = *props.NavigateURI
+	}
+	if props.RenderTransform != nil {
+		if !geometryFillMatrixFinite(*props.RenderTransform) {
+			return WalkState{}, fmt.Errorf("%w: element transform", ErrInvalid)
+		}
+		state.Matrix = strokePathCompose(parent.Matrix, *props.RenderTransform)
+		if !geometryFillMatrixFinite(state.Matrix) {
+			return WalkState{}, fmt.Errorf("%w: element transform range", ErrLimit)
+		}
+	}
+	if props.Clip != nil {
+		state.Clip = appendWalkClip(parent.Clip, WalkClip{Geometry: props.Clip, Matrix: state.Matrix, Aliased: state.EdgeMode == EdgeModeAliased})
+	}
+	return state, nil
+}
+
+// walkPageRootClips 在页面宽高为正时构造初始页面边界裁切栈
+// 入参: page 已加载页面, rootTransform 遍历根变换
+// 返回: []WalkClip 页面根裁切栈
+func walkPageRootClips(page *Page, rootTransform Matrix) []WalkClip {
+	if !finite2(page.Width, page.Height) || page.Width <= 0 || page.Height <= 0 {
+		return nil
+	}
+	return []WalkClip{{Geometry: renderBoxGeometry(Rect{Width: page.Width, Height: page.Height}), Matrix: rootTransform}}
+}
+
+// walkPrintPlacementClips 构造拼版放置生效的纸面留白裁切、放置介质裁切及逻辑页裁切栈
+// 入参: sideClip 纸面可打印及留白裁切几何, placement 单个逻辑页放置, rootTransform 纸面根变换, effectiveMatrix 逻辑页累计变换
+// 返回: []WalkClip 按生效顺序排列的裁切栈
+func walkPrintPlacementClips(sideClip *Geometry, placement PrintPlacement, rootTransform, effectiveMatrix Matrix) []WalkClip {
+	clips := make([]WalkClip, 0, 3)
+	if sideClip != nil {
+		clips = append(clips, WalkClip{Geometry: sideClip, Matrix: rootTransform})
+	}
+	if placement.MediaClip != (Rect{}) {
+		clips = append(clips, WalkClip{Geometry: renderBoxGeometry(placement.MediaClip), Matrix: rootTransform})
+	}
+	clips = append(clips, WalkClip{Geometry: renderBoxGeometry(placement.PageClip), Matrix: effectiveMatrix})
+	return clips[:len(clips):len(clips)]
+}
+
+// walkContextError 优先返回取消或超时错误，确保Context中止不会被PartError包装
+// 入参: ctx 取消Context, err 下层返回的错误
+// 返回: error 取消或超时错误，未中止时为nil
+func walkContextError(ctx context.Context, err error) error {
+	if cerr := checkContext(ctx); cerr != nil {
+		return cerr
+	}
+	if errors.Is(err, context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// walkGeometryBounds 计算包含可选Geometry.Transform的路径轴对齐外包矩形
+// 入参: g 路径几何，nil返回零矩形
+// 返回: Rect 外包矩形, error 几何坐标范围错误
+func walkGeometryBounds(g *Geometry) (Rect, error) {
+	if g == nil {
+		return Rect{}, nil
+	}
+	m := IdentityMatrix()
+	if g.Transform != nil {
+		if !geometryFillMatrixFinite(*g.Transform) {
+			return Rect{}, fmt.Errorf("%w: non-finite geometry transform", ErrInvalid)
+		}
+		m = *g.Transform
+	}
+	bounds, _, err := transformedGeometryBounds(g, m)
+	return bounds, err
+}
+
+// cloneBoolPtr 复制可选布尔指针，避免事件修改影响源元素
+// 入参: value 源指针
+// 返回: *bool 独立指针副本
+func cloneBoolPtr(value *bool) *bool {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
+}
+
+// cloneGlyphClusters 深拷贝字形簇列表及其子字形切片
+// 入参: source 源字形簇列表
+// 返回: []GlyphCluster 独立副本
+func cloneGlyphClusters(source []GlyphCluster) []GlyphCluster {
+	if len(source) == 0 {
+		return nil
+	}
+	result := make([]GlyphCluster, len(source))
+	for i, cluster := range source {
+		cluster.Glyphs = slices.Clone(cluster.Glyphs)
+		result[i] = cluster
+	}
+	return result
+}
+
 // String 返回隔离组类别的可读名称
 // 返回: string 类别名称
 func (k WalkGroupKind) String() string {
@@ -506,16 +824,6 @@ func (e WalkGlyphsEvent) Bounds() Rect {
 		return Rect{}
 	}
 	return Rect{X: minX, Y: minY, Width: width, Height: height}
-}
-
-// DefaultWalkOptions 返回场景遍历器的默认配置，采用八层画刷上限、九十六DPI回退分辨率及默认资源上限
-// 返回: WalkOptions 场景遍历选项
-func DefaultWalkOptions() WalkOptions {
-	return WalkOptions{
-		MaxBrushDepth:     defaultWalkMaxBrushDepth,
-		RenderFallbackDPI: defaultWalkFallbackDPI,
-		Limits:            DefaultLimits(),
-	}
 }
 
 // Walk 按严格绘制顺序遍历指定页面的矢量、文字与图像场景
@@ -1037,6 +1345,9 @@ func (r *Reader) scopedWalkReaderWithPkg(basePkg *packageReader, limits Limits) 
 		docRangeByPart:   r.docRangeByPart,
 		fixedXML:         r.fixedXML,
 		fontCache:        r.fontCache,
+		imageCache:       r.imageCache,
+		colorCache:       r.colorCache,
+		dictCache:        r.dictCache,
 		linkCache:        r.linkCache,
 		imageExtentCache: r.imageExtentCache,
 	}
@@ -1079,37 +1390,6 @@ func (r *Reader) readWalkImageInfo(ctx context.Context, part string, limits Limi
 	scoped := r.scopedWalkReaderWithPkg(pkg, limits)
 	scoped.warning = warning
 	return scoped.ImageInfo(ctx, part)
-}
-
-// newSceneWalker 创建单次遍历独占的场景遍历器状态
-// 入参: r 阅读器实例, visitor 事件回调集合, config 归一化配置
-// 返回: *sceneWalker 遍历器实例
-func newSceneWalker(r *Reader, visitor *SceneVisitor, config walkConfiguration) *sceneWalker {
-	if visitor == nil {
-		visitor = &SceneVisitor{}
-	}
-	fontBudget := min(int64(defaultWalkMaxFontBytes), config.limits.MaxPackageBytes)
-	boldDefaults := defaultSceneRenderOptions()
-	var warn func(Diagnostic)
-	if r != nil {
-		warn = r.warning
-	}
-	warnCollect, warnFlush := newWarningBuffer(warn)
-	return &sceneWalker{
-		reader:             r,
-		visitor:            visitor,
-		config:             config,
-		remainingElements:  min(defaultWalkMaxElements, config.limits.MaxXMLNodes),
-		remainingGlyphs:    defaultWalkMaxGlyphs,
-		remainingFontBytes: fontBudget,
-		remainingBoldEdges: boldDefaults.edges,
-		remainingBoldWork:  boldDefaults.work,
-		remainingBoldExact: rasterMaxExact,
-		maxFonts:           defaultWalkMaxFonts,
-		maxDepth:           config.limits.MaxXMLDepth,
-		warnCollect:        warnCollect,
-		warnFlush:          warnFlush,
-	}
 }
 
 // walkPageElements 转发页面诊断并按声明顺序遍历给定根元素切片
@@ -1257,13 +1537,6 @@ func (w *sceneWalker) elementHasInvisibleMetadata(element Element, inheritedURI 
 	return scan(element, depth)
 }
 
-// pathHasInvisibleMetadata 判断路径元素是否携带超链接、名称或无障碍属性元数据
-// 入参: path 路径元素, inheritedURI 当前有效超链接URI
-// 返回: bool 是否需要作为不可见逻辑热区或无障碍元素保留
-func pathHasInvisibleMetadata(path *Path, inheritedURI string) bool {
-	return inheritedURI != "" || path.Name != "" || path.AutomationName != "" || path.AutomationHelpText != ""
-}
-
 // walkCanvas 发出Canvas进入与离开组事件并按声明顺序遍历子元素
 // 入参: ctx 取消Context, canvas 画布元素, state 当前有效状态, depth 当前深度, brushDepth 画刷深度
 // 返回: error 遍历或回调错误
@@ -1316,29 +1589,6 @@ func (w *sceneWalker) walkCanvas(ctx context.Context, canvas *Canvas, state Walk
 		}
 	}
 	return nil
-}
-
-// walkBrushFallbackReasons 计算画刷自身引入的回退原因位掩码
-// 入参: brush 待分析画刷
-// 返回: FallbackReason 画刷对应的回退位掩码
-func walkBrushFallbackReasons(brush *Brush) FallbackReason {
-	if brush == nil {
-		return FallbackNone
-	}
-	switch brush.Kind {
-	case BrushVisual:
-		if brush.TileMode != TileNone {
-			return FallbackVisualBrushTile
-		}
-		return FallbackVisualBrush
-	case BrushImage:
-		if brush.TileMode != TileNone {
-			return FallbackImageTile
-		}
-		return FallbackNone
-	default:
-		return FallbackNone
-	}
 }
 
 // pathFallbackReasons 汇总路径节点在当前状态与有效填充描边下的完整回退原因位掩码
@@ -2307,125 +2557,6 @@ func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs
 	return nil
 }
 
-// walkPlaceOneGlyph 无闭包单步计算字形编号、排版位置、Kahan累计进位与页面坐标定位
-// 入参: source 字体源, metrics 字体度量, yMax 竖排顶部回调, needsYMax 是否需查顶部, entry 字形条目, r 首码点, start 文本UTF-16起始位置, end 文本UTF-16结束位置, clusterIndex 簇号, runOrigin 起始原点, direction 行进方向, scale 设计单位缩放因子, metricScale 百分之一em缩放因子, baseA 基础矩阵A分量, baseB 基础矩阵B分量, baseC 基础矩阵C分量, baseD 基础矩阵D分量, rtl 是否从右向左, sideways 是否竖排侧置, bold 是否粗体模拟, transform 累计页面变换, total Kahan累计步进, compensation Kahan补偿值, usedCmap 是否触发cmap查询指针
-// 返回: GlyphPosition 页面坐标定位, float64 更新total, float64 更新compensation, error 定位/字体错误, error 页面数值范围错误
-func walkPlaceOneGlyph(source *fontSource, metrics *fontMetrics, yMax func(uint16) (float64, error), needsYMax bool, entry GlyphIndex, r rune, start, end, clusterIndex int, runOrigin Point, direction, scale, metricScale, baseA, baseB, baseC, baseD float64, rtl, sideways, bold bool, transform Matrix, total, compensation float64, usedCmap *bool) (GlyphPosition, float64, float64, error, error) {
-	gid := entry.Index
-	if !entry.HasIndex {
-		*usedCmap = true
-		var err error
-		gid, err = source.glyphIndex(r)
-		if err != nil {
-			return GlyphPosition{}, 0, 0, fmt.Errorf("glyph lookup: %w", err), nil
-		}
-	}
-	if gid >= metrics.numGlyphs {
-		return GlyphPosition{}, 0, 0, fmt.Errorf("%w: glyph index %d exceeds font glyph count", ErrInvalid, gid), nil
-	}
-	nominal := Point{X: runOrigin.X + direction*total, Y: runOrigin.Y}
-	origin := nominal
-	if entry.HasUOffset {
-		origin.X += direction * entry.UOffset * metricScale
-	}
-	if entry.HasVOffset {
-		origin.Y -= entry.VOffset * metricScale
-	}
-	var anchor Point
-	var verticalOriginX, verticalOriginY float64
-	if sideways {
-		var top float64
-		if needsYMax {
-			if yMax == nil {
-				return GlyphPosition{}, 0, 0, fmt.Errorf("%w: sideways glyph bounds are unavailable", ErrUnsupported), nil
-			}
-			var err error
-			top, err = yMax(gid)
-			if err != nil {
-				return GlyphPosition{}, 0, 0, fmt.Errorf("glyph bounds: %w", err), nil
-			}
-		}
-		var err error
-		anchor, err = metrics.verticalOrigin(gid, top)
-		if err != nil {
-			return GlyphPosition{}, 0, 0, err, nil
-		}
-		verticalOriginX, verticalOriginY = anchor.X*scale, anchor.Y*scale
-	} else if rtl {
-		width, _, err := metrics.horizontal(gid)
-		if err != nil {
-			return GlyphPosition{}, 0, 0, err, nil
-		}
-		anchor.X = float64(width)
-	}
-	var advance float64
-	if entry.HasAdvanceWidth {
-		advance = entry.AdvanceWidth * metricScale
-	} else {
-		var rawAdv uint16
-		var err error
-		if sideways {
-			rawAdv, err = metrics.verticalAdvance(gid)
-		} else {
-			rawAdv, _, err = metrics.horizontal(gid)
-		}
-		if err != nil {
-			return GlyphPosition{}, 0, 0, err, nil
-		}
-		advance = float64(rawAdv) * scale
-		if bold {
-			advance += 2 * metricScale
-		}
-	}
-	m := Matrix{A: baseA, B: baseB, C: baseC, D: baseD}
-	m.E = origin.X - (m.A*anchor.X + m.C*anchor.Y)
-	m.F = origin.Y - (m.B*anchor.X + m.D*anchor.Y)
-	if !(finite6(advance, verticalOriginX, verticalOriginY, m.A, m.B, m.C) && finite3(m.D, m.E, m.F)) {
-		return GlyphPosition{}, 0, 0, fmt.Errorf("%w: glyph transform or advance overflow", ErrInvalid), nil
-	}
-	adjusted := advance - compensation
-	nextTotal := total + adjusted
-	nextComp := (nextTotal - total) - adjusted
-	endX := runOrigin.X + direction*nextTotal
-	if !finite6(nextTotal, nextComp, endX, nominal.X, origin.X, origin.Y) {
-		return GlyphPosition{}, 0, 0, fmt.Errorf("%w: glyph run position overflow", ErrInvalid), nil
-	}
-	signedAdvance := advance
-	if rtl {
-		signedAdvance = -advance
-	}
-	pageNominal, err := geometryFillPoint(transform, nominal)
-	if err != nil {
-		return GlyphPosition{}, 0, 0, nil, err
-	}
-	pageOrigin, err := geometryFillPoint(transform, origin)
-	if err != nil {
-		return GlyphPosition{}, 0, 0, nil, err
-	}
-	vOrigin := 0.0
-	if sideways {
-		vOrigin = m.E - origin.X
-	}
-	pos := GlyphPosition{
-		Index:           gid,
-		Cluster:         clusterIndex,
-		TextStart:       start,
-		TextEnd:         end,
-		ExplicitIndex:   entry.HasIndex,
-		ExplicitAdvance: entry.HasAdvanceWidth,
-		Nominal:         pageNominal,
-		Origin:          pageOrigin,
-		LocalOrigin:     origin,
-		VerticalOrigin:  vOrigin,
-		Advance:         Point{X: transform.A * signedAdvance, Y: transform.B * signedAdvance},
-		Transform:       strokePathCompose(transform, m),
-	}
-	if !(finite6(pos.Nominal.X, pos.Nominal.Y, pos.Origin.X, pos.Origin.Y, pos.LocalOrigin.X, pos.LocalOrigin.Y) && finite3(pos.VerticalOrigin, pos.Advance.X, pos.Advance.Y)) || !geometryFillMatrixFinite(pos.Transform) {
-		return GlyphPosition{}, 0, 0, nil, fmt.Errorf("%w: content glyph position range", ErrLimit)
-	}
-	return pos, nextTotal, nextComp, nil, nil
-}
-
 // bitmapGlyphYMax 为竖排纯位图字体提供基于EBLC/EBDT位图度量的顶部高度查询回调
 // 入参: ctx 取消Context, source 已加载纯位图字体, glyphs 字形元素, transform 当前有效变换
 // 返回: func(uint16) (float64, error) 字形顶部高度回调, error 取消、预算或位图索引错误
@@ -2590,15 +2721,12 @@ func (w *sceneWalker) reportDiagnostic(diag Diagnostic) {
 	}
 }
 
-// appendWalkClip 以写时复制语义追加单层裁切并截断容量，保证共享父切片与事件切片互不污染
-// 入参: parent 原只读裁切切片, item 新增裁切项
-// 返回: []WalkClip 独立且容量精确等于长度的裁切切片
-func appendWalkClip(parent []WalkClip, item WalkClip) []WalkClip {
-	n := len(parent) + 1
-	clips := make([]WalkClip, n)
-	copy(clips, parent)
-	clips[n-1] = item
-	return clips[:n:n]
+// walkBoldOutlineCached 复用fontSource有界粗体轮廓缓存在设计单位空间生成加粗矢量轮廓，未命中时扣减单次遍历预算
+// 入参: ctx 取消Context, source 只读字体源, gid 字形编号, radius 设计单位扩张半径
+// 返回: *Geometry 只读非零填充加粗轮廓, error 几何、数值、预算或取消错误
+func (w *sceneWalker) walkBoldOutlineCached(ctx context.Context, source *fontSource, gid uint16, radius float64) (*Geometry, error) {
+	tolerance := max(0.25, float64(source.metrics.unitsPerEm)/256)
+	return source.glyphBoldOutlineCached(ctx, gid, radius, tolerance, &w.remainingBoldEdges, &w.remainingBoldWork, &w.remainingBoldExact, false)
 }
 
 // clone 返回共享只读CoW裁切切片的状态快照，裁切切片已截断容量确保追加时写时复制
@@ -2608,129 +2736,4 @@ func (s WalkState) clone() WalkState {
 		s.Clip = s.Clip[:len(s.Clip):len(s.Clip)]
 	}
 	return s
-}
-
-// applyElementState 将当前元素的局部变换、裁切、不透明度、蒙版、语言和超链接合并到父状态
-// 入参: parent 父级累计状态, props 当前元素局部属性
-// 返回: WalkState 当前元素有效状态, error 数值范围或非法属性错误
-func applyElementState(parent WalkState, props *ElementProperties) (WalkState, error) {
-	if !finite1(props.Opacity) || props.Opacity < 0 || props.Opacity > 1 {
-		return WalkState{}, fmt.Errorf("%w: element opacity", ErrInvalid)
-	}
-	state := parent
-	state.Name = props.Name
-	state.OpacityMask = props.OpacityMask
-	state.Opacity = colorClamp(parent.Opacity * props.Opacity)
-	if props.Language != nil {
-		state.Language = *props.Language
-	}
-	if props.NavigateURI != nil {
-		state.NavigateURI = *props.NavigateURI
-	}
-	if props.RenderTransform != nil {
-		if !geometryFillMatrixFinite(*props.RenderTransform) {
-			return WalkState{}, fmt.Errorf("%w: element transform", ErrInvalid)
-		}
-		state.Matrix = strokePathCompose(parent.Matrix, *props.RenderTransform)
-		if !geometryFillMatrixFinite(state.Matrix) {
-			return WalkState{}, fmt.Errorf("%w: element transform range", ErrLimit)
-		}
-	}
-	if props.Clip != nil {
-		state.Clip = appendWalkClip(parent.Clip, WalkClip{Geometry: props.Clip, Matrix: state.Matrix, Aliased: state.EdgeMode == EdgeModeAliased})
-	}
-	return state, nil
-}
-
-// walkPageRootClips 在页面宽高为正时构造初始页面边界裁切栈
-// 入参: page 已加载页面, rootTransform 遍历根变换
-// 返回: []WalkClip 页面根裁切栈
-func walkPageRootClips(page *Page, rootTransform Matrix) []WalkClip {
-	if !finite2(page.Width, page.Height) || page.Width <= 0 || page.Height <= 0 {
-		return nil
-	}
-	return []WalkClip{{Geometry: renderBoxGeometry(Rect{Width: page.Width, Height: page.Height}), Matrix: rootTransform}}
-}
-
-// walkPrintPlacementClips 构造拼版放置生效的纸面留白裁切、放置介质裁切及逻辑页裁切栈
-// 入参: sideClip 纸面可打印及留白裁切几何, placement 单个逻辑页放置, rootTransform 纸面根变换, effectiveMatrix 逻辑页累计变换
-// 返回: []WalkClip 按生效顺序排列的裁切栈
-func walkPrintPlacementClips(sideClip *Geometry, placement PrintPlacement, rootTransform, effectiveMatrix Matrix) []WalkClip {
-	clips := make([]WalkClip, 0, 3)
-	if sideClip != nil {
-		clips = append(clips, WalkClip{Geometry: sideClip, Matrix: rootTransform})
-	}
-	if placement.MediaClip != (Rect{}) {
-		clips = append(clips, WalkClip{Geometry: renderBoxGeometry(placement.MediaClip), Matrix: rootTransform})
-	}
-	clips = append(clips, WalkClip{Geometry: renderBoxGeometry(placement.PageClip), Matrix: effectiveMatrix})
-	return clips[:len(clips):len(clips)]
-}
-
-// walkContextError 优先返回取消或超时错误，确保Context中止不会被PartError包装
-// 入参: ctx 取消Context, err 下层返回的错误
-// 返回: error 取消或超时错误，未中止时为nil
-func walkContextError(ctx context.Context, err error) error {
-	if cerr := checkContext(ctx); cerr != nil {
-		return cerr
-	}
-	if errors.Is(err, context.Canceled) {
-		return context.Canceled
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return context.DeadlineExceeded
-	}
-	return nil
-}
-
-// walkBoldOutlineCached 复用fontSource有界粗体轮廓缓存在设计单位空间生成加粗矢量轮廓，未命中时扣减单次遍历预算
-// 入参: ctx 取消Context, source 只读字体源, gid 字形编号, radius 设计单位扩张半径
-// 返回: *Geometry 只读非零填充加粗轮廓, error 几何、数值、预算或取消错误
-func (w *sceneWalker) walkBoldOutlineCached(ctx context.Context, source *fontSource, gid uint16, radius float64) (*Geometry, error) {
-	tolerance := max(0.25, float64(source.metrics.unitsPerEm)/256)
-	return source.glyphBoldOutlineCached(ctx, gid, radius, tolerance, &w.remainingBoldEdges, &w.remainingBoldWork, &w.remainingBoldExact, false)
-}
-
-// walkGeometryBounds 计算包含可选Geometry.Transform的路径轴对齐外包矩形
-// 入参: g 路径几何，nil返回零矩形
-// 返回: Rect 外包矩形, error 几何坐标范围错误
-func walkGeometryBounds(g *Geometry) (Rect, error) {
-	if g == nil {
-		return Rect{}, nil
-	}
-	m := IdentityMatrix()
-	if g.Transform != nil {
-		if !geometryFillMatrixFinite(*g.Transform) {
-			return Rect{}, fmt.Errorf("%w: non-finite geometry transform", ErrInvalid)
-		}
-		m = *g.Transform
-	}
-	bounds, _, err := transformedGeometryBounds(g, m)
-	return bounds, err
-}
-
-// cloneBoolPtr 复制可选布尔指针，避免事件修改影响源元素
-// 入参: value 源指针
-// 返回: *bool 独立指针副本
-func cloneBoolPtr(value *bool) *bool {
-	if value == nil {
-		return nil
-	}
-	copied := *value
-	return &copied
-}
-
-// cloneGlyphClusters 深拷贝字形簇列表及其子字形切片
-// 入参: source 源字形簇列表
-// 返回: []GlyphCluster 独立副本
-func cloneGlyphClusters(source []GlyphCluster) []GlyphCluster {
-	if len(source) == 0 {
-		return nil
-	}
-	result := make([]GlyphCluster, len(source))
-	for i, cluster := range source {
-		cluster.Glyphs = slices.Clone(cluster.Glyphs)
-		result[i] = cluster
-	}
-	return result
 }

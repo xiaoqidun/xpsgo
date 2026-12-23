@@ -71,7 +71,7 @@ const (
 	PrintStreamRandomAccess
 )
 
-// printMicronUnit 定义微米到96 DPI固定页坐标单位的换算系数
+// printMicronUnit 定义微米到96DPI固定页坐标单位的换算系数
 const printMicronUnit = 96.0 / 25400
 
 const (
@@ -89,13 +89,13 @@ const (
 	PrintBindingTop
 	// PrintBindingBooklet 表示小册子对折装订方式
 	PrintBindingBooklet
-	// PrintBindingStitchBottom 表示底边骑马钉装订方式
+	// PrintBindingStitchBottom 表示底边骑马订装订方式
 	PrintBindingStitchBottom
-	// PrintBindingStitchLeft 表示左边骑马钉装订方式
+	// PrintBindingStitchLeft 表示左边骑马订装订方式
 	PrintBindingStitchLeft
-	// PrintBindingStitchRight 表示右边骑马钉装订方式
+	// PrintBindingStitchRight 表示右边骑马订装订方式
 	PrintBindingStitchRight
-	// PrintBindingStitchTop 表示顶边骑马钉装订方式
+	// PrintBindingStitchTop 表示顶边骑马订装订方式
 	PrintBindingStitchTop
 	// PrintBindingFold 表示折叠整理方式
 	PrintBindingFold
@@ -671,6 +671,1123 @@ type PrintFinishing struct {
 	Gutter  float64
 }
 
+// DefaultPrintPlanOptions 返回默认的打印作业计划参数
+// 返回: PrintPlanOptions 打印计划参数
+func DefaultPrintPlanOptions() PrintPlanOptions {
+	return PrintPlanOptions{Print: DefaultPrintLayoutOptions(), MaxSheets: 1 << 16, MaxPlacements: 1 << 18, MaxWork: 1 << 28}
+}
+
+// AnalyzePrintStreamCapability 分析给定打印票据的流式拼版可行性，判定纯前向直通、滑动窗口或整作业随机访问模式并给出建议窗口页数与原因
+// 入参: ctx 取消Context，nil采用Background, settings 有效打印票据，nil按默认设置分析, opts 校验与资源预算选项，Scope须为Unknown
+// 返回: PrintStreamCapability 流式可行性分析结果, error 票据、冲突、预算或取消错误
+func AnalyzePrintStreamCapability(ctx context.Context, settings *PrintSettings, opts *PrintSettingsOptions) (PrintStreamCapability, error) {
+	configuration, err := printSettingsOptions(ctx, opts)
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	if configuration.Scope != PrintScopeUnknown {
+		return PrintStreamCapability{}, fmt.Errorf("%w: scope on print stream capability analysis", ErrInvalid)
+	}
+	if settings == nil {
+		settings = &PrintSettings{Version: 1}
+	}
+	model, err := validatePrintSettingsModel(settings, configuration, printDocumentTicket)
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	control := newPrintLayoutSettings(model, configuration)
+	if err := control.checkBindingConflict(); err != nil {
+		return PrintStreamCapability{}, err
+	}
+	maxInt := int(^uint(0) >> 1)
+	jobCopies, err := control.count("JobCopiesAllDocuments", 1, maxInt)
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	docCopies, err := control.count("DocumentCopiesAllPages", 1, maxInt)
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	pageCopies, err := control.count("PageCopies", 1, maxInt)
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	if jobCopies > maxInt/docCopies || jobCopies*docCopies > maxInt/pageCopies {
+		return PrintStreamCapability{}, fmt.Errorf("%w: print stream capability copy count", ErrLimit)
+	}
+	jobCollate, err := control.choice("JobCollateAllDocuments", "Collated", "Collated", "Uncollated")
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	docCollate, err := control.choice("DocumentCollate", "Collated", "Collated", "Uncollated")
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	pageOrder, err := control.choice("JobPageOrder", "Standard", "Standard", "Reverse")
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	jobDuplex, _, err := control.duplex("JobDuplexAllDocumentsContiguously")
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	duplex, _, err := control.effectiveDuplex()
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	jobNUp, _, err := control.nup("JobNUpAllDocumentsContiguously", maxInt)
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	nup, _, err := control.effectiveNUp(maxInt)
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	poster, err := control.poster(maxInt)
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	jobFin, _, err := control.binding("JobBindAllDocuments")
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	docFin, _, err := control.binding("DocumentBinding")
+	if err != nil {
+		return PrintStreamCapability{}, err
+	}
+	booklet := jobFin.Binding == PrintBindingBooklet || docFin.Binding == PrintBindingBooklet
+	if booklet && nup > 1 {
+		return PrintStreamCapability{}, fmt.Errorf("%w: booklet binding conflicts with NUp", ErrUnsupported)
+	}
+	if poster > 1 && (booklet || nup > 1) {
+		return PrintStreamCapability{}, fmt.Errorf("%w: poster conflicts with booklet or NUp", ErrUnsupported)
+	}
+	continuous := jobNUp > 1 || jobDuplex != PrintSimplex
+	if jobFin.Binding != PrintBindingBooklet && continuous && docCollate == "Uncollated" && (docCopies > 1 || jobCollate == "Uncollated" && jobCopies > 1) {
+		return PrintStreamCapability{}, fmt.Errorf("%w: uncollated copies conflict with job-contiguous sheet packing", ErrUnsupported)
+	}
+	result := PrintStreamCapability{
+		Mode:               PrintStreamPassthrough,
+		WindowPages:        1,
+		Duplex:             duplex,
+		NUp:                nup,
+		Poster:             poster,
+		Copies:             jobCopies * docCopies * pageCopies,
+		ReverseOrder:       pageOrder == "Reverse",
+		Booklet:            booklet,
+		MonotonicPageRange: true,
+	}
+	if value := printParamValue(control.values, "DocumentPageRanges"); value != nil {
+		if value.Type != (xml.Name{Space: printValueNS, Local: "string"}) {
+			return PrintStreamCapability{}, fmt.Errorf("%w: document page ranges type", ErrInvalid)
+		}
+		monotonic, err := printPageRangesMonotonic(value.Text, configuration)
+		if err != nil {
+			return PrintStreamCapability{}, err
+		}
+		result.HasPageRanges = value.Text != ""
+		result.PageRanges = value.Text
+		result.MonotonicPageRange = monotonic
+	}
+	randomAccess := false
+	if result.ReverseOrder {
+		randomAccess = true
+		result.Reasons = append(result.Reasons, "reverse job page order requires full-job buffering")
+	}
+	if result.Booklet {
+		randomAccess = true
+		result.Reasons = append(result.Reasons, "booklet binding requires full-signature random access")
+	}
+	if jobCopies > 1 && jobCollate == "Collated" {
+		result.CollatedMultiCopy = true
+		randomAccess = true
+		result.Reasons = append(result.Reasons, "collated job copies require full-job replay")
+	}
+	if (docCopies > 1 || jobCopies > 1 && jobCollate == "Uncollated") && docCollate == "Collated" {
+		result.CollatedMultiCopy = true
+		randomAccess = true
+		result.Reasons = append(result.Reasons, "collated document copies require full-document replay")
+	}
+	if result.HasPageRanges && !result.MonotonicPageRange {
+		randomAccess = true
+		result.Reasons = append(result.Reasons, "non-monotonic page ranges require random access")
+	}
+	if randomAccess {
+		result.Mode = PrintStreamRandomAccess
+		result.WindowPages = 0
+		return result, checkContext(configuration.context)
+	}
+	sides := 1
+	if duplex != PrintSimplex {
+		sides = 2
+	}
+	if nup > maxInt/sides {
+		return PrintStreamCapability{}, fmt.Errorf("%w: print stream window size", ErrLimit)
+	}
+	window := nup * sides
+	if window > 1 {
+		result.Mode = PrintStreamWindowed
+		result.WindowPages = window
+		if nup > 1 {
+			result.Reasons = append(result.Reasons, "N-up imposition requires multi-page sliding window")
+		}
+		if duplex != PrintSimplex {
+			result.Reasons = append(result.Reasons, "duplex printing requires front-and-back sheet window")
+		}
+	}
+	return result, checkContext(configuration.context)
+}
+
+// DefaultPrintLayoutOptions 返回默认的页面打印布局参数
+// 返回: PrintLayoutOptions 打印布局参数
+func DefaultPrintLayoutOptions() PrintLayoutOptions {
+	return PrintLayoutOptions{Settings: DefaultPrintSettingsOptions()}
+}
+
+// clonePrintPlacements 复制纸面放置及水印、色彩与分辨率描述，避免不同副本共享可变元数据
+// 入参: source 源页面放置
+// 返回: []PrintPlacement 独立放置
+func clonePrintPlacements(source []PrintPlacement) []PrintPlacement {
+	result := append([]PrintPlacement(nil), source...)
+	for index := range result {
+		result[index] = clonePrintPlacement(result[index])
+	}
+	return result
+}
+
+// parsePrintPageRangeSpans 校验并解析DocumentPageRanges词法为闭区间列表，按Print Schema规范忽略分隔空白并拒绝数字内部空白断裂
+// 入参: text 原始范围文本, options 数值预算及取消配置
+// 返回: []printPageRangeSpan 闭区间列表, error 词法、数值预算或取消错误
+func parsePrintPageRangeSpans(text string, options printSettingsConfig) ([]printPageRangeSpan, error) {
+	if text == "" {
+		return nil, checkContext(options.context)
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil, fmt.Errorf("%w: empty print page range", ErrInvalid)
+	}
+	var spans []printPageRangeSpan
+	for {
+		if err := checkContext(options.context); err != nil {
+			return nil, err
+		}
+		item, rest, more := strings.Cut(text, ",")
+		startText, endText, ranged := strings.Cut(item, "-")
+		if !ranged {
+			endText = startText
+		}
+		var bounds [2]*big.Int
+		for index, raw := range []string{startText, endText} {
+			number := strings.TrimSpace(raw)
+			if number == "" {
+				return nil, fmt.Errorf("%w: empty print page range endpoint", ErrInvalid)
+			}
+			for _, digit := range number {
+				if digit < '0' || digit > '9' {
+					return nil, fmt.Errorf("%w: print page range syntax", ErrInvalid)
+				}
+			}
+			value, err := printParameterNumber(number, options)
+			if err != nil {
+				return nil, err
+			}
+			bounds[index] = new(big.Int).Set(value.Num())
+		}
+		spans = append(spans, printPageRangeSpan{start: bounds[0], end: bounds[1]})
+		if !more {
+			break
+		}
+		text = rest
+	}
+	return spans, nil
+}
+
+// printPageRanges 解析范围词法，按Print Schema规范忽略分隔空白，保留列表顺序、重复页和反向区间，先裁至文档范围再展开
+// 入参: text 原始范围文本，空表示全部, count 文档页数, maximum 输出选择上限, options 数值及取消参数
+// 返回: []int 零基页号, bool 是否含越界页, error 词法、数量、资源或取消错误
+func printPageRanges(text string, count, maximum int, options printSettingsConfig) ([]int, bool, error) {
+	if text == "" {
+		if count > maximum {
+			return nil, false, fmt.Errorf("%w: print page selection count", ErrLimit)
+		}
+		result := make([]int, count)
+		for index := range result {
+			result[index] = index
+		}
+		return result, false, checkContext(options.context)
+	}
+	spans, err := parsePrintPageRangeSpans(text, options)
+	if err != nil {
+		return nil, false, err
+	}
+	var result []int
+	outside := false
+	limit := big.NewInt(int64(count))
+	one := big.NewInt(1)
+	for _, span := range spans {
+		if err := checkContext(options.context); err != nil {
+			return nil, false, err
+		}
+		reverse := span.start.Cmp(span.end) > 0
+		low, high := span.start, span.end
+		if reverse {
+			low, high = high, low
+		}
+		outside = outside || low.Cmp(one) < 0 || high.Cmp(limit) > 0
+		if low.Cmp(one) < 0 {
+			low = one
+		}
+		if high.Cmp(limit) > 0 {
+			high = limit
+		}
+		if low.Cmp(high) <= 0 {
+			first, last := int(low.Int64()), int(high.Int64())
+			if last-first+1 > maximum-len(result) {
+				return nil, false, fmt.Errorf("%w: print page selection count", ErrLimit)
+			}
+			for offset := 0; offset < last-first+1; offset++ {
+				page := first + offset
+				if reverse {
+					page = last - offset
+				}
+				result = append(result, page-1)
+			}
+		}
+	}
+	return result, outside, nil
+}
+
+// printSettingsApproxBytes 在纯内存中快速估算已校验设置树的工作计费字节规模，避免热路径模拟完整XML编码
+// 入参: settings 打印设置模型
+// 返回: int64 估算字节规模
+func printSettingsApproxBytes(settings *PrintSettings) int64 {
+	var walk func([]PrintSetting) int64
+	walk = func(items []PrintSetting) int64 {
+		var total int64
+		for _, item := range items {
+			total += int64(len(item.Name.Local)) + 16
+			if item.Value != nil {
+				total += int64(len(item.Value.Text)) + int64(len(item.Value.QName.Local)) + 8
+			}
+			if len(item.Children) > 0 {
+				total += walk(item.Children)
+			}
+		}
+		return total
+	}
+	return 32 + walk(settings.Elements)
+}
+
+// printParamValue 按Print Schema公共关键字命名空间优先级查找参数值
+// 入参: values 参数映射, name 参数本地名称
+// 返回: *PrintValue 匹配值，未声明时为nil
+func printParamValue(values map[xml.Name]*PrintValue, name string) *PrintValue {
+	for _, space := range [4]string{printKeywordsNS, printKeywordsV11NS, printKeywordsV12NS, printKeywords2NS} {
+		if value := values[xml.Name{Space: space, Local: name}]; value != nil {
+			return value
+		}
+	}
+	return nil
+}
+
+// printBookletSwapVisual 根据基准页介质折脊方向与纯方向旋转矩阵判断是否需交换物理槽位以保持视觉左封底右封面
+// 入参: ref 当前书帖纸张的基准页
+// 返回: bool 是否交换槽位0与槽位1
+func printBookletSwapVisual(ref printPlanPage) bool {
+	rot := ref.rotation
+	if rot.A == 0 && rot.B == 0 && rot.C == 0 && rot.D == 0 {
+		return false
+	}
+	if ref.layout.Height > ref.layout.Width {
+		return rot.B+rot.D < 0
+	}
+	return rot.A+rot.C < 0
+}
+
+// printColorModeRank 返回输出色彩模式的保真优先级，彩色高于灰度，灰度高于黑白单色
+// 入参: mode 输出色彩模式
+// 返回: int 优先级分值
+func printColorModeRank(mode PrintColorMode) int {
+	switch mode {
+	case PrintColorPreserve:
+		return 4
+	case PrintColorOriginal:
+		return 3
+	case PrintColorGrayscale:
+		return 2
+	case PrintColorMonochrome:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// printMergeBookletColor 合并小册子同面两槽位的输出色彩设置，优先保留更高色彩模式及更高位深
+// 入参: first 第一槽位色彩设置, second 第二槽位色彩设置
+// 返回: PrintColor 合并后的纸面色彩设置
+func printMergeBookletColor(first, second PrintColor) PrintColor {
+	rankFirst, rankSecond := printColorModeRank(first.Mode), printColorModeRank(second.Mode)
+	if rankSecond > rankFirst {
+		return second
+	}
+	if rankFirst > rankSecond {
+		return first
+	}
+	first.DeviceBitsPerPixel = max(first.DeviceBitsPerPixel, second.DeviceBitsPerPixel)
+	first.DriverBitsPerPixel = max(first.DriverBitsPerPixel, second.DriverBitsPerPixel)
+	return first
+}
+
+// printBookletCells 按纸张居中折脊切分物理半页、可打印半页与扣除中心留白后的有效槽位矩形
+// 入参: side 已计算Gutter的纸面
+// 返回: [2]Rect 物理半页, [2]Rect 可打印半页, [2]Rect 扣除留白后的有效槽位
+func printBookletCells(side PrintSide) ([2]Rect, [2]Rect, [2]Rect) {
+	var phys, base, usable [2]Rect
+	if side.Height > side.Width {
+		mid := side.Height / 2
+		phys[0] = Rect{X: 0, Y: 0, Width: side.Width, Height: mid}
+		phys[1] = Rect{X: 0, Y: mid, Width: side.Width, Height: side.Height - mid}
+		base[0] = printClampBox(phys[0], side.MediaClip)
+		base[1] = printClampBox(phys[1], side.MediaClip)
+		usable = base
+		if side.Gutter != nil && side.Gutter.Height > 0 {
+			usable[0].Height = max(0, min(base[0].Y+base[0].Height, side.Gutter.Y)-base[0].Y)
+			bottomStart := max(base[1].Y, side.Gutter.Y+side.Gutter.Height)
+			usable[1] = Rect{X: base[1].X, Y: bottomStart, Width: base[1].Width, Height: max(0, base[1].Y+base[1].Height-bottomStart)}
+		}
+	} else {
+		mid := side.Width / 2
+		phys[0] = Rect{X: 0, Y: 0, Width: mid, Height: side.Height}
+		phys[1] = Rect{X: mid, Y: 0, Width: side.Width - mid, Height: side.Height}
+		base[0] = printClampBox(phys[0], side.MediaClip)
+		base[1] = printClampBox(phys[1], side.MediaClip)
+		usable = base
+		if side.Gutter != nil && side.Gutter.Width > 0 {
+			usable[0].Width = max(0, min(base[0].X+base[0].Width, side.Gutter.X)-base[0].X)
+			rightStart := max(base[1].X, side.Gutter.X+side.Gutter.Width)
+			usable[1] = Rect{X: rightStart, Y: base[1].Y, Width: max(0, base[1].X+base[1].Width-rightStart), Height: base[1].Height}
+		}
+	}
+	return phys, base, usable
+}
+
+// printClampBox 将矩形裁剪在目标容器边界内，消除浮点舍入造成的微小越界
+// 入参: box 待约束矩形, bound 外界容器矩形
+// 返回: Rect 完整位于bound内的矩形
+func printClampBox(box, bound Rect) Rect {
+	left := max(box.X, bound.X)
+	top := max(box.Y, bound.Y)
+	right := min(box.X+box.Width, bound.X+bound.Width)
+	bottom := min(box.Y+box.Height, bound.Y+bound.Height)
+	return Rect{X: left, Y: top, Width: max(0, right-left), Height: max(0, bottom-top)}
+}
+
+// printNUpCell 优先按近方形整除因子对及八向排列选择单元，纸面竖向较长时交换网格行列
+// 入参: index 面内顺序, count 每面页数, area 可打印区域, direction 排列方向
+// 返回: Rect 纸面坐标中的单元
+func printNUpCell(index, count int, area Rect, direction string) Rect {
+	columns := 0
+	for rows := int(math.Sqrt(float64(count))); rows > 1 && count/rows <= rows*2; rows-- {
+		if count%rows == 0 {
+			columns = count / rows
+			break
+		}
+	}
+	var rows int
+	if columns != 0 {
+		rows = count / columns
+	} else {
+		columns = int(math.Ceil(math.Sqrt(float64(count))))
+		rows = 1 + (count-1)/columns
+	}
+	if area.Height > area.Width {
+		columns, rows = rows, columns
+	}
+	x, y := index%columns, index/columns
+	switch direction {
+	case "BottomRight", "BottomLeft", "TopRight", "TopLeft":
+		x, y = index/rows, index%rows
+	}
+	switch direction {
+	case "LeftBottom", "LeftTop", "BottomLeft", "TopLeft":
+		x = columns - 1 - x
+	}
+	switch direction {
+	case "RightTop", "LeftTop", "TopRight", "TopLeft":
+		y = rows - 1 - y
+	}
+	width, height := area.Width/float64(columns), area.Height/float64(rows)
+	return Rect{X: area.X + float64(x)*width, Y: area.Y + float64(y)*height, Width: width, Height: height}
+}
+
+// countPrintElements 在组合多个页面前约束场景节点数量，避免只在所有页面加载后才发现超限
+// 入参: elements 只读源元素, remaining 剩余节点数, depth 当前深度, maximumDepth 深度上限
+// 返回: int 节点数, error 节点或深度预算错误
+func countPrintElements(elements []Element, remaining, depth, maximumDepth int) (int, error) {
+	if remaining < 0 || depth > maximumDepth {
+		return 0, fmt.Errorf("%w: print side scene capacity", ErrLimit)
+	}
+	count := 0
+	for _, element := range elements {
+		if count >= remaining {
+			return 0, fmt.Errorf("%w: print side scene elements", ErrLimit)
+		}
+		count++
+		if canvas, ok := element.(*Canvas); ok {
+			children, err := countPrintElements(canvas.Elements, remaining-count, depth+1, maximumDepth)
+			if err != nil {
+				return 0, err
+			}
+			count += children
+		}
+	}
+	return count, nil
+}
+
+// printSideGutterClip 从纸面裁剪区域排除留白，以最多四个内部不相交的矩形构造独立几何
+// 入参: media 已校验的纸面物理裁剪区域, gutter 可选留白，须有限、尺寸非负且完整位于media内
+// 返回: *Geometry 非nil裁剪，全覆盖时为空几何，零面积留白无效果, error 非法留白错误
+func printSideGutterClip(media Rect, gutter *Rect) (*Geometry, error) {
+	regions, ok := printSubtractGutter(media, gutter)
+	if !ok {
+		return nil, fmt.Errorf("%w: print side gutter", ErrInvalid)
+	}
+	if len(regions) == 1 && regions[0] == media {
+		return renderBoxGeometry(media), nil
+	}
+	clip := &Geometry{FillRule: GeometryNonZero}
+	for _, remaining := range regions {
+		clip.Figures = append(clip.Figures, renderBoxGeometry(remaining).Figures...)
+	}
+	return clip, nil
+}
+
+// renderSignedLinearToSRGB 将带符号扩展色域线性分量按对称IEC 61966-2-1曲线编码为sRGB值
+// 入参: value 有限线性分量，允许小于零或大于一
+// 返回: float64 对应sRGB分量
+func renderSignedLinearToSRGB(value float64) float64 {
+	magnitude := math.Abs(value)
+	if magnitude == 1 {
+		return value
+	}
+	if magnitude <= 0.0031308 {
+		return 12.92 * value
+	}
+	return math.Copysign(1.055*math.Pow(magnitude, 1.0/2.4)-0.055, value)
+}
+
+// renderNegativeColor 按指定合成空间执行负片反相，scRGB路径使用对称扩展sRGB曲线无截断反相并返回线性空间，sRGB路径保持预乘alpha与扩展范围
+// 入参: value 当前工作空间预乘颜色, space 工作合成空间
+// 返回: renderColor 反相颜色, error 非法输入或算术范围错误
+func renderNegativeColor(value renderColor, space renderColorSpace) (renderColor, error) {
+	if err := value.validate(); err != nil {
+		return renderColor{}, err
+	}
+	var result renderColor
+	if space == renderScRGB {
+		if value.a == 0 {
+			return renderColor{}, nil
+		}
+		invert := func(channel float64) float64 {
+			return renderSignedSRGBToLinear(1-renderSignedLinearToSRGB(channel/value.a)) * value.a
+		}
+		result = renderColor{r: invert(value.r), g: invert(value.g), b: invert(value.b), a: value.a}
+	} else {
+		result = renderColor{r: value.a - value.r, g: value.a - value.g, b: value.a - value.b, a: value.a}
+	}
+	if !finite3(result.r, result.g, result.b) {
+		return renderColor{}, fmt.Errorf("%w: negative color arithmetic", ErrLimit)
+	}
+	return result, nil
+}
+
+// printSignaturePolicy 读取标准作业Feature，放行说明性Property并拒绝配置描述
+// 入参: settings 已校验的有效设置, ctx 取消Context
+// 返回: PrintSignaturePolicy 策略, error 结构、私有选项、能力或取消错误
+func printSignaturePolicy(settings *PrintSettings, ctx context.Context) (PrintSignaturePolicy, error) {
+	configuration := printSettingsConfig{context: ctx}
+	option, err := newPrintLayoutSettings(settings, configuration).leafOption(settings.Elements, "JobDigitalSignatureProcessing")
+	if err != nil {
+		return PrintSignatureFromTicket, err
+	}
+	if option == nil {
+		return PrintSignatureIgnore, checkContext(ctx)
+	}
+	if !printPublicKeywordSpace(option.Name.Space) {
+		return PrintSignatureFromTicket, fmt.Errorf("%w: private digital signature processing option", ErrUnsupported)
+	}
+	if err := printOptionProperties(option); err != nil {
+		return PrintSignatureFromTicket, err
+	}
+	switch option.Name.Local {
+	case "PrintInvalidSignatures":
+		return PrintSignatureIgnore, checkContext(ctx)
+	case "PrintInvalidSignaturesWithErrorReport":
+		return PrintSignatureReportError, checkContext(ctx)
+	case "PrintOnlyValidSignatures":
+		return PrintSignatureRequireValid, checkContext(ctx)
+	default:
+		return PrintSignatureFromTicket, fmt.Errorf("%w: digital signature processing option", ErrUnsupported)
+	}
+}
+
+// printSignatureUnverifiable 区分无法建立签名结论与必须终止的取消、资源额度及底层故障
+// 入参: err 验证过程中返回的错误
+// 返回: bool 是否应保留为无法验证的证据
+func printSignatureUnverifiable(err error) bool {
+	var failure *packageReadError
+	if errors.As(err, &failure) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) {
+		return false
+	}
+	return errors.Is(err, ErrUnsupported) || errors.Is(err, ErrInvalid) || errors.Is(err, ErrNotFound) || errors.Is(err, fs.ErrNotExist)
+}
+
+// printSignatureEvidence 统计返回的签名及其覆盖和命名空间证据，不把未执行步骤计为有效结论
+// 入参: entry 单份签名结果
+// 返回: int 累计证据项数
+func printSignatureEvidence(entry PrintSignatureResult) int {
+	count := 1
+	if value := entry.Verification; value != nil {
+		count += len(value.UnknownNamespaces)
+		if coverage := value.Coverage; coverage != nil {
+			count += len(coverage.MissingParts) + len(coverage.MissingRelationships) + len(coverage.UnexpectedParts) + len(coverage.UnexpectedRelationships) + len(coverage.UngroupedSignatures)
+		}
+	}
+	return count
+}
+
+// printRotateBox180 将纸面坐标中的矩形绕纸张中心旋转180度并约束在物理纸面范围内
+// 入参: box 原矩形, width/height 纸张物理宽高
+// 返回: Rect 旋转180度后的矩形
+func printRotateBox180(box Rect, width, height float64) Rect {
+	return printClampBox(Rect{
+		X:      width - (box.X + box.Width),
+		Y:      height - (box.Y + box.Height),
+		Width:  box.Width,
+		Height: box.Height,
+	}, Rect{Width: width, Height: height})
+}
+
+// clonePrintResolution 独立复制可选输出分辨率指针，避免计划返回结果共享可变状态
+// 入参: src 源输出分辨率指针
+// 返回: *PrintResolution 独立副本，输入为nil时返回nil
+func clonePrintResolution(src *PrintResolution) *PrintResolution {
+	if src == nil {
+		return nil
+	}
+	copied := *src
+	return &copied
+}
+
+// printMergeSideResolution 汇聚同一纸面多个放置页的有效输出分辨率，保留更高水平与垂直DPI
+// 入参: current 纸面当前分辨率, next 新放置页分辨率
+// 返回: *PrintResolution 汇聚后的独立分辨率指针
+func printMergeSideResolution(current, next *PrintResolution) *PrintResolution {
+	if next == nil {
+		return current
+	}
+	if current == nil {
+		return clonePrintResolution(next)
+	}
+	merged := *current
+	if next.X*next.Y > merged.X*merged.Y {
+		if next.Qualitative != "" {
+			merged.Qualitative = next.Qualitative
+		}
+	} else if merged.Qualitative == "" && next.Qualitative != "" {
+		merged.Qualitative = next.Qualitative
+	}
+	if next.X > merged.X {
+		merged.X = next.X
+	}
+	if next.Y > merged.Y {
+		merged.Y = next.Y
+	}
+	return &merged
+}
+
+// clonePrintPlacement 复制单个纸面放置及其可变颜色、水印与分辨率指针
+// 入参: source 源放置项
+// 返回: PrintPlacement 独立放置副本
+func clonePrintPlacement(source PrintPlacement) PrintPlacement {
+	source.Color = clonePrintColorPlan(source.Color)
+	source.Resolution = clonePrintResolution(source.Resolution)
+	if source.Watermark != nil {
+		mark := *source.Watermark
+		source.Watermark = &mark
+	}
+	return source
+}
+
+// printCloneRectPtr 独立复制可选矩形指针，避免返回模型共享可变状态
+// 入参: src 源矩形指针
+// 返回: *Rect 独立副本，输入为nil时返回nil
+func printCloneRectPtr(src *Rect) *Rect {
+	if src == nil {
+		return nil
+	}
+	copied := *src
+	return &copied
+}
+
+// printSubtractGutter 计算mediaClip扣除合法gutter后的最多四个非空互补矩形，零面积或全覆盖返回空切片与true，几何非法返回false
+// 入参: mediaClip 纸面可打印区域, gutter 可选装订留白区域
+// 返回: []Rect 互补可见子区域切片, bool 纸面与留白几何是否合法
+func printSubtractGutter(mediaClip Rect, gutter *Rect) ([]Rect, bool) {
+	if !finite6(mediaClip.X, mediaClip.Y, mediaClip.Width, mediaClip.Height, mediaClip.X+mediaClip.Width, mediaClip.Y+mediaClip.Height) || mediaClip.Width < 0 || mediaClip.Height < 0 {
+		return nil, false
+	}
+	if gutter != nil && !printBoxWithin(*gutter, mediaClip) {
+		return nil, false
+	}
+	if mediaClip.Width == 0 || mediaClip.Height == 0 {
+		return nil, true
+	}
+	if gutter == nil || gutter.Width == 0 || gutter.Height == 0 {
+		return []Rect{mediaClip}, true
+	}
+	box := *gutter
+	right, bottom := box.X+box.Width, box.Y+box.Height
+	var visible []Rect
+	for _, region := range [4]Rect{
+		{X: mediaClip.X, Y: mediaClip.Y, Width: mediaClip.Width, Height: box.Y - mediaClip.Y},
+		{X: mediaClip.X, Y: bottom, Width: mediaClip.Width, Height: mediaClip.Y + mediaClip.Height - bottom},
+		{X: mediaClip.X, Y: box.Y, Width: box.X - mediaClip.X, Height: box.Height},
+		{X: right, Y: box.Y, Width: mediaClip.X + mediaClip.Width - right, Height: box.Height},
+	} {
+		if region.Width > 0 && region.Height > 0 {
+			visible = append(visible, region)
+		}
+	}
+	return visible, true
+}
+
+// printSideVisibleRegions 计算纸面MediaClip扣除Gutter留白后的最多四个非空可见互补矩形
+// 入参: mediaClip 纸面可打印区域, gutter 可选装订留白区域
+// 返回: []Rect 可见子区域列表, bool 纸面与留白几何是否合法且存在可见区域
+func printSideVisibleRegions(mediaClip Rect, gutter *Rect) ([]Rect, bool) {
+	visible, ok := printSubtractGutter(mediaClip, gutter)
+	return visible, ok && len(visible) > 0
+}
+
+// printPageRangesMonotonic 校验DocumentPageRanges词法并判断其展开页序是否单调非递减（可纯前向流式过滤）
+// 入参: text 页范围字符串, options 数值预算及取消配置
+// 返回: bool 是否单调非递减, error 词法、数值预算或取消错误
+func printPageRangesMonotonic(text string, options printSettingsConfig) (bool, error) {
+	spans, err := parsePrintPageRangeSpans(text, options)
+	if err != nil {
+		return false, err
+	}
+	var prevEnd *big.Int
+	for _, span := range spans {
+		if span.start.Cmp(span.end) > 0 {
+			return false, nil
+		}
+		if prevEnd != nil && span.start.Cmp(prevEnd) < 0 {
+			return false, nil
+		}
+		prevEnd = span.end
+	}
+	return true, nil
+}
+
+// printSetMediaSize 将正微米尺寸换算为布局单位，非DefaultOnly时要求调用方显式尺寸与票据一致
+// 入参: media 待确定的介质, width/height 票据微米尺寸
+// 返回: error 非正尺寸或物理介质冲突错误
+func printSetMediaSize(media *PrintMedia, width, height float64) error {
+	if width <= 0 || height <= 0 {
+		return fmt.Errorf("%w: print media dimensions", ErrInvalid)
+	}
+	width, height = width*printMicronUnit, height*printMicronUnit
+	if media.Width > 0 && (!printCoordinateEqual(media.Width, width) || !printCoordinateEqual(media.Height, height)) {
+		if !media.DefaultOnly {
+			return fmt.Errorf("%w: physical media conflicts with print ticket", ErrInvalid)
+		}
+		media.ImageableArea = nil
+	}
+	media.Width, media.Height = width, height
+	return nil
+}
+
+// validatePrintLayoutPageMedia 校验页面尺寸、物理介质及可打印区域合法性
+// 入参: configuration 已校验设置参数, page 页面头, media 物理介质
+// 返回: error 参数、页面或介质非法错误
+func validatePrintLayoutPageMedia(configuration printSettingsConfig, page *Page, media PrintMedia) error {
+	if configuration.Scope != PrintScopeUnknown || page == nil || !finite4(page.Width, page.Height, media.Width, media.Height) || page.Width < 1 || page.Height < 1 || media.Width < 0 || media.Height < 0 || (media.Width == 0) != (media.Height == 0) {
+		return fmt.Errorf("%w: print layout page or media", ErrInvalid)
+	}
+	if media.ImageableArea != nil {
+		area := *media.ImageableArea
+		if !finite6(area.X, area.Y, area.Width, area.Height, area.X+area.Width, area.Y+area.Height) || area.Width <= 0 || area.Height <= 0 {
+			return fmt.Errorf("%w: print imageable area", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// printUnitsToMicrons 将96DPI布局坐标单位安全四舍五入为微米整数
+// 入参: units 96DPI长度值
+// 返回: int64 微米整数，溢出时截断至int64边界
+func printUnitsToMicrons(units float64) int64 {
+	raw := math.Round(units / printMicronUnit)
+	if !finite1(raw) || raw <= 0 {
+		return 0
+	}
+	if raw >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return int64(raw)
+}
+
+// printRotationDegrees 从直角正交旋转矩阵提取逆时针旋转角度（0、90、180或270）
+// 入参: rotation 纯方向旋转矩阵
+// 返回: int 逆时针旋转角度
+func printRotationDegrees(rotation Matrix) int {
+	if rotation.A > 0 {
+		return 0
+	}
+	if rotation.A < 0 {
+		return 180
+	}
+	if rotation.B < 0 {
+		return 90
+	}
+	return 270
+}
+
+// printOrientation 将内容坐标空间映射到物理介质坐标空间，旋转角采用Print Schema的逆时针约定
+// 入参: name 方向选项, media 物理尺寸及Landscape设备选择
+// 返回: Matrix 方向变换, error 未支持方向错误
+func printOrientation(name string, media PrintMedia) (Matrix, error) {
+	switch name {
+	case "Portrait":
+		return IdentityMatrix(), nil
+	case "Landscape":
+		if !media.LandscapeReverse {
+			return Matrix{B: -1, C: 1, F: media.Height}, nil
+		}
+		fallthrough
+	case "ReverseLandscape":
+		return Matrix{B: 1, C: -1, E: media.Width}, nil
+	case "ReversePortrait":
+		return Matrix{A: -1, D: -1, E: media.Width, F: media.Height}, nil
+	default:
+		return Matrix{}, fmt.Errorf("%w: print orientation %s", ErrUnsupported, name)
+	}
+}
+
+// printTransformBox 计算直角旋转、镜像或轴缩放后的轴对齐区域
+// 入参: box 原区域, transform 变换
+// 返回: Rect 变换后包围区域
+func printTransformBox(box Rect, transform Matrix) Rect {
+	a := transform.Transform(Point{box.X, box.Y})
+	b := transform.Transform(Point{box.X + box.Width, box.Y})
+	c := transform.Transform(Point{box.X + box.Width, box.Y + box.Height})
+	d := transform.Transform(Point{box.X, box.Y + box.Height})
+	x, y := min(a.X, b.X, c.X, d.X), min(a.Y, b.Y, c.Y, d.Y)
+	return Rect{X: x, Y: y, Width: max(a.X, b.X, c.X, d.X) - x, Height: max(a.Y, b.Y, c.Y, d.Y) - y}
+}
+
+// validatePrintMedia 校验物理介质尺寸与可选可打印区域的有限性、正值与包含关系
+// 入参: media 待校验物理介质配置
+// 返回: error 介质或可打印区域非法错误
+func validatePrintMedia(media PrintMedia) error {
+	if !finite2(media.Width, media.Height) || media.Width < 0 || media.Height < 0 || (media.Width == 0) != (media.Height == 0) {
+		return fmt.Errorf("%w: print media", ErrInvalid)
+	}
+	if media.ImageableArea != nil {
+		area := *media.ImageableArea
+		if !finite6(area.X, area.Y, area.Width, area.Height, area.X+area.Width, area.Y+area.Height) || area.Width <= 0 || area.Height <= 0 || media.Width > 0 && !printBoxWithin(area, Rect{Width: media.Width, Height: media.Height}) {
+			return fmt.Errorf("%w: print imageable area", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// printBoxWithin 校验有限非负区域是否完整落入另一区域，不使用裁剪掩盖非法设备参数
+// 入参: inner 内部区域, outer 外部区域
+// 返回: bool 是否包含
+func printBoxWithin(inner, outer Rect) bool {
+	return finite6(inner.X, inner.Y, inner.Width, inner.Height, outer.X, outer.Y) && finite6(outer.Width, outer.Height, inner.X+inner.Width, inner.Y+inner.Height, outer.X+outer.Width, outer.Y+outer.Height) && inner.Width >= 0 && inner.Height >= 0 && outer.Width >= 0 && outer.Height >= 0 && inner.X >= outer.X && inner.Y >= outer.Y && inner.Width <= outer.X+outer.Width-inner.X && inner.Height <= outer.Y+outer.Height-inner.Y
+}
+
+// printCoordinateEqual 在有限坐标范围内允许单位换算的浮点舍入，不忽略实际介质尺寸差异
+// 入参: a/b 待比较尺寸
+// 返回: bool 是否在八倍浮点相对精度内相等
+func printCoordinateEqual(a, b float64) bool {
+	return finite2(a, b) && math.Abs(a-b) <= max(math.Abs(a), math.Abs(b))*8*2.220446049250313e-16
+}
+
+// newPrintLayoutSettings 为已校验设置建立参数索引，布局与作业编排共用显式初始化规则
+// 入参: model 有效设置, options 数值及取消参数
+// 返回: *printLayoutSettings 私有只读设置视图
+func newPrintLayoutSettings(model *PrintSettings, options printSettingsConfig) *printLayoutSettings {
+	settings := &printLayoutSettings{model: model, values: make(map[xml.Name]*PrintValue), options: options}
+	for _, element := range model.Elements {
+		if element.Kind == PrintSettingParameterInit {
+			settings.values[printCanonicalKey(element.Name)] = element.Children[0].Value
+		}
+	}
+	return settings
+}
+
+// printOptionProperties 保留说明性Property，拒绝未执行的配置描述及嵌套ScoredProperty
+// 入参: option 已选Option, names 当前能力支持的公共描述名称
+// 返回: error 未支持的描述或嵌套配置错误
+func printOptionProperties(option *PrintSetting, names ...string) error {
+	for _, child := range option.Children {
+		if child.Kind == PrintSettingProperty {
+			continue
+		}
+		allowed := false
+		for _, name := range names {
+			if child.Kind == PrintSettingScoredProperty && printPublicKeywordSpace(child.Name.Space) && child.Name.Local == name {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return fmt.Errorf("%w: print option description {%s}%s", ErrUnsupported, child.Name.Space, child.Name.Local)
+		}
+		for _, value := range child.Children {
+			if value.Kind == PrintSettingScoredProperty {
+				return fmt.Errorf("%w: nested print option description", ErrUnsupported)
+			}
+		}
+	}
+	return nil
+}
+
+// printStripPrivateExtensions 构造已剥离私有命名空间子Feature与私有ScoredProperty的独立设置视图
+// 入参: settings 原有效打印设置
+// 返回: *PrintSettings 独立过滤后的打印设置
+func printStripPrivateExtensions(settings *PrintSettings) *PrintSettings {
+	elements := make([]PrintSetting, 0, len(settings.Elements))
+	for _, element := range settings.Elements {
+		if stripped, keep := printStripPrivateSetting(element); keep {
+			elements = append(elements, stripped)
+		}
+	}
+	return &PrintSettings{Version: settings.Version, Elements: elements}
+}
+
+// printStripPrivateSetting 递归剔除Feature内私有子Feature及Option/ScoredProperty内私有ScoredProperty，并清除剥离后残留的空壳容器
+// 入参: setting 原设置节点
+// 返回: PrintSetting 独立过滤后的节点, bool 是否保留当前节点
+func printStripPrivateSetting(setting PrintSetting) (PrintSetting, bool) {
+	if len(setting.Children) == 0 {
+		return setting, true
+	}
+	hadOption := false
+	hadDirectValue := false
+	children := make([]PrintSetting, 0, len(setting.Children))
+	for _, child := range setting.Children {
+		if setting.Kind == PrintSettingFeature && child.Kind == PrintSettingOption {
+			hadOption = true
+		}
+		if setting.Kind == PrintSettingScoredProperty && (child.Kind == PrintSettingValue || child.Kind == PrintSettingParameterRef) {
+			hadDirectValue = true
+		}
+		if setting.Kind == PrintSettingFeature && child.Kind == PrintSettingFeature && !printPublicKeywordSpace(child.Name.Space) {
+			continue
+		}
+		if (setting.Kind == PrintSettingOption || setting.Kind == PrintSettingScoredProperty) && child.Kind == PrintSettingScoredProperty && !printPublicKeywordSpace(child.Name.Space) {
+			continue
+		}
+		if stripped, keep := printStripPrivateSetting(child); keep {
+			children = append(children, stripped)
+		}
+	}
+	if setting.Kind == PrintSettingFeature && !hadOption {
+		hasSubFeature := false
+		for _, child := range children {
+			if child.Kind == PrintSettingFeature {
+				hasSubFeature = true
+				break
+			}
+		}
+		if !hasSubFeature {
+			return PrintSetting{}, false
+		}
+	}
+	if setting.Kind == PrintSettingScoredProperty && !hadDirectValue {
+		hasSubScored := false
+		for _, child := range children {
+			if child.Kind == PrintSettingScoredProperty {
+				hasSubScored = true
+				break
+			}
+		}
+		if !hasSubScored {
+			return PrintSetting{}, false
+		}
+	}
+	setting.Children = children
+	return setting, true
+}
+
+// printLayoutGeometryFeature 判断公共关键字是否影响页面几何、作业拼版、插页或安全策略，开启忽略选项时仍不可跳过
+// 入参: name 展开关键字名称
+// 返回: bool 是否属于不可跳过的布局、拼版、插页或策略Feature
+func printLayoutGeometryFeature(name xml.Name) bool {
+	if !printPublicKeywordSpace(name.Space) {
+		return false
+	}
+	switch name.Local {
+	case "JobNUpAllDocumentsContiguously", "DocumentNUp", "PresentationDirection", "JobDuplexAllDocumentsContiguously", "DocumentDuplex", "PageForceFrontSide", "JobBindAllDocuments", "DocumentBinding", "JobCollateAllDocuments", "DocumentCollate", "JobPageOrder", "PagePoster", "ScaleOffsetAlignment", "Layering", "JobDigitalSignatureProcessing", "JobPrimaryCoverFront", "JobPrimaryCoverBack", "DocumentCoverFront", "DocumentCoverBack", "JobPrimaryBannerSheet", "DocumentBannerSheet", "JobErrorSheet":
+		return true
+	}
+	return false
+}
+
+// printLayoutNoOpSheetFeature 判断插页类Feature是否仅选定了公共恒等无操作选项（NoCover或None）
+// 入参: feature 待检查的Feature元素
+// 返回: bool 是否为安全可跳过的恒等无操作插页设置
+func printLayoutNoOpSheetFeature(feature PrintSetting) bool {
+	if feature.Kind != PrintSettingFeature || !printPublicKeywordSpace(feature.Name.Space) {
+		return false
+	}
+	want := ""
+	switch feature.Name.Local {
+	case "JobPrimaryCoverFront", "JobPrimaryCoverBack", "DocumentCoverFront", "DocumentCoverBack":
+		want = "NoCover"
+	case "JobPrimaryBannerSheet", "DocumentBannerSheet", "JobErrorSheet":
+		want = "None"
+	default:
+		return false
+	}
+	var selected *PrintSetting
+	for index := range feature.Children {
+		child := &feature.Children[index]
+		if child.Kind == PrintSettingFeature {
+			return false
+		}
+		if child.Kind != PrintSettingOption {
+			continue
+		}
+		if selected != nil {
+			return false
+		}
+		selected = child
+	}
+	if selected == nil || !printPublicKeywordSpace(selected.Name.Space) || selected.Name.Local != want {
+		return false
+	}
+	for _, child := range selected.Children {
+		if child.Kind != PrintSettingProperty {
+			return false
+		}
+	}
+	return true
+}
+
+// validatePrintLayoutFeatures 校验有效票据不含单页布局未支持的Feature，放行纯物理设备控制Feature，开启ignoreUnsupported时亦跳过私有扩展与恒等无操作插页Feature
+// 入参: settings 有效票据, ignoreUnsupported 是否忽略不影响几何与拼版的扩展Feature
+// 返回: error 未支持设置错误
+func validatePrintLayoutFeatures(settings *PrintSettings, ignoreUnsupported bool) error {
+	for _, value := range settings.Elements {
+		if value.Kind != PrintSettingFeature {
+			continue
+		}
+		if !printPublicKeywordSpace(value.Name.Space) {
+			if ignoreUnsupported {
+				continue
+			}
+			return fmt.Errorf("%w: print rendering feature {%s}%s", ErrUnsupported, value.Name.Space, value.Name.Local)
+		}
+		switch value.Name.Local {
+		case "PageMediaSize", "PageOrientation", "PageScaling", "PageMirrorImage", "PageBorderless":
+		default:
+			if printDeviceControlFeatures[value.Name.Local] {
+				if !ignoreUnsupported {
+					for _, child := range value.Children {
+						if child.Kind == PrintSettingFeature {
+							return fmt.Errorf("%w: print rendering subfeature {%s}%s", ErrUnsupported, child.Name.Space, child.Name.Local)
+						}
+					}
+				}
+				continue
+			}
+			if ignoreUnsupported && (!printLayoutGeometryFeature(value.Name) || printLayoutNoOpSheetFeature(value)) {
+				continue
+			}
+			return fmt.Errorf("%w: print rendering feature %s", ErrUnsupported, value.Name.Local)
+		}
+		for _, child := range value.Children {
+			if child.Kind == PrintSettingFeature && (value.Name.Local != "PageScaling" || !printPublicKeywordSpace(child.Name.Space) || child.Name.Local != "ScaleOffsetAlignment") {
+				return fmt.Errorf("%w: print rendering subfeature {%s}%s", ErrUnsupported, child.Name.Space, child.Name.Local)
+			}
+		}
+	}
+	return nil
+}
+
+// printBackRotates 判断给定双面翻页方向与物理纸面宽高下背面是否需要施加180度旋转
+// 入参: duplex 双面打印模式, width/height 物理纸面宽高
+// 返回: bool 背面是否需旋转180度
+func printBackRotates(duplex PrintDuplex, width, height float64) bool {
+	return duplex == PrintDuplexLongEdge && width > height || duplex == PrintDuplexShortEdge && height > width
+}
+
+// printBindingGutter 计算装订留白与可打印区域的交集，背面按与BackFlipTransform一致的翻页轴镜像物理装订边
+// 入参: finishing 装订设置, side 物理纸面, duplex 双面方向, back 是否为背面
+// 返回: *Rect 实际禁止落墨的纸面区域，未相交或宽度为零时为nil
+func printBindingGutter(finishing PrintFinishing, side PrintSide, duplex PrintDuplex, back bool) *Rect {
+	if finishing.Binding == PrintBindingNone || finishing.Gutter == 0 {
+		return nil
+	}
+	method := finishing.Binding
+	if back && duplex != PrintSimplex {
+		if !printBackRotates(duplex, side.Width, side.Height) {
+			switch method {
+			case PrintBindingLeft, PrintBindingStitchLeft:
+				method = PrintBindingRight
+			case PrintBindingRight, PrintBindingStitchRight:
+				method = PrintBindingLeft
+			}
+		} else {
+			switch method {
+			case PrintBindingTop, PrintBindingStitchTop:
+				method = PrintBindingBottom
+			case PrintBindingBottom, PrintBindingStitchBottom:
+				method = PrintBindingTop
+			}
+		}
+	}
+	band := Rect{Width: side.Width, Height: side.Height}
+	switch method {
+	case PrintBindingLeft, PrintBindingStitchLeft:
+		band.Width = min(finishing.Gutter, side.Width)
+	case PrintBindingRight, PrintBindingStitchRight:
+		band.Width = min(finishing.Gutter, side.Width)
+		band.X = side.Width - band.Width
+	case PrintBindingTop, PrintBindingStitchTop:
+		band.Height = min(finishing.Gutter, side.Height)
+	case PrintBindingBottom, PrintBindingStitchBottom:
+		band.Height = min(finishing.Gutter, side.Height)
+		band.Y = side.Height - band.Height
+	case PrintBindingBooklet:
+		if side.Height > side.Width {
+			band.Height = min(finishing.Gutter, side.Height)
+			band.Y = (side.Height - band.Height) / 2
+		} else {
+			band.Width = min(finishing.Gutter, side.Width)
+			band.X = (side.Width - band.Width) / 2
+		}
+	default:
+		return nil
+	}
+	x, y := max(band.X, side.MediaClip.X), max(band.Y, side.MediaClip.Y)
+	right := min(band.X+band.Width, side.MediaClip.X+side.MediaClip.Width)
+	bottom := min(band.Y+band.Height, side.MediaClip.Y+side.MediaClip.Height)
+	if right <= x || bottom <= y {
+		return nil
+	}
+	return &Rect{X: x, Y: y, Width: right - x, Height: bottom - y}
+}
+
 // String 返回单双面打印模式名称
 // 返回: string 单双面模式名称
 func (d PrintDuplex) String() string {
@@ -684,12 +1801,6 @@ func (d PrintDuplex) String() string {
 	default:
 		return fmt.Sprintf("PrintDuplex(%d)", d)
 	}
-}
-
-// DefaultPrintPlanOptions 返回默认的打印作业计划参数
-// 返回: PrintPlanOptions 打印计划参数
-func DefaultPrintPlanOptions() PrintPlanOptions {
-	return PrintPlanOptions{Print: DefaultPrintLayoutOptions(), MaxSheets: 1 << 16, MaxPlacements: 1 << 18, MaxWork: 1 << 28}
 }
 
 // String 返回水印叠放层级名称
@@ -786,6 +1897,555 @@ func (r *Reader) PrintPlan(ctx context.Context, options *PrintPlanOptions) (*Pri
 	return plan, nil
 }
 
+// RenderPrintSide 按正常阅读方向绘制单个拼版纸面，可通过PrintRenderOptions.Transform应用背面翻面变换
+// 同次调用内重复源页仅解析一次，Gutter排除纸面内容并保留背景，失败时不返回部分图像
+// 入参: ctx 取消Context，nil采用Background, side 纸面布局, options 打印及页面加载预算，nil采用默认值
+// 返回: *image.NRGBA 独立纸面栅格, error 布局、序号、资源、绘制、预算或取消错误
+func (r *Reader) RenderPrintSide(ctx context.Context, side *PrintSide, options *PrintRenderOptions) (*image.NRGBA, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	view, flush := r.bufferedWarningView()
+	img, err := view.renderPrintSide(ctx, side, options, nil)
+	if err != nil {
+		return nil, err
+	}
+	flush()
+	return img, nil
+}
+
+// PrintSignatures 读取有效作业策略并检查整个包的数字签名，Policy非零时跳过未使用的作业票据
+// 无法验证的签名作为未验证证据保留在报告中，取消、预算或读取故障直接返回错误
+// 入参: ctx 取消Context，nil采用Background, defaults 基础设置，nil为空, options 验证选项，nil采用默认值
+// 返回: *PrintSignatureReport 独立打印报告，操作失败为空, error 设置、资源、预算、关闭或取消错误
+func (r *Reader) PrintSignatures(ctx context.Context, defaults *PrintSettings, options *PrintSignatureOptions) (*PrintSignatureReport, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	if options != nil && options.Policy != PrintSignatureFromTicket {
+		return r.readPrintSignatures(ctx, &PrintSettings{Version: 1}, options)
+	}
+	settings, err := r.printSignatureJobSettings(ctx, defaults)
+	if err != nil {
+		return nil, err
+	}
+	return r.readPrintSignatures(ctx, settings, options)
+}
+
+// PrintSettings 读取并按作业、文档及页面顺序合并基础设置与指定页面的有效打印设置，不执行设备约束或推断默认值
+// 每份票据先按关联层级过滤，较具体的设置整项覆盖同名或低优先级同族根设置；默认保留所有有效层级
+// 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的全局页号, defaults 基础设置，nil为空设置, options 输出作用域及资源参数
+// 返回: *PrintSettings 独立有效设置, error 序号、票据格式、关联、资源或取消错误
+func (r *Reader) PrintSettings(ctx context.Context, pageIndex int, defaults *PrintSettings, options *PrintSettingsOptions) (*PrintSettings, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	return r.readPrintSettingsBudget(ctx, pageIndex, defaults, options, true)
+}
+
+// PrintLayout 加载页面并应用其有效票据，返回可用于矢量或栅格输出的物理布局
+// 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的全局页号, options 基础票据、介质及资源参数，nil采用默认值
+// 返回: *PrintLayout 独立布局, error 页面、票据、设置、资源或取消错误
+func (r *Reader) PrintLayout(ctx context.Context, pageIndex int, options *PrintLayoutOptions) (*PrintLayout, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	configuration := DefaultPrintLayoutOptions()
+	if options != nil {
+		configuration = *options
+	}
+	_, _, layout, err := r.readPrintPage(ctx, pageIndex, configuration)
+	return layout, err
+}
+
+// renderPrintSide 共用纸面场景、签名、水印及预算，设备转换只替代最终输出编码
+// 入参: ctx 取消Context, side 纸面布局, options 打印及加载参数, device 可选目标状态
+// 返回: *image.NRGBA 预览，设备输出时为nil, error 布局、资源、绘制或取消错误
+func (r *Reader) renderPrintSide(ctx context.Context, side *PrintSide, options *PrintRenderOptions, device *deviceRenderState) (*image.NRGBA, error) {
+	if r.closed {
+		return nil, ErrClosed
+	}
+	configuration := PrintRenderOptions{MaxPages: 4096, MaxPageBytes: 64 << 20, MaxResourceBytes: 64 << 20, MaxXMLNodes: r.limits.MaxXMLNodes}
+	if options != nil {
+		configuration = *options
+		if configuration.MaxPages == 0 {
+			configuration.MaxPages = 4096
+		}
+		if configuration.MaxPageBytes == 0 {
+			configuration.MaxPageBytes = 64 << 20
+		}
+		if configuration.MaxResourceBytes == 0 {
+			configuration.MaxResourceBytes = 64 << 20
+		}
+		if configuration.MaxXMLNodes == 0 {
+			configuration.MaxXMLNodes = r.limits.MaxXMLNodes
+		}
+	}
+	if side == nil || configuration.MaxPages < 1 || configuration.MaxPageBytes < 1 || configuration.MaxResourceBytes < 1 || configuration.MaxXMLNodes < 1 || configuration.Render.Transform != nil || !finite2(side.Width, side.Height) || side.Width <= 0 || side.Height <= 0 {
+		return nil, fmt.Errorf("%w: print side options or media", ErrInvalid)
+	}
+	if len(side.Pages) > configuration.MaxPages {
+		return nil, fmt.Errorf("%w: print side placement count", ErrLimit)
+	}
+	colorExecution := configuration.Color != nil
+	for _, placement := range side.Pages {
+		colorExecution = colorExecution || placement.Color != nil
+	}
+	if colorExecution && device == nil {
+		return nil, fmt.Errorf("%w: print color requires explicit device output", ErrUnsupported)
+	}
+	colorExecution = colorExecution || device != nil
+	if !printBoxWithin(side.MediaClip, Rect{Width: side.Width, Height: side.Height}) {
+		return nil, fmt.Errorf("%w: print side media clip", ErrInvalid)
+	}
+	if err := validatePrintColor(side.Color); err != nil {
+		return nil, err
+	}
+	clip, err := printSideGutterClip(side.MediaClip, side.Gutter)
+	if err != nil {
+		return nil, err
+	}
+	if configuration.Render.Background == nil {
+		configuration.Render.Background = color.White
+	}
+	settings, transform, err := configuration.Render.settings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if configuration.Transform != nil {
+		if !geometryFillMatrixFinite(*configuration.Transform) {
+			return nil, fmt.Errorf("%w: print side transform", ErrInvalid)
+		}
+		transform = transform.Mul(*configuration.Transform)
+		if !geometryFillMatrixFinite(transform) {
+			return nil, fmt.Errorf("%w: print side transform range", ErrLimit)
+		}
+	}
+	if device != nil {
+		if err := device.apply(&settings); err != nil {
+			return nil, err
+		}
+	}
+	settings.outputColor = side.Color.Mode
+	if colorExecution {
+		settings.printPlan = make(map[*Canvas]*PrintColorPlan)
+		settings.printOptions = configuration.Color
+		settings.printSide = true
+	}
+	if err := checkContext(settings.context); err != nil {
+		return nil, err
+	}
+	if err := r.printSideSignatures(settings.context, side.SignaturePolicy, configuration.Signatures); err != nil {
+		return nil, err
+	}
+	var bounds image.Rectangle
+	if configuration.Render.Region != nil {
+		bounds = *configuration.Render.Region
+	} else {
+		bounds, err = renderPageBounds(&Page{Width: side.Width, Height: side.Height}, transform, settings.samples)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if _, err := validateSceneOutput(bounds, transform, settings); err != nil {
+		return nil, err
+	}
+	if configuration.Render.Limits.MaxWork == 0 {
+		settings.work = defaultScaledSceneWork(bounds, settings.samples, settings.work)
+	}
+	loader := printSideXMLLoader{
+		reader: r, context: settings.context,
+		pageBytes: configuration.MaxPageBytes, resourceBytes: configuration.MaxResourceBytes,
+		totalBytes: r.limits.MaxPackageBytes, nodes: min(configuration.MaxXMLNodes, r.limits.MaxXMLNodes),
+		dictionaries: make(map[string]*xmlElement),
+	}
+	remainingNodes := settings.elements - 1
+	geometryBudget := &printSideGeometryBudget{context: settings.context, edges: settings.edges, work: settings.work, figures: make(map[*xmlElement]*Geometry)}
+	cache := make(map[string]printSidePage)
+	watermarks := newPrintWatermarkRenderer(r, configuration.Watermark, settings)
+	elements := make([]Element, 0, len(side.Pages))
+	for _, placement := range side.Pages {
+		if err := checkContext(settings.context); err != nil {
+			return nil, err
+		}
+		part, err := r.printPlacementPart(placement)
+		if err != nil {
+			return nil, err
+		}
+		if !geometryFillMatrixFinite(placement.Transform) || !finite6(placement.PageClip.X, placement.PageClip.Y, placement.PageClip.Width, placement.PageClip.Height, placement.PageClip.X+placement.PageClip.Width, placement.PageClip.Y+placement.PageClip.Height) || placement.PageClip.Width < 0 || placement.PageClip.Height < 0 || !printBoxWithin(placement.MediaClip, Rect{Width: side.Width, Height: side.Height}) {
+			return nil, fmt.Errorf("%w: print placement", ErrInvalid)
+		}
+		mapped := printTransformBox(placement.PageClip, placement.Transform)
+		if !finite6(mapped.X, mapped.Y, mapped.Width, mapped.Height, mapped.X+mapped.Width, mapped.Y+mapped.Height) {
+			return nil, fmt.Errorf("%w: print placement transform range", ErrInvalid)
+		}
+		key := strings.ToLower(part)
+		loaded, exists := cache[key]
+		if !exists {
+			page, err := loader.scenePart(part, geometryBudget)
+			if err != nil {
+				return nil, err
+			}
+			nodes, err := countPrintElements(page.Elements, remainingNodes-2, 0, r.limits.MaxXMLDepth)
+			if err != nil {
+				return nil, err
+			}
+			loaded = printSidePage{part: page.Part, elements: page.Elements, nodes: nodes}
+			cache[key] = loaded
+		}
+		decorated, err := watermarks.elements(loaded.part, loaded.elements, placement.Watermark)
+		if err != nil {
+			return nil, err
+		}
+		nodes := loaded.nodes
+		if placement.Watermark != nil {
+			nodes, err = countPrintElements(decorated, remainingNodes-2, 0, r.limits.MaxXMLDepth)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if nodes > remainingNodes-2 {
+			return nil, fmt.Errorf("%w: print side elements", ErrLimit)
+		}
+		remainingNodes -= nodes + 2
+		mapping := placement.Transform
+		content := &Canvas{ElementProperties: ElementProperties{Part: loaded.part, Opacity: 1, Clip: renderBoxGeometry(placement.PageClip), RenderTransform: &mapping}, Elements: decorated}
+		if colorExecution {
+			settings.printPlan[content] = placement.Color
+		}
+		if placement.Negative {
+			if settings.negative == nil {
+				settings.negative = make(map[*Canvas]bool)
+			}
+			settings.negative[content] = true
+		}
+		var placementMediaClip *Geometry
+		if placement.MediaClip != (Rect{}) {
+			placementMediaClip = renderBoxGeometry(placement.MediaClip)
+		}
+		clipped := &Canvas{ElementProperties: ElementProperties{Part: loaded.part, Opacity: 1, Clip: placementMediaClip}, Elements: []Element{content}}
+		elements = append(elements, clipped)
+	}
+	root := &Canvas{ElementProperties: ElementProperties{Opacity: 1, Clip: clip}, Elements: elements}
+	if colorExecution {
+		settings.printPlan[root] = nil
+	}
+	result, err := r.renderLoadedElementsFonts([]Element{root}, transform, bounds, watermarks.remainingSettings(settings), watermarks.fonts)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// printSignatureJobSettings 在已持读锁时合并消费者基础设置与实际作业票据
+// 入参: ctx 已规范化取消Context, defaults 基础设置，nil为空
+// 返回: *PrintSettings 有效作业设置, error 票据、资源、预算或取消错误
+func (r *Reader) printSignatureJobSettings(ctx context.Context, defaults *PrintSettings) (*PrintSettings, error) {
+	configuration := PrintSettingsOptions{Limits: r.limits}
+	empty := &PrintSettings{Version: 1}
+	if defaults == nil {
+		defaults = empty
+	}
+	base, err := MergePrintSettings(ctx, empty, defaults, &configuration)
+	if err != nil {
+		return nil, err
+	}
+	ticket, err := r.printTicketReference(r.sequence)
+	if err != nil {
+		return nil, err
+	}
+	if ticket == nil {
+		return base, nil
+	}
+	if err := r.readPrintTicketData(ticket, min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes), ctx); err != nil {
+		return nil, err
+	}
+	configuration.Scope = PrintScopeJob
+	delta, err := ticket.Settings(ctx, &configuration)
+	if err != nil {
+		return nil, &PartError{Part: ticket.Part, Err: err}
+	}
+	configuration.Scope = PrintScopeUnknown
+	return MergePrintSettings(ctx, base, delta, &configuration)
+}
+
+// readPrintSignatures 在已持读锁时检查整个作业，所有签名共用关联索引及累计读取预算
+// 入参: ctx 非nil取消Context, settings 已合并作业设置, options 验证选项
+// 返回: *PrintSignatureReport 完整报告，操作失败为空, error 参数、资源、预算或取消错误
+func (r *Reader) readPrintSignatures(ctx context.Context, settings *PrintSettings, options *PrintSignatureOptions) (*PrintSignatureReport, error) {
+	configuration := PrintSignatureOptions{}
+	if options != nil {
+		configuration = *options
+	}
+	if configuration.MaxSignatures == 0 {
+		configuration.MaxSignatures = 1000
+	}
+	if configuration.MaxBytes == 0 {
+		configuration.MaxBytes = r.limits.MaxPackageBytes
+	}
+	if configuration.MaxWork == 0 {
+		configuration.MaxWork = 1 << 28
+	}
+	if configuration.MaxEvidence == 0 {
+		configuration.MaxEvidence = 1 << 20
+	}
+	if configuration.Policy > PrintSignatureRequireValid || configuration.MaxSignatures < 1 || configuration.MaxBytes < 1 || configuration.MaxEvidence < 1 {
+		return nil, fmt.Errorf("%w: print signature options", ErrInvalid)
+	}
+	if err := validateSignatureVerifyOptions(ctx, configuration.Verify, r.limits); err != nil {
+		return nil, err
+	}
+	policy := configuration.Policy
+	if policy == PrintSignatureFromTicket {
+		var err error
+		policy, err = printSignaturePolicy(settings, ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	report := &PrintSignatureReport{Policy: policy, Allowed: true}
+	if policy == PrintSignatureIgnore {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return report, nil
+	}
+	budget := printSignatureBudget{context: ctx, work: configuration.MaxWork, evidence: configuration.MaxEvidence}
+	if err := budget.step(uint64(len(r.pkg.parts))); err != nil {
+		return nil, err
+	}
+	graph := signaturePartGraph{context: ctx, remaining: configuration.MaxBytes, maximum: configuration.MaxSignatures, work: budget.step}
+	pkg := *r.pkg
+	pkg.beforeRead, graph.pkg = graph.readAllowance, &pkg
+	parts, err := graph.read()
+	if err != nil {
+		if !printSignatureUnverifiable(err) {
+			return nil, err
+		}
+		part := PartInfo{Name: "/"}
+		var location *PartError
+		if errors.As(err, &location) {
+			part.Name = location.Part
+		}
+		report.Signatures = []PrintSignatureResult{{Part: part, Err: err}}
+	} else {
+		if len(parts) > budget.evidence {
+			return nil, fmt.Errorf("%w: print signature evidence count", ErrLimit)
+		}
+		report.Signatures = make([]PrintSignatureResult, 0, len(parts))
+		for _, part := range parts {
+			if err := budget.step(uint64(len(r.pkg.parts)) + uint64(len(r.pages)) + uint64(len(r.documents))); err != nil {
+				return nil, err
+			}
+			entry := PrintSignatureResult{Part: part.Part}
+			info, data, err := r.loadSignaturePart(part.Part, &graph)
+			if err == nil {
+				if err := budget.step(uint64(len(info.Parts)) + uint64(len(info.References))); err != nil {
+					return nil, err
+				}
+				entry.Verification, err = r.verifyLoadedDocumentSignature(info, data, &graph, configuration.Verify)
+			}
+			if err != nil {
+				if !printSignatureUnverifiable(err) {
+					return nil, err
+				}
+				entry.Err = err
+			}
+			count := printSignatureEvidence(entry)
+			if count > budget.evidence {
+				return nil, fmt.Errorf("%w: print signature evidence count", ErrLimit)
+			}
+			budget.evidence -= count
+			report.Signatures = append(report.Signatures, entry)
+		}
+	}
+	valid := true
+	for _, entry := range report.Signatures {
+		valid = valid && entry.Err == nil && entry.Verification != nil && entry.Verification.Status == SignatureValid
+	}
+	report.Checked = true
+	report.Allowed = policy != PrintSignatureRequireValid || valid
+	report.NeedsErrorSheet = policy == PrintSignatureReportError && !valid
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return report, nil
+}
+
+// printSideSignatures 在加载场景及分配图像前重新检查签名，不依赖调用方可改写的计划报告
+// 入参: ctx 取消Context, minimum 纸面要求的最低策略, options 显式替代及验证预算
+// 返回: error 策略拒绝、签名读取、参数或取消错误
+func (r *Reader) printSideSignatures(ctx context.Context, minimum PrintSignaturePolicy, options *PrintSignatureOptions) error {
+	if minimum > PrintSignatureRequireValid {
+		return fmt.Errorf("%w: print side signature policy", ErrInvalid)
+	}
+	settings := &PrintSettings{Version: 1}
+	configuration := PrintSignatureOptions{}
+	if options != nil {
+		configuration = *options
+	}
+	if configuration.Policy == PrintSignatureFromTicket {
+		var err error
+		settings, err = r.printSignatureJobSettings(ctx, nil)
+		if err != nil {
+			return err
+		}
+		policy, err := printSignaturePolicy(settings, ctx)
+		if err != nil {
+			return err
+		}
+		configuration.Policy = max(policy, minimum)
+	}
+	report, err := r.readPrintSignatures(ctx, settings, &configuration)
+	if err != nil {
+		return err
+	}
+	if !report.Allowed {
+		return &PrintSignatureError{Report: report}
+	}
+	return nil
+}
+
+// printPlacementPart 区分主索引页面与辅助FixedPage，保留严格URI及页号边界
+// 入参: placement 纸面放置
+// 返回: string 规范化页面URI, error URI或索引错误
+func (r *Reader) printPlacementPart(placement PrintPlacement) (string, error) {
+	if placement.Part != "" {
+		if placement.Page != -1 {
+			return "", fmt.Errorf("%w: auxiliary print page index", ErrInvalid)
+		}
+		return opcPartName(placement.Part)
+	}
+	if placement.Page < 0 || placement.Page >= len(r.pages) {
+		return "", fmt.Errorf("%w: print page index", ErrInvalid)
+	}
+	return opcPartName(r.pages[placement.Page].Part)
+}
+
+// readPrintSettings 在调用方持有读锁时合并票据链，不重复获取阅读器锁或修改输入设置
+// 入参: ctx 取消Context, index 页面序号, defaults 基础设置, options 输出过滤及资源参数
+// 返回: *PrintSettings 合并设置, error 状态、读取、合并或取消错误
+func (r *Reader) readPrintSettings(ctx context.Context, index int, defaults *PrintSettings, options *PrintSettingsOptions) (*PrintSettings, error) {
+	return r.readPrintSettingsBudget(ctx, index, defaults, options, false)
+}
+
+// readPrintSettingsBudget 在持有读锁时使用内部免重复校验合并路径按层级合并票据链，按需执行最终字节预算校验
+// 入参: ctx 取消Context, index 页面序号, defaults 基础设置, options 输出过滤及资源参数, checkBudget 是否校验最终XML输出字节预算
+// 返回: *PrintSettings 合并设置, error 状态、读取、合并、预算或取消错误
+func (r *Reader) readPrintSettingsBudget(ctx context.Context, index int, defaults *PrintSettings, options *PrintSettingsOptions, checkBudget bool) (*PrintSettings, error) {
+	if r.closed {
+		return nil, ErrClosed
+	}
+	configuration, err := printSettingsOptions(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkContext(configuration.context); err != nil {
+		return nil, err
+	}
+	outputScope := configuration.Scope
+	configuration.Scope = PrintScopeUnknown
+	result := &PrintSettings{Version: 1}
+	if defaults != nil {
+		result, err = validatePrintSettingsModel(defaults, configuration, printDocumentTicket)
+		if err != nil {
+			return nil, err
+		}
+	}
+	tickets, err := r.readPrintTicketHierarchyOptions(index, configuration.Limits, configuration.context)
+	if err != nil {
+		return nil, err
+	}
+	for _, ticket := range tickets {
+		local := configuration.PrintSettingsOptions
+		local.Scope = ticket.Scope
+		settings, err := ticket.Settings(configuration.context, &local)
+		if err != nil {
+			return nil, &PartError{Part: ticket.Part, Err: err}
+		}
+		result, err = mergePrintSettingsInternal(result, settings, configuration)
+		if err != nil {
+			return nil, &PartError{Part: ticket.Part, Err: err}
+		}
+	}
+	if outputScope != PrintScopeUnknown {
+		filtered := make([]PrintSetting, 0, len(result.Elements))
+		for _, element := range result.Elements {
+			scope := printKeywordScope(element.Name)
+			if scope != PrintScopeUnknown && scope < outputScope {
+				continue
+			}
+			filtered = append(filtered, element)
+		}
+		result = &PrintSettings{Version: result.Version, Elements: filtered}
+	}
+	if checkBudget {
+		if err := validatePrintSettingsOutputBudget(result, configuration, printDocumentTicket); err != nil {
+			return nil, err
+		}
+	}
+	return result, checkContext(configuration.context)
+}
+
+// readPrintPage 在一个读锁下读取页面、有效票据及布局，供打印绘制复用
+// 入参: ctx 取消Context, index 页面序号, options 打印布局参数
+// 返回: *Page 独立页面, *PrintSettings 有效票据, *PrintLayout 布局, error 读取或布局错误
+func (r *Reader) readPrintPage(ctx context.Context, index int, options PrintLayoutOptions) (*Page, *PrintSettings, *PrintLayout, error) {
+	page, settings, layout, err := r.readPrintPageHeader(ctx, index, options)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	page, err = r.readPageSceneContentMode(page, false, true, nil, ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return page, settings, layout, nil
+}
+
+// readPrintPageHeader 读取有效票据和页面尺寸并计算布局，供输出预检在资源加载前执行
+// 入参: ctx 取消Context, index 页面序号, options 打印布局参数
+// 返回: *Page 私有页面头及源树, *PrintSettings 有效票据, *PrintLayout 布局, error 票据、页面头或布局错误
+func (r *Reader) readPrintPageHeader(ctx context.Context, index int, options PrintLayoutOptions) (*Page, *PrintSettings, *PrintLayout, error) {
+	if options.Settings.Scope != PrintScopeUnknown {
+		return nil, nil, nil, fmt.Errorf("%w: scope on print page layout", ErrInvalid)
+	}
+	configuration, err := printSettingsOptions(ctx, &options.Settings)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	settings, err := r.readPrintSettings(ctx, index, options.Defaults, &options.Settings)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	page, err := r.readPageHeader(index, nil, ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	effective := settings
+	if options.IgnoreUnsupportedFeatures {
+		effective = printStripPrivateExtensions(settings)
+	}
+	if err := validatePrintLayoutPageMedia(configuration, page, options.Media); err != nil {
+		return nil, nil, nil, err
+	}
+	layout, _, err := newPrintLayoutSettings(effective, configuration).layoutWithRotation(page, options.Media)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return page, settings, layout, nil
+}
+
 // ContentBounds 计算纸面可打印区域扣除留白后所有已放置页面内容的联合外接矩形
 // 纸面、留白或放置几何非法、无放置页或均落于有效区域之外时返回零值矩形；零值placement.MediaClip沿用纸面MediaClip
 // 返回: Rect 物理纸面坐标中的有效内容框
@@ -844,23 +2504,74 @@ func (s PrintSide) ContentBounds() Rect {
 	return Rect{X: minX, Y: minY, Width: maxX - minX, Height: maxY - minY}
 }
 
-// RenderPrintSide 按正常阅读方向绘制单个拼版纸面，可通过PrintRenderOptions.Transform应用背面翻面变换
-// 同次调用内重复源页仅解析一次，Gutter排除纸面内容并保留背景，失败时不返回部分图像
-// 入参: ctx 取消Context，nil采用Background, side 纸面布局, options 打印及页面加载预算，nil采用默认值
-// 返回: *image.NRGBA 独立纸面栅格, error 布局、序号、资源、绘制、预算或取消错误
-func (r *Reader) RenderPrintSide(ctx context.Context, side *PrintSide, options *PrintRenderOptions) (*image.NRGBA, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
+// MapPoint 结合纸面MediaClip与装订留白Gutter将指定放置项中的源页面坐标点映射至纸面坐标并判定可见性
+// 入参: point 源页面空间坐标点, placementIndex 纸面内放置索引
+// 返回: Point 纸面空间坐标点, bool 映射后点在纸面有效可打印区域内是否可见
+func (s *PrintSide) MapPoint(point Point, placementIndex int) (Point, bool) {
+	if s == nil || placementIndex < 0 || placementIndex >= len(s.Pages) || !finite2(s.Width, s.Height) || s.Width <= 0 || s.Height <= 0 || !printBoxWithin(s.MediaClip, Rect{Width: s.Width, Height: s.Height}) {
+		return Point{}, false
 	}
-	defer r.mu.RUnlock()
-	view, flush := r.bufferedWarningView()
-	img, err := view.renderPrintSide(ctx, side, options, nil)
-	if err != nil {
-		return nil, err
+	visible, ok := printSideVisibleRegions(s.MediaClip, s.Gutter)
+	if !ok {
+		return Point{}, false
 	}
-	flush()
-	return img, nil
+	placement := s.Pages[placementIndex]
+	if !printBoxWithin(placement.MediaClip, Rect{Width: s.Width, Height: s.Height}) {
+		return Point{}, false
+	}
+	mapped, ok := placement.MapPoint(point)
+	if !ok {
+		return Point{}, false
+	}
+	for _, region := range visible {
+		if mapped.X >= region.X && mapped.X <= region.X+region.Width && mapped.Y >= region.Y && mapped.Y <= region.Y+region.Height {
+			return mapped, true
+		}
+	}
+	return Point{}, false
+}
+
+// MapRect 结合纸面MediaClip与装订留白Gutter将指定放置项中的源页面矩形映射至纸面坐标并计算可见外接矩形
+// 入参: rect 源页面空间矩形, placementIndex 纸面内放置索引
+// 返回: Rect 扣除不可打印边距与装订留白后的纸面可见外接矩形, bool 裁切后是否非空可见
+func (s *PrintSide) MapRect(rect Rect, placementIndex int) (Rect, bool) {
+	if s == nil || placementIndex < 0 || placementIndex >= len(s.Pages) || !finite2(s.Width, s.Height) || s.Width <= 0 || s.Height <= 0 || !printBoxWithin(s.MediaClip, Rect{Width: s.Width, Height: s.Height}) {
+		return Rect{}, false
+	}
+	visible, ok := printSideVisibleRegions(s.MediaClip, s.Gutter)
+	if !ok {
+		return Rect{}, false
+	}
+	placement := s.Pages[placementIndex]
+	if !printBoxWithin(placement.MediaClip, Rect{Width: s.Width, Height: s.Height}) {
+		return Rect{}, false
+	}
+	mapped, ok := placement.MapRect(rect)
+	if !ok {
+		return Rect{}, false
+	}
+	mapped = printClampBox(mapped, s.MediaClip)
+	if mapped.Width <= 0 || mapped.Height <= 0 {
+		return Rect{}, false
+	}
+	found := false
+	var minX, minY, maxX, maxY float64
+	for _, region := range visible {
+		part := printClampBox(mapped, region)
+		if part.Width <= 0 || part.Height <= 0 {
+			continue
+		}
+		if !found {
+			minX, minY, maxX, maxY, found = part.X, part.Y, part.X+part.Width, part.Y+part.Height, true
+		} else {
+			minX, minY = min(minX, part.X), min(minY, part.Y)
+			maxX, maxY = max(maxX, part.X+part.Width), max(maxY, part.Y+part.Height)
+		}
+	}
+	if !found {
+		return Rect{}, false
+	}
+	return Rect{X: minX, Y: minY, Width: maxX - minX, Height: maxY - minY}, true
 }
 
 // Error 返回包含策略与签名证据摘要的打印拒绝信息
@@ -896,26 +2607,6 @@ func (e *PrintSignatureError) Unwrap() error {
 		return nil
 	}
 	return ErrPrintSignature
-}
-
-// PrintSignatures 读取有效作业策略并检查整个包的数字签名，Policy非零时跳过未使用的作业票据
-// 无法验证的签名作为未验证证据保留在报告中，取消、预算或读取故障直接返回错误
-// 入参: ctx 取消Context，nil采用Background, defaults 基础设置，nil为空, options 验证选项，nil采用默认值
-// 返回: *PrintSignatureReport 独立打印报告，操作失败为空, error 设置、资源、预算、关闭或取消错误
-func (r *Reader) PrintSignatures(ctx context.Context, defaults *PrintSettings, options *PrintSignatureOptions) (*PrintSignatureReport, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	if options != nil && options.Policy != PrintSignatureFromTicket {
-		return r.readPrintSignatures(ctx, &PrintSettings{Version: 1}, options)
-	}
-	settings, err := r.printSignatureJobSettings(ctx, defaults)
-	if err != nil {
-		return nil, err
-	}
-	return r.readPrintSignatures(ctx, settings, options)
 }
 
 // Summary 提取打印票据的高层语义摘要，包括分辨率DPI、质量、介质微米尺寸、缩放、镜像、色彩、水印、份数、双面、拼版、海报、页序、页范围与装订
@@ -1174,6 +2865,36 @@ func (s *PrintSettings) Summary(ctx context.Context, opts *PrintLayoutOptions) (
 	return summary, checkContext(configuration.context)
 }
 
+// Layout 按Print Schema计算介质、方向、缩放、对齐与镜像布局，不执行作业编排或设备控制
+// 未指定缩放时保持原尺寸与原点；自动适配默认居中，自定义缩放以页面原点为基准，冲突时返回ErrUnsupported
+// 入参: ctx 取消Context，nil采用Background, page 页面尺寸及区域, media 已选物理介质, options 资源参数，Scope须为Unknown
+// 返回: *PrintLayout 独立布局, error 页面、设置、未支持组合、资源或取消错误
+func (s *PrintSettings) Layout(ctx context.Context, page *Page, media PrintMedia, options *PrintSettingsOptions) (*PrintLayout, error) {
+	layout, _, err := s.layoutWithRotation(ctx, page, media, options)
+	return layout, err
+}
+
+// layoutWithRotation 计算页面布局并返回不含镜像的纯方向旋转矩阵，供书帖拼版判断视觉页序
+// 入参: ctx 取消Context，nil采用Background, page 页面尺寸及区域, media 已选物理介质, options 资源参数，Scope须为Unknown
+// 返回: *PrintLayout 独立布局, Matrix 方向旋转矩阵, error 页面、设置、未支持组合、资源或取消错误
+func (s *PrintSettings) layoutWithRotation(ctx context.Context, page *Page, media PrintMedia, options *PrintSettingsOptions) (*PrintLayout, Matrix, error) {
+	configuration, err := printSettingsOptions(ctx, options)
+	if err != nil {
+		return nil, Matrix{}, err
+	}
+	if err := validatePrintLayoutPageMedia(configuration, page, media); err != nil {
+		return nil, Matrix{}, err
+	}
+	if s == nil {
+		s = &PrintSettings{Version: 1}
+	}
+	model, err := validatePrintSettingsModel(s, configuration, printDocumentTicket)
+	if err != nil {
+		return nil, Matrix{}, err
+	}
+	return newPrintLayoutSettings(model, configuration).layoutWithRotation(page, media)
+}
+
 // MapPage 查找指定零基源页面在打印计划全部纸张正反面中的所有放置映射，返回含所在纸面信息的独立副本列表
 // 入参: sourcePage 零基源页面序号
 // 返回: []PrintPageMapping 按纸张与面顺序排列的放置映射切片
@@ -1218,76 +2939,6 @@ func (p *PrintPlan) MapPage(sourcePage int) []PrintPageMapping {
 		}
 	}
 	return result
-}
-
-// MapPoint 结合纸面MediaClip与装订留白Gutter将指定放置项中的源页面坐标点映射至纸面坐标并判定可见性
-// 入参: point 源页面空间坐标点, placementIndex 纸面内放置索引
-// 返回: Point 纸面空间坐标点, bool 映射后点在纸面有效可打印区域内是否可见
-func (s *PrintSide) MapPoint(point Point, placementIndex int) (Point, bool) {
-	if s == nil || placementIndex < 0 || placementIndex >= len(s.Pages) || !finite2(s.Width, s.Height) || s.Width <= 0 || s.Height <= 0 || !printBoxWithin(s.MediaClip, Rect{Width: s.Width, Height: s.Height}) {
-		return Point{}, false
-	}
-	visible, ok := printSideVisibleRegions(s.MediaClip, s.Gutter)
-	if !ok {
-		return Point{}, false
-	}
-	placement := s.Pages[placementIndex]
-	if !printBoxWithin(placement.MediaClip, Rect{Width: s.Width, Height: s.Height}) {
-		return Point{}, false
-	}
-	mapped, ok := placement.MapPoint(point)
-	if !ok {
-		return Point{}, false
-	}
-	for _, region := range visible {
-		if mapped.X >= region.X && mapped.X <= region.X+region.Width && mapped.Y >= region.Y && mapped.Y <= region.Y+region.Height {
-			return mapped, true
-		}
-	}
-	return Point{}, false
-}
-
-// MapRect 结合纸面MediaClip与装订留白Gutter将指定放置项中的源页面矩形映射至纸面坐标并计算可见外接矩形
-// 入参: rect 源页面空间矩形, placementIndex 纸面内放置索引
-// 返回: Rect 扣除不可打印边距与装订留白后的纸面可见外接矩形, bool 裁切后是否非空可见
-func (s *PrintSide) MapRect(rect Rect, placementIndex int) (Rect, bool) {
-	if s == nil || placementIndex < 0 || placementIndex >= len(s.Pages) || !finite2(s.Width, s.Height) || s.Width <= 0 || s.Height <= 0 || !printBoxWithin(s.MediaClip, Rect{Width: s.Width, Height: s.Height}) {
-		return Rect{}, false
-	}
-	visible, ok := printSideVisibleRegions(s.MediaClip, s.Gutter)
-	if !ok {
-		return Rect{}, false
-	}
-	placement := s.Pages[placementIndex]
-	if !printBoxWithin(placement.MediaClip, Rect{Width: s.Width, Height: s.Height}) {
-		return Rect{}, false
-	}
-	mapped, ok := placement.MapRect(rect)
-	if !ok {
-		return Rect{}, false
-	}
-	mapped = printClampBox(mapped, s.MediaClip)
-	if mapped.Width <= 0 || mapped.Height <= 0 {
-		return Rect{}, false
-	}
-	found := false
-	var minX, minY, maxX, maxY float64
-	for _, region := range visible {
-		part := printClampBox(mapped, region)
-		if part.Width <= 0 || part.Height <= 0 {
-			continue
-		}
-		if !found {
-			minX, minY, maxX, maxY, found = part.X, part.Y, part.X+part.Width, part.Y+part.Height, true
-		} else {
-			minX, minY = min(minX, part.X), min(minY, part.Y)
-			maxX, maxY = max(maxX, part.X+part.Width), max(maxY, part.Y+part.Height)
-		}
-	}
-	if !found {
-		return Rect{}, false
-	}
-	return Rect{X: minX, Y: minY, Width: maxX - minX, Height: maxY - minY}, true
 }
 
 // MapPoint 结合当前映射记录所在纸面的MediaClip与Gutter将源页面坐标点映射至纸面坐标并判定可见性
@@ -1382,173 +3033,6 @@ func (m PrintStreamMode) String() string {
 	}
 }
 
-// AnalyzePrintStreamCapability 分析给定打印票据的流式拼版可行性，判定纯前向直通、滑动窗口或整作业随机访问模式并给出建议窗口页数与原因
-// 入参: ctx 取消Context，nil采用Background, settings 有效打印票据，nil按默认设置分析, opts 校验与资源预算选项，Scope须为Unknown
-// 返回: PrintStreamCapability 流式可行性分析结果, error 票据、冲突、预算或取消错误
-func AnalyzePrintStreamCapability(ctx context.Context, settings *PrintSettings, opts *PrintSettingsOptions) (PrintStreamCapability, error) {
-	configuration, err := printSettingsOptions(ctx, opts)
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	if configuration.Scope != PrintScopeUnknown {
-		return PrintStreamCapability{}, fmt.Errorf("%w: scope on print stream capability analysis", ErrInvalid)
-	}
-	if settings == nil {
-		settings = &PrintSettings{Version: 1}
-	}
-	model, err := validatePrintSettingsModel(settings, configuration, printDocumentTicket)
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	control := newPrintLayoutSettings(model, configuration)
-	if err := control.checkBindingConflict(); err != nil {
-		return PrintStreamCapability{}, err
-	}
-	maxInt := int(^uint(0) >> 1)
-	jobCopies, err := control.count("JobCopiesAllDocuments", 1, maxInt)
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	docCopies, err := control.count("DocumentCopiesAllPages", 1, maxInt)
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	pageCopies, err := control.count("PageCopies", 1, maxInt)
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	if jobCopies > maxInt/docCopies || jobCopies*docCopies > maxInt/pageCopies {
-		return PrintStreamCapability{}, fmt.Errorf("%w: print stream capability copy count", ErrLimit)
-	}
-	jobCollate, err := control.choice("JobCollateAllDocuments", "Collated", "Collated", "Uncollated")
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	docCollate, err := control.choice("DocumentCollate", "Collated", "Collated", "Uncollated")
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	pageOrder, err := control.choice("JobPageOrder", "Standard", "Standard", "Reverse")
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	jobDuplex, _, err := control.duplex("JobDuplexAllDocumentsContiguously")
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	duplex, _, err := control.effectiveDuplex()
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	jobNUp, _, err := control.nup("JobNUpAllDocumentsContiguously", maxInt)
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	nup, _, err := control.effectiveNUp(maxInt)
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	poster, err := control.poster(maxInt)
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	jobFin, _, err := control.binding("JobBindAllDocuments")
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	docFin, _, err := control.binding("DocumentBinding")
-	if err != nil {
-		return PrintStreamCapability{}, err
-	}
-	booklet := jobFin.Binding == PrintBindingBooklet || docFin.Binding == PrintBindingBooklet
-	if booklet && nup > 1 {
-		return PrintStreamCapability{}, fmt.Errorf("%w: booklet binding conflicts with NUp", ErrUnsupported)
-	}
-	if poster > 1 && (booklet || nup > 1) {
-		return PrintStreamCapability{}, fmt.Errorf("%w: poster conflicts with booklet or NUp", ErrUnsupported)
-	}
-	continuous := jobNUp > 1 || jobDuplex != PrintSimplex
-	if jobFin.Binding != PrintBindingBooklet && continuous && docCollate == "Uncollated" && (docCopies > 1 || jobCollate == "Uncollated" && jobCopies > 1) {
-		return PrintStreamCapability{}, fmt.Errorf("%w: uncollated copies conflict with job-contiguous sheet packing", ErrUnsupported)
-	}
-	result := PrintStreamCapability{
-		Mode:               PrintStreamPassthrough,
-		WindowPages:        1,
-		Duplex:             duplex,
-		NUp:                nup,
-		Poster:             poster,
-		Copies:             jobCopies * docCopies * pageCopies,
-		ReverseOrder:       pageOrder == "Reverse",
-		Booklet:            booklet,
-		MonotonicPageRange: true,
-	}
-	if value := printParamValue(control.values, "DocumentPageRanges"); value != nil {
-		if value.Type != (xml.Name{Space: printValueNS, Local: "string"}) {
-			return PrintStreamCapability{}, fmt.Errorf("%w: document page ranges type", ErrInvalid)
-		}
-		monotonic, err := printPageRangesMonotonic(value.Text, configuration)
-		if err != nil {
-			return PrintStreamCapability{}, err
-		}
-		result.HasPageRanges = value.Text != ""
-		result.PageRanges = value.Text
-		result.MonotonicPageRange = monotonic
-	}
-	randomAccess := false
-	if result.ReverseOrder {
-		randomAccess = true
-		result.Reasons = append(result.Reasons, "reverse job page order requires full-job buffering")
-	}
-	if result.Booklet {
-		randomAccess = true
-		result.Reasons = append(result.Reasons, "booklet binding requires full-signature random access")
-	}
-	if jobCopies > 1 && jobCollate == "Collated" {
-		result.CollatedMultiCopy = true
-		randomAccess = true
-		result.Reasons = append(result.Reasons, "collated job copies require full-job replay")
-	}
-	if (docCopies > 1 || jobCopies > 1 && jobCollate == "Uncollated") && docCollate == "Collated" {
-		result.CollatedMultiCopy = true
-		randomAccess = true
-		result.Reasons = append(result.Reasons, "collated document copies require full-document replay")
-	}
-	if result.HasPageRanges && !result.MonotonicPageRange {
-		randomAccess = true
-		result.Reasons = append(result.Reasons, "non-monotonic page ranges require random access")
-	}
-	if randomAccess {
-		result.Mode = PrintStreamRandomAccess
-		result.WindowPages = 0
-		return result, checkContext(configuration.context)
-	}
-	sides := 1
-	if duplex != PrintSimplex {
-		sides = 2
-	}
-	if nup > maxInt/sides {
-		return PrintStreamCapability{}, fmt.Errorf("%w: print stream window size", ErrLimit)
-	}
-	window := nup * sides
-	if window > 1 {
-		result.Mode = PrintStreamWindowed
-		result.WindowPages = window
-		if nup > 1 {
-			result.Reasons = append(result.Reasons, "N-up imposition requires multi-page sliding window")
-		}
-		if duplex != PrintSimplex {
-			result.Reasons = append(result.Reasons, "duplex printing requires front-and-back sheet window")
-		}
-	}
-	return result, checkContext(configuration.context)
-}
-
-// DefaultPrintLayoutOptions 返回默认的页面打印布局参数
-// 返回: PrintLayoutOptions 打印布局参数
-func DefaultPrintLayoutOptions() PrintLayoutOptions {
-	return PrintLayoutOptions{Settings: DefaultPrintSettingsOptions()}
-}
-
 // String 返回装订方式名称
 // 返回: string 装订方式名称
 func (b PrintBinding) String() string {
@@ -1584,45 +3068,6 @@ func (b PrintBinding) String() string {
 	default:
 		return fmt.Sprintf("PrintBinding(%d)", b)
 	}
-}
-
-// PrintSettings 读取并按作业、文档及页面顺序合并基础设置与指定页面的有效打印设置，不执行设备约束或推断默认值
-// 每份票据先按关联层级过滤，较具体的设置整项覆盖同名或低优先级同族根设置；默认保留所有有效层级
-// 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的全局页号, defaults 基础设置，nil为空设置, options 输出作用域及资源参数
-// 返回: *PrintSettings 独立有效设置, error 序号、票据格式、关联、资源或取消错误
-func (r *Reader) PrintSettings(ctx context.Context, pageIndex int, defaults *PrintSettings, options *PrintSettingsOptions) (*PrintSettings, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	return r.readPrintSettingsBudget(ctx, pageIndex, defaults, options, true)
-}
-
-// PrintLayout 加载页面并应用其有效票据，返回可用于矢量或栅格输出的物理布局
-// 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的全局页号, options 基础票据、介质及资源参数，nil采用默认值
-// 返回: *PrintLayout 独立布局, error 页面、票据、设置、资源或取消错误
-func (r *Reader) PrintLayout(ctx context.Context, pageIndex int, options *PrintLayoutOptions) (*PrintLayout, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	configuration := DefaultPrintLayoutOptions()
-	if options != nil {
-		configuration = *options
-	}
-	_, _, layout, err := r.readPrintPage(ctx, pageIndex, configuration)
-	return layout, err
-}
-
-// Layout 按Print Schema计算介质、方向、缩放、对齐与镜像布局，不执行作业编排或设备控制
-// 未指定缩放时保持原尺寸与原点；自动适配默认居中，自定义缩放以页面原点为基准，冲突时返回ErrUnsupported
-// 入参: ctx 取消Context，nil采用Background, page 页面尺寸及区域, media 已选物理介质, options 资源参数，Scope须为Unknown
-// 返回: *PrintLayout 独立布局, error 页面、设置、未支持组合、资源或取消错误
-func (s *PrintSettings) Layout(ctx context.Context, page *Page, media PrintMedia, options *PrintSettingsOptions) (*PrintLayout, error) {
-	layout, _, err := s.layoutWithRotation(ctx, page, media, options)
-	return layout, err
 }
 
 // addDiagnostic 按去重集合记录计划诊断，避免连续多份或重复页面成倍放大诊断数量
@@ -1970,118 +3415,6 @@ func (b *printPlanBuilder) appendSheet(plan *PrintPlan, sheet PrintSheet, tempor
 	return nil
 }
 
-// clonePrintPlacements 复制纸面放置及水印、色彩与分辨率描述，避免不同副本共享可变元数据
-// 入参: source 源页面放置
-// 返回: []PrintPlacement 独立放置
-func clonePrintPlacements(source []PrintPlacement) []PrintPlacement {
-	result := append([]PrintPlacement(nil), source...)
-	for index := range result {
-		result[index] = clonePrintPlacement(result[index])
-	}
-	return result
-}
-
-// parsePrintPageRangeSpans 校验并解析DocumentPageRanges词法为闭区间列表，按Print Schema规范忽略分隔空白并拒绝数字内部空白断裂
-// 入参: text 原始范围文本, options 数值预算及取消配置
-// 返回: []printPageRangeSpan 闭区间列表, error 词法、数值预算或取消错误
-func parsePrintPageRangeSpans(text string, options printSettingsConfig) ([]printPageRangeSpan, error) {
-	if text == "" {
-		return nil, checkContext(options.context)
-	}
-	if strings.TrimSpace(text) == "" {
-		return nil, fmt.Errorf("%w: empty print page range", ErrInvalid)
-	}
-	var spans []printPageRangeSpan
-	for {
-		if err := checkContext(options.context); err != nil {
-			return nil, err
-		}
-		item, rest, more := strings.Cut(text, ",")
-		startText, endText, ranged := strings.Cut(item, "-")
-		if !ranged {
-			endText = startText
-		}
-		var bounds [2]*big.Int
-		for index, raw := range []string{startText, endText} {
-			number := strings.TrimSpace(raw)
-			if number == "" {
-				return nil, fmt.Errorf("%w: empty print page range endpoint", ErrInvalid)
-			}
-			for _, digit := range number {
-				if digit < '0' || digit > '9' {
-					return nil, fmt.Errorf("%w: print page range syntax", ErrInvalid)
-				}
-			}
-			value, err := printParameterNumber(number, options)
-			if err != nil {
-				return nil, err
-			}
-			bounds[index] = new(big.Int).Set(value.Num())
-		}
-		spans = append(spans, printPageRangeSpan{start: bounds[0], end: bounds[1]})
-		if !more {
-			break
-		}
-		text = rest
-	}
-	return spans, nil
-}
-
-// printPageRanges 解析范围词法，按Print Schema规范忽略分隔空白，保留列表顺序、重复页和反向区间，先裁至文档范围再展开
-// 入参: text 原始范围文本，空表示全部, count 文档页数, maximum 输出选择上限, options 数值及取消参数
-// 返回: []int 零基页号, bool 是否含越界页, error 词法、数量、资源或取消错误
-func printPageRanges(text string, count, maximum int, options printSettingsConfig) ([]int, bool, error) {
-	if text == "" {
-		if count > maximum {
-			return nil, false, fmt.Errorf("%w: print page selection count", ErrLimit)
-		}
-		result := make([]int, count)
-		for index := range result {
-			result[index] = index
-		}
-		return result, false, checkContext(options.context)
-	}
-	spans, err := parsePrintPageRangeSpans(text, options)
-	if err != nil {
-		return nil, false, err
-	}
-	var result []int
-	outside := false
-	limit := big.NewInt(int64(count))
-	one := big.NewInt(1)
-	for _, span := range spans {
-		if err := checkContext(options.context); err != nil {
-			return nil, false, err
-		}
-		reverse := span.start.Cmp(span.end) > 0
-		low, high := span.start, span.end
-		if reverse {
-			low, high = high, low
-		}
-		outside = outside || low.Cmp(one) < 0 || high.Cmp(limit) > 0
-		if low.Cmp(one) < 0 {
-			low = one
-		}
-		if high.Cmp(limit) > 0 {
-			high = limit
-		}
-		if low.Cmp(high) <= 0 {
-			first, last := int(low.Int64()), int(high.Int64())
-			if last-first+1 > maximum-len(result) {
-				return nil, false, fmt.Errorf("%w: print page selection count", ErrLimit)
-			}
-			for offset := 0; offset < last-first+1; offset++ {
-				page := first + offset
-				if reverse {
-					page = last - offset
-				}
-				result = append(result, page-1)
-			}
-		}
-	}
-	return result, outside, nil
-}
-
 // document 读取一个文档的页范围和控制设置，只为选中页面解析布局及页面票据
 // 入参: index 文档序号, source 文档引用, first 全局起始页号, job 继承设置, jobNUp 作业拼版, direction 作业排列, duplex 作业双面, manual 是否手动双面
 // 返回: printPlanDocument 轻量描述, error 设置、页面、组合或预算错误
@@ -2330,37 +3663,62 @@ func (b *printPlanBuilder) merge(source string, base *PrintSettings) (*PrintSett
 	return merged, nil
 }
 
-// printSettingsApproxBytes 在纯内存中快速估算已校验设置树的工作计费字节规模，避免热路径模拟完整XML编码
-// 入参: settings 打印设置模型
-// 返回: int64 估算字节规模
-func printSettingsApproxBytes(settings *PrintSettings) int64 {
-	var walk func([]PrintSetting) int64
-	walk = func(items []PrintSetting) int64 {
-		var total int64
-		for _, item := range items {
-			total += int64(len(item.Name.Local)) + 16
-			if item.Value != nil {
-				total += int64(len(item.Value.Text)) + int64(len(item.Value.QName.Local)) + 8
-			}
-			if len(item.Children) > 0 {
-				total += walk(item.Children)
-			}
-		}
-		return total
+// buildSignatureErrorSheet 按打印签名配置读取错误报告固定页并构造独立单面报告纸
+// 入参: reader 完整只读阅读器
+// 返回: PrintSheet 错误报告纸张, error 报告页、布局、预算或取消错误
+func (b *printPlanBuilder) buildSignatureErrorSheet(reader *Reader) (PrintSheet, error) {
+	if b.options.Signatures == nil || b.options.Signatures.ReportPage == "" {
+		return PrintSheet{}, fmt.Errorf("%w: signature error report requires a FixedPage", ErrUnsupported)
 	}
-	return 32 + walk(settings.Elements)
+	part, err := opcPartName(b.options.Signatures.ReportPage)
+	if err != nil {
+		return PrintSheet{}, err
+	}
+	size, err := reader.pkg.partSize(strings.ToLower(part))
+	if err != nil {
+		return PrintSheet{}, err
+	}
+	if err := b.step(size); err != nil {
+		return PrintSheet{}, err
+	}
+	if actual := reader.pkg.names[strings.ToLower(part)]; actual != "" {
+		part = actual
+	}
+	root, err := reader.readFixedPartLoader(part, "fixedpage", "FixedPage", nil, b.settings.context)
+	if err != nil {
+		return PrintSheet{}, err
+	}
+	page, err := parsePageHeader(root, part, reader.format)
+	if err != nil {
+		return PrintSheet{}, err
+	}
+	layout, err := (&PrintSettings{Version: 1}).Layout(b.settings.context, page, b.options.Print.Media, &b.settings.PrintSettingsOptions)
+	if err != nil {
+		return PrintSheet{}, err
+	}
+	placement := PrintPlacement{Page: -1, DocumentIndex: -1, Part: part, Transform: layout.Transform, PageClip: layout.PageClip, MediaClip: layout.MediaClip}
+	return PrintSheet{Front: PrintSide{Width: layout.Width, Height: layout.Height, MediaClip: layout.MediaClip, Pages: []PrintPlacement{placement}}, Duplex: PrintSimplex}, nil
 }
 
-// printParamValue 按Print Schema公共关键字命名空间优先级查找参数值
-// 入参: values 参数映射, name 参数本地名称
-// 返回: *PrintValue 匹配值，未声明时为nil
-func printParamValue(values map[xml.Name]*PrintValue, name string) *PrintValue {
-	for _, space := range [4]string{printKeywordsNS, printKeywordsV11NS, printKeywordsV12NS, printKeywords2NS} {
-		if value := values[xml.Name{Space: space, Local: name}]; value != nil {
-			return value
+// finish 在正文编排完成后按需在计划末尾追加独立错误报告纸
+// 入参: plan 已完成正文编排的私有计划
+// 返回: *PrintPlan 完整计划，失败为空, error 报告页、容量或取消错误
+func (b *printPlanBuilder) finish(plan *PrintPlan) (*PrintPlan, error) {
+	if b.signatures != nil && b.signatures.NeedsErrorSheet {
+		sheet, err := b.buildSignatureErrorSheet(b.reader)
+		if err != nil {
+			return nil, err
+		}
+		if err := b.appendSheet(plan, sheet, false); err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	if err := checkContext(b.settings.context); err != nil {
+		return nil, err
+	}
+	plan.Signatures = b.signatures
+	plan.Diagnostics = append([]Diagnostic(nil), b.diagnostics...)
+	return plan, nil
 }
 
 // count 读取正整数份数并在乘法或循环展开前检查上限，不截断大整数
@@ -2517,793 +3875,6 @@ func (s *printLayoutSettings) duplex(name string) (PrintDuplex, bool, error) {
 	return mode, value.Text == "Manual", nil
 }
 
-// document 按源页面顺序放置页面副本，PageCopies不会被NUp或逐份设置分散，Booklet按骑马订书帖拼版
-// 入参: document 文档描述
-// 返回: error 纸张、页面、预算或取消错误
-func (p *printSheetPacker) document(document printPlanDocument) error {
-	if document.finishing.Binding == PrintBindingBooklet {
-		if err := p.flush(); err != nil {
-			return err
-		}
-		var pages []printPlanPage
-		for _, page := range document.pages {
-			for range page.copies {
-				if err := p.builder.step(1); err != nil {
-					return err
-				}
-				if len(pages) >= p.builder.options.MaxPlacements {
-					return fmt.Errorf("%w: booklet page count", ErrLimit)
-				}
-				pages = append(pages, page)
-			}
-		}
-		return p.bookletPages(pages, document.finishing, document.manual)
-	}
-	for _, page := range document.pages {
-		for range page.copies {
-			var err error
-			if page.poster > 1 {
-				err = p.poster(page, document)
-			} else {
-				err = p.add(page, document)
-			}
-			if err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// bookletPages 按标准骑马订小册子规则将页流补齐至四的倍数并生成双面对折拼版纸张
-// 骑马钉折脊始终沿物理介质较短边对折，实际纸张双面轴统一规范为短边双面，正反面页面保持正常阅读方向并由BackFlipTransform承载背面翻转
-// 入参: pages 已展开的逻辑页流, finishing 小册子装订参数, manual 是否手动双面
-// 返回: error 几何、强制正面冲突、容量或取消错误
-func (p *printSheetPacker) bookletPages(pages []printPlanPage, finishing PrintFinishing, manual bool) error {
-	if len(pages) == 0 {
-		return nil
-	}
-	padded := ((len(pages) + 3) / 4) * 4
-	sheets := padded / 4
-	for sheetIndex := range sheets {
-		if err := p.builder.step(1); err != nil {
-			return err
-		}
-		backCover, frontCover := padded-1-2*sheetIndex, 2*sheetIndex
-		insideFront, insideBack := 2*sheetIndex+1, padded-2-2*sheetIndex
-		ref := pages[frontCover]
-		frontSlots := [2]int{backCover, frontCover}
-		backSlots := [2]int{insideFront, insideBack}
-		if printBookletSwapVisual(ref) {
-			frontSlots = [2]int{frontCover, backCover}
-			backSlots = [2]int{insideBack, insideFront}
-		}
-		front, err := p.bookletSide(pages, frontSlots, ref, finishing, false)
-		if err != nil {
-			return err
-		}
-		var back *PrintSide
-		if backSlots[0] < len(pages) || backSlots[1] < len(pages) {
-			side, err := p.bookletSide(pages, backSlots, ref, finishing, true)
-			if err != nil {
-				return err
-			}
-			back = &side
-		}
-		sheet := PrintSheet{Front: front, Back: back, Duplex: PrintDuplexShortEdge, ManualDuplex: manual, Booklet: true}
-		if err := p.builder.appendSheet(p.output, sheet, p.temporary); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// printBookletSwapVisual 根据基准页介质折脊方向与纯方向旋转矩阵判断是否需交换物理槽位以保持视觉左封底右封面
-// 入参: ref 当前书帖纸张的基准页
-// 返回: bool 是否交换槽位0与槽位1
-func printBookletSwapVisual(ref printPlanPage) bool {
-	rot := ref.rotation
-	if rot.A == 0 && rot.B == 0 && rot.C == 0 && rot.D == 0 {
-		return false
-	}
-	if ref.layout.Height > ref.layout.Width {
-		return rot.B+rot.D < 0
-	}
-	return rot.A+rot.C < 0
-}
-
-// printColorModeRank 返回输出色彩模式的保真优先级，彩色高于灰度，灰度高于黑白单色
-// 入参: mode 输出色彩模式
-// 返回: int 优先级分值
-func printColorModeRank(mode PrintColorMode) int {
-	switch mode {
-	case PrintColorPreserve:
-		return 4
-	case PrintColorOriginal:
-		return 3
-	case PrintColorGrayscale:
-		return 2
-	case PrintColorMonochrome:
-		return 1
-	default:
-		return 0
-	}
-}
-
-// printMergeBookletColor 合并小册子同面两槽位的输出色彩设置，优先保留更高色彩模式及更高位深
-// 入参: first 第一槽位色彩设置, second 第二槽位色彩设置
-// 返回: PrintColor 合并后的纸面色彩设置
-func printMergeBookletColor(first, second PrintColor) PrintColor {
-	rankFirst, rankSecond := printColorModeRank(first.Mode), printColorModeRank(second.Mode)
-	if rankSecond > rankFirst {
-		return second
-	}
-	if rankFirst > rankSecond {
-		return first
-	}
-	first.DeviceBitsPerPixel = max(first.DeviceBitsPerPixel, second.DeviceBitsPerPixel)
-	first.DriverBitsPerPixel = max(first.DriverBitsPerPixel, second.DriverBitsPerPixel)
-	return first
-}
-
-// bookletSide 将小册子正反面的最多两个书帖槽位按正常阅读方向映射到折脊两侧的有效可打印区域并避开中心装订留白
-// 入参: pages 逻辑页流, slots 左右或上下槽位逻辑页序号, ref 纸张介质基准页, finishing 装订设置, back 是否为背面
-// 返回: PrintSide 独立纸面, error 强制正面冲突、变换或范围错误
-func (p *printSheetPacker) bookletSide(pages []printPlanPage, slots [2]int, ref printPlanPage, finishing PrintFinishing, back bool) (PrintSide, error) {
-	mediaClip := ref.layout.MediaClip
-	if back && printBackRotates(PrintDuplexShortEdge, ref.layout.Width, ref.layout.Height) {
-		mediaClip = printRotateBox180(mediaClip, ref.layout.Width, ref.layout.Height)
-	}
-	side := PrintSide{Width: ref.layout.Width, Height: ref.layout.Height, MediaClip: mediaClip}
-	hasColor := false
-	for _, index := range slots {
-		if index >= len(pages) {
-			continue
-		}
-		if !hasColor {
-			side.Color = pages[index].color
-			hasColor = true
-		} else {
-			side.Color = printMergeBookletColor(side.Color, pages[index].color)
-		}
-	}
-	side.Gutter = printBindingGutter(finishing, side, PrintDuplexShortEdge, back)
-	phys, base, usable := printBookletCells(side)
-	rot := ref.rotation
-	if rot == (Matrix{}) {
-		rot = IdentityMatrix()
-	}
-	orthDir := side.Height > side.Width && rot.A != 0 || side.Width > side.Height && rot.A == 0
-	refSrc := ref.layout.MediaClip
-	if refSrc.Width <= 0 || refSrc.Height <= 0 {
-		refSrc = Rect{Width: ref.layout.Width, Height: ref.layout.Height}
-	}
-	refTarget := usable[0]
-	if refTarget.Width <= 0 || refTarget.Height <= 0 {
-		refTarget = base[0]
-	}
-	if refTarget.Width <= 0 || refTarget.Height <= 0 {
-		refTarget = phys[0]
-	}
-	rotateBooklet := orthDir && refTarget.Width > 0 && refTarget.Height > 0 && refSrc.Width > 0 && refSrc.Height > 0 && min(refTarget.Width/refSrc.Height, refTarget.Height/refSrc.Width) > min(refTarget.Width/refSrc.Width, refTarget.Height/refSrc.Height)
-	for slot, index := range slots {
-		if index >= len(pages) {
-			continue
-		}
-		page := pages[index]
-		if back && page.force {
-			return PrintSide{}, fmt.Errorf("%w: PageForceFrontSide conflicts with booklet back side", ErrUnsupported)
-		}
-		if len(side.Pages) > 0 && !printSideColorTargetEqual(side, page.colorPlan) {
-			p.builder.addDiagnostic(Diagnostic{Element: "PageDestinationColorProfile", Message: "different target declarations share a booklet print side"})
-		}
-		target, clipBound := usable[slot], usable[slot]
-		if target.Width <= 0 || target.Height <= 0 {
-			target, clipBound = base[slot], base[slot]
-		}
-		if target.Width <= 0 || target.Height <= 0 {
-			target, clipBound = phys[slot], side.MediaClip
-		}
-		src := page.layout.MediaClip
-		if src.Width <= 0 || src.Height <= 0 {
-			src = Rect{Width: page.layout.Width, Height: page.layout.Height}
-		}
-		var factor float64
-		var mapping Matrix
-		if rotateBooklet {
-			factor = min(target.Width/src.Height, target.Height/src.Width)
-			mapping = Matrix{
-				B: factor,
-				C: -factor,
-				E: target.X + (target.Width+factor*src.Height)/2 + factor*src.Y,
-				F: target.Y + (target.Height-factor*src.Width)/2 - factor*src.X,
-			}
-		} else {
-			factor = min(target.Width/src.Width, target.Height/src.Height)
-			mapping = Matrix{
-				A: factor,
-				D: factor,
-				E: target.X + (target.Width-factor*src.Width)/2 - factor*src.X,
-				F: target.Y + (target.Height-factor*src.Height)/2 - factor*src.Y,
-			}
-		}
-		placement := PrintPlacement{
-			Page:          page.index,
-			DocumentIndex: page.document,
-			Transform:     mapping.Mul(page.layout.Transform),
-			PageClip:      page.layout.PageClip,
-			MediaClip:     printClampBox(printTransformBox(page.layout.MediaClip, mapping), clipBound),
-			Watermark:     page.watermark,
-			Negative:      page.negative,
-			Color:         clonePrintColorPlan(page.colorPlan),
-			Resolution:    clonePrintResolution(page.resolution),
-		}
-		if factor <= 0 || !geometryFillMatrixFinite(placement.Transform) || !finite4(placement.MediaClip.X, placement.MediaClip.Y, placement.MediaClip.Width, placement.MediaClip.Height) {
-			return PrintSide{}, fmt.Errorf("%w: print booklet mapping", ErrLimit)
-		}
-		side.Resolution = printMergeSideResolution(side.Resolution, page.resolution)
-		side.Pages = append(side.Pages, placement)
-	}
-	return side, nil
-}
-
-// printBookletCells 按纸张居中折脊切分物理半页、可打印半页与扣除中心留白后的有效槽位矩形
-// 入参: side 已计算Gutter的纸面
-// 返回: [2]Rect 物理半页, [2]Rect 可打印半页, [2]Rect 扣除留白后的有效槽位
-func printBookletCells(side PrintSide) ([2]Rect, [2]Rect, [2]Rect) {
-	var phys, base, usable [2]Rect
-	if side.Height > side.Width {
-		mid := side.Height / 2
-		phys[0] = Rect{X: 0, Y: 0, Width: side.Width, Height: mid}
-		phys[1] = Rect{X: 0, Y: mid, Width: side.Width, Height: side.Height - mid}
-		base[0] = printClampBox(phys[0], side.MediaClip)
-		base[1] = printClampBox(phys[1], side.MediaClip)
-		usable = base
-		if side.Gutter != nil && side.Gutter.Height > 0 {
-			usable[0].Height = max(0, min(base[0].Y+base[0].Height, side.Gutter.Y)-base[0].Y)
-			bottomStart := max(base[1].Y, side.Gutter.Y+side.Gutter.Height)
-			usable[1] = Rect{X: base[1].X, Y: bottomStart, Width: base[1].Width, Height: max(0, base[1].Y+base[1].Height-bottomStart)}
-		}
-	} else {
-		mid := side.Width / 2
-		phys[0] = Rect{X: 0, Y: 0, Width: mid, Height: side.Height}
-		phys[1] = Rect{X: mid, Y: 0, Width: side.Width - mid, Height: side.Height}
-		base[0] = printClampBox(phys[0], side.MediaClip)
-		base[1] = printClampBox(phys[1], side.MediaClip)
-		usable = base
-		if side.Gutter != nil && side.Gutter.Width > 0 {
-			usable[0].Width = max(0, min(base[0].X+base[0].Width, side.Gutter.X)-base[0].X)
-			rightStart := max(base[1].X, side.Gutter.X+side.Gutter.Width)
-			usable[1] = Rect{X: rightStart, Y: base[1].Y, Width: max(0, base[1].X+base[1].Width-rightStart), Height: base[1].Height}
-		}
-	}
-	return phys, base, usable
-}
-
-// flush 结束当前物理纸张，空背面保持nil，不插入伪造的源页面
-// 返回: error 输出容量或取消错误
-func (p *printSheetPacker) flush() error {
-	if p.sheet == nil {
-		return nil
-	}
-	if err := p.builder.appendSheet(p.output, *p.sheet, p.temporary); err != nil {
-		return err
-	}
-	p.sheet = nil
-	p.frontDone = false
-	return nil
-}
-
-// add 放置一个页面，介质变更、强制正面及不可合并的控制变更会结束当前纸张
-// 入参: page 页面描述, document 当前文档控制
-// 返回: error 几何、容量、组合或取消错误
-func (p *printSheetPacker) add(page printPlanPage, document printPlanDocument) error {
-	if err := p.builder.step(1); err != nil {
-		return err
-	}
-	layout := page.layout
-	if p.sheet != nil && (page.force || p.finishing != document.finishing || p.sheet.Duplex != document.duplex || p.sheet.ManualDuplex != document.manual || p.nup != document.nup || p.direction != document.direction || p.sheet.Front.Width != layout.Width || p.sheet.Front.Height != layout.Height || p.sheet.Front.MediaClip != layout.MediaClip) {
-		if err := p.flush(); err != nil {
-			return err
-		}
-	}
-	if p.sheet != nil && (p.frontDone || len(p.sheet.Front.Pages) == p.nup) && (p.sheet.Duplex == PrintSimplex || p.sheet.Back != nil && len(p.sheet.Back.Pages) == p.nup) {
-		if err := p.flush(); err != nil {
-			return err
-		}
-	}
-	if p.sheet != nil {
-		frontDone := p.frontDone || len(p.sheet.Front.Pages) == p.nup
-		if !frontDone && !printSideColorTargetEqual(p.sheet.Front, page.colorPlan) || frontDone && p.sheet.Back != nil && !printSideColorTargetEqual(*p.sheet.Back, page.colorPlan) {
-			p.builder.addDiagnostic(Diagnostic{Element: "PageDestinationColorProfile", Message: "different target declarations start a separate print side"})
-		}
-		if !frontDone && (p.sheet.Front.Color != page.color || !printSideColorTargetEqual(p.sheet.Front, page.colorPlan)) {
-			if p.sheet.Duplex == PrintSimplex {
-				if err := p.flush(); err != nil {
-					return err
-				}
-			} else {
-				p.frontDone = true
-			}
-		} else if frontDone && p.sheet.Back != nil && (p.sheet.Back.Color != page.color || !printSideColorTargetEqual(*p.sheet.Back, page.colorPlan)) {
-			if err := p.flush(); err != nil {
-				return err
-			}
-		}
-	}
-	if p.sheet == nil {
-		p.sheet = &PrintSheet{Front: PrintSide{Width: layout.Width, Height: layout.Height, MediaClip: layout.MediaClip, Color: page.color}, Duplex: document.duplex, ManualDuplex: document.manual}
-		p.sheet.Front.Gutter = printBindingGutter(document.finishing, p.sheet.Front, document.duplex, false)
-		p.nup, p.direction = document.nup, document.direction
-		p.finishing = document.finishing
-	}
-	side := &p.sheet.Front
-	isBack := false
-	if p.frontDone || len(side.Pages) == p.nup {
-		isBack = true
-		if p.sheet.Back == nil {
-			backClip := layout.MediaClip
-			if printBackRotates(document.duplex, layout.Width, layout.Height) {
-				backClip = printRotateBox180(layout.MediaClip, layout.Width, layout.Height)
-			}
-			p.sheet.Back = &PrintSide{Width: layout.Width, Height: layout.Height, MediaClip: backClip, Color: page.color}
-			p.sheet.Back.Gutter = printBindingGutter(document.finishing, *p.sheet.Back, document.duplex, true)
-		}
-		side = p.sheet.Back
-	}
-	pending := len(p.sheet.Front.Pages)
-	if p.sheet.Back != nil {
-		pending += len(p.sheet.Back.Pages)
-	}
-	used := p.builder.placements
-	if p.temporary {
-		used = p.builder.templatePages
-	}
-	if pending >= p.builder.options.MaxPlacements-used {
-		return fmt.Errorf("%w: pending print placements", ErrLimit)
-	}
-	placementLayout := layout
-	if p.nup == 1 && isBack && printBackRotates(document.duplex, layout.Width, layout.Height) && page.backLayout != nil {
-		placementLayout = *page.backLayout
-	}
-	placement := PrintPlacement{Page: page.index, DocumentIndex: page.document, Transform: placementLayout.Transform, PageClip: placementLayout.PageClip, MediaClip: placementLayout.MediaClip, Watermark: page.watermark, Negative: page.negative, Color: clonePrintColorPlan(page.colorPlan), Resolution: clonePrintResolution(page.resolution)}
-	if p.nup > 1 {
-		cell := printNUpCell(len(side.Pages), p.nup, side.MediaClip, p.direction)
-		src := layout.MediaClip
-		if src.Width <= 0 || src.Height <= 0 {
-			src = Rect{Width: layout.Width, Height: layout.Height}
-		}
-		factor := min(cell.Width/src.Width, cell.Height/src.Height)
-		rotated := min(cell.Width/src.Height, cell.Height/src.Width)
-		var mapping Matrix
-		if rotated > factor {
-			factor = rotated
-			mapping = Matrix{
-				B: -factor,
-				C: factor,
-				E: cell.X + (cell.Width-factor*src.Height)/2 - factor*src.Y,
-				F: cell.Y + (cell.Height+factor*src.Width)/2 + factor*src.X,
-			}
-		} else {
-			mapping = Matrix{
-				A: factor,
-				D: factor,
-				E: cell.X + (cell.Width-factor*src.Width)/2 - factor*src.X,
-				F: cell.Y + (cell.Height-factor*src.Height)/2 - factor*src.Y,
-			}
-		}
-		placement.Transform = mapping.Mul(layout.Transform)
-		placement.MediaClip = printClampBox(printTransformBox(layout.MediaClip, mapping), cell)
-		if factor <= 0 || !geometryFillMatrixFinite(placement.Transform) || !finite4(placement.MediaClip.X, placement.MediaClip.Y, placement.MediaClip.Width, placement.MediaClip.Height) {
-			return fmt.Errorf("%w: print NUp mapping", ErrLimit)
-		}
-	}
-	side.Resolution = printMergeSideResolution(side.Resolution, page.resolution)
-	side.Pages = append(side.Pages, placement)
-	return nil
-}
-
-// printClampBox 将矩形裁剪在目标容器边界内，消除浮点舍入造成的微小越界
-// 入参: box 待约束矩形, bound 外界容器矩形
-// 返回: Rect 完整位于bound内的矩形
-func printClampBox(box, bound Rect) Rect {
-	left := max(box.X, bound.X)
-	top := max(box.Y, bound.Y)
-	right := min(box.X+box.Width, bound.X+bound.Width)
-	bottom := min(box.Y+box.Height, bound.Y+bound.Height)
-	return Rect{X: left, Y: top, Width: max(0, right-left), Height: max(0, bottom-top)}
-}
-
-// printNUpCell 优先按近方形整除因子对及八向排列选择单元，纸面竖向较长时交换网格行列
-// 入参: index 面内顺序, count 每面页数, area 可打印区域, direction 排列方向
-// 返回: Rect 纸面坐标中的单元
-func printNUpCell(index, count int, area Rect, direction string) Rect {
-	columns := 0
-	for rows := int(math.Sqrt(float64(count))); rows > 1 && count/rows <= rows*2; rows-- {
-		if count%rows == 0 {
-			columns = count / rows
-			break
-		}
-	}
-	var rows int
-	if columns != 0 {
-		rows = count / columns
-	} else {
-		columns = int(math.Ceil(math.Sqrt(float64(count))))
-		rows = 1 + (count-1)/columns
-	}
-	if area.Height > area.Width {
-		columns, rows = rows, columns
-	}
-	x, y := index%columns, index/columns
-	switch direction {
-	case "BottomRight", "BottomLeft", "TopRight", "TopLeft":
-		x, y = index/rows, index%rows
-	}
-	switch direction {
-	case "LeftBottom", "LeftTop", "BottomLeft", "TopLeft":
-		x = columns - 1 - x
-	}
-	switch direction {
-	case "RightTop", "LeftTop", "TopRight", "TopLeft":
-		y = rows - 1 - y
-	}
-	width, height := area.Width/float64(columns), area.Height/float64(rows)
-	return Rect{X: area.X + float64(x)*width, Y: area.Y + float64(y)*height, Width: width, Height: height}
-}
-
-// renderPrintSide 共用纸面场景、签名、水印及预算，设备转换只替代最终输出编码
-// 入参: ctx 取消Context, side 纸面布局, options 打印及加载参数, device 可选目标状态
-// 返回: *image.NRGBA 预览，设备输出时为nil, error 布局、资源、绘制或取消错误
-func (r *Reader) renderPrintSide(ctx context.Context, side *PrintSide, options *PrintRenderOptions, device *deviceRenderState) (*image.NRGBA, error) {
-	if r.closed {
-		return nil, ErrClosed
-	}
-	configuration := PrintRenderOptions{MaxPages: 4096, MaxPageBytes: 64 << 20, MaxResourceBytes: 64 << 20, MaxXMLNodes: r.limits.MaxXMLNodes}
-	if options != nil {
-		configuration = *options
-		if configuration.MaxPages == 0 {
-			configuration.MaxPages = 4096
-		}
-		if configuration.MaxPageBytes == 0 {
-			configuration.MaxPageBytes = 64 << 20
-		}
-		if configuration.MaxResourceBytes == 0 {
-			configuration.MaxResourceBytes = 64 << 20
-		}
-		if configuration.MaxXMLNodes == 0 {
-			configuration.MaxXMLNodes = r.limits.MaxXMLNodes
-		}
-	}
-	if side == nil || configuration.MaxPages < 1 || configuration.MaxPageBytes < 1 || configuration.MaxResourceBytes < 1 || configuration.MaxXMLNodes < 1 || configuration.Render.Transform != nil || !finite2(side.Width, side.Height) || side.Width <= 0 || side.Height <= 0 {
-		return nil, fmt.Errorf("%w: print side options or media", ErrInvalid)
-	}
-	if len(side.Pages) > configuration.MaxPages {
-		return nil, fmt.Errorf("%w: print side placement count", ErrLimit)
-	}
-	colorExecution := configuration.Color != nil
-	for _, placement := range side.Pages {
-		colorExecution = colorExecution || placement.Color != nil
-	}
-	if colorExecution && device == nil {
-		return nil, fmt.Errorf("%w: print color requires explicit device output", ErrUnsupported)
-	}
-	colorExecution = colorExecution || device != nil
-	if !printBoxWithin(side.MediaClip, Rect{Width: side.Width, Height: side.Height}) {
-		return nil, fmt.Errorf("%w: print side media clip", ErrInvalid)
-	}
-	if err := validatePrintColor(side.Color); err != nil {
-		return nil, err
-	}
-	clip, err := printSideGutterClip(side.MediaClip, side.Gutter)
-	if err != nil {
-		return nil, err
-	}
-	if configuration.Render.Background == nil {
-		configuration.Render.Background = color.White
-	}
-	settings, transform, err := configuration.Render.settings(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if configuration.Transform != nil {
-		if !geometryFillMatrixFinite(*configuration.Transform) {
-			return nil, fmt.Errorf("%w: print side transform", ErrInvalid)
-		}
-		transform = transform.Mul(*configuration.Transform)
-		if !geometryFillMatrixFinite(transform) {
-			return nil, fmt.Errorf("%w: print side transform range", ErrLimit)
-		}
-	}
-	if device != nil {
-		if err := device.apply(&settings); err != nil {
-			return nil, err
-		}
-	}
-	settings.outputColor = side.Color.Mode
-	if colorExecution {
-		settings.printPlan = make(map[*Canvas]*PrintColorPlan)
-		settings.printOptions = configuration.Color
-		settings.printSide = true
-	}
-	if err := checkContext(settings.context); err != nil {
-		return nil, err
-	}
-	if err := r.printSideSignatures(settings.context, side.SignaturePolicy, configuration.Signatures); err != nil {
-		return nil, err
-	}
-	var bounds image.Rectangle
-	if configuration.Render.Region != nil {
-		bounds = *configuration.Render.Region
-	} else {
-		bounds, err = renderPageBounds(&Page{Width: side.Width, Height: side.Height}, transform, settings.samples)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if _, err := validateSceneOutput(bounds, transform, settings); err != nil {
-		return nil, err
-	}
-	if configuration.Render.Limits.MaxWork == 0 {
-		settings.work = defaultScaledSceneWork(bounds, settings.samples, settings.work)
-	}
-	loader := printSideXMLLoader{
-		reader: r, context: settings.context,
-		pageBytes: configuration.MaxPageBytes, resourceBytes: configuration.MaxResourceBytes,
-		totalBytes: r.limits.MaxPackageBytes, nodes: min(configuration.MaxXMLNodes, r.limits.MaxXMLNodes),
-		dictionaries: make(map[string]*xmlElement),
-	}
-	remainingNodes := settings.elements - 1
-	geometryBudget := &printSideGeometryBudget{context: settings.context, edges: settings.edges, work: settings.work, figures: make(map[*xmlElement]*Geometry)}
-	cache := make(map[string]printSidePage)
-	watermarks := newPrintWatermarkRenderer(r, configuration.Watermark, settings)
-	elements := make([]Element, 0, len(side.Pages))
-	for _, placement := range side.Pages {
-		if err := checkContext(settings.context); err != nil {
-			return nil, err
-		}
-		part, err := r.printPlacementPart(placement)
-		if err != nil {
-			return nil, err
-		}
-		if !geometryFillMatrixFinite(placement.Transform) || !finite6(placement.PageClip.X, placement.PageClip.Y, placement.PageClip.Width, placement.PageClip.Height, placement.PageClip.X+placement.PageClip.Width, placement.PageClip.Y+placement.PageClip.Height) || placement.PageClip.Width < 0 || placement.PageClip.Height < 0 || !printBoxWithin(placement.MediaClip, Rect{Width: side.Width, Height: side.Height}) {
-			return nil, fmt.Errorf("%w: print placement", ErrInvalid)
-		}
-		mapped := printTransformBox(placement.PageClip, placement.Transform)
-		if !finite6(mapped.X, mapped.Y, mapped.Width, mapped.Height, mapped.X+mapped.Width, mapped.Y+mapped.Height) {
-			return nil, fmt.Errorf("%w: print placement transform range", ErrInvalid)
-		}
-		key := strings.ToLower(part)
-		loaded, exists := cache[key]
-		if !exists {
-			page, err := loader.scenePart(part, geometryBudget)
-			if err != nil {
-				return nil, err
-			}
-			nodes, err := countPrintElements(page.Elements, remainingNodes-2, 0, r.limits.MaxXMLDepth)
-			if err != nil {
-				return nil, err
-			}
-			loaded = printSidePage{part: page.Part, elements: page.Elements, nodes: nodes}
-			cache[key] = loaded
-		}
-		decorated, err := watermarks.elements(loaded.part, loaded.elements, placement.Watermark)
-		if err != nil {
-			return nil, err
-		}
-		nodes := loaded.nodes
-		if placement.Watermark != nil {
-			nodes, err = countPrintElements(decorated, remainingNodes-2, 0, r.limits.MaxXMLDepth)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if nodes > remainingNodes-2 {
-			return nil, fmt.Errorf("%w: print side elements", ErrLimit)
-		}
-		remainingNodes -= nodes + 2
-		mapping := placement.Transform
-		content := &Canvas{ElementProperties: ElementProperties{Part: loaded.part, Opacity: 1, Clip: renderBoxGeometry(placement.PageClip), RenderTransform: &mapping}, Elements: decorated}
-		if colorExecution {
-			settings.printPlan[content] = placement.Color
-		}
-		if placement.Negative {
-			if settings.negative == nil {
-				settings.negative = make(map[*Canvas]bool)
-			}
-			settings.negative[content] = true
-		}
-		var placementMediaClip *Geometry
-		if placement.MediaClip != (Rect{}) {
-			placementMediaClip = renderBoxGeometry(placement.MediaClip)
-		}
-		clipped := &Canvas{ElementProperties: ElementProperties{Part: loaded.part, Opacity: 1, Clip: placementMediaClip}, Elements: []Element{content}}
-		elements = append(elements, clipped)
-	}
-	root := &Canvas{ElementProperties: ElementProperties{Opacity: 1, Clip: clip}, Elements: elements}
-	if colorExecution {
-		settings.printPlan[root] = nil
-	}
-	result, err := r.renderLoadedElementsFonts([]Element{root}, transform, bounds, watermarks.remainingSettings(settings), watermarks.fonts)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-// countPrintElements 在组合多个页面前约束场景节点数量，避免只在所有页面加载后才发现超限
-// 入参: elements 只读源元素, remaining 剩余节点数, depth 当前深度, maximumDepth 深度上限
-// 返回: int 节点数, error 节点或深度预算错误
-func countPrintElements(elements []Element, remaining, depth, maximumDepth int) (int, error) {
-	if remaining < 0 || depth > maximumDepth {
-		return 0, fmt.Errorf("%w: print side scene capacity", ErrLimit)
-	}
-	count := 0
-	for _, element := range elements {
-		if count >= remaining {
-			return 0, fmt.Errorf("%w: print side scene elements", ErrLimit)
-		}
-		count++
-		if canvas, ok := element.(*Canvas); ok {
-			children, err := countPrintElements(canvas.Elements, remaining-count, depth+1, maximumDepth)
-			if err != nil {
-				return 0, err
-			}
-			count += children
-		}
-	}
-	return count, nil
-}
-
-// printSideGutterClip 从纸面裁剪区域排除留白，以最多四个内部不相交的矩形构造独立几何
-// 入参: media 已校验的纸面物理裁剪区域, gutter 可选留白，须有限、尺寸非负且完整位于media内
-// 返回: *Geometry 非nil裁剪，全覆盖时为空几何，零面积留白无效果, error 非法留白错误
-func printSideGutterClip(media Rect, gutter *Rect) (*Geometry, error) {
-	regions, ok := printSubtractGutter(media, gutter)
-	if !ok {
-		return nil, fmt.Errorf("%w: print side gutter", ErrInvalid)
-	}
-	if len(regions) == 1 && regions[0] == media {
-		return renderBoxGeometry(media), nil
-	}
-	clip := &Geometry{FillRule: GeometryNonZero}
-	for _, remaining := range regions {
-		clip.Figures = append(clip.Figures, renderBoxGeometry(remaining).Figures...)
-	}
-	return clip, nil
-}
-
-// renderSignedLinearToSRGB 将带符号扩展色域线性分量按对称IEC 61966-2-1曲线编码为sRGB值
-// 入参: value 有限线性分量，允许小于零或大于一
-// 返回: float64 对应sRGB分量
-func renderSignedLinearToSRGB(value float64) float64 {
-	magnitude := math.Abs(value)
-	if magnitude == 1 {
-		return value
-	}
-	if magnitude <= 0.0031308 {
-		return 12.92 * value
-	}
-	return math.Copysign(1.055*math.Pow(magnitude, 1.0/2.4)-0.055, value)
-}
-
-// renderNegativeColor 按指定合成空间执行负片反相，scRGB路径使用对称扩展sRGB曲线无截断反相并返回线性空间，sRGB路径保持预乘alpha与扩展范围
-// 入参: value 当前工作空间预乘颜色, space 工作合成空间
-// 返回: renderColor 反相颜色, error 非法输入或算术范围错误
-func renderNegativeColor(value renderColor, space renderColorSpace) (renderColor, error) {
-	if err := value.validate(); err != nil {
-		return renderColor{}, err
-	}
-	var result renderColor
-	if space == renderScRGB {
-		if value.a == 0 {
-			return renderColor{}, nil
-		}
-		invert := func(channel float64) float64 {
-			return renderSignedSRGBToLinear(1-renderSignedLinearToSRGB(channel/value.a)) * value.a
-		}
-		result = renderColor{r: invert(value.r), g: invert(value.g), b: invert(value.b), a: value.a}
-	} else {
-		result = renderColor{r: value.a - value.r, g: value.a - value.g, b: value.a - value.b, a: value.a}
-	}
-	if !finite3(result.r, result.g, result.b) {
-		return renderColor{}, fmt.Errorf("%w: negative color arithmetic", ErrLimit)
-	}
-	return result, nil
-}
-
-// negative 在源页内部合成完成后反相其独立表面，不修改相邻页面、纸张背景或透明度掩模
-// 入参: surface 单次绘制拥有的源页表面
-// 返回: error 工作、取消或颜色错误
-func (r *sceneRenderer) negative(surface *renderSurface) error {
-	if err := r.charge(uint64(len(surface.pixels))); err != nil {
-		return err
-	}
-	if surface.lazy {
-		if surface.dirtyRows == 0 {
-			converted, err := renderNegativeColor(surface.uniform, r.options.space)
-			if err != nil {
-				return err
-			}
-			surface.uniform = converted
-			return nil
-		}
-		surface.materializeAll()
-	}
-	for index, value := range surface.pixels {
-		converted, err := renderNegativeColor(value, r.options.space)
-		if err != nil {
-			return err
-		}
-		surface.pixels[index] = converted
-	}
-	return nil
-}
-
-// charge 在追加类型化数据前扣除容量，零增量也检查取消，nil预算保持普通页面行为
-// 入参: figures 新子路径或资源项数量, segments 新语义段数量
-// 返回: error 预算不足或取消错误
-func (b *printSideGeometryBudget) charge(figures, segments int) error {
-	if b == nil {
-		return nil
-	}
-	if err := checkContext(b.context); err != nil {
-		return err
-	}
-	if segments > b.edges || uint64(figures) > b.work || uint64(segments) > b.work-uint64(figures) {
-		return fmt.Errorf("%w: print side geometry materialization", ErrLimit)
-	}
-	b.edges -= segments
-	b.work -= uint64(figures) + uint64(segments)
-	return nil
-}
-
-// shared 取得同一原始节点已解析的轮廓，不共享Geometry外壳或变换
-// 入参: node 几何定义节点
-// 返回: *Geometry 只读轮廓，普通页面或首次解析时为nil
-func (b *printSideGeometryBudget) shared(node *xmlElement) *Geometry {
-	if b == nil {
-		return nil
-	}
-	return b.figures[node]
-}
-
-// remember 只缓存不可变轮廓，页面作用域中的Transform仍由各解析器独立绑定
-// 入参: node 几何定义节点, value 已完整校验的几何
-func (b *printSideGeometryBudget) remember(node *xmlElement, value *Geometry) {
-	if b != nil && b.figures[node] == nil {
-		b.figures[node] = &Geometry{FillRule: value.FillRule, Figures: value.Figures}
-	}
-}
-
-// resource 在资源外壳及画刷停止点物化前计费，不扫描或展开其他资源定义
-// 入参: node 即将解析的资源或绘制节点
-// 返回: error 预算不足或取消错误
-func (b *printSideGeometryBudget) resource(node *xmlElement) error {
-	if err := b.charge(1, 0); err != nil {
-		return err
-	}
-	if b == nil {
-		return nil
-	}
-	for _, child := range node.Children {
-		if child.Name.Local == "GradientStop" {
-			if err := b.charge(1, 0); err != nil {
-				return err
-			}
-		}
-		if child.Name.Local == node.Name.Local+".GradientStops" {
-			if err := b.charge(len(child.Children), 0); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 // watermark 读取标准None禁用选项或Text水印参数与叠放层级
 // 返回: *PrintWatermark 独立描述，未声明或None时为nil, error 名称、描述、类型、范围或能力错误
 func (s *printLayoutSettings) watermark() (*PrintWatermark, error) {
@@ -3430,333 +4001,6 @@ func (s *printLayoutSettings) watermarkString(option *PrintSetting, name string)
 		return "", fmt.Errorf("%w: watermark string type %s", ErrInvalid, name)
 	}
 	return value.Text, nil
-}
-
-// printSignatureJobSettings 在已持读锁时合并消费者基础设置与实际作业票据
-// 入参: ctx 已规范化取消Context, defaults 基础设置，nil为空
-// 返回: *PrintSettings 有效作业设置, error 票据、资源、预算或取消错误
-func (r *Reader) printSignatureJobSettings(ctx context.Context, defaults *PrintSettings) (*PrintSettings, error) {
-	configuration := PrintSettingsOptions{Limits: r.limits}
-	empty := &PrintSettings{Version: 1}
-	if defaults == nil {
-		defaults = empty
-	}
-	base, err := MergePrintSettings(ctx, empty, defaults, &configuration)
-	if err != nil {
-		return nil, err
-	}
-	ticket, err := r.printTicketReference(r.sequence)
-	if err != nil {
-		return nil, err
-	}
-	if ticket == nil {
-		return base, nil
-	}
-	if err := r.readPrintTicketData(ticket, min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes), ctx); err != nil {
-		return nil, err
-	}
-	configuration.Scope = PrintScopeJob
-	delta, err := ticket.Settings(ctx, &configuration)
-	if err != nil {
-		return nil, &PartError{Part: ticket.Part, Err: err}
-	}
-	configuration.Scope = PrintScopeUnknown
-	return MergePrintSettings(ctx, base, delta, &configuration)
-}
-
-// printSignaturePolicy 读取标准作业Feature，放行说明性Property并拒绝配置描述
-// 入参: settings 已校验的有效设置, ctx 取消Context
-// 返回: PrintSignaturePolicy 策略, error 结构、私有选项、能力或取消错误
-func printSignaturePolicy(settings *PrintSettings, ctx context.Context) (PrintSignaturePolicy, error) {
-	configuration := printSettingsConfig{context: ctx}
-	option, err := newPrintLayoutSettings(settings, configuration).leafOption(settings.Elements, "JobDigitalSignatureProcessing")
-	if err != nil {
-		return PrintSignatureFromTicket, err
-	}
-	if option == nil {
-		return PrintSignatureIgnore, checkContext(ctx)
-	}
-	if !printPublicKeywordSpace(option.Name.Space) {
-		return PrintSignatureFromTicket, fmt.Errorf("%w: private digital signature processing option", ErrUnsupported)
-	}
-	if err := printOptionProperties(option); err != nil {
-		return PrintSignatureFromTicket, err
-	}
-	switch option.Name.Local {
-	case "PrintInvalidSignatures":
-		return PrintSignatureIgnore, checkContext(ctx)
-	case "PrintInvalidSignaturesWithErrorReport":
-		return PrintSignatureReportError, checkContext(ctx)
-	case "PrintOnlyValidSignatures":
-		return PrintSignatureRequireValid, checkContext(ctx)
-	default:
-		return PrintSignatureFromTicket, fmt.Errorf("%w: digital signature processing option", ErrUnsupported)
-	}
-}
-
-// readPrintSignatures 在已持读锁时检查整个作业，所有签名共用关联索引及累计读取预算
-// 入参: ctx 非nil取消Context, settings 已合并作业设置, options 验证选项
-// 返回: *PrintSignatureReport 完整报告，操作失败为空, error 参数、资源、预算或取消错误
-func (r *Reader) readPrintSignatures(ctx context.Context, settings *PrintSettings, options *PrintSignatureOptions) (*PrintSignatureReport, error) {
-	configuration := PrintSignatureOptions{}
-	if options != nil {
-		configuration = *options
-	}
-	if configuration.MaxSignatures == 0 {
-		configuration.MaxSignatures = 1000
-	}
-	if configuration.MaxBytes == 0 {
-		configuration.MaxBytes = r.limits.MaxPackageBytes
-	}
-	if configuration.MaxWork == 0 {
-		configuration.MaxWork = 1 << 28
-	}
-	if configuration.MaxEvidence == 0 {
-		configuration.MaxEvidence = 1 << 20
-	}
-	if configuration.Policy > PrintSignatureRequireValid || configuration.MaxSignatures < 1 || configuration.MaxBytes < 1 || configuration.MaxEvidence < 1 {
-		return nil, fmt.Errorf("%w: print signature options", ErrInvalid)
-	}
-	if err := validateSignatureVerifyOptions(ctx, configuration.Verify, r.limits); err != nil {
-		return nil, err
-	}
-	policy := configuration.Policy
-	if policy == PrintSignatureFromTicket {
-		var err error
-		policy, err = printSignaturePolicy(settings, ctx)
-		if err != nil {
-			return nil, err
-		}
-	}
-	report := &PrintSignatureReport{Policy: policy, Allowed: true}
-	if policy == PrintSignatureIgnore {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return report, nil
-	}
-	budget := printSignatureBudget{context: ctx, work: configuration.MaxWork, evidence: configuration.MaxEvidence}
-	if err := budget.step(uint64(len(r.pkg.parts))); err != nil {
-		return nil, err
-	}
-	graph := signaturePartGraph{context: ctx, remaining: configuration.MaxBytes, maximum: configuration.MaxSignatures, work: budget.step}
-	pkg := *r.pkg
-	pkg.beforeRead, graph.pkg = graph.readAllowance, &pkg
-	parts, err := graph.read()
-	if err != nil {
-		if !printSignatureUnverifiable(err) {
-			return nil, err
-		}
-		part := PartInfo{Name: "/"}
-		var location *PartError
-		if errors.As(err, &location) {
-			part.Name = location.Part
-		}
-		report.Signatures = []PrintSignatureResult{{Part: part, Err: err}}
-	} else {
-		if len(parts) > budget.evidence {
-			return nil, fmt.Errorf("%w: print signature evidence count", ErrLimit)
-		}
-		report.Signatures = make([]PrintSignatureResult, 0, len(parts))
-		for _, part := range parts {
-			if err := budget.step(uint64(len(r.pkg.parts)) + uint64(len(r.pages)) + uint64(len(r.documents))); err != nil {
-				return nil, err
-			}
-			entry := PrintSignatureResult{Part: part.Part}
-			info, data, err := r.loadSignaturePart(part.Part, &graph)
-			if err == nil {
-				if err := budget.step(uint64(len(info.Parts)) + uint64(len(info.References))); err != nil {
-					return nil, err
-				}
-				entry.Verification, err = r.verifyLoadedDocumentSignature(info, data, &graph, configuration.Verify)
-			}
-			if err != nil {
-				if !printSignatureUnverifiable(err) {
-					return nil, err
-				}
-				entry.Err = err
-			}
-			count := printSignatureEvidence(entry)
-			if count > budget.evidence {
-				return nil, fmt.Errorf("%w: print signature evidence count", ErrLimit)
-			}
-			budget.evidence -= count
-			report.Signatures = append(report.Signatures, entry)
-		}
-	}
-	valid := true
-	for _, entry := range report.Signatures {
-		valid = valid && entry.Err == nil && entry.Verification != nil && entry.Verification.Status == SignatureValid
-	}
-	report.Checked = true
-	report.Allowed = policy != PrintSignatureRequireValid || valid
-	report.NeedsErrorSheet = policy == PrintSignatureReportError && !valid
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return report, nil
-}
-
-// step 在读取及验证工作开始前检查累计额度和取消状态
-// 入参: work 本次工作单元
-// 返回: error 额度或取消错误
-func (b *printSignatureBudget) step(work uint64) error {
-	if err := b.context.Err(); err != nil {
-		return err
-	}
-	if work > b.work {
-		return fmt.Errorf("%w: print signature work", ErrLimit)
-	}
-	b.work -= work
-	return nil
-}
-
-// printSignatureUnverifiable 区分无法建立签名结论与必须终止的取消、资源额度及底层故障
-// 入参: err 验证过程中返回的错误
-// 返回: bool 是否应保留为无法验证的证据
-func printSignatureUnverifiable(err error) bool {
-	var failure *packageReadError
-	if errors.As(err, &failure) {
-		return false
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) {
-		return false
-	}
-	return errors.Is(err, ErrUnsupported) || errors.Is(err, ErrInvalid) || errors.Is(err, ErrNotFound) || errors.Is(err, fs.ErrNotExist)
-}
-
-// printSignatureEvidence 统计返回的签名及其覆盖和命名空间证据，不把未执行步骤计为有效结论
-// 入参: entry 单份签名结果
-// 返回: int 累计证据项数
-func printSignatureEvidence(entry PrintSignatureResult) int {
-	count := 1
-	if value := entry.Verification; value != nil {
-		count += len(value.UnknownNamespaces)
-		if coverage := value.Coverage; coverage != nil {
-			count += len(coverage.MissingParts) + len(coverage.MissingRelationships) + len(coverage.UnexpectedParts) + len(coverage.UnexpectedRelationships) + len(coverage.UngroupedSignatures)
-		}
-	}
-	return count
-}
-
-// buildSignatureErrorSheet 按打印签名配置读取错误报告固定页并构造独立单面报告纸
-// 入参: reader 完整只读阅读器
-// 返回: PrintSheet 错误报告纸张, error 报告页、布局、预算或取消错误
-func (b *printPlanBuilder) buildSignatureErrorSheet(reader *Reader) (PrintSheet, error) {
-	if b.options.Signatures == nil || b.options.Signatures.ReportPage == "" {
-		return PrintSheet{}, fmt.Errorf("%w: signature error report requires a FixedPage", ErrUnsupported)
-	}
-	part, err := opcPartName(b.options.Signatures.ReportPage)
-	if err != nil {
-		return PrintSheet{}, err
-	}
-	size, err := reader.pkg.partSize(strings.ToLower(part))
-	if err != nil {
-		return PrintSheet{}, err
-	}
-	if err := b.step(size); err != nil {
-		return PrintSheet{}, err
-	}
-	if actual := reader.pkg.names[strings.ToLower(part)]; actual != "" {
-		part = actual
-	}
-	root, err := reader.readFixedPartLoader(part, "fixedpage", "FixedPage", nil, b.settings.context)
-	if err != nil {
-		return PrintSheet{}, err
-	}
-	page, err := parsePageHeader(root, part, reader.format)
-	if err != nil {
-		return PrintSheet{}, err
-	}
-	layout, err := (&PrintSettings{Version: 1}).Layout(b.settings.context, page, b.options.Print.Media, &b.settings.PrintSettingsOptions)
-	if err != nil {
-		return PrintSheet{}, err
-	}
-	placement := PrintPlacement{Page: -1, DocumentIndex: -1, Part: part, Transform: layout.Transform, PageClip: layout.PageClip, MediaClip: layout.MediaClip}
-	return PrintSheet{Front: PrintSide{Width: layout.Width, Height: layout.Height, MediaClip: layout.MediaClip, Pages: []PrintPlacement{placement}}, Duplex: PrintSimplex}, nil
-}
-
-// finish 在正文编排完成后按需在计划末尾追加独立错误报告纸
-// 入参: plan 已完成正文编排的私有计划
-// 返回: *PrintPlan 完整计划，失败为空, error 报告页、容量或取消错误
-func (b *printPlanBuilder) finish(plan *PrintPlan) (*PrintPlan, error) {
-	if b.signatures != nil && b.signatures.NeedsErrorSheet {
-		sheet, err := b.buildSignatureErrorSheet(b.reader)
-		if err != nil {
-			return nil, err
-		}
-		if err := b.appendSheet(plan, sheet, false); err != nil {
-			return nil, err
-		}
-	}
-	if err := checkContext(b.settings.context); err != nil {
-		return nil, err
-	}
-	plan.Signatures = b.signatures
-	plan.Diagnostics = append([]Diagnostic(nil), b.diagnostics...)
-	return plan, nil
-}
-
-// printSideSignatures 在加载场景及分配图像前重新检查签名，不依赖调用方可改写的计划报告
-// 入参: ctx 取消Context, minimum 纸面要求的最低策略, options 显式替代及验证预算
-// 返回: error 策略拒绝、签名读取、参数或取消错误
-func (r *Reader) printSideSignatures(ctx context.Context, minimum PrintSignaturePolicy, options *PrintSignatureOptions) error {
-	if minimum > PrintSignatureRequireValid {
-		return fmt.Errorf("%w: print side signature policy", ErrInvalid)
-	}
-	settings := &PrintSettings{Version: 1}
-	configuration := PrintSignatureOptions{}
-	if options != nil {
-		configuration = *options
-	}
-	if configuration.Policy == PrintSignatureFromTicket {
-		var err error
-		settings, err = r.printSignatureJobSettings(ctx, nil)
-		if err != nil {
-			return err
-		}
-		policy, err := printSignaturePolicy(settings, ctx)
-		if err != nil {
-			return err
-		}
-		configuration.Policy = max(policy, minimum)
-	}
-	report, err := r.readPrintSignatures(ctx, settings, &configuration)
-	if err != nil {
-		return err
-	}
-	if !report.Allowed {
-		return &PrintSignatureError{Report: report}
-	}
-	return nil
-}
-
-// printPlacementPart 区分主索引页面与辅助FixedPage，保留严格URI及页号边界
-// 入参: placement 纸面放置
-// 返回: string 规范化页面URI, error URI或索引错误
-func (r *Reader) printPlacementPart(placement PrintPlacement) (string, error) {
-	if placement.Part != "" {
-		if placement.Page != -1 {
-			return "", fmt.Errorf("%w: auxiliary print page index", ErrInvalid)
-		}
-		return opcPartName(placement.Part)
-	}
-	if placement.Page < 0 || placement.Page >= len(r.pages) {
-		return "", fmt.Errorf("%w: print page index", ErrInvalid)
-	}
-	return opcPartName(r.pages[placement.Page].Part)
-}
-
-// printRotateBox180 将纸面坐标中的矩形绕纸张中心旋转180度并约束在物理纸面范围内
-// 入参: box 原矩形, width, height 纸张物理宽高
-// 返回: Rect 旋转180度后的矩形
-func printRotateBox180(box Rect, width, height float64) Rect {
-	return printClampBox(Rect{
-		X:      width - (box.X + box.Width),
-		Y:      height - (box.Y + box.Height),
-		Width:  box.Width,
-		Height: box.Height,
-	}, Rect{Width: width, Height: height})
 }
 
 // summaryPublicKeyword 读取公共叶子Feature的公共关键字Option名称，拒绝匿名或私有选项
@@ -4015,129 +4259,6 @@ func (s *printLayoutSettings) effectiveNUp(maximum int) (int, string, error) {
 	return 1, "RightBottom", nil
 }
 
-// clonePrintResolution 独立复制可选输出分辨率指针，避免计划返回结果共享可变状态
-// 入参: src 源输出分辨率指针
-// 返回: *PrintResolution 独立副本，输入为nil时返回nil
-func clonePrintResolution(src *PrintResolution) *PrintResolution {
-	if src == nil {
-		return nil
-	}
-	copied := *src
-	return &copied
-}
-
-// printMergeSideResolution 汇聚同一纸面多个放置页的有效输出分辨率，保留更高水平与垂直DPI
-// 入参: current 纸面当前分辨率, next 新放置页分辨率
-// 返回: *PrintResolution 汇聚后的独立分辨率指针
-func printMergeSideResolution(current, next *PrintResolution) *PrintResolution {
-	if next == nil {
-		return current
-	}
-	if current == nil {
-		return clonePrintResolution(next)
-	}
-	merged := *current
-	if next.X*next.Y > merged.X*merged.Y {
-		if next.Qualitative != "" {
-			merged.Qualitative = next.Qualitative
-		}
-	} else if merged.Qualitative == "" && next.Qualitative != "" {
-		merged.Qualitative = next.Qualitative
-	}
-	if next.X > merged.X {
-		merged.X = next.X
-	}
-	if next.Y > merged.Y {
-		merged.Y = next.Y
-	}
-	return &merged
-}
-
-// clonePrintPlacement 复制单个纸面放置及其可变颜色、水印与分辨率指针
-// 入参: source 源放置项
-// 返回: PrintPlacement 独立放置副本
-func clonePrintPlacement(source PrintPlacement) PrintPlacement {
-	source.Color = clonePrintColorPlan(source.Color)
-	source.Resolution = clonePrintResolution(source.Resolution)
-	if source.Watermark != nil {
-		mark := *source.Watermark
-		source.Watermark = &mark
-	}
-	return source
-}
-
-// printCloneRectPtr 独立复制可选矩形指针，避免返回模型共享可变状态
-// 入参: src 源矩形指针
-// 返回: *Rect 独立副本，输入为nil时返回nil
-func printCloneRectPtr(src *Rect) *Rect {
-	if src == nil {
-		return nil
-	}
-	copied := *src
-	return &copied
-}
-
-// printSubtractGutter 计算mediaClip扣除合法gutter后的最多四个非空互补矩形，零面积或全覆盖返回空切片与true，几何非法返回false
-// 入参: mediaClip 纸面可打印区域, gutter 可选装订留白区域
-// 返回: []Rect 互补可见子区域切片, bool 纸面与留白几何是否合法
-func printSubtractGutter(mediaClip Rect, gutter *Rect) ([]Rect, bool) {
-	if !finite6(mediaClip.X, mediaClip.Y, mediaClip.Width, mediaClip.Height, mediaClip.X+mediaClip.Width, mediaClip.Y+mediaClip.Height) || mediaClip.Width < 0 || mediaClip.Height < 0 {
-		return nil, false
-	}
-	if gutter != nil && !printBoxWithin(*gutter, mediaClip) {
-		return nil, false
-	}
-	if mediaClip.Width == 0 || mediaClip.Height == 0 {
-		return nil, true
-	}
-	if gutter == nil || gutter.Width == 0 || gutter.Height == 0 {
-		return []Rect{mediaClip}, true
-	}
-	box := *gutter
-	right, bottom := box.X+box.Width, box.Y+box.Height
-	var visible []Rect
-	for _, region := range [4]Rect{
-		{X: mediaClip.X, Y: mediaClip.Y, Width: mediaClip.Width, Height: box.Y - mediaClip.Y},
-		{X: mediaClip.X, Y: bottom, Width: mediaClip.Width, Height: mediaClip.Y + mediaClip.Height - bottom},
-		{X: mediaClip.X, Y: box.Y, Width: box.X - mediaClip.X, Height: box.Height},
-		{X: right, Y: box.Y, Width: mediaClip.X + mediaClip.Width - right, Height: box.Height},
-	} {
-		if region.Width > 0 && region.Height > 0 {
-			visible = append(visible, region)
-		}
-	}
-	return visible, true
-}
-
-// printSideVisibleRegions 计算纸面MediaClip扣除Gutter留白后的最多四个非空可见互补矩形
-// 入参: mediaClip 纸面可打印区域, gutter 可选装订留白区域
-// 返回: []Rect 可见子区域列表, bool 纸面与留白几何是否合法且存在可见区域
-func printSideVisibleRegions(mediaClip Rect, gutter *Rect) ([]Rect, bool) {
-	visible, ok := printSubtractGutter(mediaClip, gutter)
-	return visible, ok && len(visible) > 0
-}
-
-// printPageRangesMonotonic 校验DocumentPageRanges词法并判断其展开页序是否单调非递减（可纯前向流式过滤）
-// 入参: text 页范围字符串, options 数值预算及取消配置
-// 返回: bool 是否单调非递减, error 词法、数值预算或取消错误
-func printPageRangesMonotonic(text string, options printSettingsConfig) (bool, error) {
-	spans, err := parsePrintPageRangeSpans(text, options)
-	if err != nil {
-		return false, err
-	}
-	var prevEnd *big.Int
-	for _, span := range spans {
-		if span.start.Cmp(span.end) > 0 {
-			return false, nil
-		}
-		if prevEnd != nil && span.start.Cmp(prevEnd) < 0 {
-			return false, nil
-		}
-		prevEnd = span.end
-	}
-	return true, nil
-}
-
 // mediaSize 解析显式介质几何或公开纸型默认尺寸，保留精确微米物理尺寸并校验是否与调用方物理介质冲突
 // 入参: media 待确定的物理介质，PS自定义介质使用跨进纸宽度和沿进纸高度
 // 返回: printMediaPlacement 介质方向、独立偏移与精确微米尺寸, error 描述值、缺参、未知尺寸或冲突错误
@@ -4260,174 +4381,6 @@ func (s *printLayoutSettings) postScriptMedia(option *PrintSetting, media *Print
 	placement.offset = Point{X: values[2] * printMicronUnit, Y: values[3] * printMicronUnit}
 	placement.widthMicrons, placement.heightMicrons, placement.hasMicrons = exact[0], exact[1], true
 	return placement, nil
-}
-
-// printSetMediaSize 将正微米尺寸换算为布局单位，非DefaultOnly时要求调用方显式尺寸与票据一致
-// 入参: media 待确定的介质, width, height 票据微米尺寸
-// 返回: error 非正尺寸或物理介质冲突错误
-func printSetMediaSize(media *PrintMedia, width, height float64) error {
-	if width <= 0 || height <= 0 {
-		return fmt.Errorf("%w: print media dimensions", ErrInvalid)
-	}
-	width, height = width*printMicronUnit, height*printMicronUnit
-	if media.Width > 0 && (!printCoordinateEqual(media.Width, width) || !printCoordinateEqual(media.Height, height)) {
-		if !media.DefaultOnly {
-			return fmt.Errorf("%w: physical media conflicts with print ticket", ErrInvalid)
-		}
-		media.ImageableArea = nil
-	}
-	media.Width, media.Height = width, height
-	return nil
-}
-
-// readPrintSettings 在调用方持有读锁时合并票据链，不重复获取阅读器锁或修改输入设置
-// 入参: ctx 取消Context, index 页面序号, defaults 基础设置, options 输出过滤及资源参数
-// 返回: *PrintSettings 合并设置, error 状态、读取、合并或取消错误
-func (r *Reader) readPrintSettings(ctx context.Context, index int, defaults *PrintSettings, options *PrintSettingsOptions) (*PrintSettings, error) {
-	return r.readPrintSettingsBudget(ctx, index, defaults, options, false)
-}
-
-// readPrintSettingsBudget 在持有读锁时使用内部免重复校验合并路径按层级合并票据链，按需执行最终字节预算校验
-// 入参: ctx 取消Context, index 页面序号, defaults 基础设置, options 输出过滤及资源参数, checkBudget 是否校验最终XML输出字节预算
-// 返回: *PrintSettings 合并设置, error 状态、读取、合并、预算或取消错误
-func (r *Reader) readPrintSettingsBudget(ctx context.Context, index int, defaults *PrintSettings, options *PrintSettingsOptions, checkBudget bool) (*PrintSettings, error) {
-	if r.closed {
-		return nil, ErrClosed
-	}
-	configuration, err := printSettingsOptions(ctx, options)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkContext(configuration.context); err != nil {
-		return nil, err
-	}
-	outputScope := configuration.Scope
-	configuration.Scope = PrintScopeUnknown
-	result := &PrintSettings{Version: 1}
-	if defaults != nil {
-		result, err = validatePrintSettingsModel(defaults, configuration, printDocumentTicket)
-		if err != nil {
-			return nil, err
-		}
-	}
-	tickets, err := r.readPrintTicketHierarchyOptions(index, configuration.Limits, configuration.context)
-	if err != nil {
-		return nil, err
-	}
-	for _, ticket := range tickets {
-		local := configuration.PrintSettingsOptions
-		local.Scope = ticket.Scope
-		settings, err := ticket.Settings(configuration.context, &local)
-		if err != nil {
-			return nil, &PartError{Part: ticket.Part, Err: err}
-		}
-		result, err = mergePrintSettingsInternal(result, settings, configuration)
-		if err != nil {
-			return nil, &PartError{Part: ticket.Part, Err: err}
-		}
-	}
-	if outputScope != PrintScopeUnknown {
-		filtered := make([]PrintSetting, 0, len(result.Elements))
-		for _, element := range result.Elements {
-			scope := printKeywordScope(element.Name)
-			if scope != PrintScopeUnknown && scope < outputScope {
-				continue
-			}
-			filtered = append(filtered, element)
-		}
-		result = &PrintSettings{Version: result.Version, Elements: filtered}
-	}
-	if checkBudget {
-		if err := validatePrintSettingsOutputBudget(result, configuration, printDocumentTicket); err != nil {
-			return nil, err
-		}
-	}
-	return result, checkContext(configuration.context)
-}
-
-// readPrintPage 在一个读锁下读取页面、有效票据及布局，供打印绘制复用
-// 入参: ctx 取消Context, index 页面序号, options 打印布局参数
-// 返回: *Page 独立页面, *PrintSettings 有效票据, *PrintLayout 布局, error 读取或布局错误
-func (r *Reader) readPrintPage(ctx context.Context, index int, options PrintLayoutOptions) (*Page, *PrintSettings, *PrintLayout, error) {
-	page, settings, layout, err := r.readPrintPageHeader(ctx, index, options)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	page, err = r.readPageSceneContentMode(page, false, true, nil, ctx)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return page, settings, layout, nil
-}
-
-// readPrintPageHeader 读取有效票据和页面尺寸并计算布局，供输出预检在资源加载前执行
-// 入参: ctx 取消Context, index 页面序号, options 打印布局参数
-// 返回: *Page 私有页面头及源树, *PrintSettings 有效票据, *PrintLayout 布局, error 票据、页面头或布局错误
-func (r *Reader) readPrintPageHeader(ctx context.Context, index int, options PrintLayoutOptions) (*Page, *PrintSettings, *PrintLayout, error) {
-	if options.Settings.Scope != PrintScopeUnknown {
-		return nil, nil, nil, fmt.Errorf("%w: scope on print page layout", ErrInvalid)
-	}
-	configuration, err := printSettingsOptions(ctx, &options.Settings)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	settings, err := r.readPrintSettings(ctx, index, options.Defaults, &options.Settings)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	page, err := r.readPageHeader(index, nil, ctx)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	effective := settings
-	if options.IgnoreUnsupportedFeatures {
-		effective = printStripPrivateExtensions(settings)
-	}
-	if err := validatePrintLayoutPageMedia(configuration, page, options.Media); err != nil {
-		return nil, nil, nil, err
-	}
-	layout, _, err := newPrintLayoutSettings(effective, configuration).layoutWithRotation(page, options.Media)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return page, settings, layout, nil
-}
-
-// layoutWithRotation 计算页面布局并返回不含镜像的纯方向旋转矩阵，供书帖拼版判断视觉页序
-// 入参: ctx 取消Context，nil采用Background, page 页面尺寸及区域, media 已选物理介质, options 资源参数，Scope须为Unknown
-// 返回: *PrintLayout 独立布局, Matrix 方向旋转矩阵, error 页面、设置、未支持组合、资源或取消错误
-func (s *PrintSettings) layoutWithRotation(ctx context.Context, page *Page, media PrintMedia, options *PrintSettingsOptions) (*PrintLayout, Matrix, error) {
-	configuration, err := printSettingsOptions(ctx, options)
-	if err != nil {
-		return nil, Matrix{}, err
-	}
-	if err := validatePrintLayoutPageMedia(configuration, page, media); err != nil {
-		return nil, Matrix{}, err
-	}
-	if s == nil {
-		s = &PrintSettings{Version: 1}
-	}
-	model, err := validatePrintSettingsModel(s, configuration, printDocumentTicket)
-	if err != nil {
-		return nil, Matrix{}, err
-	}
-	return newPrintLayoutSettings(model, configuration).layoutWithRotation(page, media)
-}
-
-// validatePrintLayoutPageMedia 校验页面尺寸、物理介质及可打印区域合法性
-// 入参: configuration 已校验设置参数, page 页面头, media 物理介质
-// 返回: error 参数、页面或介质非法错误
-func validatePrintLayoutPageMedia(configuration printSettingsConfig, page *Page, media PrintMedia) error {
-	if configuration.Scope != PrintScopeUnknown || page == nil || !finite4(page.Width, page.Height, media.Width, media.Height) || page.Width < 1 || page.Height < 1 || media.Width < 0 || media.Height < 0 || (media.Width == 0) != (media.Height == 0) {
-		return fmt.Errorf("%w: print layout page or media", ErrInvalid)
-	}
-	if media.ImageableArea != nil {
-		area := *media.ImageableArea
-		if !finite6(area.X, area.Y, area.Width, area.Height, area.X+area.Width, area.Y+area.Height) || area.Width <= 0 || area.Height <= 0 {
-			return fmt.Errorf("%w: print imageable area", ErrInvalid)
-		}
-	}
-	return nil
 }
 
 // option 读取指定层级的唯一选择，仅匹配Print Schema公共关键字命名空间
@@ -4684,112 +4637,6 @@ func (s *printLayoutSettings) layoutWithRotation(page *Page, media PrintMedia) (
 	}, rotation, nil
 }
 
-// printUnitsToMicrons 将96 DPI布局坐标单位安全四舍五入为微米整数
-// 入参: units 96 DPI长度值
-// 返回: int64 微米整数，溢出时截断至int64边界
-func printUnitsToMicrons(units float64) int64 {
-	raw := math.Round(units / printMicronUnit)
-	if !finite1(raw) || raw <= 0 {
-		return 0
-	}
-	if raw >= float64(math.MaxInt64) {
-		return math.MaxInt64
-	}
-	return int64(raw)
-}
-
-// printRotationDegrees 从直角正交旋转矩阵提取逆时针旋转角度（0、90、180或270）
-// 入参: rotation 纯方向旋转矩阵
-// 返回: int 逆时针旋转角度
-func printRotationDegrees(rotation Matrix) int {
-	if rotation.A > 0 {
-		return 0
-	}
-	if rotation.A < 0 {
-		return 180
-	}
-	if rotation.B < 0 {
-		return 90
-	}
-	return 270
-}
-
-// printOrientation 将内容坐标空间映射到物理介质坐标空间，旋转角采用Print Schema的逆时针约定
-// 入参: name 方向选项, media 物理尺寸及Landscape设备选择
-// 返回: Matrix 方向变换, error 未支持方向错误
-func printOrientation(name string, media PrintMedia) (Matrix, error) {
-	switch name {
-	case "Portrait":
-		return IdentityMatrix(), nil
-	case "Landscape":
-		if !media.LandscapeReverse {
-			return Matrix{B: -1, C: 1, F: media.Height}, nil
-		}
-		fallthrough
-	case "ReverseLandscape":
-		return Matrix{B: 1, C: -1, E: media.Width}, nil
-	case "ReversePortrait":
-		return Matrix{A: -1, D: -1, E: media.Width, F: media.Height}, nil
-	default:
-		return Matrix{}, fmt.Errorf("%w: print orientation %s", ErrUnsupported, name)
-	}
-}
-
-// printTransformBox 计算直角旋转、镜像或轴缩放后的轴对齐区域
-// 入参: box 原区域, transform 变换
-// 返回: Rect 变换后包围区域
-func printTransformBox(box Rect, transform Matrix) Rect {
-	a := transform.Transform(Point{box.X, box.Y})
-	b := transform.Transform(Point{box.X + box.Width, box.Y})
-	c := transform.Transform(Point{box.X + box.Width, box.Y + box.Height})
-	d := transform.Transform(Point{box.X, box.Y + box.Height})
-	x, y := min(a.X, b.X, c.X, d.X), min(a.Y, b.Y, c.Y, d.Y)
-	return Rect{X: x, Y: y, Width: max(a.X, b.X, c.X, d.X) - x, Height: max(a.Y, b.Y, c.Y, d.Y) - y}
-}
-
-// validatePrintMedia 校验物理介质尺寸与可选可打印区域的有限性、正值与包含关系
-// 入参: media 待校验物理介质配置
-// 返回: error 介质或可打印区域非法错误
-func validatePrintMedia(media PrintMedia) error {
-	if !finite2(media.Width, media.Height) || media.Width < 0 || media.Height < 0 || (media.Width == 0) != (media.Height == 0) {
-		return fmt.Errorf("%w: print media", ErrInvalid)
-	}
-	if media.ImageableArea != nil {
-		area := *media.ImageableArea
-		if !finite6(area.X, area.Y, area.Width, area.Height, area.X+area.Width, area.Y+area.Height) || area.Width <= 0 || area.Height <= 0 || media.Width > 0 && !printBoxWithin(area, Rect{Width: media.Width, Height: media.Height}) {
-			return fmt.Errorf("%w: print imageable area", ErrInvalid)
-		}
-	}
-	return nil
-}
-
-// printBoxWithin 校验有限非负区域是否完整落入另一区域，不使用裁剪掩盖非法设备参数
-// 入参: inner 内部区域, outer 外部区域
-// 返回: bool 是否包含
-func printBoxWithin(inner, outer Rect) bool {
-	return finite6(inner.X, inner.Y, inner.Width, inner.Height, outer.X, outer.Y) && finite6(outer.Width, outer.Height, inner.X+inner.Width, inner.Y+inner.Height, outer.X+outer.Width, outer.Y+outer.Height) && inner.Width >= 0 && inner.Height >= 0 && outer.Width >= 0 && outer.Height >= 0 && inner.X >= outer.X && inner.Y >= outer.Y && inner.Width <= outer.X+outer.Width-inner.X && inner.Height <= outer.Y+outer.Height-inner.Y
-}
-
-// printCoordinateEqual 在有限坐标范围内允许单位换算的浮点舍入，不忽略实际介质尺寸差异
-// 入参: a, b 待比较尺寸
-// 返回: bool 是否在八倍浮点相对精度内相等
-func printCoordinateEqual(a, b float64) bool {
-	return finite2(a, b) && math.Abs(a-b) <= max(math.Abs(a), math.Abs(b))*8*2.220446049250313e-16
-}
-
-// newPrintLayoutSettings 为已校验设置建立参数索引，布局与作业编排共用显式初始化规则
-// 入参: model 有效设置, options 数值及取消参数
-// 返回: *printLayoutSettings 私有只读设置视图
-func newPrintLayoutSettings(model *PrintSettings, options printSettingsConfig) *printLayoutSettings {
-	settings := &printLayoutSettings{model: model, values: make(map[xml.Name]*PrintValue), options: options}
-	for _, element := range model.Elements {
-		if element.Kind == PrintSettingParameterInit {
-			settings.values[printCanonicalKey(element.Name)] = element.Children[0].Value
-		}
-	}
-	return settings
-}
-
 // leafOption 读取不允许子Feature的选择，避免执行父设置后静默丢弃未知后代
 // 入参: elements 当前层级, name 公共Feature名称
 // 返回: *PrintSetting 选择，未声明为nil, error 结构或未支持的子Feature错误
@@ -4804,101 +4651,6 @@ func (s *printLayoutSettings) leafOption(elements []PrintSetting, name string) (
 		}
 	}
 	return option, nil
-}
-
-// printOptionProperties 保留说明性Property，拒绝未执行的配置描述及嵌套ScoredProperty
-// 入参: option 已选Option, names 当前能力支持的公共描述名称
-// 返回: error 未支持的描述或嵌套配置错误
-func printOptionProperties(option *PrintSetting, names ...string) error {
-	for _, child := range option.Children {
-		if child.Kind == PrintSettingProperty {
-			continue
-		}
-		allowed := false
-		for _, name := range names {
-			if child.Kind == PrintSettingScoredProperty && printPublicKeywordSpace(child.Name.Space) && child.Name.Local == name {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			return fmt.Errorf("%w: print option description {%s}%s", ErrUnsupported, child.Name.Space, child.Name.Local)
-		}
-		for _, value := range child.Children {
-			if value.Kind == PrintSettingScoredProperty {
-				return fmt.Errorf("%w: nested print option description", ErrUnsupported)
-			}
-		}
-	}
-	return nil
-}
-
-// printStripPrivateExtensions 构造已剥离私有命名空间子Feature与私有ScoredProperty的独立设置视图
-// 入参: settings 原有效打印设置
-// 返回: *PrintSettings 独立过滤后的打印设置
-func printStripPrivateExtensions(settings *PrintSettings) *PrintSettings {
-	elements := make([]PrintSetting, 0, len(settings.Elements))
-	for _, element := range settings.Elements {
-		if stripped, keep := printStripPrivateSetting(element); keep {
-			elements = append(elements, stripped)
-		}
-	}
-	return &PrintSettings{Version: settings.Version, Elements: elements}
-}
-
-// printStripPrivateSetting 递归剔除Feature内私有子Feature及Option/ScoredProperty内私有ScoredProperty，并清除剥离后残留的空壳容器
-// 入参: setting 原设置节点
-// 返回: PrintSetting 独立过滤后的节点, bool 是否保留当前节点
-func printStripPrivateSetting(setting PrintSetting) (PrintSetting, bool) {
-	if len(setting.Children) == 0 {
-		return setting, true
-	}
-	hadOption := false
-	hadDirectValue := false
-	children := make([]PrintSetting, 0, len(setting.Children))
-	for _, child := range setting.Children {
-		if setting.Kind == PrintSettingFeature && child.Kind == PrintSettingOption {
-			hadOption = true
-		}
-		if setting.Kind == PrintSettingScoredProperty && (child.Kind == PrintSettingValue || child.Kind == PrintSettingParameterRef) {
-			hadDirectValue = true
-		}
-		if setting.Kind == PrintSettingFeature && child.Kind == PrintSettingFeature && !printPublicKeywordSpace(child.Name.Space) {
-			continue
-		}
-		if (setting.Kind == PrintSettingOption || setting.Kind == PrintSettingScoredProperty) && child.Kind == PrintSettingScoredProperty && !printPublicKeywordSpace(child.Name.Space) {
-			continue
-		}
-		if stripped, keep := printStripPrivateSetting(child); keep {
-			children = append(children, stripped)
-		}
-	}
-	if setting.Kind == PrintSettingFeature && !hadOption {
-		hasSubFeature := false
-		for _, child := range children {
-			if child.Kind == PrintSettingFeature {
-				hasSubFeature = true
-				break
-			}
-		}
-		if !hasSubFeature {
-			return PrintSetting{}, false
-		}
-	}
-	if setting.Kind == PrintSettingScoredProperty && !hadDirectValue {
-		hasSubScored := false
-		for _, child := range children {
-			if child.Kind == PrintSettingScoredProperty {
-				hasSubScored = true
-				break
-			}
-		}
-		if !hasSubScored {
-			return PrintSetting{}, false
-		}
-	}
-	setting.Children = children
-	return setting, true
 }
 
 // scale 计算内容坐标空间内的缩放和位置，参数偏移不随缩放再次放大
@@ -5030,102 +4782,6 @@ func (s *printLayoutSettings) customScale(option *PrintSetting, content, imageab
 	return result, nil
 }
 
-// printLayoutGeometryFeature 判断公共关键字是否影响页面几何、作业拼版、插页或安全策略，开启忽略选项时仍不可跳过
-// 入参: name 展开关键字名称
-// 返回: bool 是否属于不可跳过的布局、拼版、插页或策略Feature
-func printLayoutGeometryFeature(name xml.Name) bool {
-	if !printPublicKeywordSpace(name.Space) {
-		return false
-	}
-	switch name.Local {
-	case "JobNUpAllDocumentsContiguously", "DocumentNUp", "PresentationDirection", "JobDuplexAllDocumentsContiguously", "DocumentDuplex", "PageForceFrontSide", "JobBindAllDocuments", "DocumentBinding", "JobCollateAllDocuments", "DocumentCollate", "JobPageOrder", "PagePoster", "ScaleOffsetAlignment", "Layering", "JobDigitalSignatureProcessing", "JobPrimaryCoverFront", "JobPrimaryCoverBack", "DocumentCoverFront", "DocumentCoverBack", "JobPrimaryBannerSheet", "DocumentBannerSheet", "JobErrorSheet":
-		return true
-	}
-	return false
-}
-
-// printLayoutNoOpSheetFeature 判断插页类Feature是否仅选定了公共恒等无操作选项（NoCover或None）
-// 入参: feature 待检查的Feature元素
-// 返回: bool 是否为安全可跳过的恒等无操作插页设置
-func printLayoutNoOpSheetFeature(feature PrintSetting) bool {
-	if feature.Kind != PrintSettingFeature || !printPublicKeywordSpace(feature.Name.Space) {
-		return false
-	}
-	want := ""
-	switch feature.Name.Local {
-	case "JobPrimaryCoverFront", "JobPrimaryCoverBack", "DocumentCoverFront", "DocumentCoverBack":
-		want = "NoCover"
-	case "JobPrimaryBannerSheet", "DocumentBannerSheet", "JobErrorSheet":
-		want = "None"
-	default:
-		return false
-	}
-	var selected *PrintSetting
-	for index := range feature.Children {
-		child := &feature.Children[index]
-		if child.Kind == PrintSettingFeature {
-			return false
-		}
-		if child.Kind != PrintSettingOption {
-			continue
-		}
-		if selected != nil {
-			return false
-		}
-		selected = child
-	}
-	if selected == nil || !printPublicKeywordSpace(selected.Name.Space) || selected.Name.Local != want {
-		return false
-	}
-	for _, child := range selected.Children {
-		if child.Kind != PrintSettingProperty {
-			return false
-		}
-	}
-	return true
-}
-
-// validatePrintLayoutFeatures 校验有效票据不含单页布局未支持的Feature，放行纯物理设备控制Feature，开启ignoreUnsupported时亦跳过私有扩展与恒等无操作插页Feature
-// 入参: settings 有效票据, ignoreUnsupported 是否忽略不影响几何与拼版的扩展Feature
-// 返回: error 未支持设置错误
-func validatePrintLayoutFeatures(settings *PrintSettings, ignoreUnsupported bool) error {
-	for _, value := range settings.Elements {
-		if value.Kind != PrintSettingFeature {
-			continue
-		}
-		if !printPublicKeywordSpace(value.Name.Space) {
-			if ignoreUnsupported {
-				continue
-			}
-			return fmt.Errorf("%w: print rendering feature {%s}%s", ErrUnsupported, value.Name.Space, value.Name.Local)
-		}
-		switch value.Name.Local {
-		case "PageMediaSize", "PageOrientation", "PageScaling", "PageMirrorImage", "PageBorderless":
-		default:
-			if printDeviceControlFeatures[value.Name.Local] {
-				if !ignoreUnsupported {
-					for _, child := range value.Children {
-						if child.Kind == PrintSettingFeature {
-							return fmt.Errorf("%w: print rendering subfeature {%s}%s", ErrUnsupported, child.Name.Space, child.Name.Local)
-						}
-					}
-				}
-				continue
-			}
-			if ignoreUnsupported && (!printLayoutGeometryFeature(value.Name) || printLayoutNoOpSheetFeature(value)) {
-				continue
-			}
-			return fmt.Errorf("%w: print rendering feature %s", ErrUnsupported, value.Name.Local)
-		}
-		for _, child := range value.Children {
-			if child.Kind == PrintSettingFeature && (value.Name.Local != "PageScaling" || !printPublicKeywordSpace(child.Name.Space) || child.Name.Local != "ScaleOffsetAlignment") {
-				return fmt.Errorf("%w: print rendering subfeature {%s}%s", ErrUnsupported, child.Name.Space, child.Name.Local)
-			}
-		}
-	}
-	return nil
-}
-
 // checkBindingConflict 只检查两级装订声明是否冲突，不提前求值尚可被覆盖的文档默认参数
 // 返回: error 结构或互斥错误
 func (s *printLayoutSettings) checkBindingConflict() error {
@@ -5179,70 +4835,6 @@ func (s *printLayoutSettings) binding(name string) (PrintFinishing, bool, error)
 	return PrintFinishing{Binding: method, Gutter: width * printMicronUnit}, true, nil
 }
 
-// printBackRotates 判断给定双面翻页方向与物理纸面宽高下背面是否需要施加180度旋转
-// 入参: duplex 双面打印模式, width, height 物理纸面宽高
-// 返回: bool 背面是否需旋转180度
-func printBackRotates(duplex PrintDuplex, width, height float64) bool {
-	return duplex == PrintDuplexLongEdge && width > height || duplex == PrintDuplexShortEdge && height > width
-}
-
-// printBindingGutter 计算装订留白与可打印区域的交集，背面按与BackFlipTransform一致的翻页轴镜像物理装订边
-// 入参: finishing 装订设置, side 物理纸面, duplex 双面方向, back 是否为背面
-// 返回: *Rect 实际禁止落墨的纸面区域，未相交或宽度为零时为nil
-func printBindingGutter(finishing PrintFinishing, side PrintSide, duplex PrintDuplex, back bool) *Rect {
-	if finishing.Binding == PrintBindingNone || finishing.Gutter == 0 {
-		return nil
-	}
-	method := finishing.Binding
-	if back && duplex != PrintSimplex {
-		if !printBackRotates(duplex, side.Width, side.Height) {
-			switch method {
-			case PrintBindingLeft, PrintBindingStitchLeft:
-				method = PrintBindingRight
-			case PrintBindingRight, PrintBindingStitchRight:
-				method = PrintBindingLeft
-			}
-		} else {
-			switch method {
-			case PrintBindingTop, PrintBindingStitchTop:
-				method = PrintBindingBottom
-			case PrintBindingBottom, PrintBindingStitchBottom:
-				method = PrintBindingTop
-			}
-		}
-	}
-	band := Rect{Width: side.Width, Height: side.Height}
-	switch method {
-	case PrintBindingLeft, PrintBindingStitchLeft:
-		band.Width = min(finishing.Gutter, side.Width)
-	case PrintBindingRight, PrintBindingStitchRight:
-		band.Width = min(finishing.Gutter, side.Width)
-		band.X = side.Width - band.Width
-	case PrintBindingTop, PrintBindingStitchTop:
-		band.Height = min(finishing.Gutter, side.Height)
-	case PrintBindingBottom, PrintBindingStitchBottom:
-		band.Height = min(finishing.Gutter, side.Height)
-		band.Y = side.Height - band.Height
-	case PrintBindingBooklet:
-		if side.Height > side.Width {
-			band.Height = min(finishing.Gutter, side.Height)
-			band.Y = (side.Height - band.Height) / 2
-		} else {
-			band.Width = min(finishing.Gutter, side.Width)
-			band.X = (side.Width - band.Width) / 2
-		}
-	default:
-		return nil
-	}
-	x, y := max(band.X, side.MediaClip.X), max(band.Y, side.MediaClip.Y)
-	right := min(band.X+band.Width, side.MediaClip.X+side.MediaClip.Width)
-	bottom := min(band.Y+band.Height, side.MediaClip.Y+side.MediaClip.Height)
-	if right <= x || bottom <= y {
-		return nil
-	}
-	return &Rect{X: x, Y: y, Width: right - x, Height: bottom - y}
-}
-
 // poster 从PagePoster的SheetsPerPage读取每页海报分幅纸张数
 // 入参: maximum 单页分幅容量上限
 // 返回: int 每页纸张数，未声明为1, error 描述值、类型或容量错误
@@ -5267,6 +4859,311 @@ func (s *printLayoutSettings) poster(maximum int) (int, error) {
 		return 0, err
 	}
 	return s.integer(value, "SheetsPerPage", maximum)
+}
+
+// document 按源页面顺序放置页面副本，PageCopies不会被NUp或逐份设置分散，Booklet按骑马订书帖拼版
+// 入参: document 文档描述
+// 返回: error 纸张、页面、预算或取消错误
+func (p *printSheetPacker) document(document printPlanDocument) error {
+	if document.finishing.Binding == PrintBindingBooklet {
+		if err := p.flush(); err != nil {
+			return err
+		}
+		var pages []printPlanPage
+		for _, page := range document.pages {
+			for range page.copies {
+				if err := p.builder.step(1); err != nil {
+					return err
+				}
+				if len(pages) >= p.builder.options.MaxPlacements {
+					return fmt.Errorf("%w: booklet page count", ErrLimit)
+				}
+				pages = append(pages, page)
+			}
+		}
+		return p.bookletPages(pages, document.finishing, document.manual)
+	}
+	for _, page := range document.pages {
+		for range page.copies {
+			var err error
+			if page.poster > 1 {
+				err = p.poster(page, document)
+			} else {
+				err = p.add(page, document)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// bookletPages 按标准骑马订小册子规则将页流补齐至四的倍数并生成双面对折拼版纸张
+// 骑马订折脊始终沿物理介质较短边对折，实际纸张双面轴统一规范为短边双面，正反面页面保持正常阅读方向并由BackFlipTransform承载背面翻转
+// 入参: pages 已展开的逻辑页流, finishing 小册子装订参数, manual 是否手动双面
+// 返回: error 几何、强制正面冲突、容量或取消错误
+func (p *printSheetPacker) bookletPages(pages []printPlanPage, finishing PrintFinishing, manual bool) error {
+	if len(pages) == 0 {
+		return nil
+	}
+	padded := ((len(pages) + 3) / 4) * 4
+	sheets := padded / 4
+	for sheetIndex := range sheets {
+		if err := p.builder.step(1); err != nil {
+			return err
+		}
+		backCover, frontCover := padded-1-2*sheetIndex, 2*sheetIndex
+		insideFront, insideBack := 2*sheetIndex+1, padded-2-2*sheetIndex
+		ref := pages[frontCover]
+		frontSlots := [2]int{backCover, frontCover}
+		backSlots := [2]int{insideFront, insideBack}
+		if printBookletSwapVisual(ref) {
+			frontSlots = [2]int{frontCover, backCover}
+			backSlots = [2]int{insideBack, insideFront}
+		}
+		front, err := p.bookletSide(pages, frontSlots, ref, finishing, false)
+		if err != nil {
+			return err
+		}
+		var back *PrintSide
+		if backSlots[0] < len(pages) || backSlots[1] < len(pages) {
+			side, err := p.bookletSide(pages, backSlots, ref, finishing, true)
+			if err != nil {
+				return err
+			}
+			back = &side
+		}
+		sheet := PrintSheet{Front: front, Back: back, Duplex: PrintDuplexShortEdge, ManualDuplex: manual, Booklet: true}
+		if err := p.builder.appendSheet(p.output, sheet, p.temporary); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bookletSide 将小册子正反面的最多两个书帖槽位按正常阅读方向映射到折脊两侧的有效可打印区域并避开中心装订留白
+// 入参: pages 逻辑页流, slots 左右或上下槽位逻辑页序号, ref 纸张介质基准页, finishing 装订设置, back 是否为背面
+// 返回: PrintSide 独立纸面, error 强制正面冲突、变换或范围错误
+func (p *printSheetPacker) bookletSide(pages []printPlanPage, slots [2]int, ref printPlanPage, finishing PrintFinishing, back bool) (PrintSide, error) {
+	mediaClip := ref.layout.MediaClip
+	if back && printBackRotates(PrintDuplexShortEdge, ref.layout.Width, ref.layout.Height) {
+		mediaClip = printRotateBox180(mediaClip, ref.layout.Width, ref.layout.Height)
+	}
+	side := PrintSide{Width: ref.layout.Width, Height: ref.layout.Height, MediaClip: mediaClip}
+	hasColor := false
+	for _, index := range slots {
+		if index >= len(pages) {
+			continue
+		}
+		if !hasColor {
+			side.Color = pages[index].color
+			hasColor = true
+		} else {
+			side.Color = printMergeBookletColor(side.Color, pages[index].color)
+		}
+	}
+	side.Gutter = printBindingGutter(finishing, side, PrintDuplexShortEdge, back)
+	phys, base, usable := printBookletCells(side)
+	rot := ref.rotation
+	if rot == (Matrix{}) {
+		rot = IdentityMatrix()
+	}
+	orthDir := side.Height > side.Width && rot.A != 0 || side.Width > side.Height && rot.A == 0
+	refSrc := ref.layout.MediaClip
+	if refSrc.Width <= 0 || refSrc.Height <= 0 {
+		refSrc = Rect{Width: ref.layout.Width, Height: ref.layout.Height}
+	}
+	refTarget := usable[0]
+	if refTarget.Width <= 0 || refTarget.Height <= 0 {
+		refTarget = base[0]
+	}
+	if refTarget.Width <= 0 || refTarget.Height <= 0 {
+		refTarget = phys[0]
+	}
+	rotateBooklet := orthDir && refTarget.Width > 0 && refTarget.Height > 0 && refSrc.Width > 0 && refSrc.Height > 0 && min(refTarget.Width/refSrc.Height, refTarget.Height/refSrc.Width) > min(refTarget.Width/refSrc.Width, refTarget.Height/refSrc.Height)
+	for slot, index := range slots {
+		if index >= len(pages) {
+			continue
+		}
+		page := pages[index]
+		if back && page.force {
+			return PrintSide{}, fmt.Errorf("%w: PageForceFrontSide conflicts with booklet back side", ErrUnsupported)
+		}
+		if len(side.Pages) > 0 && !printSideColorTargetEqual(side, page.colorPlan) {
+			p.builder.addDiagnostic(Diagnostic{Element: "PageDestinationColorProfile", Message: "different target declarations share a booklet print side"})
+		}
+		target, clipBound := usable[slot], usable[slot]
+		if target.Width <= 0 || target.Height <= 0 {
+			target, clipBound = base[slot], base[slot]
+		}
+		if target.Width <= 0 || target.Height <= 0 {
+			target, clipBound = phys[slot], side.MediaClip
+		}
+		src := page.layout.MediaClip
+		if src.Width <= 0 || src.Height <= 0 {
+			src = Rect{Width: page.layout.Width, Height: page.layout.Height}
+		}
+		var factor float64
+		var mapping Matrix
+		if rotateBooklet {
+			factor = min(target.Width/src.Height, target.Height/src.Width)
+			mapping = Matrix{
+				B: factor,
+				C: -factor,
+				E: target.X + (target.Width+factor*src.Height)/2 + factor*src.Y,
+				F: target.Y + (target.Height-factor*src.Width)/2 - factor*src.X,
+			}
+		} else {
+			factor = min(target.Width/src.Width, target.Height/src.Height)
+			mapping = Matrix{
+				A: factor,
+				D: factor,
+				E: target.X + (target.Width-factor*src.Width)/2 - factor*src.X,
+				F: target.Y + (target.Height-factor*src.Height)/2 - factor*src.Y,
+			}
+		}
+		placement := PrintPlacement{
+			Page:          page.index,
+			DocumentIndex: page.document,
+			Transform:     mapping.Mul(page.layout.Transform),
+			PageClip:      page.layout.PageClip,
+			MediaClip:     printClampBox(printTransformBox(page.layout.MediaClip, mapping), clipBound),
+			Watermark:     page.watermark,
+			Negative:      page.negative,
+			Color:         clonePrintColorPlan(page.colorPlan),
+			Resolution:    clonePrintResolution(page.resolution),
+		}
+		if factor <= 0 || !geometryFillMatrixFinite(placement.Transform) || !finite4(placement.MediaClip.X, placement.MediaClip.Y, placement.MediaClip.Width, placement.MediaClip.Height) {
+			return PrintSide{}, fmt.Errorf("%w: print booklet mapping", ErrLimit)
+		}
+		side.Resolution = printMergeSideResolution(side.Resolution, page.resolution)
+		side.Pages = append(side.Pages, placement)
+	}
+	return side, nil
+}
+
+// flush 结束当前物理纸张，空背面保持nil，不插入伪造的源页面
+// 返回: error 输出容量或取消错误
+func (p *printSheetPacker) flush() error {
+	if p.sheet == nil {
+		return nil
+	}
+	if err := p.builder.appendSheet(p.output, *p.sheet, p.temporary); err != nil {
+		return err
+	}
+	p.sheet = nil
+	p.frontDone = false
+	return nil
+}
+
+// add 放置一个页面，介质变更、强制正面及不可合并的控制变更会结束当前纸张
+// 入参: page 页面描述, document 当前文档控制
+// 返回: error 几何、容量、组合或取消错误
+func (p *printSheetPacker) add(page printPlanPage, document printPlanDocument) error {
+	if err := p.builder.step(1); err != nil {
+		return err
+	}
+	layout := page.layout
+	if p.sheet != nil && (page.force || p.finishing != document.finishing || p.sheet.Duplex != document.duplex || p.sheet.ManualDuplex != document.manual || p.nup != document.nup || p.direction != document.direction || p.sheet.Front.Width != layout.Width || p.sheet.Front.Height != layout.Height || p.sheet.Front.MediaClip != layout.MediaClip) {
+		if err := p.flush(); err != nil {
+			return err
+		}
+	}
+	if p.sheet != nil && (p.frontDone || len(p.sheet.Front.Pages) == p.nup) && (p.sheet.Duplex == PrintSimplex || p.sheet.Back != nil && len(p.sheet.Back.Pages) == p.nup) {
+		if err := p.flush(); err != nil {
+			return err
+		}
+	}
+	if p.sheet != nil {
+		frontDone := p.frontDone || len(p.sheet.Front.Pages) == p.nup
+		if !frontDone && !printSideColorTargetEqual(p.sheet.Front, page.colorPlan) || frontDone && p.sheet.Back != nil && !printSideColorTargetEqual(*p.sheet.Back, page.colorPlan) {
+			p.builder.addDiagnostic(Diagnostic{Element: "PageDestinationColorProfile", Message: "different target declarations start a separate print side"})
+		}
+		if !frontDone && (p.sheet.Front.Color != page.color || !printSideColorTargetEqual(p.sheet.Front, page.colorPlan)) {
+			if p.sheet.Duplex == PrintSimplex {
+				if err := p.flush(); err != nil {
+					return err
+				}
+			} else {
+				p.frontDone = true
+			}
+		} else if frontDone && p.sheet.Back != nil && (p.sheet.Back.Color != page.color || !printSideColorTargetEqual(*p.sheet.Back, page.colorPlan)) {
+			if err := p.flush(); err != nil {
+				return err
+			}
+		}
+	}
+	if p.sheet == nil {
+		p.sheet = &PrintSheet{Front: PrintSide{Width: layout.Width, Height: layout.Height, MediaClip: layout.MediaClip, Color: page.color}, Duplex: document.duplex, ManualDuplex: document.manual}
+		p.sheet.Front.Gutter = printBindingGutter(document.finishing, p.sheet.Front, document.duplex, false)
+		p.nup, p.direction = document.nup, document.direction
+		p.finishing = document.finishing
+	}
+	side := &p.sheet.Front
+	isBack := false
+	if p.frontDone || len(side.Pages) == p.nup {
+		isBack = true
+		if p.sheet.Back == nil {
+			backClip := layout.MediaClip
+			if printBackRotates(document.duplex, layout.Width, layout.Height) {
+				backClip = printRotateBox180(layout.MediaClip, layout.Width, layout.Height)
+			}
+			p.sheet.Back = &PrintSide{Width: layout.Width, Height: layout.Height, MediaClip: backClip, Color: page.color}
+			p.sheet.Back.Gutter = printBindingGutter(document.finishing, *p.sheet.Back, document.duplex, true)
+		}
+		side = p.sheet.Back
+	}
+	pending := len(p.sheet.Front.Pages)
+	if p.sheet.Back != nil {
+		pending += len(p.sheet.Back.Pages)
+	}
+	used := p.builder.placements
+	if p.temporary {
+		used = p.builder.templatePages
+	}
+	if pending >= p.builder.options.MaxPlacements-used {
+		return fmt.Errorf("%w: pending print placements", ErrLimit)
+	}
+	placementLayout := layout
+	if p.nup == 1 && isBack && printBackRotates(document.duplex, layout.Width, layout.Height) && page.backLayout != nil {
+		placementLayout = *page.backLayout
+	}
+	placement := PrintPlacement{Page: page.index, DocumentIndex: page.document, Transform: placementLayout.Transform, PageClip: placementLayout.PageClip, MediaClip: placementLayout.MediaClip, Watermark: page.watermark, Negative: page.negative, Color: clonePrintColorPlan(page.colorPlan), Resolution: clonePrintResolution(page.resolution)}
+	if p.nup > 1 {
+		cell := printNUpCell(len(side.Pages), p.nup, side.MediaClip, p.direction)
+		src := layout.MediaClip
+		if src.Width <= 0 || src.Height <= 0 {
+			src = Rect{Width: layout.Width, Height: layout.Height}
+		}
+		factor := min(cell.Width/src.Width, cell.Height/src.Height)
+		rotated := min(cell.Width/src.Height, cell.Height/src.Width)
+		var mapping Matrix
+		if rotated > factor {
+			factor = rotated
+			mapping = Matrix{
+				B: -factor,
+				C: factor,
+				E: cell.X + (cell.Width-factor*src.Height)/2 - factor*src.Y,
+				F: cell.Y + (cell.Height+factor*src.Width)/2 + factor*src.X,
+			}
+		} else {
+			mapping = Matrix{
+				A: factor,
+				D: factor,
+				E: cell.X + (cell.Width-factor*src.Width)/2 - factor*src.X,
+				F: cell.Y + (cell.Height-factor*src.Height)/2 - factor*src.Y,
+			}
+		}
+		placement.Transform = mapping.Mul(layout.Transform)
+		placement.MediaClip = printClampBox(printTransformBox(layout.MediaClip, mapping), cell)
+		if factor <= 0 || !geometryFillMatrixFinite(placement.Transform) || !finite4(placement.MediaClip.X, placement.MediaClip.Y, placement.MediaClip.Width, placement.MediaClip.Height) {
+			return fmt.Errorf("%w: print NUp mapping", ErrLimit)
+		}
+	}
+	side.Resolution = printMergeSideResolution(side.Resolution, page.resolution)
+	side.Pages = append(side.Pages, placement)
+	return nil
 }
 
 // poster 按最优拼合总纸幅与方向计算等比放大系数并将单页分幅为独立单面纸张
@@ -5367,4 +5264,110 @@ func (p *printSheetPacker) posterGrid(count int, area Rect) (int, int, error) {
 		columns, rows = rows, columns
 	}
 	return columns, rows, p.builder.step(1)
+}
+
+// negative 在源页内部合成完成后反相其独立表面，不修改相邻页面、纸张背景或透明度掩模
+// 入参: surface 单次绘制拥有的源页表面
+// 返回: error 工作、取消或颜色错误
+func (r *sceneRenderer) negative(surface *renderSurface) error {
+	if err := r.charge(uint64(len(surface.pixels))); err != nil {
+		return err
+	}
+	if surface.lazy {
+		if surface.dirtyRows == 0 {
+			converted, err := renderNegativeColor(surface.uniform, r.options.space)
+			if err != nil {
+				return err
+			}
+			surface.uniform = converted
+			if surface.pixelMode && surface.space == renderSRGB {
+				_, surface.compactU8 = exactU8RenderColor(converted)
+			}
+			return nil
+		}
+		surface.materializeAll()
+	}
+	for index, value := range surface.pixels {
+		converted, err := renderNegativeColor(value, r.options.space)
+		if err != nil {
+			return err
+		}
+		surface.pixels[index] = converted
+	}
+	return nil
+}
+
+// charge 在追加类型化数据前扣除容量，零增量也检查取消，nil预算保持普通页面行为
+// 入参: figures 新子路径或资源项数量, segments 新语义段数量
+// 返回: error 预算不足或取消错误
+func (b *printSideGeometryBudget) charge(figures, segments int) error {
+	if b == nil {
+		return nil
+	}
+	if err := checkContext(b.context); err != nil {
+		return err
+	}
+	if segments > b.edges || uint64(figures) > b.work || uint64(segments) > b.work-uint64(figures) {
+		return fmt.Errorf("%w: print side geometry materialization", ErrLimit)
+	}
+	b.edges -= segments
+	b.work -= uint64(figures) + uint64(segments)
+	return nil
+}
+
+// shared 取得同一原始节点已解析的轮廓，不共享Geometry外壳或变换
+// 入参: node 几何定义节点
+// 返回: *Geometry 只读轮廓，普通页面或首次解析时为nil
+func (b *printSideGeometryBudget) shared(node *xmlElement) *Geometry {
+	if b == nil {
+		return nil
+	}
+	return b.figures[node]
+}
+
+// remember 只缓存不可变轮廓，页面作用域中的Transform仍由各解析器独立绑定
+// 入参: node 几何定义节点, value 已完整校验的几何
+func (b *printSideGeometryBudget) remember(node *xmlElement, value *Geometry) {
+	if b != nil && b.figures[node] == nil {
+		b.figures[node] = &Geometry{FillRule: value.FillRule, Figures: value.Figures}
+	}
+}
+
+// resource 在资源外壳及画刷停止点物化前计费，不扫描或展开其他资源定义
+// 入参: node 即将解析的资源或绘制节点
+// 返回: error 预算不足或取消错误
+func (b *printSideGeometryBudget) resource(node *xmlElement) error {
+	if err := b.charge(1, 0); err != nil {
+		return err
+	}
+	if b == nil {
+		return nil
+	}
+	for _, child := range node.Children {
+		if child.Name.Local == "GradientStop" {
+			if err := b.charge(1, 0); err != nil {
+				return err
+			}
+		}
+		if child.Name.Local == node.Name.Local+".GradientStops" {
+			if err := b.charge(len(child.Children), 0); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// step 在读取及验证工作开始前检查累计额度和取消状态
+// 入参: work 本次工作单元
+// 返回: error 额度或取消错误
+func (b *printSignatureBudget) step(work uint64) error {
+	if err := b.context.Err(); err != nil {
+		return err
+	}
+	if work > b.work {
+		return fmt.Errorf("%w: print signature work", ErrLimit)
+	}
+	b.work -= work
+	return nil
 }

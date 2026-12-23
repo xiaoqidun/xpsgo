@@ -113,7 +113,7 @@ var (
 	cicpBT2020ToSRGB, _, _, _ = cicpPrimariesMatrix(9)
 	// cicpSRGBToBT2020 保存D65线性sRGB到BT.2020线性RGB的转换矩阵
 	cicpSRGBToBT2020, _ = iccInverseMatrix(cicpBT2020ToSRGB)
-	// cicpBT2446SDRRho 保存BT.2446方法A中100 cd/m²输出的ρ减一
+	// cicpBT2446SDRRho 保存BT.2446方法A中100cd/m²输出的ρ减一
 	cicpBT2446SDRRho = 32 * math.Pow(100.0/10000, 1/2.4)
 	// cicpBT2446SDRLog 保存SDR的ρ对数
 	cicpBT2446SDRLog = math.Log1p(cicpBT2446SDRRho)
@@ -377,67 +377,11 @@ type iccTransform struct {
 	named       []iccNamedColor
 }
 
-// String 返回源色彩空间的文本表示
-// 返回: string 色彩空间名称
-func (s ColorSpace) String() string {
-	switch s {
-	case ColorUnknown:
-		return "Unknown"
-	case ColorSRGB:
-		return "sRGB"
-	case ColorScRGB:
-		return "scRGB"
-	case ColorContext:
-		return "ContextColor"
-	default:
-		return fmt.Sprintf("ColorSpace(%d)", s)
-	}
-}
-
 // ResolvePartURI 按源部件URI解析并规范化包内相对或绝对引用，拒绝外部URI、查询、片段及越界路径
 // 入参: basePart 源部件的包根URI，包根使用/, relURI 相对或包根URI
 // 返回: string 规范化包根URI, error 引用、编码或越界错误
 func ResolvePartURI(basePart, relURI string) (string, error) {
 	return resolvePart(basePart, relURI)
-}
-
-// NewColorResolver 创建绑定当前阅读器的并发安全有界ICC缓存颜色解析器
-// 返回: *ColorResolver 可跨页高频复用的颜色解析器
-func (r *Reader) NewColorResolver() *ColorResolver {
-	return &ColorResolver{
-		reader:     r,
-		entries:    make(map[string]*colorResolverEntry),
-		maxEntries: colorResolverMaxProfiles,
-	}
-}
-
-// ResolveColor 经有界ICC缓存解析sRGB、scRGB或ContextColor，避免重复读取和构建同一配置文件变换
-// 入参: ctx 取消Context，nil采用Background, basePart 源部件包根URI, value 待解析颜色, opts 色彩解析选项，nil采用默认值
-// 返回: ResolvedColor 解析后的多空间颜色及专色元数据, error 状态、参数、部件、配置、转换、关闭或取消错误
-func (c *ColorResolver) ResolveColor(ctx context.Context, basePart string, value Color, opts *ColorResolveOptions) (ResolvedColor, error) {
-	if c == nil {
-		return ResolvedColor{}, fmt.Errorf("%w: color resolver has no reader", ErrInvalid)
-	}
-	if c.view != nil {
-		r, resolveCtx, cleanup, err := c.view.prepareCall(ctx)
-		if err != nil {
-			return ResolvedColor{}, err
-		}
-		defer cleanup()
-		return r.resolveColorWithCache(resolveCtx, basePart, value, opts, c)
-	}
-	if c.reader == nil {
-		return ResolvedColor{}, fmt.Errorf("%w: color resolver has no reader", ErrInvalid)
-	}
-	return c.reader.resolveColorWithCache(ctx, basePart, value, opts, c)
-}
-
-// ResolveColor 解析sRGB、scRGB及含ICC配置的ContextColor，支持按意图、负片及灰度黑白打印策略转换
-// 源为四通道CMYK配置且未启用反相或灰度单色转换时在CMYK保留原始源分量并置HasCMYK为真
-// 入参: ctx 取消Context，nil采用Background, basePart 源部件包根URI, value 待解析颜色, opts 色彩解析选项，nil采用默认值
-// 返回: ResolvedColor 解析后的多空间颜色结果, error 状态、参数、部件、配置、转换或取消错误
-func (r *Reader) ResolveColor(ctx context.Context, basePart string, value Color, opts *ColorResolveOptions) (ResolvedColor, error) {
-	return r.resolveColorWithCache(ctx, basePart, value, opts, nil)
 }
 
 // ParseColor 解析sRGB、scRGB或ContextColor文本，不加载ICC配置文件或执行色彩转换
@@ -579,43 +523,6 @@ func newStreamColorResolver(view *streamPageView) *ColorResolver {
 	}
 }
 
-// lookup 在读锁下查询已缓存的ICC配置及对应意图变换
-// 入参: key 规范化小写部件名, intent ICC意图编号（0至3）
-// 返回: *iccProfile 缓存配置，未命中为nil, *iccTransform 缓存变换，未命中为nil
-func (c *ColorResolver) lookup(key string, intent uint32) (*iccProfile, *iccTransform) {
-	c.mu.RLock()
-	entry := c.entries[key]
-	if entry == nil {
-		c.mu.RUnlock()
-		return nil, nil
-	}
-	profile := entry.profile
-	transform := entry.transforms[intent]
-	c.mu.RUnlock()
-	return profile, transform
-}
-
-// store 在写锁下写入已解析ICC配置与对应意图变换，超出条目上限时按先进先出淘汰最旧项
-// 入参: key 规范化小写部件名, intent ICC意图编号（0至3）, profile 已解析配置, transform 已准备变换
-func (c *ColorResolver) store(key string, intent uint32, profile *iccProfile, transform *iccTransform) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry := c.entries[key]
-	if entry == nil {
-		for len(c.entries) >= c.maxEntries && len(c.order) > 0 {
-			oldest := c.order[0]
-			copy(c.order, c.order[1:])
-			c.order[len(c.order)-1] = ""
-			c.order = c.order[:len(c.order)-1]
-			delete(c.entries, oldest)
-		}
-		entry = &colorResolverEntry{profile: profile}
-		c.entries[key] = entry
-		c.order = append(c.order, key)
-	}
-	entry.transforms[intent] = transform
-}
-
 // finalizeResolvedColor 按打印色彩策略完成线性RGB后处理并填充解析颜色的线性、灰度及sRGB字段
 // 入参: result 待填充解析颜色指针, linear 非预乘线性RGB分量, opts 色彩解析选项
 // 返回: error 数值范围错误
@@ -690,118 +597,6 @@ func resolveLocalColor(value Color, opts ColorResolveOptions) (ResolvedColor, er
 		return ResolvedColor{}, err
 	}
 	result.Components = slices.Clone(value.Components)
-	return result, nil
-}
-
-// resolveColorWithCache 共用颜色解析管线，支持可选有界ICC缓存并填充专色与设备分量元数据
-// 入参: ctx 取消Context，nil采用Background, basePart 源部件包根URI, value 待解析颜色, opts 色彩解析选项, cache 可选有界缓存
-// 返回: ResolvedColor 解析后的多空间颜色结果, error 状态、参数、部件、配置、转换或取消错误
-func (r *Reader) resolveColorWithCache(ctx context.Context, basePart string, value Color, opts *ColorResolveOptions, cache *ColorResolver) (ResolvedColor, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return ResolvedColor{}, err
-	}
-	if err := r.readLock(); err != nil {
-		return ResolvedColor{}, err
-	}
-	defer r.mu.RUnlock()
-	var cfg ColorResolveOptions
-	if opts != nil {
-		cfg = *opts
-	}
-	if cfg.Intent > IntentAbsoluteColorimetric || cfg.PrintColor > PrintColorMonochrome {
-		return ResolvedColor{}, fmt.Errorf("%w: color resolve options", ErrInvalid)
-	}
-	if value.Space != ColorContext {
-		return resolveLocalColor(value, cfg)
-	}
-	if !finite1(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
-		return ResolvedColor{}, fmt.Errorf("%w: invalid color alpha", ErrInvalid)
-	}
-	for _, component := range value.Components {
-		if !finite1(component) {
-			return ResolvedColor{}, fmt.Errorf("%w: non-finite color component", ErrInvalid)
-		}
-	}
-	result := ResolvedColor{
-		Space: value.Space,
-		Alpha: value.Alpha,
-	}
-	sourceBase := basePart
-	if sourceBase == "" && strings.HasPrefix(value.ProfileURI, "/") {
-		sourceBase = "/"
-	}
-	part, err := resolvePart(sourceBase, value.ProfileURI)
-	if err != nil {
-		return ResolvedColor{}, err
-	}
-	iccIntent := uint32(1)
-	if cfg.Intent != IntentDefault {
-		iccIntent = uint32(cfg.Intent - 1)
-	}
-	key := strings.ToLower(part)
-	var profile *iccProfile
-	var transform *iccTransform
-	if cache != nil {
-		profile, transform = cache.lookup(key, iccIntent)
-	}
-	if profile == nil {
-		media, err := r.pkg.contentType(part)
-		if err != nil {
-			return ResolvedColor{}, wrapPartError(part, "", err)
-		}
-		if !requiredResourceMedia(requiredProfile, media) {
-			return ResolvedColor{}, wrapPartError(part, "", fmt.Errorf("%w: color profile content type %q", ErrInvalid, media))
-		}
-		data, err := r.pkg.readPartContext(ctx, part)
-		if err != nil {
-			return ResolvedColor{}, wrapPartError(part, "", err)
-		}
-		profile, err = parseICCProfile(data)
-		if err != nil {
-			return ResolvedColor{}, wrapPartError(part, "", err)
-		}
-	}
-	if transform == nil {
-		transform, err = prepareICCTransform(profile, iccIntent)
-		if err != nil {
-			return ResolvedColor{}, wrapPartError(part, "", err)
-		}
-		if cache != nil {
-			cache.store(key, iccIntent, profile, transform)
-		}
-	}
-	if len(value.Components) != transform.inputChannels() {
-		return ResolvedColor{}, wrapPartError(part, "", fmt.Errorf("%w: context color channel count", ErrInvalid))
-	}
-	linear, err := transform.linearRGB(value.Components, false)
-	if err != nil {
-		return ResolvedColor{}, wrapPartError(part, "", err)
-	}
-	if err := finalizeResolvedColor(&result, linear, cfg); err != nil {
-		return ResolvedColor{}, err
-	}
-	result.ProfilePart = part
-	result.ProfileSpace = profile.space
-	result.ColorSpace = strings.TrimSpace(profile.space)
-	result.Components = slices.Clone(value.Components)
-	postProcessed := cfg.Negative || cfg.PrintColor == PrintColorGrayscale || cfg.PrintColor == PrintColorMonochrome
-	if profile.class == "nmcl" && len(transform.named) > 0 {
-		if !postProcessed {
-			result.SpotName, result.DeviceComponents, result.SpotColors = resolveICCNamedSpotMetadata(profile.space, transform.named, value.Components)
-		}
-	} else if !postProcessed {
-		result.DeviceComponents = slices.Clone(value.Components)
-	}
-	if profile.space == "CMYK" && profile.class != "nmcl" && len(value.Components) == 4 && !postProcessed {
-		result.CMYK = [4]float64{
-			colorClamp(value.Components[0]),
-			colorClamp(value.Components[1]),
-			colorClamp(value.Components[2]),
-			colorClamp(value.Components[3]),
-		}
-		result.HasCMYK = true
-	}
 	return result, nil
 }
 
@@ -1123,18 +918,6 @@ func renderLinearToSRGB(value float64) float64 {
 	return 1.055*math.Pow(value, 1.0/2.4) - 0.055
 }
 
-// validate 检查工作颜色的有限性及透明色合同，不裁剪扩展RGB分量
-// 返回: error 非法数值或未支持的零alpha发光分量错误
-func (c renderColor) validate() error {
-	if !finite4(c.r, c.g, c.b, c.a) || c.a < 0 || c.a > 1 {
-		return fmt.Errorf("%w: invalid compositor color", ErrInvalid)
-	}
-	if c.a == 0 && (c.r != 0 || c.g != 0 || c.b != 0) {
-		return fmt.Errorf("%w: nonzero premultiplied color with zero alpha", ErrUnsupported)
-	}
-	return nil
-}
-
 // renderSourceOver 在同一工作空间执行预乘source-over合成，不在合成期间裁剪色域
 // 入参: source 前景预乘颜色, destination 背景预乘颜色
 // 返回: renderColor 合成结果, error 非法输入或浮点溢出错误
@@ -1293,29 +1076,6 @@ func iccNamedASCIIText(data []byte) (string, error) {
 	return string(data[:end]), nil
 }
 
-// inputChannels 取得转换所需分量数，命名色色调数量独立于可选设备坐标数量
-// 返回: int 源分量数
-func (t *iccTransform) inputChannels() int {
-	if len(t.named) != 0 {
-		return len(t.named)
-	}
-	return t.profile.channels
-}
-
-// namedXYZ 按相对白点的XYZ分量积混合命名色，单色按色调线性稀释
-// 入参: input 各命名色的色调
-// 返回: [3]float64 显示近似XYZ
-func (t *iccTransform) namedXYZ(input []float64) [3]float64 {
-	result := iccPCSWhite
-	for i, color := range t.named {
-		tint := colorClamp(input[i])
-		for axis := range 3 {
-			result[axis] *= 1 - tint + tint*color.xyz[axis]/iccPCSWhite[axis]
-		}
-	}
-	return result
-}
-
 // parseICCCurve 解析curveType及五种parametricCurveType，返回未计末尾对齐的字节数
 // 入参: data 曲线定义及可能的后续数据
 // 返回: iccCurve 曲线, int 本曲线字节数, error 数据或资源错误
@@ -1367,164 +1127,6 @@ func parseICCCurve(data []byte) (iccCurve, int, error) {
 	default:
 		return iccCurve{}, 0, fmt.Errorf("%w: ICC curve type %q", ErrUnsupported, string(data[:4]))
 	}
-}
-
-// evaluate 按ICC单位定义域求值并裁剪输出，不将gamma误解释为其倒数
-// 入参: value 有限输入分量
-// 返回: float64 单位区间输出, error 非实数函数或输入错误
-func (c iccCurve) evaluate(value float64) (float64, error) {
-	if !finite1(value) {
-		return 0, fmt.Errorf("%w: ICC curve input", ErrInvalid)
-	}
-	value = colorClamp(value)
-	var result float64
-	switch c.kind {
-	case iccCurveIdentity:
-		return value, nil
-	case iccCurveGamma:
-		result = math.Pow(value, c.parameters[0])
-	case iccCurveSampled:
-		if c.precision != 1 && c.precision != 2 {
-			return 0, fmt.Errorf("%w: ICC curve sample precision", ErrInvalid)
-		}
-		count := len(c.values) / c.precision
-		if count < 2 {
-			return 0, fmt.Errorf("%w: ICC sampled curve", ErrInvalid)
-		}
-		position := value * float64(count-1)
-		index := min(int(position), count-2)
-		fraction := position - float64(index)
-		var a, b float64
-		if c.precision == 1 {
-			a, b = float64(c.values[index])/255, float64(c.values[index+1])/255
-		} else {
-			a, b = float64(binary.BigEndian.Uint16(c.values[2*index:]))/65535, float64(binary.BigEndian.Uint16(c.values[2*index+2:]))/65535
-		}
-		result = a*(1-fraction) + b*fraction
-	case iccCurveParametric:
-		p := c.parameters
-		switch c.function {
-		case 0:
-			result = math.Pow(value, p[0])
-		case 1, 2:
-			if value >= -p[2]/p[1] {
-				result = math.Pow(max(0, p[1]*value+p[2]), p[0])
-			}
-			if c.function == 2 {
-				result += p[3]
-			}
-		case 3, 4:
-			if value >= p[4] {
-				result = math.Pow(p[1]*value+p[2], p[0])
-				if c.function == 4 {
-					result += p[5]
-				}
-			} else {
-				result = p[3] * value
-				if c.function == 4 {
-					result += p[6]
-				}
-			}
-		default:
-			return 0, fmt.Errorf("%w: ICC curve function", ErrUnsupported)
-		}
-	default:
-		return 0, fmt.Errorf("%w: ICC curve kind", ErrInvalid)
-	}
-	if math.IsNaN(result) {
-		return 0, fmt.Errorf("%w: non-real ICC curve value", ErrInvalid)
-	}
-	return colorClamp(result), nil
-}
-
-// evaluateExtended 按ICC曲线公式在扩展范围无裁剪求值，采样曲线超出单位区间时沿端点斜率线性外推
-// 入参: value 有限输入分量
-// 返回: float64 无裁剪曲线输出, error 非实数函数或输入错误
-func (c iccCurve) evaluateExtended(value float64) (float64, error) {
-	if !finite1(value) {
-		return 0, fmt.Errorf("%w: ICC curve input", ErrInvalid)
-	}
-	var result float64
-	switch c.kind {
-	case iccCurveIdentity:
-		return value, nil
-	case iccCurveGamma:
-		g := c.parameters[0]
-		if g == 0 {
-			return 1, nil
-		}
-		if g == 1 {
-			return value, nil
-		}
-		result = math.Copysign(math.Pow(math.Abs(value), g), value)
-	case iccCurveSampled:
-		if value >= 0 && value <= 1 {
-			return c.evaluate(value)
-		}
-		if c.precision != 1 && c.precision != 2 {
-			return 0, fmt.Errorf("%w: ICC curve sample precision", ErrInvalid)
-		}
-		count := len(c.values) / c.precision
-		if count < 2 {
-			return 0, fmt.Errorf("%w: ICC sampled curve", ErrInvalid)
-		}
-		if value < 0 {
-			y0, y1 := iccInverseCurveSample(c, 0), iccInverseCurveSample(c, 1)
-			result = y0 + (y1-y0)*float64(count-1)*value
-		} else {
-			y0, y1 := iccInverseCurveSample(c, count-2), iccInverseCurveSample(c, count-1)
-			result = y1 + (y1-y0)*float64(count-1)*(value-1)
-		}
-	case iccCurveParametric:
-		p := c.parameters
-		switch c.function {
-		case 0:
-			if p[0] == 0 {
-				return 1, nil
-			}
-			if p[0] == 1 {
-				return value, nil
-			}
-			result = math.Copysign(math.Pow(math.Abs(value), p[0]), value)
-		case 1, 2:
-			if value >= -p[2]/p[1] {
-				base := p[1]*value + p[2]
-				if p[0] == 0 {
-					result = 1
-				} else if base > 0 {
-					result = math.Pow(base, p[0])
-				}
-			}
-			if c.function == 2 {
-				result += p[3]
-			}
-		case 3, 4:
-			if value >= p[4] {
-				base := p[1]*value + p[2]
-				if p[0] == 0 {
-					result = 1
-				} else if base != 0 || p[0] < 0 {
-					result = math.Pow(base, p[0])
-				}
-				if c.function == 4 {
-					result += p[5]
-				}
-			} else {
-				result = p[3] * value
-				if c.function == 4 {
-					result += p[6]
-				}
-			}
-		default:
-			return 0, fmt.Errorf("%w: ICC curve function", ErrUnsupported)
-		}
-	default:
-		return 0, fmt.Errorf("%w: ICC curve kind", ErrInvalid)
-	}
-	if !finite1(result) {
-		return 0, fmt.Errorf("%w: non-real ICC curve value", ErrInvalid)
-	}
-	return result, nil
 }
 
 // prepareICCInverseCurve 验证TRC并缓存求逆所需的端点及幂分段边界
@@ -1777,177 +1379,6 @@ func parseICCLUT(data []byte, inputXYZ bool) (*iccPipeline, error) {
 	}
 	p.stages = append(p.stages, output)
 	return p, nil
-}
-
-// evaluate 执行有界转换，保留阶段之间的浮点精度且浮点管线不裁剪范围
-// 入参: input 源分量
-// 返回: [iccMaxChannels]float64 目标分量，数量由管线定义, error 输入或阶段错误
-func (p *iccPipeline) evaluate(input []float64) ([iccMaxChannels]float64, error) {
-	if p == nil || len(input) != p.inputs || p.inputs < 1 || p.inputs > iccMaxChannels || p.outputs < 1 || p.outputs > iccMaxChannels {
-		return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC pipeline channels", ErrInvalid)
-	}
-	var values [iccMaxChannels]float64
-	for i, value := range input {
-		if !finite1(value) {
-			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC pipeline input", ErrInvalid)
-		}
-		if p.floating {
-			values[i] = value
-		} else {
-			values[i] = colorClamp(value)
-		}
-	}
-	count := p.inputs
-	for _, stage := range p.stages {
-		switch stage.kind {
-		case iccStageMatrix:
-			if count != 3 {
-				return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC matrix stage channels", ErrInvalid)
-			}
-			original := values
-			for row := range 3 {
-				m := stage.matrix[row*3:]
-				v := m[0]*original[0] + m[1]*original[1] + m[2]*original[2] + stage.matrix[9+row]
-				if !finite1(v) {
-					return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC matrix stage range", ErrLimit)
-				}
-				if p.floating {
-					values[row] = v
-				} else {
-					values[row] = colorClamp(v)
-				}
-			}
-		case iccStageFloatMatrix:
-			if count != stage.inputs || stage.outputs < 1 || stage.outputs > iccMaxChannels || len(stage.floatMatrix) != stage.outputs*stage.inputs+stage.outputs {
-				return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC float matrix stage channels", ErrInvalid)
-			}
-			var next [iccMaxChannels]float64
-			offsetBase := stage.outputs * stage.inputs
-			for row := range stage.outputs {
-				sum := stage.floatMatrix[offsetBase+row]
-				rowBase := row * stage.inputs
-				for col := range stage.inputs {
-					sum += stage.floatMatrix[rowBase+col] * values[col]
-				}
-				if !finite1(sum) {
-					return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC float matrix stage range", ErrLimit)
-				}
-				next[row] = sum
-			}
-			values = next
-			count = stage.outputs
-		case iccStageCurves:
-			if len(stage.curves) != count {
-				return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC curve stage channels", ErrInvalid)
-			}
-			for i, curve := range stage.curves {
-				value, err := curve.evaluate(values[i])
-				if err != nil {
-					return [iccMaxChannels]float64{}, err
-				}
-				values[i] = value
-			}
-		case iccStageSegmentedCurves:
-			if len(stage.segCurves) != count {
-				return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC segmented curve stage channels", ErrInvalid)
-			}
-			for i, curve := range stage.segCurves {
-				value, err := curve.evaluate(values[i])
-				if err != nil {
-					return [iccMaxChannels]float64{}, err
-				}
-				values[i] = value
-			}
-		case iccStageCLUT:
-			var err error
-			values, err = stage.lookup(values[:count])
-			if err != nil {
-				return [iccMaxChannels]float64{}, err
-			}
-			count = stage.outputs
-		default:
-			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC stage kind", ErrInvalid)
-		}
-	}
-	if count != p.outputs {
-		return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC pipeline output channels", ErrInvalid)
-	}
-	return values, nil
-}
-
-// lookup 按首通道变化最慢的表布局执行多线性插值，支持八位、十六位及三十二位浮点查找表
-// 入参: input 当前阶段分量
-// 返回: [iccMaxChannels]float64 插值输出, error 布局或参数错误
-func (s iccStage) lookup(input []float64) ([iccMaxChannels]float64, error) {
-	n := len(s.grid)
-	if n < 1 || n > iccMaxChannels || len(input) != n || s.outputs < 1 || s.outputs > iccMaxChannels || s.precision != 1 && s.precision != 2 && s.precision != 4 {
-		return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT layout", ErrInvalid)
-	}
-	var activeFrac [iccMaxChannels]float64
-	var activeStride [iccMaxChannels]int
-	active, baseIndex, cells := 0, 0, s.outputs
-	for i := n - 1; i >= 0; i-- {
-		if s.grid[i] < 2 || cells > len(s.data)/s.precision/s.grid[i] {
-			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT data", ErrInvalid)
-		}
-		curStride := cells
-		cells *= s.grid[i]
-		if !finite1(input[i]) {
-			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT input", ErrInvalid)
-		}
-		position := colorClamp(input[i]) * float64(s.grid[i]-1)
-		low := min(int(position), s.grid[i]-2)
-		frac := position - float64(low)
-		if frac == 0 {
-			baseIndex += low * curStride
-		} else if frac == 1 {
-			baseIndex += (low + 1) * curStride
-		} else {
-			baseIndex += low * curStride
-			activeStride[active] = curStride
-			activeFrac[active] = frac
-			active++
-		}
-	}
-	var out [iccMaxChannels]float64
-	for corner := 0; corner < 1<<active; corner++ {
-		index, weight := baseIndex, 1.0
-		for i := range active {
-			if corner>>i&1 != 0 {
-				index += activeStride[i]
-				weight *= activeFrac[i]
-			} else {
-				weight *= 1 - activeFrac[i]
-			}
-		}
-		if weight == 0 {
-			continue
-		}
-		for channel := range s.outputs {
-			value := 0.0
-			switch s.precision {
-			case 1:
-				value = float64(s.data[index+channel]) / 255
-			case 2:
-				value = float64(binary.BigEndian.Uint16(s.data[(index+channel)*2:])) / 65535
-			case 4:
-				value = float64(math.Float32frombits(binary.BigEndian.Uint32(s.data[(index+channel)*4:])))
-				if !finite1(value) {
-					return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT float value", ErrInvalid)
-				}
-			}
-			out[channel] += value * weight
-		}
-	}
-	for channel := range s.outputs {
-		if !finite1(out[channel]) {
-			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT output range", ErrLimit)
-		}
-		if s.precision != 4 {
-			out[channel] = colorClamp(out[channel])
-		}
-	}
-	return out, nil
 }
 
 // parseICCMultiLUT 解析正向或反向多阶段查找表，检查允许的阶段组合和共享曲线
@@ -2410,95 +1841,6 @@ func parseICCSegmentedCurve(data []byte) (iccSegmentedCurve, error) {
 	return iccSegmentedCurve{breakpoints: breakpoints, segments: segments}, nil
 }
 
-// evaluate 按断点选择所属分段并无裁剪求值
-// 入参: x 有限浮点输入
-// 返回: float64 有限浮点输出, error 输入或求值错误
-func (c iccSegmentedCurve) evaluate(x float64) (float64, error) {
-	if !finite1(x) || len(c.segments) == 0 {
-		return 0, fmt.Errorf("%w: ICC segmented curve input", ErrInvalid)
-	}
-	idx := len(c.segments) - 1
-	for i, bp := range c.breakpoints {
-		if x <= bp {
-			idx = i
-			break
-		}
-	}
-	lo, hi := 0.0, 0.0
-	if idx > 0 && idx < len(c.segments)-1 {
-		lo, hi = c.breakpoints[idx-1], c.breakpoints[idx]
-	}
-	return c.segments[idx].evaluateAt(x, lo, hi)
-}
-
-// evaluateAt 求单个公式段或采样段在指定坐标的值，采样段以左断点延续值作为起点线性插值
-// 入参: x 输入值, lo 采样段左断点, hi 采样段右断点
-// 返回: float64 有限输出值, error 非实数或溢出错误
-func (s iccFloatCurveSegment) evaluateAt(x, lo, hi float64) (float64, error) {
-	var result float64
-	if s.sampled {
-		count := len(s.values) / 4
-		if count == 0 {
-			return 0, fmt.Errorf("%w: ICC sampled curve segment", ErrInvalid)
-		}
-		if hi <= lo || x >= hi {
-			result = float64(math.Float32frombits(binary.BigEndian.Uint32(s.values[(count-1)*4:])))
-		} else if x <= lo {
-			result = s.startValue
-		} else {
-			pos := (x - lo) / (hi - lo) * float64(count)
-			idx := int(pos)
-			if idx >= count {
-				result = float64(math.Float32frombits(binary.BigEndian.Uint32(s.values[(count-1)*4:])))
-			} else {
-				frac := pos - float64(idx)
-				y0 := s.startValue
-				if idx > 0 {
-					y0 = float64(math.Float32frombits(binary.BigEndian.Uint32(s.values[(idx-1)*4:])))
-				}
-				y1 := float64(math.Float32frombits(binary.BigEndian.Uint32(s.values[idx*4:])))
-				result = y0*(1-frac) + y1*frac
-			}
-		}
-	} else {
-		p := s.parameters
-		switch s.function {
-		case 0:
-			result = iccFloatClamp(iccFloatClamp(iccFloatPow(p[1]*x+p[2], p[0])) + p[3])
-		case 1:
-			arg := p[2]*iccFloatClamp(iccFloatPow(x, p[0])) + p[3]
-			if !(arg > iccMinFloat32) {
-				arg = iccMinFloat32
-			} else if math.IsInf(arg, 1) {
-				arg = math.MaxFloat32
-			}
-			result = iccFloatClamp(p[1]*math.Log10(arg) + p[4])
-		case 2:
-			exp := p[2]*x + p[3]
-			var powered float64
-			switch {
-			case exp == 0:
-				powered = 1
-			case p[1] == 0:
-				if exp < 0 {
-					powered = math.MaxFloat32
-				}
-			case p[1] > 0:
-				powered = math.Pow(p[1], exp)
-			case math.Trunc(exp) == exp:
-				powered = math.Pow(p[1], exp)
-			}
-			result = iccFloatClamp(p[0]*iccFloatClamp(powered) + p[4])
-		default:
-			return 0, fmt.Errorf("%w: ICC formula curve function", ErrUnsupported)
-		}
-	}
-	if !finite1(result) {
-		return 0, fmt.Errorf("%w: non-finite ICC segmented curve value", ErrInvalid)
-	}
-	return result, nil
-}
-
 // iccFloatPow 计算ICC浮点公式曲线的带符号保护幂运算
 // 入参: base 底数, exp 指数
 // 返回: float64 幂运算结果
@@ -2543,7 +1885,7 @@ func imageCICPUsable(cicp *imageCICP) bool {
 	return cicp != nil && !(cicp.primaries == 2 && cicp.transfer == 2 && cicp.matrix == 0)
 }
 
-// prepareImageCICP 校验并构建非JXR图像的H.273 CICP线性转换器，输出相对100 cd/m²归一化的D65线性scRGB
+// prepareImageCICP 校验并构建非JXR图像的H.273 CICP线性转换器，输出相对100cd/m²归一化的D65线性scRGB
 // 入参: cicp 图像CICP四元组, channels 源颜色通道数, bits 每通道编码位深（8、16或0表示浮点）, hdrPeakNits 可选HDR峰值亮度
 // 返回: *imageCICPTransform CICP转换器，未指定时为nil, error 不支持或非法的CICP参数错误
 func prepareImageCICP(cicp *imageCICP, channels, bits int, hdrPeakNits float64) (*imageCICPTransform, error) {
@@ -2612,41 +1954,6 @@ func prepareImageCICP(cicp *imageCICP, channels, bits int, hdrPeakNits float64) 
 		hdr:          hdr,
 		peakNits:     peak,
 	}, nil
-}
-
-// toLinearSRGB 将归一化源RGB或灰度像素按CICP转换为未裁剪的D65线性scRGB，HDR按100 cd/m²归一化
-// 入参: r, g, b 源像素分量, gray 是否为单通道灰度源
-// 返回: [3]float64 线性scRGB三通道
-func (t *imageCICPTransform) toLinearSRGB(r, g, b float64, gray bool) [3]float64 {
-	if gray {
-		g, b = r, r
-	}
-	rgb := [3]float64{
-		(r - t.offset) * t.scale,
-		(g - t.offset) * t.scale,
-		(b - t.offset) * t.scale,
-	}
-	if t.hdr {
-		for i, v := range rgb {
-			rgb[i] = cicpHDRInverseTransfer(v, t.transfer)
-		}
-		scale := 100.0
-		if t.transfer == 18 {
-			rgb = cicpHLGDisplayLight(rgb, t.hlgLuma, t.peakNits)
-			scale = t.peakNits / 100.0
-		}
-		for i := range rgb {
-			rgb[i] *= scale
-		}
-	} else {
-		for i, v := range rgb {
-			rgb[i] = cicpSDRInverseTransfer(v, t.transfer)
-		}
-	}
-	if gray && !t.hdr && t.primaries != 10 {
-		return [3]float64{rgb[0], rgb[0], rgb[0]}
-	}
-	return iccMatrixColor(t.linearMatrix, rgb)
 }
 
 // cicpPrimariesMatrix 由ITU-T H.273基色代码计算源线性RGB到D65线性sRGB矩阵及红蓝亮度权重
@@ -2850,9 +2157,9 @@ func cicpHLGDisplayLight(rgb, weights [3]float64, peakNits float64) [3]float64 {
 	return rgb
 }
 
-// renderBT2446MethodA 按ITU-R BT.2446方法A将相对100 cd/m²的线性scRGB映射至100 cd/m²线性sRGB，低于100 cd/m²恒等裁剪并在100至200 cd/m²按对数权重平滑过渡
-// 入参: linearSRGB 相对100 cd/m²归一化的线性scRGB, peakNits HDR标称峰值亮度（cd/m²）
-// 返回: [3]float64 映射后的100 cd/m²线性sRGB
+// renderBT2446MethodA 按ITU-R BT.2446方法A将相对100cd/m²的线性scRGB映射至100cd/m²线性sRGB，低于100cd/m²恒等裁剪并在100至200cd/m²按对数权重平滑过渡
+// 入参: linearSRGB 相对100cd/m²归一化的线性scRGB, peakNits HDR标称峰值亮度（cd/m²）
+// 返回: [3]float64 映射后的100cd/m²线性sRGB
 func renderBT2446MethodA(linearSRGB [3]float64, peakNits float64) [3]float64 {
 	if !(peakNits > 0) || !finite1(peakNits) {
 		return linearSRGB
@@ -3166,31 +2473,6 @@ func iccColorChannels(signature string) int {
 		return int(signature[0]-'A') + 10
 	}
 	return 0
-}
-
-// tag 取得标签的原始只读字节，未定义时返回nil
-// 入参: name 四字节标签标识
-// 返回: []byte 原始标签
-func (p *iccProfile) tag(name string) []byte {
-	tag, ok := p.tags[name]
-	if !ok {
-		return nil
-	}
-	return p.data[uint64(tag.offset) : uint64(tag.offset)+uint64(tag.size)]
-}
-
-// inputChannels 返回ICC配置用于颜色分量校验的输入通道数，命名专色配置取ncl2命名色数量
-// 返回: int 输入通道数
-func (p *iccProfile) inputChannels() int {
-	if p == nil {
-		return 0
-	}
-	if p.class == "nmcl" {
-		if ncl2 := p.tag("ncl2"); len(ncl2) >= 16 {
-			return int(binary.BigEndian.Uint32(ncl2[12:16]))
-		}
-	}
-	return p.channels
 }
 
 // iccFixed 解码ICC有符号15.16定点数
@@ -3573,20 +2855,6 @@ func validateCreatedICCMetadata(p *iccProfile, ctx context.Context) error {
 	return checkContext(ctx)
 }
 
-// step 检查取消状态并扣除本次检查的工作量
-// 入参: n 本次访问的字节或记录数
-// 返回: error 取消或资源错误
-func (v *iccMetadataValidator) step(n uint64) error {
-	if err := checkContext(v.ctx); err != nil {
-		return err
-	}
-	if n > v.remaining {
-		return fmt.Errorf("%w: ICC metadata work", ErrLimit)
-	}
-	v.remaining -= n
-	return nil
-}
-
 // iccMetadataType 区分错误的标准类型与尚未解释的扩展类型
 // 入参: data 标签字节, expected 允许的类型标识
 // 返回: error 格式或能力错误
@@ -3604,193 +2872,6 @@ func iccMetadataType(data []byte, expected string) error {
 	default:
 		return fmt.Errorf("%w: ICC metadata type %q", ErrUnsupported, typeName)
 	}
-}
-
-// ascii 检查计入长度的7位ASCII字符串及其末尾终止符
-// 入参: data 字符串字节
-// 返回: error 编码、终止、资源或取消错误
-func (v *iccMetadataValidator) ascii(data []byte) error {
-	if len(data) == 0 || data[len(data)-1] != 0 {
-		return fmt.Errorf("%w: ICC ASCII termination", ErrInvalid)
-	}
-	for i, value := range data[:len(data)-1] {
-		if i%1024 == 0 {
-			if err := v.step(uint64(min(1024, len(data)-1-i))); err != nil {
-				return err
-			}
-		}
-		if value > 127 || value == 0 {
-			return fmt.Errorf("%w: ICC ASCII string", ErrInvalid)
-		}
-	}
-	return nil
-}
-
-// description 校验ICCv2描述标签的ASCII、UTF-16BE及ScriptCode字段并返回占用字节数
-// 入参: data 从描述类型起始处开始的字节
-// 返回: uint64 描述占用字节数, error 格式、能力、资源或取消错误
-func (v *iccMetadataValidator) description(data []byte) (uint64, error) {
-	if err := iccMetadataType(data, "desc"); err != nil {
-		return 0, err
-	}
-	if len(data) < 12 {
-		return 0, fmt.Errorf("%w: ICC description count", ErrInvalid)
-	}
-	end := 12 + uint64(binary.BigEndian.Uint32(data[8:]))
-	if end+8 > uint64(len(data)) {
-		return 0, fmt.Errorf("%w: ICC description ASCII range", ErrInvalid)
-	}
-	if err := v.ascii(data[12:end]); err != nil {
-		return 0, err
-	}
-	count := uint64(binary.BigEndian.Uint32(data[end+4:]))
-	start := end + 8
-	end = start + 2*count
-	if end+70 > uint64(len(data)) {
-		return 0, fmt.Errorf("%w: ICC description Unicode range", ErrInvalid)
-	}
-	if count != 0 {
-		if binary.BigEndian.Uint16(data[end-2:]) != 0 {
-			return 0, fmt.Errorf("%w: ICC description Unicode termination", ErrInvalid)
-		}
-		if err := v.utf16(data[start:end-2], true); err != nil {
-			return 0, err
-		}
-	}
-	scriptCount := int(data[end+2])
-	if scriptCount > 67 || scriptCount != 0 && data[end+3+uint64(scriptCount)-1] != 0 {
-		return 0, fmt.Errorf("%w: ICC ScriptCode description", ErrInvalid)
-	}
-	return end + 70, nil
-}
-
-// localized 检查mluc记录和UTF-16BE存储，允许记录共享字符串及扩展记录步长
-// 入参: data 从mluc类型起始处开始的字节
-// 返回: uint64 已引用数据的结束位置, error 格式、资源或取消错误
-func (v *iccMetadataValidator) localized(data []byte) (uint64, error) {
-	if err := iccMetadataType(data, "mluc"); err != nil {
-		return 0, err
-	}
-	if len(data) < 16 {
-		return 0, fmt.Errorf("%w: ICC localized header", ErrInvalid)
-	}
-	count, stride := uint64(binary.BigEndian.Uint32(data[8:])), uint64(binary.BigEndian.Uint32(data[12:]))
-	if count == 0 {
-		return 16, nil
-	}
-	if stride < 12 || 16+count*stride > uint64(len(data)) {
-		return 0, fmt.Errorf("%w: ICC localized records", ErrInvalid)
-	}
-	end := 16 + count*stride
-	used := end
-	checked := make(map[iccTag]bool)
-	for i := uint64(0); i < count; i++ {
-		if err := v.step(1); err != nil {
-			return 0, err
-		}
-		row := data[16+i*stride:]
-		if row[0] < 'a' || row[0] > 'z' || row[1] < 'a' || row[1] > 'z' || (row[2] != 0 || row[3] != 0) && (row[2] < 'A' || row[2] > 'Z' || row[3] < 'A' || row[3] > 'Z') {
-			return 0, fmt.Errorf("%w: ICC localized language or region", ErrInvalid)
-		}
-		rangeKey := iccTag{offset: binary.BigEndian.Uint32(row[8:]), size: binary.BigEndian.Uint32(row[4:])}
-		start, size := uint64(rangeKey.offset), uint64(rangeKey.size)
-		if size%2 != 0 || start < end || start+size > uint64(len(data)) {
-			return 0, fmt.Errorf("%w: ICC localized string range", ErrInvalid)
-		}
-		used = max(used, start+size)
-		if checked[rangeKey] {
-			continue
-		}
-		if err := v.utf16(data[start:start+size], false); err != nil {
-			return 0, err
-		}
-		if len(checked) < iccMetadataCacheEntries {
-			checked[rangeKey] = true
-		}
-	}
-	return used, nil
-}
-
-// utf16 按码元长度检查UTF-16BE及代理对，不分配解码副本
-// 入参: data 字符串字节，不含v2描述的终止符, nonzero 是否禁止字段内部出现零码元
-// 返回: error 编码、资源或取消错误
-func (v *iccMetadataValidator) utf16(data []byte, nonzero bool) error {
-	if len(data)%2 != 0 {
-		return fmt.Errorf("%w: ICC Unicode byte length", ErrInvalid)
-	}
-	checkpoint := 0
-	for i := 0; i < len(data); i += 2 {
-		if i >= checkpoint {
-			if err := v.step(uint64(min(1024, len(data)-i))); err != nil {
-				return err
-			}
-			checkpoint = i + 1024
-		}
-		value := binary.BigEndian.Uint16(data[i:])
-		if nonzero && value == 0 {
-			return fmt.Errorf("%w: ICC embedded Unicode terminator", ErrInvalid)
-		}
-		if value >= 0xd800 && value <= 0xdbff {
-			if i+4 > len(data) {
-				return fmt.Errorf("%w: ICC Unicode surrogate", ErrInvalid)
-			}
-			next := binary.BigEndian.Uint16(data[i+2:])
-			if next < 0xdc00 || next > 0xdfff {
-				return fmt.Errorf("%w: ICC Unicode surrogate", ErrInvalid)
-			}
-			i += 2
-		} else if value >= 0xdc00 && value <= 0xdfff {
-			return fmt.Errorf("%w: ICC Unicode surrogate", ErrInvalid)
-		}
-	}
-	return nil
-}
-
-// sequence 检查配置文件序列及逐项内嵌的制造商、型号描述
-// 入参: data 序列标签, major ICC主版本
-// 返回: error 格式、能力、资源或取消错误
-func (v *iccMetadataValidator) sequence(data []byte, major uint32) error {
-	if err := iccMetadataType(data, "pseq"); err != nil {
-		return err
-	}
-	if len(data) < 12 {
-		return fmt.Errorf("%w: ICC sequence header", ErrInvalid)
-	}
-	count := uint64(binary.BigEndian.Uint32(data[8:]))
-	minimum := uint64(52)
-	if major == 2 {
-		minimum = 202
-	}
-	if count > uint64(len(data)-12)/minimum {
-		return fmt.Errorf("%w: ICC sequence count", ErrInvalid)
-	}
-	position := uint64(12)
-	for range count {
-		if err := v.step(1); err != nil {
-			return err
-		}
-		if position+20 > uint64(len(data)) {
-			return fmt.Errorf("%w: ICC sequence entry", ErrInvalid)
-		}
-		position += 20
-		for range 2 {
-			var used uint64
-			var err error
-			if major == 2 {
-				used, err = v.description(data[position:])
-			} else {
-				used, err = v.localized(data[position:])
-			}
-			if err != nil {
-				return err
-			}
-			position += used
-		}
-	}
-	if position != uint64(len(data)) {
-		return fmt.Errorf("%w: ICC sequence size", ErrInvalid)
-	}
-	return nil
 }
 
 // iccMetadataAdaptation 检查九元素定点矩阵，并按v4要求精确判定其可逆性
@@ -4256,62 +3337,6 @@ func prepareICCTargetDirection(t *iccTargetTransform, ctx context.Context) (*icc
 	return t, checkContext(ctx)
 }
 
-// fromXYZ 将物理XYZ编码为目标设备分量，支持最多十五通道、绝对色度及浮点B2D管线
-// 入参: xyz D50连接空间值，绝对意图时为绝对色度
-// 返回: [iccMaxChannels]float64 前profile.channels项有效, error 非有限输入或转换错误
-func (t *iccTargetTransform) fromXYZ(xyz [3]float64) ([iccMaxChannels]float64, error) {
-	if !finite3(xyz[0], xyz[1], xyz[2]) {
-		return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC target PCS value", ErrInvalid)
-	}
-	if t.intent == 3 && !t.absolutePCS && t.white != iccPCSWhite {
-		for axis := range 3 {
-			xyz[axis] *= iccPCSWhite[axis] / t.white[axis]
-		}
-	}
-	if !finite3(xyz[0], xyz[1], xyz[2]) {
-		return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC target white adaptation", ErrLimit)
-	}
-	if t.pipeline != nil {
-		input := xyz
-		if t.pipeline.floating {
-			if t.profile.pcs == "Lab " {
-				input = iccXYZToLab(xyz)
-			}
-		} else if t.profile.pcs == "XYZ " {
-			for axis := range 3 {
-				input[axis] *= 32768.0 / 65535
-			}
-		} else {
-			lab := iccXYZToLab(xyz)
-			input = [3]float64{lab[0] / 100, (lab[1] + 128) / 255, (lab[2] + 128) / 255}
-			if t.pipeline.legacyLab {
-				input = [3]float64{lab[0] * 65280 / (100 * 65535), (lab[1] + 128) * 256 / 65535, (lab[2] + 128) * 256 / 65535}
-			}
-		}
-		if !finite3(input[0], input[1], input[2]) {
-			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC target PCS encoding range", ErrLimit)
-		}
-		return t.pipeline.evaluate(input[:])
-	}
-	var result [iccMaxChannels]float64
-	if t.gray {
-		value := xyz[1] / iccPCSWhite[1]
-		if t.profile.pcs == "Lab " {
-			value = iccXYZToLab(xyz)[0] / 100
-		}
-		result[0] = inverseICCCurve(t.inverse[0], value)
-	} else {
-		linear := iccMatrixColor(t.matrix, xyz)
-		if !finite3(linear[0], linear[1], linear[2]) {
-			return result, fmt.Errorf("%w: ICC inverse matrix range", ErrLimit)
-		}
-		for axis := range 3 {
-			result[axis] = inverseICCCurve(t.inverse[axis], linear[axis])
-		}
-	}
-	return result, nil
-}
-
 // iccXYZToLab 按D50参考白点计算物理CIELAB，不提前裁剪连接空间
 // 入参: xyz 有限物理XYZ
 // 返回: [3]float64 物理L、a、b分量
@@ -4443,6 +3468,326 @@ func prepareICCTransform(profile *iccProfile, intent uint32) (*iccTransform, err
 	return t, nil
 }
 
+// iccLabToXYZ 按CIE有理数阈值还原D50参考白点的CIELAB，不提前裁剪a和b
+// 入参: lab 物理L、a、b分量
+// 返回: [3]float64 D50条件XYZ
+func iccLabToXYZ(lab [3]float64) [3]float64 {
+	y := (lab[0] + 16) / 116
+	values := [3]float64{y + lab[1]/500, y, y - lab[2]/200}
+	for i, value := range values {
+		if value > 6.0/29 {
+			values[i] = value * value * value
+		} else {
+			values[i] = (value - 4.0/29) * (108.0 / 841)
+		}
+		values[i] *= iccPCSWhite[i]
+	}
+	return values
+}
+
+// iccMatrixColor 计算三通道矩阵乘积，不裁剪色彩空间或量化中间分量
+// 入参: matrix 行优先矩阵, color 三通道颜色
+// 返回: [3]float64 矩阵结果
+func iccMatrixColor(matrix [9]float64, color [3]float64) [3]float64 {
+	return [3]float64{
+		matrix[0]*color[0] + matrix[1]*color[1] + matrix[2]*color[2],
+		matrix[3]*color[0] + matrix[4]*color[1] + matrix[5]*color[2],
+		matrix[6]*color[0] + matrix[7]*color[1] + matrix[8]*color[2],
+	}
+}
+
+// iccDisplayD65Matrix 计算D65参考白XYZ到线性sRGB的直接转换矩阵
+// 返回: [9]float64 D65条件XYZ至线性sRGB的行优先矩阵
+func iccDisplayD65Matrix() [9]float64 {
+	white := [3]float64{0.3127 / 0.3290, 1, (1 - 0.3127 - 0.3290) / 0.3290}
+	primaries := [9]float64{0.64 / 0.33, 0.30 / 0.60, 0.15 / 0.06, 1, 1, 1, (1 - 0.64 - 0.33) / 0.33, (1 - 0.30 - 0.60) / 0.60, (1 - 0.15 - 0.06) / 0.06}
+	inversePrimaries, _ := iccInverseMatrix(primaries)
+	scale := iccMatrixColor(inversePrimaries, white)
+	for row := range 3 {
+		for column := range 3 {
+			primaries[row*3+column] *= scale[column]
+		}
+	}
+	display, _ := iccInverseMatrix(primaries)
+	return display
+}
+
+// iccDisplayMatrix 按Bradford色度适应计算D50连接空间到线性sRGB的显示矩阵
+// 返回: [9]float64 D50条件XYZ至线性sRGB的行优先矩阵
+func iccDisplayMatrix() [9]float64 {
+	white := [3]float64{0.3127 / 0.3290, 1, (1 - 0.3127 - 0.3290) / 0.3290}
+	display := iccDisplayD65Matrix()
+	coneSource, coneTarget := iccMatrixColor(cicpBradford, iccPCSWhite), iccMatrixColor(cicpBradford, white)
+	adapt := cicpBradford
+	for row := range 3 {
+		for column := range 3 {
+			adapt[row*3+column] *= coneTarget[row] / coneSource[row]
+		}
+	}
+	combined := cicpMulMatrix3(cicpBradfordInverse, adapt)
+	return cicpMulMatrix3(display, combined)
+}
+
+// String 返回源色彩空间的文本表示
+// 返回: string 色彩空间名称
+func (s ColorSpace) String() string {
+	switch s {
+	case ColorUnknown:
+		return "Unknown"
+	case ColorSRGB:
+		return "sRGB"
+	case ColorScRGB:
+		return "scRGB"
+	case ColorContext:
+		return "ContextColor"
+	default:
+		return fmt.Sprintf("ColorSpace(%d)", s)
+	}
+}
+
+// NewColorResolver 创建绑定当前阅读器的并发安全有界ICC缓存颜色解析器
+// 返回: *ColorResolver 可跨页高频复用的颜色解析器
+func (r *Reader) NewColorResolver() *ColorResolver {
+	return &ColorResolver{
+		reader:     r,
+		entries:    make(map[string]*colorResolverEntry),
+		maxEntries: colorResolverMaxProfiles,
+	}
+}
+
+// ResolveColor 解析sRGB、scRGB及含ICC配置的ContextColor，支持按意图、负片及灰度黑白打印策略转换
+// 源为四通道CMYK配置且未启用反相或灰度单色转换时在CMYK保留原始源分量并置HasCMYK为真
+// 入参: ctx 取消Context，nil采用Background, basePart 源部件包根URI, value 待解析颜色, opts 色彩解析选项，nil采用默认值
+// 返回: ResolvedColor 解析后的多空间颜色结果, error 状态、参数、部件、配置、转换或取消错误
+func (r *Reader) ResolveColor(ctx context.Context, basePart string, value Color, opts *ColorResolveOptions) (ResolvedColor, error) {
+	return r.resolveColorWithCache(ctx, basePart, value, opts, nil)
+}
+
+// resolveColorWithCache 共用颜色解析管线，支持可选有界ICC缓存并填充专色与设备分量元数据
+// 入参: ctx 取消Context，nil采用Background, basePart 源部件包根URI, value 待解析颜色, opts 色彩解析选项, cache 可选有界缓存
+// 返回: ResolvedColor 解析后的多空间颜色结果, error 状态、参数、部件、配置、转换或取消错误
+func (r *Reader) resolveColorWithCache(ctx context.Context, basePart string, value Color, opts *ColorResolveOptions, cache *ColorResolver) (ResolvedColor, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return ResolvedColor{}, err
+	}
+	if err := r.readLock(); err != nil {
+		return ResolvedColor{}, err
+	}
+	defer r.mu.RUnlock()
+	var cfg ColorResolveOptions
+	if opts != nil {
+		cfg = *opts
+	}
+	if cfg.Intent > IntentAbsoluteColorimetric || cfg.PrintColor > PrintColorMonochrome {
+		return ResolvedColor{}, fmt.Errorf("%w: color resolve options", ErrInvalid)
+	}
+	if value.Space != ColorContext {
+		return resolveLocalColor(value, cfg)
+	}
+	if !finite1(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
+		return ResolvedColor{}, fmt.Errorf("%w: invalid color alpha", ErrInvalid)
+	}
+	for _, component := range value.Components {
+		if !finite1(component) {
+			return ResolvedColor{}, fmt.Errorf("%w: non-finite color component", ErrInvalid)
+		}
+	}
+	result := ResolvedColor{
+		Space: value.Space,
+		Alpha: value.Alpha,
+	}
+	sourceBase := basePart
+	if sourceBase == "" && strings.HasPrefix(value.ProfileURI, "/") {
+		sourceBase = "/"
+	}
+	part, err := resolvePart(sourceBase, value.ProfileURI)
+	if err != nil {
+		return ResolvedColor{}, err
+	}
+	iccIntent := uint32(1)
+	if cfg.Intent != IntentDefault {
+		iccIntent = uint32(cfg.Intent - 1)
+	}
+	key := strings.ToLower(part)
+	var profile *iccProfile
+	var transform *iccTransform
+	if cache != nil {
+		profile, transform = cache.lookup(key, iccIntent)
+	}
+	if profile == nil {
+		if r.colorCache != nil && r.pkg.beforeRead == nil && r.pkg.open == nil && r.pkg.cache == nil {
+			entry, loadErr := r.colorCache.loadPart(ctx, r.pkg, part, -1)
+			if loadErr != nil {
+				return ResolvedColor{}, wrapPartError(part, "", loadErr)
+			}
+			if entry.profileErr != nil {
+				return ResolvedColor{}, wrapPartError(part, "", entry.profileErr)
+			}
+			profile = entry.profile
+			if transform == nil {
+				transform, err = r.colorCache.transform(entry.key, profile, iccIntent)
+				if err != nil {
+					return ResolvedColor{}, wrapPartError(part, "", err)
+				}
+				if cache != nil {
+					cache.store(key, iccIntent, profile, transform)
+				}
+			}
+		} else {
+			media, err := r.pkg.contentType(part)
+			if err != nil {
+				return ResolvedColor{}, wrapPartError(part, "", err)
+			}
+			if !requiredResourceMedia(requiredProfile, media) {
+				return ResolvedColor{}, wrapPartError(part, "", fmt.Errorf("%w: color profile content type %q", ErrInvalid, media))
+			}
+			data, err := r.pkg.readPartContext(ctx, part)
+			if err != nil {
+				return ResolvedColor{}, wrapPartError(part, "", err)
+			}
+			profile, err = parseICCProfile(data)
+			if err != nil {
+				return ResolvedColor{}, wrapPartError(part, "", err)
+			}
+		}
+	}
+	if transform == nil {
+		transform, err = prepareICCTransform(profile, iccIntent)
+		if err != nil {
+			return ResolvedColor{}, wrapPartError(part, "", err)
+		}
+		if cache != nil {
+			cache.store(key, iccIntent, profile, transform)
+		}
+	}
+	if len(value.Components) != transform.inputChannels() {
+		return ResolvedColor{}, wrapPartError(part, "", fmt.Errorf("%w: context color channel count", ErrInvalid))
+	}
+	linear, err := transform.linearRGB(value.Components, false)
+	if err != nil {
+		return ResolvedColor{}, wrapPartError(part, "", err)
+	}
+	if err := finalizeResolvedColor(&result, linear, cfg); err != nil {
+		return ResolvedColor{}, err
+	}
+	result.ProfilePart = part
+	result.ProfileSpace = profile.space
+	result.ColorSpace = strings.TrimSpace(profile.space)
+	result.Components = slices.Clone(value.Components)
+	postProcessed := cfg.Negative || cfg.PrintColor == PrintColorGrayscale || cfg.PrintColor == PrintColorMonochrome
+	if profile.class == "nmcl" && len(transform.named) > 0 {
+		if !postProcessed {
+			result.SpotName, result.DeviceComponents, result.SpotColors = resolveICCNamedSpotMetadata(profile.space, transform.named, value.Components)
+		}
+	} else if !postProcessed {
+		result.DeviceComponents = slices.Clone(value.Components)
+	}
+	if profile.space == "CMYK" && profile.class != "nmcl" && len(value.Components) == 4 && !postProcessed {
+		result.CMYK = [4]float64{
+			colorClamp(value.Components[0]),
+			colorClamp(value.Components[1]),
+			colorClamp(value.Components[2]),
+			colorClamp(value.Components[3]),
+		}
+		result.HasCMYK = true
+	}
+	return result, nil
+}
+
+// ResolveColor 经有界ICC缓存解析sRGB、scRGB或ContextColor，避免重复读取和构建同一配置文件变换
+// 入参: ctx 取消Context，nil采用Background, basePart 源部件包根URI, value 待解析颜色, opts 色彩解析选项，nil采用默认值
+// 返回: ResolvedColor 解析后的多空间颜色及专色元数据, error 状态、参数、部件、配置、转换、关闭或取消错误
+func (c *ColorResolver) ResolveColor(ctx context.Context, basePart string, value Color, opts *ColorResolveOptions) (ResolvedColor, error) {
+	if c == nil {
+		return ResolvedColor{}, fmt.Errorf("%w: color resolver has no reader", ErrInvalid)
+	}
+	if c.view != nil {
+		r, resolveCtx, cleanup, err := c.view.prepareCall(ctx)
+		if err != nil {
+			return ResolvedColor{}, err
+		}
+		defer cleanup()
+		return r.resolveColorWithCache(resolveCtx, basePart, value, opts, c)
+	}
+	if c.reader == nil {
+		return ResolvedColor{}, fmt.Errorf("%w: color resolver has no reader", ErrInvalid)
+	}
+	return c.reader.resolveColorWithCache(ctx, basePart, value, opts, c)
+}
+
+// lookup 在读锁下查询已缓存的ICC配置及对应意图变换
+// 入参: key 规范化小写部件名, intent ICC意图编号（0至3）
+// 返回: *iccProfile 缓存配置，未命中为nil, *iccTransform 缓存变换，未命中为nil
+func (c *ColorResolver) lookup(key string, intent uint32) (*iccProfile, *iccTransform) {
+	c.mu.RLock()
+	entry := c.entries[key]
+	if entry == nil {
+		c.mu.RUnlock()
+		return nil, nil
+	}
+	profile := entry.profile
+	transform := entry.transforms[intent]
+	c.mu.RUnlock()
+	return profile, transform
+}
+
+// store 在写锁下写入已解析ICC配置与对应意图变换，超出条目上限时按先进先出淘汰最旧项
+// 入参: key 规范化小写部件名, intent ICC意图编号（0至3）, profile 已解析配置, transform 已准备变换
+func (c *ColorResolver) store(key string, intent uint32, profile *iccProfile, transform *iccTransform) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.entries[key]
+	if entry == nil {
+		for len(c.entries) >= c.maxEntries && len(c.order) > 0 {
+			oldest := c.order[0]
+			copy(c.order, c.order[1:])
+			c.order[len(c.order)-1] = ""
+			c.order = c.order[:len(c.order)-1]
+			delete(c.entries, oldest)
+		}
+		entry = &colorResolverEntry{profile: profile}
+		c.entries[key] = entry
+		c.order = append(c.order, key)
+	}
+	entry.transforms[intent] = transform
+}
+
+// validate 检查工作颜色的有限性及透明色契约，不裁剪扩展RGB分量
+// 返回: error 非法数值或未支持的零alpha发光分量错误
+func (c renderColor) validate() error {
+	if !finite4(c.r, c.g, c.b, c.a) || c.a < 0 || c.a > 1 {
+		return fmt.Errorf("%w: invalid compositor color", ErrInvalid)
+	}
+	if c.a == 0 && (c.r != 0 || c.g != 0 || c.b != 0) {
+		return fmt.Errorf("%w: nonzero premultiplied color with zero alpha", ErrUnsupported)
+	}
+	return nil
+}
+
+// inputChannels 取得转换所需分量数，命名色色调数量独立于可选设备坐标数量
+// 返回: int 源分量数
+func (t *iccTransform) inputChannels() int {
+	if len(t.named) != 0 {
+		return len(t.named)
+	}
+	return t.profile.channels
+}
+
+// namedXYZ 按相对白点的XYZ分量积混合命名色，单色按色调线性稀释
+// 入参: input 各命名色的色调
+// 返回: [3]float64 显示近似XYZ
+func (t *iccTransform) namedXYZ(input []float64) [3]float64 {
+	result := iccPCSWhite
+	for i, color := range t.named {
+		tint := colorClamp(input[i])
+		for axis := range 3 {
+			result[axis] *= 1 - tint + tint*color.xyz[axis]/iccPCSWhite[axis]
+		}
+	}
+	return result
+}
+
 // toXYZ 将源分量转换为物理XYZ，区分现代和传统Lab编码及绝对色度白点，可选对矩阵及灰阶TRC启用无裁剪扩展外推
 // 入参: input 源设备的颜色分量, extended 是否对TRC启用扩展范围外推
 // 返回: [3]float64 D50条件XYZ, error 输入、计算或能力错误
@@ -4537,62 +3882,737 @@ func (t *iccTransform) linearRGB(input []float64, extended bool) ([3]float64, er
 	return iccMatrixColor(iccPCSDisplayMatrix, xyz), nil
 }
 
-// iccLabToXYZ 按CIE有理数阈值还原D50参考白点的CIELAB，不提前裁剪a和b
-// 入参: lab 物理L、a、b分量
-// 返回: [3]float64 D50条件XYZ
-func iccLabToXYZ(lab [3]float64) [3]float64 {
-	y := (lab[0] + 16) / 116
-	values := [3]float64{y + lab[1]/500, y, y - lab[2]/200}
-	for i, value := range values {
-		if value > 6.0/29 {
-			values[i] = value * value * value
+// evaluate 按ICC单位定义域求值并裁剪输出，不将gamma误解释为其倒数
+// 入参: value 有限输入分量
+// 返回: float64 单位区间输出, error 非实数函数或输入错误
+func (c iccCurve) evaluate(value float64) (float64, error) {
+	if !finite1(value) {
+		return 0, fmt.Errorf("%w: ICC curve input", ErrInvalid)
+	}
+	value = colorClamp(value)
+	var result float64
+	switch c.kind {
+	case iccCurveIdentity:
+		return value, nil
+	case iccCurveGamma:
+		result = math.Pow(value, c.parameters[0])
+	case iccCurveSampled:
+		if c.precision != 1 && c.precision != 2 {
+			return 0, fmt.Errorf("%w: ICC curve sample precision", ErrInvalid)
+		}
+		count := len(c.values) / c.precision
+		if count < 2 {
+			return 0, fmt.Errorf("%w: ICC sampled curve", ErrInvalid)
+		}
+		position := value * float64(count-1)
+		index := min(int(position), count-2)
+		fraction := position - float64(index)
+		var a, b float64
+		if c.precision == 1 {
+			a, b = float64(c.values[index])/255, float64(c.values[index+1])/255
 		} else {
-			values[i] = (value - 4.0/29) * (108.0 / 841)
+			a, b = float64(binary.BigEndian.Uint16(c.values[2*index:]))/65535, float64(binary.BigEndian.Uint16(c.values[2*index+2:]))/65535
 		}
-		values[i] *= iccPCSWhite[i]
+		result = a*(1-fraction) + b*fraction
+	case iccCurveParametric:
+		p := c.parameters
+		switch c.function {
+		case 0:
+			result = math.Pow(value, p[0])
+		case 1, 2:
+			if value >= -p[2]/p[1] {
+				result = math.Pow(max(0, p[1]*value+p[2]), p[0])
+			}
+			if c.function == 2 {
+				result += p[3]
+			}
+		case 3, 4:
+			if value >= p[4] {
+				result = math.Pow(p[1]*value+p[2], p[0])
+				if c.function == 4 {
+					result += p[5]
+				}
+			} else {
+				result = p[3] * value
+				if c.function == 4 {
+					result += p[6]
+				}
+			}
+		default:
+			return 0, fmt.Errorf("%w: ICC curve function", ErrUnsupported)
+		}
+	default:
+		return 0, fmt.Errorf("%w: ICC curve kind", ErrInvalid)
 	}
-	return values
+	if math.IsNaN(result) {
+		return 0, fmt.Errorf("%w: non-real ICC curve value", ErrInvalid)
+	}
+	return colorClamp(result), nil
 }
 
-// iccMatrixColor 计算三通道矩阵乘积，不裁剪色彩空间或量化中间分量
-// 入参: matrix 行优先矩阵, color 三通道颜色
-// 返回: [3]float64 矩阵结果
-func iccMatrixColor(matrix [9]float64, color [3]float64) [3]float64 {
-	return [3]float64{
-		matrix[0]*color[0] + matrix[1]*color[1] + matrix[2]*color[2],
-		matrix[3]*color[0] + matrix[4]*color[1] + matrix[5]*color[2],
-		matrix[6]*color[0] + matrix[7]*color[1] + matrix[8]*color[2],
+// evaluateExtended 按ICC曲线公式在扩展范围无裁剪求值，采样曲线超出单位区间时沿端点斜率线性外推
+// 入参: value 有限输入分量
+// 返回: float64 无裁剪曲线输出, error 非实数函数或输入错误
+func (c iccCurve) evaluateExtended(value float64) (float64, error) {
+	if !finite1(value) {
+		return 0, fmt.Errorf("%w: ICC curve input", ErrInvalid)
 	}
+	var result float64
+	switch c.kind {
+	case iccCurveIdentity:
+		return value, nil
+	case iccCurveGamma:
+		g := c.parameters[0]
+		if g == 0 {
+			return 1, nil
+		}
+		if g == 1 {
+			return value, nil
+		}
+		result = math.Copysign(math.Pow(math.Abs(value), g), value)
+	case iccCurveSampled:
+		if value >= 0 && value <= 1 {
+			return c.evaluate(value)
+		}
+		if c.precision != 1 && c.precision != 2 {
+			return 0, fmt.Errorf("%w: ICC curve sample precision", ErrInvalid)
+		}
+		count := len(c.values) / c.precision
+		if count < 2 {
+			return 0, fmt.Errorf("%w: ICC sampled curve", ErrInvalid)
+		}
+		if value < 0 {
+			y0, y1 := iccInverseCurveSample(c, 0), iccInverseCurveSample(c, 1)
+			result = y0 + (y1-y0)*float64(count-1)*value
+		} else {
+			y0, y1 := iccInverseCurveSample(c, count-2), iccInverseCurveSample(c, count-1)
+			result = y1 + (y1-y0)*float64(count-1)*(value-1)
+		}
+	case iccCurveParametric:
+		p := c.parameters
+		switch c.function {
+		case 0:
+			if p[0] == 0 {
+				return 1, nil
+			}
+			if p[0] == 1 {
+				return value, nil
+			}
+			result = math.Copysign(math.Pow(math.Abs(value), p[0]), value)
+		case 1, 2:
+			if value >= -p[2]/p[1] {
+				base := p[1]*value + p[2]
+				if p[0] == 0 {
+					result = 1
+				} else if base > 0 {
+					result = math.Pow(base, p[0])
+				}
+			}
+			if c.function == 2 {
+				result += p[3]
+			}
+		case 3, 4:
+			if value >= p[4] {
+				base := p[1]*value + p[2]
+				if p[0] == 0 {
+					result = 1
+				} else if base != 0 || p[0] < 0 {
+					result = math.Pow(base, p[0])
+				}
+				if c.function == 4 {
+					result += p[5]
+				}
+			} else {
+				result = p[3] * value
+				if c.function == 4 {
+					result += p[6]
+				}
+			}
+		default:
+			return 0, fmt.Errorf("%w: ICC curve function", ErrUnsupported)
+		}
+	default:
+		return 0, fmt.Errorf("%w: ICC curve kind", ErrInvalid)
+	}
+	if !finite1(result) {
+		return 0, fmt.Errorf("%w: non-real ICC curve value", ErrInvalid)
+	}
+	return result, nil
 }
 
-// iccDisplayD65Matrix 计算D65参考白XYZ到线性sRGB的直接转换矩阵
-// 返回: [9]float64 D65条件XYZ至线性sRGB的行优先矩阵
-func iccDisplayD65Matrix() [9]float64 {
-	white := [3]float64{0.3127 / 0.3290, 1, (1 - 0.3127 - 0.3290) / 0.3290}
-	primaries := [9]float64{0.64 / 0.33, 0.30 / 0.60, 0.15 / 0.06, 1, 1, 1, (1 - 0.64 - 0.33) / 0.33, (1 - 0.30 - 0.60) / 0.60, (1 - 0.15 - 0.06) / 0.06}
-	inversePrimaries, _ := iccInverseMatrix(primaries)
-	scale := iccMatrixColor(inversePrimaries, white)
-	for row := range 3 {
-		for column := range 3 {
-			primaries[row*3+column] *= scale[column]
+// evaluate 执行有界转换，保留阶段之间的浮点精度且浮点管线不裁剪范围
+// 入参: input 源分量
+// 返回: [iccMaxChannels]float64 目标分量，数量由管线定义, error 输入或阶段错误
+func (p *iccPipeline) evaluate(input []float64) ([iccMaxChannels]float64, error) {
+	if p == nil || len(input) != p.inputs || p.inputs < 1 || p.inputs > iccMaxChannels || p.outputs < 1 || p.outputs > iccMaxChannels {
+		return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC pipeline channels", ErrInvalid)
+	}
+	var values [iccMaxChannels]float64
+	for i, value := range input {
+		if !finite1(value) {
+			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC pipeline input", ErrInvalid)
+		}
+		if p.floating {
+			values[i] = value
+		} else {
+			values[i] = colorClamp(value)
 		}
 	}
-	display, _ := iccInverseMatrix(primaries)
-	return display
+	count := p.inputs
+	for _, stage := range p.stages {
+		switch stage.kind {
+		case iccStageMatrix:
+			if count != 3 {
+				return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC matrix stage channels", ErrInvalid)
+			}
+			original := values
+			for row := range 3 {
+				m := stage.matrix[row*3:]
+				v := m[0]*original[0] + m[1]*original[1] + m[2]*original[2] + stage.matrix[9+row]
+				if !finite1(v) {
+					return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC matrix stage range", ErrLimit)
+				}
+				if p.floating {
+					values[row] = v
+				} else {
+					values[row] = colorClamp(v)
+				}
+			}
+		case iccStageFloatMatrix:
+			if count != stage.inputs || stage.outputs < 1 || stage.outputs > iccMaxChannels || len(stage.floatMatrix) != stage.outputs*stage.inputs+stage.outputs {
+				return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC float matrix stage channels", ErrInvalid)
+			}
+			var next [iccMaxChannels]float64
+			offsetBase := stage.outputs * stage.inputs
+			for row := range stage.outputs {
+				sum := stage.floatMatrix[offsetBase+row]
+				rowBase := row * stage.inputs
+				for col := range stage.inputs {
+					sum += stage.floatMatrix[rowBase+col] * values[col]
+				}
+				if !finite1(sum) {
+					return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC float matrix stage range", ErrLimit)
+				}
+				next[row] = sum
+			}
+			values = next
+			count = stage.outputs
+		case iccStageCurves:
+			if len(stage.curves) != count {
+				return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC curve stage channels", ErrInvalid)
+			}
+			for i, curve := range stage.curves {
+				value, err := curve.evaluate(values[i])
+				if err != nil {
+					return [iccMaxChannels]float64{}, err
+				}
+				values[i] = value
+			}
+		case iccStageSegmentedCurves:
+			if len(stage.segCurves) != count {
+				return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC segmented curve stage channels", ErrInvalid)
+			}
+			for i, curve := range stage.segCurves {
+				value, err := curve.evaluate(values[i])
+				if err != nil {
+					return [iccMaxChannels]float64{}, err
+				}
+				values[i] = value
+			}
+		case iccStageCLUT:
+			var err error
+			values, err = stage.lookup(values[:count])
+			if err != nil {
+				return [iccMaxChannels]float64{}, err
+			}
+			count = stage.outputs
+		default:
+			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC stage kind", ErrInvalid)
+		}
+	}
+	if count != p.outputs {
+		return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC pipeline output channels", ErrInvalid)
+	}
+	return values, nil
 }
 
-// iccDisplayMatrix 按Bradford色度适应计算D50连接空间到线性sRGB的显示矩阵
-// 返回: [9]float64 D50条件XYZ至线性sRGB的行优先矩阵
-func iccDisplayMatrix() [9]float64 {
-	white := [3]float64{0.3127 / 0.3290, 1, (1 - 0.3127 - 0.3290) / 0.3290}
-	display := iccDisplayD65Matrix()
-	coneSource, coneTarget := iccMatrixColor(cicpBradford, iccPCSWhite), iccMatrixColor(cicpBradford, white)
-	adapt := cicpBradford
-	for row := range 3 {
-		for column := range 3 {
-			adapt[row*3+column] *= coneTarget[row] / coneSource[row]
+// lookup 按首通道变化最慢的表布局执行多线性插值，支持八位、十六位及三十二位浮点查找表
+// 入参: input 当前阶段分量
+// 返回: [iccMaxChannels]float64 插值输出, error 布局或参数错误
+func (s iccStage) lookup(input []float64) ([iccMaxChannels]float64, error) {
+	n := len(s.grid)
+	if n < 1 || n > iccMaxChannels || len(input) != n || s.outputs < 1 || s.outputs > iccMaxChannels || s.precision != 1 && s.precision != 2 && s.precision != 4 {
+		return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT layout", ErrInvalid)
+	}
+	var activeFrac [iccMaxChannels]float64
+	var activeStride [iccMaxChannels]int
+	active, baseIndex, cells := 0, 0, s.outputs
+	for i := n - 1; i >= 0; i-- {
+		if s.grid[i] < 2 || cells > len(s.data)/s.precision/s.grid[i] {
+			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT data", ErrInvalid)
+		}
+		curStride := cells
+		cells *= s.grid[i]
+		if !finite1(input[i]) {
+			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT input", ErrInvalid)
+		}
+		position := colorClamp(input[i]) * float64(s.grid[i]-1)
+		low := min(int(position), s.grid[i]-2)
+		frac := position - float64(low)
+		if frac == 0 {
+			baseIndex += low * curStride
+		} else if frac == 1 {
+			baseIndex += (low + 1) * curStride
+		} else {
+			baseIndex += low * curStride
+			activeStride[active] = curStride
+			activeFrac[active] = frac
+			active++
 		}
 	}
-	combined := cicpMulMatrix3(cicpBradfordInverse, adapt)
-	return cicpMulMatrix3(display, combined)
+	var out [iccMaxChannels]float64
+	for corner := 0; corner < 1<<active; corner++ {
+		index, weight := baseIndex, 1.0
+		for i := range active {
+			if corner>>i&1 != 0 {
+				index += activeStride[i]
+				weight *= activeFrac[i]
+			} else {
+				weight *= 1 - activeFrac[i]
+			}
+		}
+		if weight == 0 {
+			continue
+		}
+		for channel := range s.outputs {
+			value := 0.0
+			switch s.precision {
+			case 1:
+				value = float64(s.data[index+channel]) / 255
+			case 2:
+				value = float64(binary.BigEndian.Uint16(s.data[(index+channel)*2:])) / 65535
+			case 4:
+				value = float64(math.Float32frombits(binary.BigEndian.Uint32(s.data[(index+channel)*4:])))
+				if !finite1(value) {
+					return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT float value", ErrInvalid)
+				}
+			}
+			out[channel] += value * weight
+		}
+	}
+	for channel := range s.outputs {
+		if !finite1(out[channel]) {
+			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT output range", ErrLimit)
+		}
+		if s.precision != 4 {
+			out[channel] = colorClamp(out[channel])
+		}
+	}
+	return out, nil
+}
+
+// evaluate 按断点选择所属分段并无裁剪求值
+// 入参: x 有限浮点输入
+// 返回: float64 有限浮点输出, error 输入或求值错误
+func (c iccSegmentedCurve) evaluate(x float64) (float64, error) {
+	if !finite1(x) || len(c.segments) == 0 {
+		return 0, fmt.Errorf("%w: ICC segmented curve input", ErrInvalid)
+	}
+	idx := len(c.segments) - 1
+	for i, bp := range c.breakpoints {
+		if x <= bp {
+			idx = i
+			break
+		}
+	}
+	lo, hi := 0.0, 0.0
+	if idx > 0 && idx < len(c.segments)-1 {
+		lo, hi = c.breakpoints[idx-1], c.breakpoints[idx]
+	}
+	return c.segments[idx].evaluateAt(x, lo, hi)
+}
+
+// evaluateAt 求单个公式段或采样段在指定坐标的值，采样段以左断点延续值作为起点线性插值
+// 入参: x 输入值, lo 采样段左断点, hi 采样段右断点
+// 返回: float64 有限输出值, error 非实数或溢出错误
+func (s iccFloatCurveSegment) evaluateAt(x, lo, hi float64) (float64, error) {
+	var result float64
+	if s.sampled {
+		count := len(s.values) / 4
+		if count == 0 {
+			return 0, fmt.Errorf("%w: ICC sampled curve segment", ErrInvalid)
+		}
+		if hi <= lo || x >= hi {
+			result = float64(math.Float32frombits(binary.BigEndian.Uint32(s.values[(count-1)*4:])))
+		} else if x <= lo {
+			result = s.startValue
+		} else {
+			pos := (x - lo) / (hi - lo) * float64(count)
+			idx := int(pos)
+			if idx >= count {
+				result = float64(math.Float32frombits(binary.BigEndian.Uint32(s.values[(count-1)*4:])))
+			} else {
+				frac := pos - float64(idx)
+				y0 := s.startValue
+				if idx > 0 {
+					y0 = float64(math.Float32frombits(binary.BigEndian.Uint32(s.values[(idx-1)*4:])))
+				}
+				y1 := float64(math.Float32frombits(binary.BigEndian.Uint32(s.values[idx*4:])))
+				result = y0*(1-frac) + y1*frac
+			}
+		}
+	} else {
+		p := s.parameters
+		switch s.function {
+		case 0:
+			result = iccFloatClamp(iccFloatClamp(iccFloatPow(p[1]*x+p[2], p[0])) + p[3])
+		case 1:
+			arg := p[2]*iccFloatClamp(iccFloatPow(x, p[0])) + p[3]
+			if !(arg > iccMinFloat32) {
+				arg = iccMinFloat32
+			} else if math.IsInf(arg, 1) {
+				arg = math.MaxFloat32
+			}
+			result = iccFloatClamp(p[1]*math.Log10(arg) + p[4])
+		case 2:
+			exp := p[2]*x + p[3]
+			var powered float64
+			switch {
+			case exp == 0:
+				powered = 1
+			case p[1] == 0:
+				if exp < 0 {
+					powered = math.MaxFloat32
+				}
+			case p[1] > 0:
+				powered = math.Pow(p[1], exp)
+			case math.Trunc(exp) == exp:
+				powered = math.Pow(p[1], exp)
+			}
+			result = iccFloatClamp(p[0]*iccFloatClamp(powered) + p[4])
+		default:
+			return 0, fmt.Errorf("%w: ICC formula curve function", ErrUnsupported)
+		}
+	}
+	if !finite1(result) {
+		return 0, fmt.Errorf("%w: non-finite ICC segmented curve value", ErrInvalid)
+	}
+	return result, nil
+}
+
+// toLinearSRGB 将归一化源RGB或灰度像素按CICP转换为未裁剪的D65线性scRGB，HDR按100cd/m²归一化
+// 入参: r/g/b 源像素分量, gray 是否为单通道灰度源
+// 返回: [3]float64 线性scRGB三通道
+func (t *imageCICPTransform) toLinearSRGB(r, g, b float64, gray bool) [3]float64 {
+	if gray {
+		g, b = r, r
+	}
+	rgb := [3]float64{
+		(r - t.offset) * t.scale,
+		(g - t.offset) * t.scale,
+		(b - t.offset) * t.scale,
+	}
+	if t.hdr {
+		for i, v := range rgb {
+			rgb[i] = cicpHDRInverseTransfer(v, t.transfer)
+		}
+		scale := 100.0
+		if t.transfer == 18 {
+			rgb = cicpHLGDisplayLight(rgb, t.hlgLuma, t.peakNits)
+			scale = t.peakNits / 100.0
+		}
+		for i := range rgb {
+			rgb[i] *= scale
+		}
+	} else {
+		for i, v := range rgb {
+			rgb[i] = cicpSDRInverseTransfer(v, t.transfer)
+		}
+	}
+	if gray && !t.hdr && t.primaries != 10 {
+		return [3]float64{rgb[0], rgb[0], rgb[0]}
+	}
+	return iccMatrixColor(t.linearMatrix, rgb)
+}
+
+// tag 取得标签的原始只读字节，未定义时返回nil
+// 入参: name 四字节标签标识
+// 返回: []byte 原始标签
+func (p *iccProfile) tag(name string) []byte {
+	tag, ok := p.tags[name]
+	if !ok {
+		return nil
+	}
+	return p.data[uint64(tag.offset) : uint64(tag.offset)+uint64(tag.size)]
+}
+
+// inputChannels 返回ICC配置用于颜色分量校验的输入通道数，命名专色配置取ncl2命名色数量
+// 返回: int 输入通道数
+func (p *iccProfile) inputChannels() int {
+	if p == nil {
+		return 0
+	}
+	if p.class == "nmcl" {
+		if ncl2 := p.tag("ncl2"); len(ncl2) >= 16 {
+			return int(binary.BigEndian.Uint32(ncl2[12:16]))
+		}
+	}
+	return p.channels
+}
+
+// step 检查取消状态并扣除本次检查的工作量
+// 入参: n 本次访问的字节或记录数
+// 返回: error 取消或资源错误
+func (v *iccMetadataValidator) step(n uint64) error {
+	if err := checkContext(v.ctx); err != nil {
+		return err
+	}
+	if n > v.remaining {
+		return fmt.Errorf("%w: ICC metadata work", ErrLimit)
+	}
+	v.remaining -= n
+	return nil
+}
+
+// ascii 检查计入长度的7位ASCII字符串及其末尾终止符
+// 入参: data 字符串字节
+// 返回: error 编码、终止、资源或取消错误
+func (v *iccMetadataValidator) ascii(data []byte) error {
+	if len(data) == 0 || data[len(data)-1] != 0 {
+		return fmt.Errorf("%w: ICC ASCII termination", ErrInvalid)
+	}
+	for i, value := range data[:len(data)-1] {
+		if i%1024 == 0 {
+			if err := v.step(uint64(min(1024, len(data)-1-i))); err != nil {
+				return err
+			}
+		}
+		if value > 127 || value == 0 {
+			return fmt.Errorf("%w: ICC ASCII string", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// description 校验ICCv2描述标签的ASCII、UTF-16BE及ScriptCode字段并返回占用字节数
+// 入参: data 从描述类型起始处开始的字节
+// 返回: uint64 描述占用字节数, error 格式、能力、资源或取消错误
+func (v *iccMetadataValidator) description(data []byte) (uint64, error) {
+	if err := iccMetadataType(data, "desc"); err != nil {
+		return 0, err
+	}
+	if len(data) < 12 {
+		return 0, fmt.Errorf("%w: ICC description count", ErrInvalid)
+	}
+	end := 12 + uint64(binary.BigEndian.Uint32(data[8:]))
+	if end+8 > uint64(len(data)) {
+		return 0, fmt.Errorf("%w: ICC description ASCII range", ErrInvalid)
+	}
+	if err := v.ascii(data[12:end]); err != nil {
+		return 0, err
+	}
+	count := uint64(binary.BigEndian.Uint32(data[end+4:]))
+	start := end + 8
+	end = start + 2*count
+	if end+70 > uint64(len(data)) {
+		return 0, fmt.Errorf("%w: ICC description Unicode range", ErrInvalid)
+	}
+	if count != 0 {
+		if binary.BigEndian.Uint16(data[end-2:]) != 0 {
+			return 0, fmt.Errorf("%w: ICC description Unicode termination", ErrInvalid)
+		}
+		if err := v.utf16(data[start:end-2], true); err != nil {
+			return 0, err
+		}
+	}
+	scriptCount := int(data[end+2])
+	if scriptCount > 67 || scriptCount != 0 && data[end+3+uint64(scriptCount)-1] != 0 {
+		return 0, fmt.Errorf("%w: ICC ScriptCode description", ErrInvalid)
+	}
+	return end + 70, nil
+}
+
+// localized 检查mluc记录和UTF-16BE存储，允许记录共享字符串及扩展记录步长
+// 入参: data 从mluc类型起始处开始的字节
+// 返回: uint64 已引用数据的结束位置, error 格式、资源或取消错误
+func (v *iccMetadataValidator) localized(data []byte) (uint64, error) {
+	if err := iccMetadataType(data, "mluc"); err != nil {
+		return 0, err
+	}
+	if len(data) < 16 {
+		return 0, fmt.Errorf("%w: ICC localized header", ErrInvalid)
+	}
+	count, stride := uint64(binary.BigEndian.Uint32(data[8:])), uint64(binary.BigEndian.Uint32(data[12:]))
+	if count == 0 {
+		return 16, nil
+	}
+	if stride < 12 || 16+count*stride > uint64(len(data)) {
+		return 0, fmt.Errorf("%w: ICC localized records", ErrInvalid)
+	}
+	end := 16 + count*stride
+	used := end
+	checked := make(map[iccTag]bool)
+	for i := uint64(0); i < count; i++ {
+		if err := v.step(1); err != nil {
+			return 0, err
+		}
+		row := data[16+i*stride:]
+		if row[0] < 'a' || row[0] > 'z' || row[1] < 'a' || row[1] > 'z' || (row[2] != 0 || row[3] != 0) && (row[2] < 'A' || row[2] > 'Z' || row[3] < 'A' || row[3] > 'Z') {
+			return 0, fmt.Errorf("%w: ICC localized language or region", ErrInvalid)
+		}
+		rangeKey := iccTag{offset: binary.BigEndian.Uint32(row[8:]), size: binary.BigEndian.Uint32(row[4:])}
+		start, size := uint64(rangeKey.offset), uint64(rangeKey.size)
+		if size%2 != 0 || start < end || start+size > uint64(len(data)) {
+			return 0, fmt.Errorf("%w: ICC localized string range", ErrInvalid)
+		}
+		used = max(used, start+size)
+		if checked[rangeKey] {
+			continue
+		}
+		if err := v.utf16(data[start:start+size], false); err != nil {
+			return 0, err
+		}
+		if len(checked) < iccMetadataCacheEntries {
+			checked[rangeKey] = true
+		}
+	}
+	return used, nil
+}
+
+// utf16 按码元长度检查UTF-16BE及代理对，不分配解码副本
+// 入参: data 字符串字节，不含v2描述的终止符, nonzero 是否禁止字段内部出现零码元
+// 返回: error 编码、资源或取消错误
+func (v *iccMetadataValidator) utf16(data []byte, nonzero bool) error {
+	if len(data)%2 != 0 {
+		return fmt.Errorf("%w: ICC Unicode byte length", ErrInvalid)
+	}
+	checkpoint := 0
+	for i := 0; i < len(data); i += 2 {
+		if i >= checkpoint {
+			if err := v.step(uint64(min(1024, len(data)-i))); err != nil {
+				return err
+			}
+			checkpoint = i + 1024
+		}
+		value := binary.BigEndian.Uint16(data[i:])
+		if nonzero && value == 0 {
+			return fmt.Errorf("%w: ICC embedded Unicode terminator", ErrInvalid)
+		}
+		if value >= 0xd800 && value <= 0xdbff {
+			if i+4 > len(data) {
+				return fmt.Errorf("%w: ICC Unicode surrogate", ErrInvalid)
+			}
+			next := binary.BigEndian.Uint16(data[i+2:])
+			if next < 0xdc00 || next > 0xdfff {
+				return fmt.Errorf("%w: ICC Unicode surrogate", ErrInvalid)
+			}
+			i += 2
+		} else if value >= 0xdc00 && value <= 0xdfff {
+			return fmt.Errorf("%w: ICC Unicode surrogate", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// sequence 检查配置文件序列及逐项内嵌的制造商、型号描述
+// 入参: data 序列标签, major ICC主版本
+// 返回: error 格式、能力、资源或取消错误
+func (v *iccMetadataValidator) sequence(data []byte, major uint32) error {
+	if err := iccMetadataType(data, "pseq"); err != nil {
+		return err
+	}
+	if len(data) < 12 {
+		return fmt.Errorf("%w: ICC sequence header", ErrInvalid)
+	}
+	count := uint64(binary.BigEndian.Uint32(data[8:]))
+	minimum := uint64(52)
+	if major == 2 {
+		minimum = 202
+	}
+	if count > uint64(len(data)-12)/minimum {
+		return fmt.Errorf("%w: ICC sequence count", ErrInvalid)
+	}
+	position := uint64(12)
+	for range count {
+		if err := v.step(1); err != nil {
+			return err
+		}
+		if position+20 > uint64(len(data)) {
+			return fmt.Errorf("%w: ICC sequence entry", ErrInvalid)
+		}
+		position += 20
+		for range 2 {
+			var used uint64
+			var err error
+			if major == 2 {
+				used, err = v.description(data[position:])
+			} else {
+				used, err = v.localized(data[position:])
+			}
+			if err != nil {
+				return err
+			}
+			position += used
+		}
+	}
+	if position != uint64(len(data)) {
+		return fmt.Errorf("%w: ICC sequence size", ErrInvalid)
+	}
+	return nil
+}
+
+// fromXYZ 将物理XYZ编码为目标设备分量，支持最多十五通道、绝对色度及浮点B2D管线
+// 入参: xyz D50连接空间值，绝对意图时为绝对色度
+// 返回: [iccMaxChannels]float64 前profile.channels项有效, error 非有限输入或转换错误
+func (t *iccTargetTransform) fromXYZ(xyz [3]float64) ([iccMaxChannels]float64, error) {
+	if !finite3(xyz[0], xyz[1], xyz[2]) {
+		return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC target PCS value", ErrInvalid)
+	}
+	if t.intent == 3 && !t.absolutePCS && t.white != iccPCSWhite {
+		for axis := range 3 {
+			xyz[axis] *= iccPCSWhite[axis] / t.white[axis]
+		}
+	}
+	if !finite3(xyz[0], xyz[1], xyz[2]) {
+		return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC target white adaptation", ErrLimit)
+	}
+	if t.pipeline != nil {
+		input := xyz
+		if t.pipeline.floating {
+			if t.profile.pcs == "Lab " {
+				input = iccXYZToLab(xyz)
+			}
+		} else if t.profile.pcs == "XYZ " {
+			for axis := range 3 {
+				input[axis] *= 32768.0 / 65535
+			}
+		} else {
+			lab := iccXYZToLab(xyz)
+			input = [3]float64{lab[0] / 100, (lab[1] + 128) / 255, (lab[2] + 128) / 255}
+			if t.pipeline.legacyLab {
+				input = [3]float64{lab[0] * 65280 / (100 * 65535), (lab[1] + 128) * 256 / 65535, (lab[2] + 128) * 256 / 65535}
+			}
+		}
+		if !finite3(input[0], input[1], input[2]) {
+			return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC target PCS encoding range", ErrLimit)
+		}
+		return t.pipeline.evaluate(input[:])
+	}
+	var result [iccMaxChannels]float64
+	if t.gray {
+		value := xyz[1] / iccPCSWhite[1]
+		if t.profile.pcs == "Lab " {
+			value = iccXYZToLab(xyz)[0] / 100
+		}
+		result[0] = inverseICCCurve(t.inverse[0], value)
+	} else {
+		linear := iccMatrixColor(t.matrix, xyz)
+		if !finite3(linear[0], linear[1], linear[2]) {
+			return result, fmt.Errorf("%w: ICC inverse matrix range", ErrLimit)
+		}
+		for axis := range 3 {
+			result[axis] = inverseICCCurve(t.inverse[axis], linear[axis])
+		}
+	}
+	return result, nil
 }

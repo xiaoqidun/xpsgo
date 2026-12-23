@@ -368,10 +368,697 @@ func DefaultPrintRenderOptions() PrintRenderOptions {
 	}
 }
 
+// LayoutPrintWatermark 按外部字体字节计算水印在源页坐标系中的定位矩阵、墨迹包围盒、字形定位与合并矢量轮廓
+// options须提供FontData字节（可选CollectionIndex、ImageableOrigin及Layout回调），同时设置FontURI返回ErrInvalid
+// 入参: ctx 取消Context，nil采用Background, watermark 水印描述, options 外部字体及水印原点配置
+// 返回: *PrintWatermarkLayout 水印矢量布局结果, error 参数、字体、排版、预算或取消错误
+func LayoutPrintWatermark(ctx context.Context, watermark PrintWatermark, options *PrintWatermarkOptions) (*PrintWatermarkLayout, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := validatePrintWatermarkDescriptor(watermark); err != nil {
+		return nil, err
+	}
+	if options == nil {
+		return nil, fmt.Errorf("%w: LayoutPrintWatermark requires FontData", ErrUnsupported)
+	}
+	if options.FontURI != "" && len(options.FontData) > 0 {
+		return nil, fmt.Errorf("%w: watermark options cannot specify both FontURI and FontData", ErrInvalid)
+	}
+	if len(options.FontData) == 0 {
+		if options.FontURI != "" {
+			return nil, fmt.Errorf("%w: LayoutPrintWatermark requires FontData", ErrUnsupported)
+		}
+		if options.FontData != nil {
+			return nil, fmt.Errorf("%w: empty watermark font data", ErrInvalid)
+		}
+		return nil, fmt.Errorf("%w: LayoutPrintWatermark requires FontData", ErrUnsupported)
+	}
+	settings := defaultSceneRenderOptions()
+	settings.context = ctx
+	renderer := newPrintWatermarkRenderer(nil, options, settings)
+	_, layout, err := renderer.materialize("", watermark, true)
+	if err != nil {
+		return nil, err
+	}
+	return layout, nil
+}
+
+// newPrintWatermarkRenderer 创建单次打印操作的水印物化器，不提前校验未使用的配置
+// 入参: r 持有读锁的阅读器, options 显式字体及内容原点配置, settings 绘制预算和取消Context
+// 返回: *printWatermarkRenderer 串行使用且字体缓存不跨请求共享的物化器
+func newPrintWatermarkRenderer(r *Reader, options *PrintWatermarkOptions, settings sceneRenderOptions) *printWatermarkRenderer {
+	fonts := &fontCache{data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: settings.fontBytes, maxFaces: settings.fonts, ctx: settings.context, locked: true}
+	if r != nil {
+		fonts.pkg = r.pkg
+		fonts.reader = r
+	}
+	var configuration *PrintWatermarkOptions
+	if options != nil {
+		copied := *options
+		if options.FontData != nil {
+			copied.FontData = slices.Clone(options.FontData)
+		}
+		configuration = &copied
+	}
+	return &printWatermarkRenderer{fonts: fonts, options: configuration, context: settings.context, glyphs: settings.glyphs, edges: settings.edges, resources: settings.elements, work: settings.work}
+}
+
+// watermarkFontError 在存在包内字体部件时包装为带位置信息的PartError
+// 入参: fontPart 字体部件URI，外部字体为空, err 原始错误
+// 返回: error 包装后的错误
+func watermarkFontError(fontPart string, err error) error {
+	if err == nil || fontPart == "" {
+		return err
+	}
+	return &PartError{Part: fontPart, Element: "Glyphs", Err: err}
+}
+
+// validatePrintWatermarkDescriptor 独立校验公开水印值，不假定其一定来自票据解析器
+// 入参: mark 标量水印描述，字号和原点已换算为内容单位
+// 返回: error 非有限数值、范围、字符或层次错误
+func validatePrintWatermarkDescriptor(mark PrintWatermark) error {
+	if !(finite4(mark.Origin.X, mark.Origin.Y, mark.FontSize, mark.Angle) && finite1(mark.Transparency)) || mark.FontSize <= 0 || mark.Angle < 0 || mark.Angle > 359 || math.Trunc(mark.Angle) != mark.Angle || mark.Transparency < 0 || mark.Transparency > 100 || math.Trunc(mark.Transparency) != mark.Transparency {
+		return fmt.Errorf("%w: watermark numeric descriptor", ErrInvalid)
+	}
+	if mark.Layer != PrintWatermarkOverlay && mark.Layer != PrintWatermarkUnderlay {
+		return fmt.Errorf("%w: watermark layer descriptor", ErrInvalid)
+	}
+	if !utf8.ValidString(mark.Text) || !xmlTextValid(mark.Text) || len(mark.Text) > 4*printWatermarkTextLimit || utf8.RuneCountInString(mark.Text) > printWatermarkTextLimit {
+		return fmt.Errorf("%w: watermark text descriptor", ErrInvalid)
+	}
+	return nil
+}
+
+// preparePrintPageState 单遍校验有效票据并拆解水印、反相、输出色彩、色彩计划与页级分辨率，按需剥离拼版Feature并计算正背面布局
+// 入参: ctx 取消Context, ticket 有效打印票据, config 票据解析配置, page 可选页面头, media 物理介质, opts 拆解与校验策略
+// 返回: preparedPrintPageState 单页打印准备状态, error 票据、特征、布局或取消错误
+func preparePrintPageState(ctx context.Context, ticket *PrintSettings, config printSettingsConfig, page *Page, media PrintMedia, opts printPageStateOptions) (preparedPrintPageState, error) {
+	var state preparedPrintPageState
+	configuration, err := printSettingsOptions(ctx, &config.PrintSettingsOptions)
+	if err != nil {
+		return state, err
+	}
+	if ticket == nil {
+		ticket = &PrintSettings{Version: 1}
+	}
+	model := ticket
+	if opts.stripPrivate {
+		model = printStripPrivateExtensions(model)
+	}
+	validated := model
+	if !opts.validated {
+		validated, err = validatePrintSettingsModel(model, configuration, printDocumentTicket)
+		if err != nil {
+			return state, err
+		}
+	}
+	control := newPrintLayoutSettings(validated, configuration)
+	hasPoster, hasWatermark, hasOutputColor, hasResolution := false, false, false, false
+	for _, element := range validated.Elements {
+		if element.Kind != PrintSettingFeature || !printPublicKeywordSpace(element.Name.Space) {
+			continue
+		}
+		switch element.Name.Local {
+		case "PagePoster":
+			hasPoster = true
+		case "PageWatermark":
+			hasWatermark = true
+		case "PageOutputColor", "PageNegativeImage":
+			hasOutputColor = true
+		case "PageResolution":
+			hasResolution = true
+		}
+	}
+	if opts.stripSinglePoster && hasPoster {
+		count, err := control.poster(int(^uint(0) >> 1))
+		if err != nil {
+			return state, err
+		}
+		if count != 1 {
+			return state, fmt.Errorf("%w: multiple poster sheets require PrintPlan", ErrUnsupported)
+		}
+	}
+	if hasWatermark {
+		state.watermark, err = control.watermark()
+		if err != nil {
+			return state, err
+		}
+	}
+	if hasOutputColor {
+		state.negative, state.outputColor, err = control.printColors()
+		if err != nil {
+			return state, err
+		}
+	}
+	colorPlan, _, err := control.extractColorPlan()
+	if err != nil {
+		if !opts.ignoreColorPlanError || !errors.Is(err, ErrUnsupported) {
+			return state, err
+		}
+		state.colorPlan = nil
+	} else {
+		state.colorPlan = colorPlan
+	}
+	if opts.stripPlanFeatures && hasResolution {
+		res, err := control.resolution()
+		if err != nil {
+			if !opts.ignoreUnsupported || !errors.Is(err, ErrUnsupported) {
+				return state, err
+			}
+		} else {
+			state.resolution = res
+		}
+	}
+	filtered := &PrintSettings{Version: validated.Version, Elements: make([]PrintSetting, 0, len(validated.Elements))}
+	for _, setting := range validated.Elements {
+		if printColorPlanName(setting.Name) && (setting.Kind == PrintSettingFeature || setting.Kind == PrintSettingParameterInit) {
+			continue
+		}
+		if setting.Kind == PrintSettingFeature && printPublicKeywordSpace(setting.Name.Space) {
+			switch setting.Name.Local {
+			case "PageWatermark", "PageOutputColor", "PageNegativeImage":
+				continue
+			case "PagePoster":
+				if opts.stripSinglePoster || opts.stripPlanFeatures {
+					continue
+				}
+			case "JobDigitalSignatureProcessing":
+				if opts.stripSignatures {
+					continue
+				}
+			case "PageResolution":
+				if opts.stripPlanFeatures {
+					for _, child := range setting.Children {
+						if child.Kind == PrintSettingFeature {
+							return state, fmt.Errorf("%w: unhandled print plan subfeature", ErrUnsupported)
+						}
+					}
+					continue
+				}
+			case "JobCollateAllDocuments", "DocumentCollate", "JobPageOrder", "PageForceFrontSide", "JobBindAllDocuments", "DocumentBinding", "JobDuplexAllDocumentsContiguously", "DocumentDuplex", "JobNUpAllDocumentsContiguously", "DocumentNUp":
+				if opts.stripPlanFeatures {
+					for _, child := range setting.Children {
+						if child.Kind != PrintSettingFeature {
+							continue
+						}
+						if setting.Name.Local != "JobNUpAllDocumentsContiguously" && setting.Name.Local != "DocumentNUp" || !printPublicKeywordSpace(child.Name.Space) || child.Name.Local != "PresentationDirection" {
+							return state, fmt.Errorf("%w: unhandled print plan subfeature", ErrUnsupported)
+						}
+					}
+					continue
+				}
+			}
+		}
+		filtered.Elements = append(filtered.Elements, setting)
+	}
+	if opts.stripPlanFeatures {
+		if err := validatePrintLayoutFeatures(filtered, opts.ignoreUnsupported); err != nil {
+			return state, err
+		}
+	}
+	state.settings = filtered
+	if page != nil {
+		if err := state.computeLayout(configuration, page, media, opts.computeBackLayout); err != nil {
+			return state, err
+		}
+	}
+	return state, nil
+}
+
+// printResourceMedia 识别Microsoft两代票据及能力媒体类型，不接受参数或猜测自定义票据
+// 入参: media 不含参数的部件内容类型
+// 返回: bool 是否为已知Microsoft格式, bool 是否为能力文档
+func printResourceMedia(media string) (known bool, capabilities bool) {
+	switch strings.ToLower(media) {
+	case printTicketType, printTicket2Type:
+		return true, false
+	case "application/vnd.ms-printing.printcapabilities+xml", "application/vnd.ms-printschemacapabilities+xml":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+// collectPrintResourceReferences 按标准资源参数与选项路径提取票据或能力模型中的资源引用
+// 入参: ctx 取消Context, document 原模型及用途, options 资源参数，Scope不得与document冲突
+// 返回: []printResourceReference 独立引用位置，失败为nil, error 结构、资源标识、预算或取消错误
+func collectPrintResourceReferences(ctx context.Context, document printResourceDocument, options *PrintSettingsOptions) ([]printResourceReference, error) {
+	configuration, err := printSettingsOptions(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkContext(configuration.context); err != nil {
+		return nil, err
+	}
+	if document.model == nil || document.scope > PrintScopePage || configuration.Scope != PrintScopeUnknown && document.scope != PrintScopeUnknown && configuration.Scope != document.scope {
+		return nil, fmt.Errorf("%w: print resource model or scope", ErrInvalid)
+	}
+	if document.scope == PrintScopeUnknown {
+		document.scope = configuration.Scope
+	}
+	configuration.Scope = document.scope
+	if document.capabilities && document.scope != PrintScopeUnknown {
+		return nil, fmt.Errorf("%w: scope on print capabilities resources", ErrInvalid)
+	}
+	if document.part != "" {
+		if _, err := opcPartName(document.part); err != nil {
+			return nil, err
+		}
+	}
+	c := &printResourceCollector{document: document, options: configuration, nodes: 1, namespaces: map[string]bool{printFrameworkNS: true}, parameters: make(map[xml.Name][]int)}
+	result, err := c.collect()
+	if err != nil {
+		if document.part != "" {
+			err = &PartError{Part: document.part, Err: err}
+		}
+		return nil, err
+	}
+	return result, nil
+}
+
+// printColorPlanSettings 提取标准颜色语义，只有完整验证的设置才从内部执行视图移除
+// 入参: ctx 取消Context, model 有效票据, options 资源参数
+// 返回: *PrintSettings 剩余设置, *PrintColorPlan 独立颜色计划, error 格式或能力错误
+func printColorPlanSettings(ctx context.Context, model *PrintSettings, options *PrintSettingsOptions) (*PrintSettings, *PrintColorPlan, error) {
+	configuration, err := printSettingsOptions(ctx, options)
+	if err != nil {
+		return nil, nil, err
+	}
+	validated, err := validatePrintSettingsModel(model, configuration, printDocumentTicket)
+	if err != nil {
+		return nil, nil, err
+	}
+	plan, present, err := newPrintLayoutSettings(validated, configuration).extractColorPlan()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !present {
+		return model, nil, nil
+	}
+	result := &PrintSettings{Version: validated.Version, Elements: make([]PrintSetting, 0, len(validated.Elements))}
+	for _, value := range validated.Elements {
+		if printColorPlanName(value.Name) && (value.Kind == PrintSettingFeature || value.Kind == PrintSettingParameterInit) {
+			continue
+		}
+		result.Elements = append(result.Elements, value)
+	}
+	return result, plan, nil
+}
+
+// printColorPlanName 识别本执行组解释的公共颜色Feature及标准参数名称
+// 入参: name 展开关键字
+// 返回: bool 是否属于本组
+func printColorPlanName(name xml.Name) bool {
+	if !printPublicKeywordSpace(name.Space) {
+		return false
+	}
+	switch name.Local {
+	case "PageColorManagement", "PageDeviceColorSpaceUsage", "PageICMRenderingIntent", "PageBlendColorSpace", "PageSourceColorProfile", "PageDestinationColorProfile", "PageDeviceColorSpaceProfileURI", "PageBlendColorSpaceICCProfileURI", "PageSourceColorProfileURI", "PageSourceColorProfileEmbedded", "PageDestinationColorProfileURI", "PageDestinationColorProfileEmbedded":
+		return true
+	}
+	return false
+}
+
+// printColorProfileValue 解析包根URI或有界base64，不访问外部资源
+// 入参: value 字符串值, embedded 是否为嵌入数据, remaining 累计数据预算
+// 返回: PrintColorProfile 独立描述, error 类型、URI、编码或预算错误
+func printColorProfileValue(value *PrintValue, embedded bool, remaining *int64) (PrintColorProfile, error) {
+	if value == nil || value.Type != (xml.Name{Space: printValueNS, Local: "string"}) {
+		return PrintColorProfile{}, fmt.Errorf("%w: print color profile string", ErrInvalid)
+	}
+	if !embedded {
+		uri, err := opcPartName(value.Text)
+		if err != nil {
+			return PrintColorProfile{}, err
+		}
+		return PrintColorProfile{URI: uri}, nil
+	}
+	if int64(len(value.Text)) > *remaining {
+		return PrintColorProfile{}, fmt.Errorf("%w: embedded print profile input", ErrLimit)
+	}
+	text := strings.Map(func(r rune) rune {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			return -1
+		}
+		return r
+	}, value.Text)
+	if len(text) == 0 || len(text)%4 != 0 {
+		return PrintColorProfile{}, fmt.Errorf("%w: embedded print profile base64", ErrInvalid)
+	}
+	n := base64.StdEncoding.DecodedLen(len(text))
+	if strings.HasSuffix(text, "==") {
+		n -= 2
+	} else if strings.HasSuffix(text, "=") {
+		n--
+	}
+	if int64(n) > *remaining {
+		return PrintColorProfile{}, fmt.Errorf("%w: embedded print profile bytes", ErrLimit)
+	}
+	data, err := base64.StdEncoding.Strict().DecodeString(text)
+	if err != nil || len(data) == 0 {
+		return PrintColorProfile{}, fmt.Errorf("%w: embedded print profile base64", ErrInvalid)
+	}
+	*remaining -= int64(len(data))
+	return PrintColorProfile{Data: data}, nil
+}
+
+// clonePrintColorPlan 复制颜色描述及嵌入数据，避免副本间共享可变载荷
+// 入参: source 原颜色计划
+// 返回: *PrintColorPlan 独立副本，nil保持nil
+func clonePrintColorPlan(source *PrintColorPlan) *PrintColorPlan {
+	if source == nil {
+		return nil
+	}
+	result := *source
+	result.Device.Data = bytes.Clone(source.Device.Data)
+	result.Source.Data = bytes.Clone(source.Source.Data)
+	result.Destination.Data = bytes.Clone(source.Destination.Data)
+	result.Blend.Data = bytes.Clone(source.Blend.Data)
+	return &result
+}
+
+// printColorTargetEqual 比较两个源页颜色计划是否共享同一目标声明
+// 入参: a, b 两个源页颜色计划
+// 返回: bool 是否可共享同一目标声明
+func printColorTargetEqual(a, b *PrintColorPlan) bool {
+	if a == nil {
+		a = &PrintColorPlan{}
+	}
+	if b == nil {
+		b = &PrintColorPlan{}
+	}
+	overrideA, overrideB := a.DeviceUsage == PrintColorDeviceUsageOverrideDeviceDefault, b.DeviceUsage == PrintColorDeviceUsageOverrideDeviceDefault
+	if a.DestinationMode != b.DestinationMode || overrideA != overrideB {
+		return false
+	}
+	if !strings.EqualFold(a.Destination.URI, b.Destination.URI) || !bytes.Equal(a.Destination.Data, b.Destination.Data) {
+		return false
+	}
+	if overrideA && (!strings.EqualFold(a.Device.URI, b.Device.URI) || !bytes.Equal(a.Device.Data, b.Device.Data)) {
+		return false
+	}
+	return true
+}
+
+// printSideColorTargetEqual 检查已有纸面是否能接受相同目标声明的源页
+// 入参: side 已有纸面, plan 新源页颜色计划
+// 返回: bool 是否可以共面
+func printSideColorTargetEqual(side PrintSide, plan *PrintColorPlan) bool {
+	return len(side.Pages) == 0 || printColorTargetEqual(side.Pages[0].Color, plan)
+}
+
+// releasePrintSurfaceBuffer 将常规尺寸打印表面缓冲归还有界对象池并重置预留计数
+// 入参: buf 不再使用的打印表面缓冲
+func releasePrintSurfaceBuffer(buf *printSurfaceBuffer) {
+	if buf == nil || buf.pixels == nil {
+		return
+	}
+	if cap(buf.pixels) > 0 && cap(buf.pixels) <= printSurfacePoolMax {
+		pooled := buf.pixels[:cap(buf.pixels)]
+		clear(pooled)
+		printSurfacePool.Put(&pooled)
+	}
+	buf.pixels = nil
+	buf.reserved = 0
+}
+
+// allocPrintSurfacePixels 优先从对象池取出并清零打印表面像素切片，超限时独立分配
+// 入参: count 所需像素数
+// 返回: []printNativeColor 已清零像素切片
+func allocPrintSurfacePixels(count int) []printNativeColor {
+	if count <= printSurfacePoolMax {
+		if pooled, ok := printSurfacePool.Get().(*[]printNativeColor); ok && pooled != nil && cap(*pooled) >= count {
+			pixels := (*pooled)[:count]
+			clear(pixels)
+			return pixels
+		}
+	}
+	return make([]printNativeColor, count)
+}
+
+// newRenderPrintColorLinearTable 预计算八位sRGB解码，避免在每个目标像素内重复执行幂运算
+// 返回: [256]float64 按八位通道值索引的有限线性分量表
+func newRenderPrintColorLinearTable() [256]float64 {
+	var result [256]float64
+	for i := range result {
+		result[i] = renderSRGBToLinear(float64(i) / 255)
+	}
+	return result
+}
+
+// validatePrintColor 校验目标页颜色模式与设备、驱动色深组合是否合法
+// 入参: value 目标页颜色设置
+// 返回: error 模式或色深组合错误
+func validatePrintColor(value PrintColor) error {
+	switch value.Mode {
+	case PrintColorOriginal:
+		if value.DeviceBitsPerPixel != 0 || value.DriverBitsPerPixel != 0 {
+			return fmt.Errorf("%w: unspecified print output color has bit depth", ErrInvalid)
+		}
+	case PrintColorPreserve, PrintColorGrayscale, PrintColorMonochrome:
+		if value.DeviceBitsPerPixel < 0 || value.DriverBitsPerPixel < 0 {
+			return fmt.Errorf("%w: print output color bit depth", ErrInvalid)
+		}
+	default:
+		return fmt.Errorf("%w: print output color mode %d", ErrInvalid, value.Mode)
+	}
+	return nil
+}
+
+// renderPrintOutputColor 按目标页颜色模式将非预乘sRGB像素转换为NRGBA并保留alpha通道
+// 入参: value 非预乘八位sRGB像素, mode 目标页颜色模式
+// 返回: color.NRGBA 转换后的像素, error 模式错误
+func renderPrintOutputColor(value color.NRGBA, mode PrintColorMode) (color.NRGBA, error) {
+	switch mode {
+	case PrintColorOriginal, PrintColorPreserve:
+		return value, nil
+	case PrintColorGrayscale, PrintColorMonochrome:
+	default:
+		return color.NRGBA{}, fmt.Errorf("%w: print output color mode %d", ErrInvalid, mode)
+	}
+	luminance := 0.2126*renderPrintColorLinearTable[value.R] + 0.7152*renderPrintColorLinearTable[value.G] + 0.0722*renderPrintColorLinearTable[value.B]
+	var level uint8
+	if mode == PrintColorMonochrome {
+		if luminance >= 0.5 {
+			level = 255
+		}
+	} else {
+		level = uint8(math.Floor(colorClamp(renderLinearToSRGB(luminance))*255 + 0.5))
+	}
+	return color.NRGBA{R: level, G: level, B: level, A: value.A}, nil
+}
+
+// newPrintWorkingSpace 建立明确意图的ICC编码，使用时才准备所需方向
+// 入参: profile ICC，nil采用space, space 内建编码, intent 连接意图, r 场景渲染器
+// 返回: *printWorkingSpace 独立编码, error 方向、表或预算错误
+func newPrintWorkingSpace(profile *iccProfile, space ColorSpace, intent RenderingIntent, r *sceneRenderer) (*printWorkingSpace, error) {
+	result := &printWorkingSpace{profile: profile, space: space, channels: 3, renderer: r}
+	if profile == nil {
+		return result, nil
+	}
+	if err := r.charge(uint64(len(profile.data))); err != nil {
+		return nil, err
+	}
+	if intent == IntentDefault {
+		intent = IntentRelativeColorimetric
+	}
+	result.intent, result.channels = intent, profile.channels
+	result.hash = sha256.Sum256(profile.data)
+	return result, nil
+}
+
+// printWorkingEquivalent 比较混合编码及组输出政策，不以分配地址区分等价源页
+// 入参: a, b 两个混合空间
+// 返回: bool 是否可直接共享混合编码和输出意图
+func printWorkingEquivalent(a, b *printWorkingSpace) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || a.intent != b.intent || a.outputIntent != b.outputIntent || a.channels != b.channels {
+		return false
+	}
+	if a.profile == nil || b.profile == nil {
+		return a.profile == nil && b.profile == nil && a.space == b.space
+	}
+	return a.hash == b.hash
+}
+
+// printWorkingIntent 解析给定混合空间的有效组输出意图，缺省回退至相对色度
+// 入参: working 所选混合编码
+// 返回: RenderingIntent 混合profile意图或页面缺省相对色度
+func printWorkingIntent(working *printWorkingSpace) RenderingIntent {
+	intent := IntentRelativeColorimetric
+	if working != nil && working.intent != IntentDefault {
+		intent = working.intent
+	}
+	if working != nil && working.outputIntent != IntentDefault {
+		intent = working.outputIntent
+	}
+	return intent
+}
+
+// newPrintColorRuntime 验证页面颜色计划和显式设备目标，准备所有实际需要的连接
+// 入参: plan 页面计划, options 设备条件, colors 共用ICC缓存, r 场景渲染器
+// 返回: *printColorRuntime 页面独立政策, error 目标冲突、资源或能力错误
+func newPrintColorRuntime(plan *PrintColorPlan, options *PrintColorOptions, colors *sceneColorCache, r *sceneRenderer) (*printColorRuntime, error) {
+	if plan == nil {
+		plan = &PrintColorPlan{}
+	}
+	if r.options.device == nil {
+		return nil, fmt.Errorf("%w: print color requires explicit device output", ErrUnsupported)
+	}
+	c := &printColorRuntime{plan: plan, options: options, colors: colors, target: r.options.device, format: r.options.format, renderer: r, transforms: make(map[*iccProfile][4]*iccTransform), nativeMatch: make(map[*iccProfile]bool)}
+	if options != nil && options.Override {
+		c.target.printDiagnostic("PrintColor", "explicit device color override enabled")
+	}
+	for _, test := range []struct {
+		value   string
+		allowed []string
+	}{
+		{plan.Management, []string{"", PrintColorManagementNone, PrintColorManagementDevice, PrintColorManagementDriver, PrintColorManagementSystem}},
+		{plan.DeviceUsage, []string{"", PrintColorDeviceUsageMatchToDefault, PrintColorDeviceUsageOverrideDeviceDefault}},
+		{plan.SourceSpace, []string{"", PrintColorSourceSpaceNone, PrintColorSourceSpaceRGB, PrintColorSourceSpaceCMYK}},
+		{plan.DestinationMode, []string{"", PrintColorDestinationModeApplication, PrintColorDestinationModeDriverConfiguration}},
+		{plan.BlendSpace, []string{"", PrintColorBlendSpaceSRGB, PrintColorBlendSpaceScRGB, PrintColorBlendSpaceICCProfile}},
+	} {
+		valid := false
+		for _, name := range test.allowed {
+			if test.value == name {
+				valid = true
+			}
+		}
+		if !valid {
+			return nil, fmt.Errorf("%w: print color plan option", ErrInvalid)
+		}
+	}
+	if plan.Intent > IntentAbsoluteColorimetric {
+		return nil, fmt.Errorf("%w: print color plan intent", ErrInvalid)
+	}
+	if (plan.Source.URI != "" || len(plan.Source.Data) != 0) && plan.SourceSpace != PrintColorSourceSpaceRGB && plan.SourceSpace != PrintColorSourceSpaceCMYK {
+		return nil, fmt.Errorf("%w: print source profile selection", ErrInvalid)
+	}
+	if (plan.Destination.URI != "" || len(plan.Destination.Data) != 0) && plan.DestinationMode != PrintColorDestinationModeApplication {
+		return nil, fmt.Errorf("%w: print destination profile selection", ErrInvalid)
+	}
+	if options != nil {
+		if len(options.NativeProfiles) > colors.maxProfiles || len(options.Colorants) > iccMaxChannels {
+			return nil, fmt.Errorf("%w: print native profile count", ErrLimit)
+		}
+		remaining := r.options.profileBytes
+		for _, data := range options.NativeProfiles {
+			if int64(len(data)) > remaining {
+				return nil, fmt.Errorf("%w: print native profile bytes", ErrLimit)
+			}
+			remaining -= int64(len(data))
+		}
+		seen := make(map[string]bool)
+		for _, name := range options.Colorants {
+			if name == "" || seen[name] {
+				return nil, fmt.Errorf("%w: print device colorant identity", ErrInvalid)
+			}
+			seen[name] = true
+		}
+		if len(options.NativeProfiles) != 0 && (options.Conditions == "" || len(options.Colorants) != c.target.target.profile.channels) {
+			return nil, fmt.Errorf("%w: print native device conditions", ErrInvalid)
+		}
+	}
+	destination, err := c.profileData(plan.Destination)
+	if err != nil {
+		return nil, err
+	}
+	if plan.DestinationMode == PrintColorDestinationModeApplication && destination == nil {
+		return nil, fmt.Errorf("%w: application print destination", ErrUnsupported)
+	}
+	if destination != nil && !bytes.Equal(destination.data, c.target.target.profile.data) && (options == nil || !options.Override) {
+		return nil, fmt.Errorf("%w: explicit and ticket print destination conflict", ErrUnsupported)
+	}
+	if plan.DestinationMode == PrintColorDestinationModeDriverConfiguration && (options == nil || !bytes.Equal(options.Profile, c.target.target.profile.data)) {
+		return nil, fmt.Errorf("%w: unresolved driver color profile", ErrUnsupported)
+	}
+	c.nativeProfile, err = c.profileData(plan.Device)
+	if err != nil {
+		return nil, err
+	}
+	if plan.DeviceUsage == PrintColorDeviceUsageOverrideDeviceDefault && c.nativeProfile != nil && !bytes.Equal(c.nativeProfile.data, c.target.target.profile.data) && (options == nil || !options.Override) {
+		return nil, fmt.Errorf("%w: override device profile target conflict", ErrUnsupported)
+	}
+	c.source, err = c.profileData(plan.Source)
+	if err != nil {
+		return nil, err
+	}
+	if c.source == nil && (plan.SourceSpace == PrintColorSourceSpaceRGB || plan.SourceSpace == PrintColorSourceSpaceCMYK) {
+		return nil, fmt.Errorf("%w: missing print source profile", ErrUnsupported)
+	}
+	if c.nativeProfile == nil && plan.DeviceUsage == PrintColorDeviceUsageOverrideDeviceDefault {
+		return nil, fmt.Errorf("%w: missing device override profile", ErrUnsupported)
+	}
+	if c.source != nil && (plan.SourceSpace == PrintColorSourceSpaceRGB && c.source.space != "RGB " || plan.SourceSpace == PrintColorSourceSpaceCMYK && c.source.space != "CMYK") {
+		return nil, fmt.Errorf("%w: print source profile model", ErrInvalid)
+	}
+	c.device, err = newPrintWorkingSpace(c.target.target.profile, ColorUnknown, IntentRelativeColorimetric, r)
+	if err != nil {
+		return nil, err
+	}
+	c.working = &printWorkingSpace{space: ColorSRGB, channels: 3, intent: c.destinationIntent(nil, false)}
+	if plan.BlendSpace == PrintColorBlendSpaceScRGB {
+		c.working.space = ColorScRGB
+	}
+	if plan.BlendSpace == PrintColorBlendSpaceICCProfile {
+		p, e := c.profileData(plan.Blend)
+		if e != nil {
+			return nil, e
+		}
+		valid := p != nil && p.class == "prtr"
+		for _, name := range []string{"A2B0", "A2B1", "A2B2", "B2A0", "B2A1", "B2A2"} {
+			if p == nil || p.tag(name) == nil {
+				valid = false
+			}
+		}
+		if valid {
+			c.working, err = newPrintWorkingSpace(p, ColorUnknown, RenderingIntent(p.intent+1), r)
+			if err != nil {
+				return nil, err
+			}
+			if plan.Intent != IntentDefault || options != nil && options.Override && c.target.explicitIntent != IntentDefault {
+				c.working.outputIntent = c.destinationIntent(nil, false)
+			}
+		} else {
+			c.target.printDiagnostic("PageBlendColorSpace", "ICC blend profile ignored: output class and six transform tables required")
+		}
+	}
+	return c, nil
+}
+
+// printICCSourceWork 计算源管线每次求值的保守工作权重，包含全部CLUT角点、浮点矩阵与分段曲线
+// 入参: transform 已准备源连接
+// 返回: uint64 本次求值工作量
+func printICCSourceWork(transform *iccTransform) uint64 {
+	work := uint64(64 + transform.inputChannels()*8)
+	if transform.pipeline != nil {
+		for _, stage := range transform.pipeline.stages {
+			switch stage.kind {
+			case iccStageCLUT:
+				work += uint64((1 << len(stage.grid)) * stage.outputs * 2)
+			case iccStageMatrix:
+				work += 24
+			case iccStageFloatMatrix:
+				work += uint64(stage.inputs*stage.outputs+stage.outputs) * 2
+			case iccStageCurves:
+				work += uint64(len(stage.curves) * 4)
+			case iccStageSegmentedCurves:
+				work += uint64(len(stage.segCurves) * 8)
+			}
+		}
+	}
+	return work
+}
+
 // RenderPrint 按有效票据映射页面到物理介质，并同时应用页面边界和可打印区域裁剪
 // 不执行设备约束求解、作业编排、设备色彩管理或通道打包；相关Feature须由上层处理后移除
 // 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的全局页号, options 打印及绘制参数，nil采用默认值
-// 返回: *image.NRGBA 独立打印栅格，错误为nil, error 设置、页面、资源、绘制或取消错误
+// 返回: *image.NRGBA 独立打印栅格，失败为nil, error 设置、页面、资源、绘制或取消错误
 func (r *Reader) RenderPrint(ctx context.Context, pageIndex int, options *PrintRenderOptions) (*image.NRGBA, error) {
 	ctx = normalizeContext(ctx)
 	if err := r.readLock(); err != nil {
@@ -443,76 +1130,6 @@ func (r *Reader) RenderPrintSideDevice(ctx context.Context, side *PrintSide, dev
 	}
 	flush()
 	return result, nil
-}
-
-// LayoutPrintWatermark 按外部字体字节计算水印在源页坐标系中的定位矩阵、墨迹包围盒、字形定位与合并矢量轮廓
-// options须提供FontData字节（可选CollectionIndex、ImageableOrigin及Layout回调），同时设置FontURI返回ErrInvalid
-// 入参: ctx 取消Context，nil采用Background, watermark 水印描述, options 外部字体及水印原点配置
-// 返回: *PrintWatermarkLayout 水印矢量布局结果, error 参数、字体、排版、预算或取消错误
-func LayoutPrintWatermark(ctx context.Context, watermark PrintWatermark, options *PrintWatermarkOptions) (*PrintWatermarkLayout, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if err := validatePrintWatermarkDescriptor(watermark); err != nil {
-		return nil, err
-	}
-	if options == nil {
-		return nil, fmt.Errorf("%w: LayoutPrintWatermark requires FontData", ErrUnsupported)
-	}
-	if options.FontURI != "" && len(options.FontData) > 0 {
-		return nil, fmt.Errorf("%w: watermark options cannot specify both FontURI and FontData", ErrInvalid)
-	}
-	if len(options.FontData) == 0 {
-		if options.FontURI != "" {
-			return nil, fmt.Errorf("%w: LayoutPrintWatermark requires FontData", ErrUnsupported)
-		}
-		if options.FontData != nil {
-			return nil, fmt.Errorf("%w: empty watermark font data", ErrInvalid)
-		}
-		return nil, fmt.Errorf("%w: LayoutPrintWatermark requires FontData", ErrUnsupported)
-	}
-	settings := defaultSceneRenderOptions()
-	settings.context = ctx
-	renderer := newPrintWatermarkRenderer(nil, options, settings)
-	_, layout, err := renderer.materialize("", watermark, true)
-	if err != nil {
-		return nil, err
-	}
-	return layout, nil
-}
-
-// String 返回打印输出色彩模式名称
-// 返回: string 模式名称
-func (m PrintColorMode) String() string {
-	switch m {
-	case PrintColorOriginal:
-		return "Original"
-	case PrintColorPreserve:
-		return "Preserve"
-	case PrintColorGrayscale:
-		return "Grayscale"
-	case PrintColorMonochrome:
-		return "Monochrome"
-	default:
-		return fmt.Sprintf("PrintColorMode(%d)", m)
-	}
-}
-
-// ColorPlan 从已合并打印设置中提取颜色管理计划，不执行设备默认选择或颜色转换
-// 入参: ctx 取消Context，nil采用Background, options 票据解析预算，nil采用默认值
-// 返回: *PrintColorPlan 独立颜色计划，未声明时为nil, error 结构、引用、预算或取消错误
-func (s *PrintSettings) ColorPlan(ctx context.Context, options *PrintSettingsOptions) (*PrintColorPlan, error) {
-	ctx = normalizeContext(ctx)
-	if s == nil {
-		configuration, err := printSettingsOptions(ctx, options)
-		if err != nil {
-			return nil, err
-		}
-		return nil, checkContext(configuration.context)
-	}
-	_, result, err := printColorPlanSettings(ctx, s, options)
-	return result, err
 }
 
 // PrintColorPlan 解析指定源页的有效颜色票据，不执行设备默认选择或颜色转换
@@ -656,6 +1273,39 @@ func (r *Reader) renderPrint(ctx context.Context, pageIndex int, options *PrintR
 	return result, nil
 }
 
+// String 返回打印输出色彩模式名称
+// 返回: string 模式名称
+func (m PrintColorMode) String() string {
+	switch m {
+	case PrintColorOriginal:
+		return "Original"
+	case PrintColorPreserve:
+		return "Preserve"
+	case PrintColorGrayscale:
+		return "Grayscale"
+	case PrintColorMonochrome:
+		return "Monochrome"
+	default:
+		return fmt.Sprintf("PrintColorMode(%d)", m)
+	}
+}
+
+// ColorPlan 从已合并打印设置中提取颜色管理计划，不执行设备默认选择或颜色转换
+// 入参: ctx 取消Context，nil采用Background, options 票据解析预算，nil采用默认值
+// 返回: *PrintColorPlan 独立颜色计划，未声明时为nil, error 结构、引用、预算或取消错误
+func (s *PrintSettings) ColorPlan(ctx context.Context, options *PrintSettingsOptions) (*PrintColorPlan, error) {
+	ctx = normalizeContext(ctx)
+	if s == nil {
+		configuration, err := printSettingsOptions(ctx, options)
+		if err != nil {
+			return nil, err
+		}
+		return nil, checkContext(configuration.context)
+	}
+	_, result, err := printColorPlanSettings(ctx, s, options)
+	return result, err
+}
+
 // scenePart 按严格包内URI加载普通页或辅助页，沿用相同的类型、资源及累计预算校验
 // 入参: part 页面部件URI, budget 本次纸面共用的几何及资源容量
 // 返回: *Page 独立页面, error URI、读取、绑定、必需资源、预算或取消错误
@@ -768,25 +1418,6 @@ func (l *printSideXMLLoader) read(part string, dictionary bool) (*xmlElement, er
 	return root, nil
 }
 
-// newPrintWatermarkRenderer 创建单次打印操作的水印物化器，不提前校验未使用的配置
-// 入参: r 持有读锁的阅读器, options 显式字体及内容原点配置, settings 绘制预算和取消Context
-// 返回: *printWatermarkRenderer 串行使用且字体缓存不跨请求共享的物化器
-func newPrintWatermarkRenderer(r *Reader, options *PrintWatermarkOptions, settings sceneRenderOptions) *printWatermarkRenderer {
-	fonts := &fontCache{data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: settings.fontBytes, maxFaces: settings.fonts}
-	if r != nil {
-		fonts.pkg = r.pkg
-	}
-	var configuration *PrintWatermarkOptions
-	if options != nil {
-		copied := *options
-		if options.FontData != nil {
-			copied.FontData = slices.Clone(options.FontData)
-		}
-		configuration = &copied
-	}
-	return &printWatermarkRenderer{fonts: fonts, options: configuration, context: settings.context, glyphs: settings.glyphs, edges: settings.edges, resources: settings.elements, work: settings.work}
-}
-
 // remainingSettings 将物化水印已消费的字形预算从最终正文绘制预算中扣除
 // 入参: settings 原场景绘制参数，几何物化和最终栅格工作分别计费
 // 返回: sceneRenderOptions 保留色彩及其他设置、使用剩余字形容量的绘制参数
@@ -884,16 +1515,6 @@ func (r *printWatermarkRenderer) loadWatermarkFont(part string) (*fontSource, st
 		return nil, "", err
 	}
 	return source, fontPart, nil
-}
-
-// watermarkFontError 在存在包内字体部件时包装为带位置信息的PartError
-// 入参: fontPart 字体部件URI，外部字体为空, err 原始错误
-// 返回: error 包装后的错误
-func watermarkFontError(fontPart string, err error) error {
-	if err == nil || fontPart == "" {
-		return err
-	}
-	return &PartError{Part: fontPart, Element: "Glyphs", Err: err}
 }
 
 // materialize 完成水印字形布局、墨迹定位与轮廓物化，并按需导出合并几何及源页包围盒
@@ -1102,22 +1723,6 @@ func (r *printWatermarkRenderer) materialize(part string, mark PrintWatermark, w
 		}
 	}
 	return canvas, layout, nil
-}
-
-// validatePrintWatermarkDescriptor 独立校验公开水印值，不假定其一定来自票据解析器
-// 入参: mark 标量水印描述，字号和原点已换算为内容单位
-// 返回: error 非有限数值、范围、字符或层次错误
-func validatePrintWatermarkDescriptor(mark PrintWatermark) error {
-	if !(finite4(mark.Origin.X, mark.Origin.Y, mark.FontSize, mark.Angle) && finite1(mark.Transparency)) || mark.FontSize <= 0 || mark.Angle < 0 || mark.Angle > 359 || math.Trunc(mark.Angle) != mark.Angle || mark.Transparency < 0 || mark.Transparency > 100 || math.Trunc(mark.Transparency) != mark.Transparency {
-		return fmt.Errorf("%w: watermark numeric descriptor", ErrInvalid)
-	}
-	if mark.Layer != PrintWatermarkOverlay && mark.Layer != PrintWatermarkUnderlay {
-		return fmt.Errorf("%w: watermark layer descriptor", ErrInvalid)
-	}
-	if !utf8.ValidString(mark.Text) || !xmlTextValid(mark.Text) || len(mark.Text) > 4*printWatermarkTextLimit || utf8.RuneCountInString(mark.Text) > printWatermarkTextLimit {
-		return fmt.Errorf("%w: watermark text descriptor", ErrInvalid)
-	}
-	return nil
 }
 
 // layout 获取并复制同一字体的簇映射，缺省只按Unicode选择字形而不重塑形
@@ -1532,142 +2137,6 @@ func (r *printWatermarkRenderer) reserveGeometry(edges int) error {
 	return nil
 }
 
-// preparePrintPageState 单遍校验有效票据并拆解水印、反相、输出色彩、色彩计划与页级分辨率，按需剥离拼版Feature并计算正背面布局
-// 入参: ctx 取消Context, ticket 有效打印票据, config 票据解析配置, page 可选页面头, media 物理介质, opts 拆解与校验策略
-// 返回: preparedPrintPageState 单页打印准备状态, error 票据、特征、布局或取消错误
-func preparePrintPageState(ctx context.Context, ticket *PrintSettings, config printSettingsConfig, page *Page, media PrintMedia, opts printPageStateOptions) (preparedPrintPageState, error) {
-	var state preparedPrintPageState
-	configuration, err := printSettingsOptions(ctx, &config.PrintSettingsOptions)
-	if err != nil {
-		return state, err
-	}
-	if ticket == nil {
-		ticket = &PrintSettings{Version: 1}
-	}
-	model := ticket
-	if opts.stripPrivate {
-		model = printStripPrivateExtensions(model)
-	}
-	validated := model
-	if !opts.validated {
-		validated, err = validatePrintSettingsModel(model, configuration, printDocumentTicket)
-		if err != nil {
-			return state, err
-		}
-	}
-	control := newPrintLayoutSettings(validated, configuration)
-	hasPoster, hasWatermark, hasOutputColor, hasResolution := false, false, false, false
-	for _, element := range validated.Elements {
-		if element.Kind != PrintSettingFeature || !printPublicKeywordSpace(element.Name.Space) {
-			continue
-		}
-		switch element.Name.Local {
-		case "PagePoster":
-			hasPoster = true
-		case "PageWatermark":
-			hasWatermark = true
-		case "PageOutputColor", "PageNegativeImage":
-			hasOutputColor = true
-		case "PageResolution":
-			hasResolution = true
-		}
-	}
-	if opts.stripSinglePoster && hasPoster {
-		count, err := control.poster(int(^uint(0) >> 1))
-		if err != nil {
-			return state, err
-		}
-		if count != 1 {
-			return state, fmt.Errorf("%w: multiple poster sheets require PrintPlan", ErrUnsupported)
-		}
-	}
-	if hasWatermark {
-		state.watermark, err = control.watermark()
-		if err != nil {
-			return state, err
-		}
-	}
-	if hasOutputColor {
-		state.negative, state.outputColor, err = control.printColors()
-		if err != nil {
-			return state, err
-		}
-	}
-	colorPlan, _, err := control.extractColorPlan()
-	if err != nil {
-		if !opts.ignoreColorPlanError || !errors.Is(err, ErrUnsupported) {
-			return state, err
-		}
-		state.colorPlan = nil
-	} else {
-		state.colorPlan = colorPlan
-	}
-	if opts.stripPlanFeatures && hasResolution {
-		res, err := control.resolution()
-		if err != nil {
-			if !opts.ignoreUnsupported || !errors.Is(err, ErrUnsupported) {
-				return state, err
-			}
-		} else {
-			state.resolution = res
-		}
-	}
-	filtered := &PrintSettings{Version: validated.Version, Elements: make([]PrintSetting, 0, len(validated.Elements))}
-	for _, setting := range validated.Elements {
-		if printColorPlanName(setting.Name) && (setting.Kind == PrintSettingFeature || setting.Kind == PrintSettingParameterInit) {
-			continue
-		}
-		if setting.Kind == PrintSettingFeature && printPublicKeywordSpace(setting.Name.Space) {
-			switch setting.Name.Local {
-			case "PageWatermark", "PageOutputColor", "PageNegativeImage":
-				continue
-			case "PagePoster":
-				if opts.stripSinglePoster || opts.stripPlanFeatures {
-					continue
-				}
-			case "JobDigitalSignatureProcessing":
-				if opts.stripSignatures {
-					continue
-				}
-			case "PageResolution":
-				if opts.stripPlanFeatures {
-					for _, child := range setting.Children {
-						if child.Kind == PrintSettingFeature {
-							return state, fmt.Errorf("%w: unhandled print plan subfeature", ErrUnsupported)
-						}
-					}
-					continue
-				}
-			case "JobCollateAllDocuments", "DocumentCollate", "JobPageOrder", "PageForceFrontSide", "JobBindAllDocuments", "DocumentBinding", "JobDuplexAllDocumentsContiguously", "DocumentDuplex", "JobNUpAllDocumentsContiguously", "DocumentNUp":
-				if opts.stripPlanFeatures {
-					for _, child := range setting.Children {
-						if child.Kind != PrintSettingFeature {
-							continue
-						}
-						if setting.Name.Local != "JobNUpAllDocumentsContiguously" && setting.Name.Local != "DocumentNUp" || !printPublicKeywordSpace(child.Name.Space) || child.Name.Local != "PresentationDirection" {
-							return state, fmt.Errorf("%w: unhandled print plan subfeature", ErrUnsupported)
-						}
-					}
-					continue
-				}
-			}
-		}
-		filtered.Elements = append(filtered.Elements, setting)
-	}
-	if opts.stripPlanFeatures {
-		if err := validatePrintLayoutFeatures(filtered, opts.ignoreUnsupported); err != nil {
-			return state, err
-		}
-	}
-	state.settings = filtered
-	if page != nil {
-		if err := state.computeLayout(configuration, page, media, opts.computeBackLayout); err != nil {
-			return state, err
-		}
-	}
-	return state, nil
-}
-
 // computeLayout 按已校验且拆解完成的布局票据计算单页物理正面布局及可选的旋转背面布局，不再重复整树校验
 // 入参: config 票据解析配置, page 页面头, media 物理介质, computeBack 是否计算非对称背面布局
 // 返回: error 页面、介质或布局错误
@@ -1698,57 +2167,6 @@ func (s *preparedPrintPageState) computeLayout(config printSettingsConfig, page 
 		}
 	}
 	return nil
-}
-
-// printResourceMedia 识别Microsoft两代票据及能力媒体类型，不接受参数或猜测自定义票据
-// 入参: media 不含参数的部件内容类型
-// 返回: bool 是否为已知Microsoft格式, bool 是否为能力文档
-func printResourceMedia(media string) (known bool, capabilities bool) {
-	switch strings.ToLower(media) {
-	case printTicketType, printTicket2Type:
-		return true, false
-	case "application/vnd.ms-printing.printcapabilities+xml", "application/vnd.ms-printschemacapabilities+xml":
-		return true, true
-	default:
-		return false, false
-	}
-}
-
-// collectPrintResourceReferences 按标准资源参数与选项路径提取票据或能力模型中的资源引用
-// 入参: ctx 取消Context, document 原模型及用途, options 资源参数，Scope不得与document冲突
-// 返回: []printResourceReference 独立引用位置，失败为nil, error 结构、资源标识、预算或取消错误
-func collectPrintResourceReferences(ctx context.Context, document printResourceDocument, options *PrintSettingsOptions) ([]printResourceReference, error) {
-	configuration, err := printSettingsOptions(ctx, options)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkContext(configuration.context); err != nil {
-		return nil, err
-	}
-	if document.model == nil || document.scope > PrintScopePage || configuration.Scope != PrintScopeUnknown && document.scope != PrintScopeUnknown && configuration.Scope != document.scope {
-		return nil, fmt.Errorf("%w: print resource model or scope", ErrInvalid)
-	}
-	if document.scope == PrintScopeUnknown {
-		document.scope = configuration.Scope
-	}
-	configuration.Scope = document.scope
-	if document.capabilities && document.scope != PrintScopeUnknown {
-		return nil, fmt.Errorf("%w: scope on print capabilities resources", ErrInvalid)
-	}
-	if document.part != "" {
-		if _, err := opcPartName(document.part); err != nil {
-			return nil, err
-		}
-	}
-	c := &printResourceCollector{document: document, options: configuration, nodes: 1, namespaces: map[string]bool{printFrameworkNS: true}, parameters: make(map[xml.Name][]int)}
-	result, err := c.collect()
-	if err != nil {
-		if document.part != "" {
-			err = &PartError{Part: document.part, Err: err}
-		}
-		return nil, err
-	}
-	return result, nil
 }
 
 // collect 先校验累计输入规模和Framework，再按原始索引建立参数表及标准引用
@@ -2052,6 +2470,156 @@ func (s *printLayoutSettings) printColors() (bool, PrintColor, error) {
 		return false, PrintColor{}, err
 	}
 	return negative == "Negative", result, checkContext(s.options.context)
+}
+
+// extractColorPlan 在已校验票据模型上直接提取标准颜色计划与是否存在颜色计划声明，不重复整树校验
+// 返回: *PrintColorPlan 独立颜色计划，未声明为nil, bool 是否存在颜色计划相关元素, error 格式、预算或能力错误
+func (s *printLayoutSettings) extractColorPlan() (*PrintColorPlan, bool, error) {
+	p := &PrintColorPlan{}
+	features := []struct {
+		name    string
+		output  *string
+		allowed []string
+	}{
+		{"PageColorManagement", &p.Management, printAllowedColorManagements},
+		{"PageDeviceColorSpaceUsage", &p.DeviceUsage, []string{PrintColorDeviceUsageMatchToDefault, PrintColorDeviceUsageOverrideDeviceDefault}},
+		{"PageBlendColorSpace", &p.BlendSpace, []string{PrintColorBlendSpaceSRGB, PrintColorBlendSpaceScRGB, PrintColorBlendSpaceICCProfile}},
+		{"PageSourceColorProfile", &p.SourceSpace, []string{PrintColorSourceSpaceNone, PrintColorSourceSpaceRGB, PrintColorSourceSpaceCMYK}},
+		{"PageDestinationColorProfile", &p.DestinationMode, []string{PrintColorDestinationModeApplication, PrintColorDestinationModeDriverConfiguration}},
+	}
+	for _, f := range features {
+		option, err := s.leafOption(s.model.Elements, f.name)
+		if err != nil {
+			return nil, false, err
+		}
+		if option == nil {
+			continue
+		}
+		if !printPublicKeywordSpace(option.Name.Space) {
+			return nil, false, fmt.Errorf("%w: private print color option", ErrUnsupported)
+		}
+		if !slices.Contains(f.allowed, option.Name.Local) {
+			return nil, false, fmt.Errorf("%w: print color option %s", ErrUnsupported, option.Name.Local)
+		}
+		*f.output = option.Name.Local
+		var names []string
+		switch f.name {
+		case "PageBlendColorSpace":
+			if p.BlendSpace == PrintColorBlendSpaceICCProfile {
+				names = []string{"URI"}
+			}
+		case "PageSourceColorProfile":
+			if p.SourceSpace != PrintColorSourceSpaceNone {
+				names = []string{"SourceColorProfileURI", "SourceColorProfileEmbedded"}
+			}
+		case "PageDestinationColorProfile":
+			if p.DestinationMode == PrintColorDestinationModeApplication {
+				names = []string{"DestinationColorProfileURI", "DestinationColorProfileEmbedded"}
+			}
+		}
+		if err := printOptionProperties(option, names...); err != nil {
+			return nil, false, err
+		}
+	}
+	intent, err := s.leafOption(s.model.Elements, "PageICMRenderingIntent")
+	if err != nil {
+		return nil, false, err
+	}
+	if intent != nil {
+		if err := printOptionProperties(intent); err != nil {
+			return nil, false, err
+		}
+		if !printPublicKeywordSpace(intent.Name.Space) {
+			return nil, false, fmt.Errorf("%w: private print rendering intent", ErrUnsupported)
+		}
+		switch intent.Name.Local {
+		case "Photographs":
+			p.Intent = IntentPerceptual
+		case "RelativeColorimetric":
+			p.Intent = IntentRelativeColorimetric
+		case "BusinessGraphics":
+			p.Intent = IntentSaturation
+		case "AbsoluteColorimetric":
+			p.Intent = IntentAbsoluteColorimetric
+		default:
+			return nil, false, fmt.Errorf("%w: print rendering intent", ErrUnsupported)
+		}
+	}
+	remaining := min(s.options.Limits.MaxPartBytes, s.options.Limits.MaxMetadataBytes, s.options.Limits.MaxPackageBytes)
+	if value := printParamValue(s.values, "PageDeviceColorSpaceProfileURI"); value != nil {
+		p.Device, err = printColorProfileValue(value, false, &remaining)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	for _, f := range []struct {
+		feature, uri, embedded string
+		output                 *PrintColorProfile
+		selected               bool
+	}{
+		{"PageBlendColorSpace", "URI", "", &p.Blend, p.BlendSpace == PrintColorBlendSpaceICCProfile},
+		{"PageSourceColorProfile", "SourceColorProfileURI", "SourceColorProfileEmbedded", &p.Source, p.SourceSpace == PrintColorSourceSpaceRGB || p.SourceSpace == PrintColorSourceSpaceCMYK},
+		{"PageDestinationColorProfile", "DestinationColorProfileURI", "DestinationColorProfileEmbedded", &p.Destination, p.DestinationMode == PrintColorDestinationModeApplication},
+	} {
+		if !f.selected {
+			continue
+		}
+		if err := checkContext(s.options.context); err != nil {
+			return nil, false, err
+		}
+		option, _, e := s.option(s.model.Elements, f.feature)
+		if e != nil {
+			return nil, false, e
+		}
+		if option == nil {
+			return nil, false, fmt.Errorf("%w: missing print color option %s", ErrInvalid, f.feature)
+		}
+		uri, e := s.scored(option, f.uri)
+		if e != nil {
+			return nil, false, e
+		}
+		var embedded *PrintValue
+		if f.embedded != "" {
+			embedded, e = s.scored(option, f.embedded)
+			if e != nil {
+				return nil, false, e
+			}
+		}
+		if uri == nil && embedded == nil {
+			return nil, false, fmt.Errorf("%w: missing print color profile", ErrUnsupported)
+		}
+		if uri != nil && embedded != nil {
+			return nil, false, fmt.Errorf("%w: ambiguous print color profile", ErrUnsupported)
+		}
+		if uri != nil {
+			*f.output, err = printColorProfileValue(uri, false, &remaining)
+		} else {
+			*f.output, err = printColorProfileValue(embedded, true, &remaining)
+		}
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	present := false
+	for _, value := range s.model.Elements {
+		if printColorPlanName(value.Name) && (value.Kind == PrintSettingFeature || value.Kind == PrintSettingParameterInit) {
+			parameter := strings.HasSuffix(value.Name.Local, "URI") || strings.HasSuffix(value.Name.Local, "Embedded")
+			if parameter != (value.Kind == PrintSettingParameterInit) {
+				return nil, false, fmt.Errorf("%w: print color keyword kind", ErrInvalid)
+			}
+			if parameter && (len(value.Children) == 0 || value.Children[0].Value == nil || value.Children[0].Value.Type != (xml.Name{Space: printValueNS, Local: "string"})) {
+				return nil, false, fmt.Errorf("%w: print color parameter type", ErrInvalid)
+			}
+			present = true
+		}
+	}
+	if err := checkContext(s.options.context); err != nil {
+		return nil, false, err
+	}
+	if !present {
+		return nil, false, nil
+	}
+	return p, true, nil
 }
 
 // vector 保留原始矢量颜色的ICC身份及源页意图
@@ -2415,6 +2983,278 @@ func (c *printColorRuntime) image(brush *Brush, transform Matrix, alphaOnly bool
 	return multi.sample, nil
 }
 
+// filteredVisual 在所选混合空间复用有界视觉积分，不经过RGB或八位中间图像
+// 入参: source 已准备的视觉过滤器
+// 返回: printNativeSample 保留最多十五个分量的积分采样器
+func (c *printColorRuntime) filteredVisual(source *visualBrushFilter) printNativeSample {
+	working := c.working
+	count := (working.channels + 2) / 3
+	var filters [printColorMaxPlanes]visualBrushFilter
+	for plane := range count {
+		filters[plane] = visualBrushFilter{
+			renderer: source.renderer,
+			node:     source.node,
+			inverse:  source.inverse,
+			viewport: source.viewport,
+			width:    source.width,
+			height:   source.height,
+			filterX:  source.filterX,
+			filterY:  source.filterY,
+			pointX:   source.pointX,
+			pointY:   source.pointY,
+			tile:     source.tile,
+			opacity:  source.opacity,
+		}
+		filters[plane].read = func(point, center Point) (renderColor, error) {
+			value, err := c.renderer.samplePrintColorNode(source.node, point, center)
+			if err != nil {
+				return renderColor{}, err
+			}
+			value, err = value.convert(working, c.renderer)
+			if err != nil {
+				return renderColor{}, err
+			}
+			c.renderer.printMixIntent(working, value.intent)
+			var values [3]float64
+			for j := range 3 {
+				if channel := plane*3 + j; channel < working.channels {
+					values[j] = value.value[channel] * value.alpha
+				}
+			}
+			return renderColor{r: values[0], g: values[1], b: values[2], a: value.alpha}, nil
+		}
+	}
+	intent := printWorkingIntent(working)
+	return func(point, center Point) (printNativeColor, error) {
+		result := printNativeColor{space: working, blend: working, intent: intent}
+		for plane := range count {
+			value, err := filters[plane].sample(point, center)
+			if err != nil {
+				return printNativeColor{}, err
+			}
+			result.alpha = value.a
+			if value.a == 0 {
+				continue
+			}
+			for j, component := range [3]float64{value.r, value.g, value.b} {
+				if channel := plane*3 + j; channel < working.channels {
+					result.value[channel] = component / value.a
+				}
+			}
+		}
+		return result, nil
+	}
+}
+
+// profileData 按包根或嵌入数据读取ICC，计入共用的数量和字节预算
+// 入参: ref 票据资源描述
+// 返回: *iccProfile 只读profile，未声明为nil, error 资源或解析错误
+func (c *printColorRuntime) profileData(ref PrintColorProfile) (*iccProfile, error) {
+	if ref.URI != "" && len(ref.Data) != 0 {
+		return nil, fmt.Errorf("%w: ambiguous print profile", ErrInvalid)
+	}
+	if ref.URI != "" {
+		lower := strings.ToLower(ref.URI)
+		if !c.colors.hasCachedProfile(lower) {
+			size, err := c.colors.pkg.partSize(lower)
+			if err != nil {
+				return nil, err
+			}
+			if err := c.renderer.charge(size); err != nil {
+				return nil, err
+			}
+		}
+		return c.colors.profile("/", ref.URI)
+	}
+	if len(ref.Data) == 0 {
+		return nil, nil
+	}
+	key := fmt.Sprintf("#print:%x", sha256.Sum256(ref.Data))
+	return c.colors.cachedProfileData(key, ref.Data, c.renderer.charge)
+}
+
+// native 校验源profile是否匹配当前设备条件与原生ICC清单，并发读写受读写锁保护
+// 入参: profile 颜色profile
+// 返回: bool 是否允许保留原生分量, error 身份比较预算或取消错误
+func (c *printColorRuntime) native(profile *iccProfile) (bool, error) {
+	c.mu.RLock()
+	result, present := c.nativeMatch[profile]
+	c.mu.RUnlock()
+	if present {
+		return result, nil
+	}
+	if profile != nil {
+		work := uint64(len(profile.data))
+		if c.options != nil {
+			for _, data := range c.options.NativeProfiles {
+				work += uint64(len(data))
+			}
+		}
+		if err := c.renderer.charge(work); err != nil {
+			return false, err
+		}
+	}
+	c.mu.Lock()
+	if cached, ok := c.nativeMatch[profile]; ok {
+		c.mu.Unlock()
+		return cached, nil
+	}
+	result = c.matchNative(profile)
+	c.nativeMatch[profile] = result
+	c.mu.Unlock()
+	return result, nil
+}
+
+// matchNative 检查一次完整profile身份，结果由源页运行时缓存
+// 入参: profile 源ICC
+// 返回: bool 是否适用于当前设备条件
+func (c *printColorRuntime) matchNative(profile *iccProfile) bool {
+	if profile == nil || profile.class == "nmcl" || profile.class == "link" || profile.class == "abst" {
+		return false
+	}
+	if c.plan.Management != PrintColorManagementNone && (c.nativeProfile == nil || !bytes.Equal(profile.data, c.nativeProfile.data)) {
+		return false
+	}
+	if c.options == nil || c.options.Conditions == "" || c.device == nil || len(c.options.Colorants) != profile.channels || profile.channels != c.device.channels || profile.space != c.device.profile.space {
+		return false
+	}
+	for _, data := range c.options.NativeProfiles {
+		if bytes.Equal(data, profile.data) {
+			return true
+		}
+	}
+	return false
+}
+
+// sourceIntent 按profile属性、票据及方言缺省决定当前源连接意图
+// 入参: profile 源ICC, raster 是否为图像
+// 返回: RenderingIntent 有效意图
+func (c *printColorRuntime) sourceIntent(profile *iccProfile, raster bool) RenderingIntent {
+	if c.options != nil && c.options.Override && c.target.sourceIntent != IntentDefault {
+		return c.target.sourceIntent
+	}
+	if profile != nil {
+		return RenderingIntent(profile.intent + 1)
+	}
+	if c.plan.Intent != IntentDefault {
+		return c.plan.Intent
+	}
+	if c.format == FormatOpenXPS && raster {
+		return IntentPerceptual
+	}
+	return IntentRelativeColorimetric
+}
+
+// destinationIntent 按页面意图及对象类别决定目标渲染意图
+// 入参: profile 源ICC, raster 是否为图像
+// 返回: RenderingIntent 目标意图
+func (c *printColorRuntime) destinationIntent(profile *iccProfile, raster bool) RenderingIntent {
+	if c.options != nil && c.options.Override && c.target.explicitIntent != IntentDefault {
+		return c.target.explicitIntent
+	}
+	if c.plan.Intent != IntentDefault {
+		return c.plan.Intent
+	}
+	if c.format == FormatOpenXPS && raster && (profile == nil || profile.space == "RGB " || profile.space == "CMYK" || profile.space == "GRAY") {
+		return IntentPerceptual
+	}
+	return IntentRelativeColorimetric
+}
+
+// color 将源分量连接到PCS，已验证的output-ready颜色直接保留设备编码
+// 入参: profile 源ICC，nil表示内建编码, value 原始分量, alpha 透明度, space 内建源编码, raster 是否为图像
+// 返回: printNativeColor 非预乘颜色, error 变换或预算错误
+func (c *printColorRuntime) color(profile *iccProfile, value [iccMaxChannels]float64, alpha float64, space ColorSpace, raster bool) (printNativeColor, error) {
+	return c.colorWith(profile, value, alpha, space, raster, nil, false)
+}
+
+// colorWith 将源分量连接到PCS，对扩展范围图像按DToB优先、矩阵TRC外推、整数LUT防截断规则处理
+// 入参: profile 源ICC，nil表示内建编码, value 原始分量, alpha 透明度, space 内建源编码, raster 是否为图像, source 可选源图像资源, extendedTRC 是否对TRC启用扩展外推
+// 返回: printNativeColor 非预乘颜色, error 变换、扩展范围或预算错误
+func (c *printColorRuntime) colorWith(profile *iccProfile, value [iccMaxChannels]float64, alpha float64, space ColorSpace, raster bool, source *rasterImage, extendedTRC bool) (printNativeColor, error) {
+	result := printNativeColor{value: value, alpha: alpha, blend: c.working, intent: c.destinationIntent(profile, raster)}
+	native, err := c.native(profile)
+	if err != nil {
+		return printNativeColor{}, err
+	}
+	if native {
+		result.space = c.device
+		return result, nil
+	}
+	if alpha == 0 {
+		return printNativeColor{}, nil
+	}
+	if c.plan.Management == PrintColorManagementNone {
+		verified, err := c.native(c.device.profile)
+		if err != nil {
+			return printNativeColor{}, err
+		}
+		if profile == nil && space == ColorSRGB && c.device.channels == 3 && verified {
+			result.space = c.device
+			return result, nil
+		}
+		return printNativeColor{}, fmt.Errorf("%w: unverified already-managed print color", ErrUnsupported)
+	}
+	if c.target.sourceIntent != IntentDefault && c.target.sourceIntent != c.sourceIntent(profile, raster) || c.target.explicitIntent != IntentDefault && c.target.explicitIntent != result.intent {
+		return printNativeColor{}, fmt.Errorf("%w: explicit print intent requires color override", ErrUnsupported)
+	}
+	var xyz [3]float64
+	if profile != nil {
+		transform, e := c.sourceTransform(profile, raster)
+		if e != nil {
+			return printNativeColor{}, e
+		}
+		input := value[:transform.inputChannels()]
+		if source != nil && transform.pipeline != nil && !transform.pipeline.floating && imageRejectClampedLUT(source, input) {
+			return printNativeColor{}, fmt.Errorf("%w: extended-range image requires floating-point ICC DToB or matrix-TRC transform", ErrUnsupported)
+		}
+		if e := c.renderer.charge(printICCSourceWork(transform)); e != nil {
+			return printNativeColor{}, e
+		}
+		xyz, err = transform.toXYZ(input, extendedTRC)
+	} else {
+		builtin := printWorkingSpace{space: space, channels: 3}
+		xyz, err = builtin.xyz(value)
+	}
+	if err != nil {
+		return printNativeColor{}, err
+	}
+	result.value = [iccMaxChannels]float64{xyz[0], xyz[1], xyz[2]}
+	return result, nil
+}
+
+// sourceTransform 按源页实际意图复用准备结果，不在逐像素阶段重新解析profile
+// 入参: profile 已解析源ICC, raster 是否为图像
+// 返回: *iccTransform 源连接, error 表、预算或取消错误
+func (c *printColorRuntime) sourceTransform(profile *iccProfile, raster bool) (*iccTransform, error) {
+	intent := c.sourceIntent(profile, raster)
+	c.mu.RLock()
+	values := c.transforms[profile]
+	transform := values[intent-1]
+	c.mu.RUnlock()
+	if transform != nil {
+		return transform, nil
+	}
+	if err := c.renderer.charge(uint64(len(profile.data))); err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	values = c.transforms[profile]
+	if cached := values[intent-1]; cached != nil {
+		c.mu.Unlock()
+		return cached, nil
+	}
+	prepared, err := prepareICCTransform(profile, uint32(intent-1))
+	if err != nil {
+		c.mu.Unlock()
+		return nil, err
+	}
+	values[intent-1] = prepared
+	c.transforms[profile] = values
+	c.mu.Unlock()
+	return prepared, nil
+}
+
 // pixelColor 单遍读取源像素分量并执行一次多通道ICC及工作空间转换，输出预乘多通道像素
 // 入参: x 源横坐标, y 源纵坐标, jxrCache 可选JPEG XR滑动行缓存
 // 返回: printNativePixel 工作空间预乘像素, error 采样、扩展范围或颜色转换错误
@@ -2740,302 +3580,6 @@ func (p *printImageSampler) sample(point, center Point) (printNativeColor, error
 	return out, nil
 }
 
-// printColorPlanSettings 提取标准颜色语义，只有完整验证的设置才从内部执行视图移除
-// 入参: ctx 取消Context, model 有效票据, options 资源参数
-// 返回: *PrintSettings 剩余设置, *PrintColorPlan 独立颜色计划, error 格式或能力错误
-func printColorPlanSettings(ctx context.Context, model *PrintSettings, options *PrintSettingsOptions) (*PrintSettings, *PrintColorPlan, error) {
-	configuration, err := printSettingsOptions(ctx, options)
-	if err != nil {
-		return nil, nil, err
-	}
-	validated, err := validatePrintSettingsModel(model, configuration, printDocumentTicket)
-	if err != nil {
-		return nil, nil, err
-	}
-	plan, present, err := newPrintLayoutSettings(validated, configuration).extractColorPlan()
-	if err != nil {
-		return nil, nil, err
-	}
-	if !present {
-		return model, nil, nil
-	}
-	result := &PrintSettings{Version: validated.Version, Elements: make([]PrintSetting, 0, len(validated.Elements))}
-	for _, value := range validated.Elements {
-		if printColorPlanName(value.Name) && (value.Kind == PrintSettingFeature || value.Kind == PrintSettingParameterInit) {
-			continue
-		}
-		result.Elements = append(result.Elements, value)
-	}
-	return result, plan, nil
-}
-
-// extractColorPlan 在已校验票据模型上直接提取标准颜色计划与是否存在颜色计划声明，不重复整树校验
-// 返回: *PrintColorPlan 独立颜色计划，未声明为nil, bool 是否存在颜色计划相关元素, error 格式、预算或能力错误
-func (s *printLayoutSettings) extractColorPlan() (*PrintColorPlan, bool, error) {
-	p := &PrintColorPlan{}
-	features := []struct {
-		name    string
-		output  *string
-		allowed []string
-	}{
-		{"PageColorManagement", &p.Management, printAllowedColorManagements},
-		{"PageDeviceColorSpaceUsage", &p.DeviceUsage, []string{PrintColorDeviceUsageMatchToDefault, PrintColorDeviceUsageOverrideDeviceDefault}},
-		{"PageBlendColorSpace", &p.BlendSpace, []string{PrintColorBlendSpaceSRGB, PrintColorBlendSpaceScRGB, PrintColorBlendSpaceICCProfile}},
-		{"PageSourceColorProfile", &p.SourceSpace, []string{PrintColorSourceSpaceNone, PrintColorSourceSpaceRGB, PrintColorSourceSpaceCMYK}},
-		{"PageDestinationColorProfile", &p.DestinationMode, []string{PrintColorDestinationModeApplication, PrintColorDestinationModeDriverConfiguration}},
-	}
-	for _, f := range features {
-		option, err := s.leafOption(s.model.Elements, f.name)
-		if err != nil {
-			return nil, false, err
-		}
-		if option == nil {
-			continue
-		}
-		if !printPublicKeywordSpace(option.Name.Space) {
-			return nil, false, fmt.Errorf("%w: private print color option", ErrUnsupported)
-		}
-		if !slices.Contains(f.allowed, option.Name.Local) {
-			return nil, false, fmt.Errorf("%w: print color option %s", ErrUnsupported, option.Name.Local)
-		}
-		*f.output = option.Name.Local
-		var names []string
-		switch f.name {
-		case "PageBlendColorSpace":
-			if p.BlendSpace == PrintColorBlendSpaceICCProfile {
-				names = []string{"URI"}
-			}
-		case "PageSourceColorProfile":
-			if p.SourceSpace != PrintColorSourceSpaceNone {
-				names = []string{"SourceColorProfileURI", "SourceColorProfileEmbedded"}
-			}
-		case "PageDestinationColorProfile":
-			if p.DestinationMode == PrintColorDestinationModeApplication {
-				names = []string{"DestinationColorProfileURI", "DestinationColorProfileEmbedded"}
-			}
-		}
-		if err := printOptionProperties(option, names...); err != nil {
-			return nil, false, err
-		}
-	}
-	intent, err := s.leafOption(s.model.Elements, "PageICMRenderingIntent")
-	if err != nil {
-		return nil, false, err
-	}
-	if intent != nil {
-		if err := printOptionProperties(intent); err != nil {
-			return nil, false, err
-		}
-		if !printPublicKeywordSpace(intent.Name.Space) {
-			return nil, false, fmt.Errorf("%w: private print rendering intent", ErrUnsupported)
-		}
-		switch intent.Name.Local {
-		case "Photographs":
-			p.Intent = IntentPerceptual
-		case "RelativeColorimetric":
-			p.Intent = IntentRelativeColorimetric
-		case "BusinessGraphics":
-			p.Intent = IntentSaturation
-		case "AbsoluteColorimetric":
-			p.Intent = IntentAbsoluteColorimetric
-		default:
-			return nil, false, fmt.Errorf("%w: print rendering intent", ErrUnsupported)
-		}
-	}
-	remaining := min(s.options.Limits.MaxPartBytes, s.options.Limits.MaxMetadataBytes, s.options.Limits.MaxPackageBytes)
-	if value := printParamValue(s.values, "PageDeviceColorSpaceProfileURI"); value != nil {
-		p.Device, err = printColorProfileValue(value, false, &remaining)
-		if err != nil {
-			return nil, false, err
-		}
-	}
-	for _, f := range []struct {
-		feature, uri, embedded string
-		output                 *PrintColorProfile
-		selected               bool
-	}{
-		{"PageBlendColorSpace", "URI", "", &p.Blend, p.BlendSpace == PrintColorBlendSpaceICCProfile},
-		{"PageSourceColorProfile", "SourceColorProfileURI", "SourceColorProfileEmbedded", &p.Source, p.SourceSpace == PrintColorSourceSpaceRGB || p.SourceSpace == PrintColorSourceSpaceCMYK},
-		{"PageDestinationColorProfile", "DestinationColorProfileURI", "DestinationColorProfileEmbedded", &p.Destination, p.DestinationMode == PrintColorDestinationModeApplication},
-	} {
-		if !f.selected {
-			continue
-		}
-		if err := checkContext(s.options.context); err != nil {
-			return nil, false, err
-		}
-		option, _, e := s.option(s.model.Elements, f.feature)
-		if e != nil {
-			return nil, false, e
-		}
-		if option == nil {
-			return nil, false, fmt.Errorf("%w: missing print color option %s", ErrInvalid, f.feature)
-		}
-		uri, e := s.scored(option, f.uri)
-		if e != nil {
-			return nil, false, e
-		}
-		var embedded *PrintValue
-		if f.embedded != "" {
-			embedded, e = s.scored(option, f.embedded)
-			if e != nil {
-				return nil, false, e
-			}
-		}
-		if uri == nil && embedded == nil {
-			return nil, false, fmt.Errorf("%w: missing print color profile", ErrUnsupported)
-		}
-		if uri != nil && embedded != nil {
-			return nil, false, fmt.Errorf("%w: ambiguous print color profile", ErrUnsupported)
-		}
-		if uri != nil {
-			*f.output, err = printColorProfileValue(uri, false, &remaining)
-		} else {
-			*f.output, err = printColorProfileValue(embedded, true, &remaining)
-		}
-		if err != nil {
-			return nil, false, err
-		}
-	}
-	present := false
-	for _, value := range s.model.Elements {
-		if printColorPlanName(value.Name) && (value.Kind == PrintSettingFeature || value.Kind == PrintSettingParameterInit) {
-			parameter := strings.HasSuffix(value.Name.Local, "URI") || strings.HasSuffix(value.Name.Local, "Embedded")
-			if parameter != (value.Kind == PrintSettingParameterInit) {
-				return nil, false, fmt.Errorf("%w: print color keyword kind", ErrInvalid)
-			}
-			if parameter && (len(value.Children) == 0 || value.Children[0].Value == nil || value.Children[0].Value.Type != (xml.Name{Space: printValueNS, Local: "string"})) {
-				return nil, false, fmt.Errorf("%w: print color parameter type", ErrInvalid)
-			}
-			present = true
-		}
-	}
-	if err := checkContext(s.options.context); err != nil {
-		return nil, false, err
-	}
-	if !present {
-		return nil, false, nil
-	}
-	return p, true, nil
-}
-
-// printColorPlanName 识别本执行组解释的公共颜色Feature及标准参数名称
-// 入参: name 展开关键字
-// 返回: bool 是否属于本组
-func printColorPlanName(name xml.Name) bool {
-	if !printPublicKeywordSpace(name.Space) {
-		return false
-	}
-	switch name.Local {
-	case "PageColorManagement", "PageDeviceColorSpaceUsage", "PageICMRenderingIntent", "PageBlendColorSpace", "PageSourceColorProfile", "PageDestinationColorProfile", "PageDeviceColorSpaceProfileURI", "PageBlendColorSpaceICCProfileURI", "PageSourceColorProfileURI", "PageSourceColorProfileEmbedded", "PageDestinationColorProfileURI", "PageDestinationColorProfileEmbedded":
-		return true
-	}
-	return false
-}
-
-// printColorProfileValue 解析包根URI或有界base64，不访问外部资源
-// 入参: value 字符串值, embedded 是否为嵌入数据, remaining 累计数据预算
-// 返回: PrintColorProfile 独立描述, error 类型、URI、编码或预算错误
-func printColorProfileValue(value *PrintValue, embedded bool, remaining *int64) (PrintColorProfile, error) {
-	if value == nil || value.Type != (xml.Name{Space: printValueNS, Local: "string"}) {
-		return PrintColorProfile{}, fmt.Errorf("%w: print color profile string", ErrInvalid)
-	}
-	if !embedded {
-		uri, err := opcPartName(value.Text)
-		if err != nil {
-			return PrintColorProfile{}, err
-		}
-		return PrintColorProfile{URI: uri}, nil
-	}
-	if int64(len(value.Text)) > *remaining {
-		return PrintColorProfile{}, fmt.Errorf("%w: embedded print profile input", ErrLimit)
-	}
-	text := strings.Map(func(r rune) rune {
-		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
-			return -1
-		}
-		return r
-	}, value.Text)
-	if len(text) == 0 || len(text)%4 != 0 {
-		return PrintColorProfile{}, fmt.Errorf("%w: embedded print profile base64", ErrInvalid)
-	}
-	n := base64.StdEncoding.DecodedLen(len(text))
-	if strings.HasSuffix(text, "==") {
-		n -= 2
-	} else if strings.HasSuffix(text, "=") {
-		n--
-	}
-	if int64(n) > *remaining {
-		return PrintColorProfile{}, fmt.Errorf("%w: embedded print profile bytes", ErrLimit)
-	}
-	data, err := base64.StdEncoding.Strict().DecodeString(text)
-	if err != nil || len(data) == 0 {
-		return PrintColorProfile{}, fmt.Errorf("%w: embedded print profile base64", ErrInvalid)
-	}
-	*remaining -= int64(len(data))
-	return PrintColorProfile{Data: data}, nil
-}
-
-// clonePrintColorPlan 复制颜色描述及嵌入数据，避免副本间共享可变载荷
-// 入参: source 原颜色计划
-// 返回: *PrintColorPlan 独立副本，nil保持nil
-func clonePrintColorPlan(source *PrintColorPlan) *PrintColorPlan {
-	if source == nil {
-		return nil
-	}
-	result := *source
-	result.Device.Data = bytes.Clone(source.Device.Data)
-	result.Source.Data = bytes.Clone(source.Source.Data)
-	result.Destination.Data = bytes.Clone(source.Destination.Data)
-	result.Blend.Data = bytes.Clone(source.Blend.Data)
-	return &result
-}
-
-// printColorTargetEqual 比较两个源页颜色计划是否共享同一目标声明
-// 入参: a, b 两个源页颜色计划
-// 返回: bool 是否可共享同一目标声明
-func printColorTargetEqual(a, b *PrintColorPlan) bool {
-	if a == nil {
-		a = &PrintColorPlan{}
-	}
-	if b == nil {
-		b = &PrintColorPlan{}
-	}
-	overrideA, overrideB := a.DeviceUsage == PrintColorDeviceUsageOverrideDeviceDefault, b.DeviceUsage == PrintColorDeviceUsageOverrideDeviceDefault
-	if a.DestinationMode != b.DestinationMode || overrideA != overrideB {
-		return false
-	}
-	if !strings.EqualFold(a.Destination.URI, b.Destination.URI) || !bytes.Equal(a.Destination.Data, b.Destination.Data) {
-		return false
-	}
-	if overrideA && (!strings.EqualFold(a.Device.URI, b.Device.URI) || !bytes.Equal(a.Device.Data, b.Device.Data)) {
-		return false
-	}
-	return true
-}
-
-// printSideColorTargetEqual 检查已有纸面是否能接受相同目标声明的源页
-// 入参: side 已有纸面, plan 新源页颜色计划
-// 返回: bool 是否可以共面
-func printSideColorTargetEqual(side PrintSide, plan *PrintColorPlan) bool {
-	return len(side.Pages) == 0 || printColorTargetEqual(side.Pages[0].Color, plan)
-}
-
-// releasePrintSurfaceBuffer 将常规尺寸打印表面缓冲归还有界对象池并重置预留计数
-// 入参: buf 不再使用的打印表面缓冲
-func releasePrintSurfaceBuffer(buf *printSurfaceBuffer) {
-	if buf == nil || buf.pixels == nil {
-		return
-	}
-	if cap(buf.pixels) > 0 && cap(buf.pixels) <= printSurfacePoolMax {
-		pooled := buf.pixels[:cap(buf.pixels)]
-		clear(pooled)
-		printSurfacePool.Put(&pooled)
-	}
-	buf.pixels = nil
-	buf.reserved = 0
-}
-
 // renderPrintColorScene 在独立设备分量表面绘制，支持有界多核图块并行与工作缓冲复用
 // 入参: elements 场景, transform 设备变换, bounds 输出范围
 // 返回: *image.NRGBA 始终为nil, error 准备、绘制或设备编码错误
@@ -3180,20 +3724,6 @@ func (r *sceneRenderer) reservePrintSurface(bounds image.Rectangle) (int, int, e
 	return int(count), reserved, nil
 }
 
-// allocPrintSurfacePixels 优先从对象池取出并清零打印表面像素切片，超限时独立分配
-// 入参: count 所需像素数
-// 返回: []printNativeColor 已清零像素切片
-func allocPrintSurfacePixels(count int) []printNativeColor {
-	if count <= printSurfacePoolMax {
-		if pooled, ok := printSurfacePool.Get().(*[]printNativeColor); ok && pooled != nil && cap(*pooled) >= count {
-			pixels := (*pooled)[:count]
-			clear(pixels)
-			return pixels
-		}
-	}
-	return make([]printNativeColor, count)
-}
-
 // acquirePrintSurface 按四个RGB等价单位预留存活预算并从对象池租用多通道打印表面
 // 入参: bounds 表面范围
 // 返回: *printSurfaceBuffer 可复用打印表面, error 容量或取消错误
@@ -3264,29 +3794,16 @@ func (r *sceneRenderer) samplePrintPaint(node *sceneNode, paint scenePaint, poin
 	return node.color.color(nil, [iccMaxChannels]float64{value.r / value.a, value.g / value.a, value.b / value.a}, value.a, space, false)
 }
 
-// drawPrintColorPaint 按相交覆盖掩码逐像素采样并合成单条打印画笔，并发遇非无锁画刷时以Defer保障互斥锁释放
-// 入参: node 所属节点, paint 画笔, mask 覆盖掩码, surface 目标表面, bounds 目标表面子像素范围, subBounds 实际绘制子像素范围, scale 采样缩放系数
+// drawPrintColorPaint 按相交覆盖掩码无锁逐像素采样并合成单条打印画笔
+// 入参: node 所属节点, paint 画笔, mask 覆盖掩模, surface 目标表面, bounds 目标表面子像素范围, subBounds 实际绘制子像素范围, scale 采样缩放系数
 // 返回: error 采样、预算或合成错误
 func (r *sceneRenderer) drawPrintColorPaint(node *sceneNode, paint scenePaint, mask *image.Alpha, surface []printNativeColor, bounds, subBounds image.Rectangle, scale float64) error {
-	needLock := r.concurrent && (paint.visual || paint.native == nil)
-	locked := false
-	if needLock {
-		defer func() {
-			if locked {
-				r.visualMu.Unlock()
-			}
-		}()
-	}
 	stride := bounds.Dx()
 	for y := subBounds.Min.Y; y < subBounds.Max.Y; y++ {
 		rowBase := (y - bounds.Min.Y) * stride
 		for x := subBounds.Min.X; x < subBounds.Max.X; x++ {
 			if mask.AlphaAt(x, y).A == 0 {
 				continue
-			}
-			if needLock && !locked {
-				r.visualMu.Lock()
-				locked = true
 			}
 			point := Point{(float64(x) + .5) / scale, (float64(y) + .5) / scale}
 			value, err := r.samplePrintPaint(node, paint, point, scenePixelCenter(point))
@@ -3381,18 +3898,31 @@ func (r *sceneRenderer) drawPrintColor(node *sceneNode, target []printNativeColo
 		if paint.aliased {
 			minY, maxY = float64(paintTile.Min.Y), float64(paintTile.Max.Y)
 		}
+		var spans []rasterRegionYSpan
+		if len(indices) > 0 {
+			if cap(worker.regionSpans) < len(regions) {
+				worker.regionSpans = make([]rasterRegionYSpan, len(regions))
+			} else {
+				worker.regionSpans = worker.regionSpans[:len(regions)]
+			}
+			spans = worker.regionSpans
+		}
 		var edgeCost uint64
 		for i, region := range regions {
 			var idx *rasterRegionYIndex
 			if i < len(indices) {
 				idx = indices[i]
 			}
-			edgeCost += sceneRegionEdgeCostIndexed(region, idx, minY, maxY)
+			c, sp := sceneRegionEdgeCostAndSpan(region, idx, minY, maxY)
+			edgeCost += c
+			if spans != nil {
+				spans[i] = sp
+			}
 		}
-		if err := r.charge(uint64(subBounds.Dx())*uint64(subBounds.Dy()) + edgeCost); err != nil {
+		if err := r.chargeWorker(worker, uint64(subBounds.Dx())*uint64(subBounds.Dy())+edgeCost); err != nil {
 			return err
 		}
-		mask, err := r.coverageScratchIndexed(regions, indices, paint.aliased, subBounds, &worker.mask, worker)
+		mask, err := r.coverageScratchIndexed(regions, indices, spans, paint.aliased, subBounds, &worker.mask, worker)
 		if err != nil {
 			return err
 		}
@@ -3414,27 +3944,21 @@ func (r *sceneRenderer) drawPrintColor(node *sceneNode, target []printNativeColo
 		if node.aliased {
 			minY, maxY = float64(nodeTile.Min.Y), float64(nodeTile.Max.Y)
 		}
-		if err := r.charge(sceneRegionEdgeCostIndexed(*node.clip, node.clipIndex, minY, maxY)); err != nil {
+		clipCost, clipSpan := sceneRegionEdgeCostAndSpan(*node.clip, node.clipIndex, minY, maxY)
+		if err := r.charge(clipCost); err != nil {
 			return err
 		}
 		var clipIndices []*rasterRegionYIndex
+		var clipSpans []rasterRegionYSpan
 		if node.clipIndex != nil {
 			clipIndices = []*rasterRegionYIndex{node.clipIndex}
+			clipSpans = []rasterRegionYSpan{clipSpan}
 		}
 		var err error
-		clip, err = r.coverageScratchIndexed([]rasterRegion{*node.clip}, clipIndices, node.aliased, surfaceBounds, &worker.clip, worker)
+		clip, err = r.coverageScratchIndexed([]rasterRegion{*node.clip}, clipIndices, clipSpans, node.aliased, surfaceBounds, &worker.clip, worker)
 		if err != nil {
 			return err
 		}
-	}
-	needMaskLock := r.concurrent && (node.maskVisual || node.nativeMask == nil)
-	maskLocked := false
-	if needMaskLock {
-		defer func() {
-			if maskLocked {
-				r.visualMu.Unlock()
-			}
-		}()
 	}
 	srcStride := surfaceBounds.Dx()
 	dstStride := bounds.Dx()
@@ -3452,20 +3976,12 @@ func (r *sceneRenderer) drawPrintColor(node *sceneNode, target []printNativeColo
 			}
 			point := Point{(float64(x) + .5) / scale, (float64(y) + .5) / scale}
 			if node.nativeMask != nil {
-				if needMaskLock && !maskLocked {
-					r.visualMu.Lock()
-					maskLocked = true
-				}
 				mask, err := node.nativeMask(point, scenePixelCenter(point))
 				if err != nil {
 					return err
 				}
 				value.alpha *= mask.alpha
 			} else if node.mask != nil {
-				if needMaskLock && !maskLocked {
-					r.visualMu.Lock()
-					maskLocked = true
-				}
 				mask, err := node.mask(point, scenePixelCenter(point))
 				if err != nil {
 					return err
@@ -3575,7 +4091,7 @@ func (r *sceneRenderer) samplePrintColorNode(node *sceneNode, point, center Poin
 		return printNativeColor{}, nil
 	}
 	if node.clip != nil {
-		inside, err := r.regionContains(*node.clip, point, center, node.aliased)
+		inside, err := r.regionContainsIndexed(*node.clip, node.clipIndex, point, center, node.aliased, nil)
 		if err != nil || !inside {
 			return printNativeColor{}, err
 		}
@@ -3583,9 +4099,13 @@ func (r *sceneRenderer) samplePrintColorNode(node *sceneNode, point, center Poin
 	var result printNativeColor
 	for _, paint := range node.paints {
 		inside := false
-		for _, region := range paint.regions {
+		for j, region := range paint.regions {
+			var idx *rasterRegionYIndex
+			if j < len(paint.regionIndices) {
+				idx = paint.regionIndices[j]
+			}
 			var err error
-			inside, err = r.regionContains(region, point, center, paint.aliased)
+			inside, err = r.regionContainsIndexed(region, idx, point, center, paint.aliased, nil)
 			if err != nil {
 				return printNativeColor{}, err
 			}
@@ -3640,6 +4160,20 @@ func (r *sceneRenderer) samplePrintColorNode(node *sceneNode, point, center Poin
 		}
 	}
 	return result, nil
+}
+
+// printMixIntent 为实际混合后的颜色选择组输出意图，不对每个源先作目标往返
+// 入参: working 所选混合编码, intents 参与混合的对象目标意图
+// 返回: RenderingIntent 混合profile意图或页面缺省相对色度
+func (r *sceneRenderer) printMixIntent(working *printWorkingSpace, intents ...RenderingIntent) RenderingIntent {
+	intent := printWorkingIntent(working)
+	for _, source := range intents {
+		if source != IntentDefault && source != intent {
+			r.options.device.printDiagnostic("PrintColor", "mixed colors use the blend group output intent; per-object destination recommendations apply only before blending")
+			break
+		}
+	}
+	return intent
 }
 
 // printColorImage 先选择有效图像ICC，设备执行在实际需要时才准备源转换
@@ -3702,167 +4236,6 @@ func (c *sceneImageCache) printColorImage(brush *Brush, part string, source *ras
 		return &value, nil
 	}
 	return nil, associatedErr
-}
-
-// newRenderPrintColorLinearTable 预计算八位sRGB解码，避免在每个目标像素内重复执行幂运算
-// 返回: [256]float64 按八位通道值索引的有限线性分量表
-func newRenderPrintColorLinearTable() [256]float64 {
-	var result [256]float64
-	for i := range result {
-		result[i] = renderSRGBToLinear(float64(i) / 255)
-	}
-	return result
-}
-
-// validatePrintColor 校验目标页颜色模式与设备、驱动色深组合是否合法
-// 入参: value 目标页颜色设置
-// 返回: error 模式或色深组合错误
-func validatePrintColor(value PrintColor) error {
-	switch value.Mode {
-	case PrintColorOriginal:
-		if value.DeviceBitsPerPixel != 0 || value.DriverBitsPerPixel != 0 {
-			return fmt.Errorf("%w: unspecified print output color has bit depth", ErrInvalid)
-		}
-	case PrintColorPreserve, PrintColorGrayscale, PrintColorMonochrome:
-		if value.DeviceBitsPerPixel < 0 || value.DriverBitsPerPixel < 0 {
-			return fmt.Errorf("%w: print output color bit depth", ErrInvalid)
-		}
-	default:
-		return fmt.Errorf("%w: print output color mode %d", ErrInvalid, value.Mode)
-	}
-	return nil
-}
-
-// renderPrintOutputColor 按目标页颜色模式将非预乘sRGB像素转换为NRGBA并保留alpha通道
-// 入参: value 非预乘八位sRGB像素, mode 目标页颜色模式
-// 返回: color.NRGBA 转换后的像素, error 模式错误
-func renderPrintOutputColor(value color.NRGBA, mode PrintColorMode) (color.NRGBA, error) {
-	switch mode {
-	case PrintColorOriginal, PrintColorPreserve:
-		return value, nil
-	case PrintColorGrayscale, PrintColorMonochrome:
-	default:
-		return color.NRGBA{}, fmt.Errorf("%w: print output color mode %d", ErrInvalid, mode)
-	}
-	luminance := 0.2126*renderPrintColorLinearTable[value.R] + 0.7152*renderPrintColorLinearTable[value.G] + 0.0722*renderPrintColorLinearTable[value.B]
-	var level uint8
-	if mode == PrintColorMonochrome {
-		if luminance >= 0.5 {
-			level = 255
-		}
-	} else {
-		level = uint8(math.Floor(colorClamp(renderLinearToSRGB(luminance))*255 + 0.5))
-	}
-	return color.NRGBA{R: level, G: level, B: level, A: value.A}, nil
-}
-
-// filteredVisual 在所选混合空间复用有界视觉积分，不经过RGB或八位中间图像
-// 入参: source 已准备的视觉过滤器
-// 返回: printNativeSample 保留最多十五个分量的积分采样器
-func (c *printColorRuntime) filteredVisual(source *visualBrushFilter) printNativeSample {
-	working := c.working
-	count := (working.channels + 2) / 3
-	var filters [printColorMaxPlanes]visualBrushFilter
-	for plane := range count {
-		filters[plane] = visualBrushFilter{
-			renderer: source.renderer,
-			node:     source.node,
-			inverse:  source.inverse,
-			viewport: source.viewport,
-			width:    source.width,
-			height:   source.height,
-			filterX:  source.filterX,
-			filterY:  source.filterY,
-			pointX:   source.pointX,
-			pointY:   source.pointY,
-			tile:     source.tile,
-			opacity:  source.opacity,
-		}
-		filters[plane].read = func(point, center Point) (renderColor, error) {
-			value, err := c.renderer.samplePrintColorNode(source.node, point, center)
-			if err != nil {
-				return renderColor{}, err
-			}
-			value, err = value.convert(working, c.renderer)
-			if err != nil {
-				return renderColor{}, err
-			}
-			c.renderer.printMixIntent(working, value.intent)
-			var values [3]float64
-			for j := range 3 {
-				if channel := plane*3 + j; channel < working.channels {
-					values[j] = value.value[channel] * value.alpha
-				}
-			}
-			return renderColor{r: values[0], g: values[1], b: values[2], a: value.alpha}, nil
-		}
-	}
-	intent := printWorkingIntent(working)
-	return func(point, center Point) (printNativeColor, error) {
-		result := printNativeColor{space: working, blend: working, intent: intent}
-		for plane := range count {
-			value, err := filters[plane].sample(point, center)
-			if err != nil {
-				return printNativeColor{}, err
-			}
-			result.alpha = value.a
-			if value.a == 0 {
-				continue
-			}
-			for j, component := range [3]float64{value.r, value.g, value.b} {
-				if channel := plane*3 + j; channel < working.channels {
-					result.value[channel] = component / value.a
-				}
-			}
-		}
-		return result, nil
-	}
-}
-
-// profileData 按包根或嵌入数据读取ICC，计入共用的数量和字节预算
-// 入参: ref 票据资源描述
-// 返回: *iccProfile 只读profile，未声明为nil, error 资源或解析错误
-func (c *printColorRuntime) profileData(ref PrintColorProfile) (*iccProfile, error) {
-	if ref.URI != "" && len(ref.Data) != 0 {
-		return nil, fmt.Errorf("%w: ambiguous print profile", ErrInvalid)
-	}
-	if ref.URI != "" {
-		lower := strings.ToLower(ref.URI)
-		if !c.colors.hasCachedProfile(lower) {
-			size, err := c.colors.pkg.partSize(lower)
-			if err != nil {
-				return nil, err
-			}
-			if err := c.renderer.charge(size); err != nil {
-				return nil, err
-			}
-		}
-		return c.colors.profile("/", ref.URI)
-	}
-	if len(ref.Data) == 0 {
-		return nil, nil
-	}
-	key := fmt.Sprintf("#print:%x", sha256.Sum256(ref.Data))
-	return c.colors.cachedProfileData(key, ref.Data, c.renderer.charge)
-}
-
-// newPrintWorkingSpace 建立明确意图的ICC编码，使用时才准备所需方向
-// 入参: profile ICC，nil采用space, space 内建编码, intent 连接意图, r 场景渲染器
-// 返回: *printWorkingSpace 独立编码, error 方向、表或预算错误
-func newPrintWorkingSpace(profile *iccProfile, space ColorSpace, intent RenderingIntent, r *sceneRenderer) (*printWorkingSpace, error) {
-	result := &printWorkingSpace{profile: profile, space: space, channels: 3, renderer: r}
-	if profile == nil {
-		return result, nil
-	}
-	if err := r.charge(uint64(len(profile.data))); err != nil {
-		return nil, err
-	}
-	if intent == IntentDefault {
-		intent = IntentRelativeColorimetric
-	}
-	result.intent, result.channels = intent, profile.channels
-	result.hash = sha256.Sum256(profile.data)
-	return result, nil
 }
 
 // xyz 将非预乘分量连接到D50物理XYZ，保留扩展范围并保证多核并发安全初始化
@@ -4007,232 +4380,6 @@ func (c printNativeColor) over(background printNativeColor, r *sceneRenderer) (p
 	return foreground, nil
 }
 
-// printWorkingEquivalent 比较混合编码及组输出政策，不以分配地址区分等价源页
-// 入参: a, b 两个混合空间
-// 返回: bool 是否可直接共享混合编码和输出意图
-func printWorkingEquivalent(a, b *printWorkingSpace) bool {
-	if a == b {
-		return true
-	}
-	if a == nil || b == nil || a.intent != b.intent || a.outputIntent != b.outputIntent || a.channels != b.channels {
-		return false
-	}
-	if a.profile == nil || b.profile == nil {
-		return a.profile == nil && b.profile == nil && a.space == b.space
-	}
-	return a.hash == b.hash
-}
-
-// printWorkingIntent 解析给定混合空间的有效组输出意图，缺省回退至相对色度
-// 入参: working 所选混合编码
-// 返回: RenderingIntent 混合profile意图或页面缺省相对色度
-func printWorkingIntent(working *printWorkingSpace) RenderingIntent {
-	intent := IntentRelativeColorimetric
-	if working != nil && working.intent != IntentDefault {
-		intent = working.intent
-	}
-	if working != nil && working.outputIntent != IntentDefault {
-		intent = working.outputIntent
-	}
-	return intent
-}
-
-// printMixIntent 为实际混合后的颜色选择组输出意图，不对每个源先作目标往返
-// 入参: working 所选混合编码, intents 参与混合的对象目标意图
-// 返回: RenderingIntent 混合profile意图或页面缺省相对色度
-func (r *sceneRenderer) printMixIntent(working *printWorkingSpace, intents ...RenderingIntent) RenderingIntent {
-	intent := printWorkingIntent(working)
-	for _, source := range intents {
-		if source != IntentDefault && source != intent {
-			r.options.device.printDiagnostic("PrintColor", "mixed colors use the blend group output intent; per-object destination recommendations apply only before blending")
-			break
-		}
-	}
-	return intent
-}
-
-// native 校验源profile是否匹配当前设备条件与原生ICC清单，并发读写受读写锁保护
-// 入参: profile 颜色profile
-// 返回: bool 是否允许保留原生分量, error 身份比较预算或取消错误
-func (c *printColorRuntime) native(profile *iccProfile) (bool, error) {
-	c.mu.RLock()
-	result, present := c.nativeMatch[profile]
-	c.mu.RUnlock()
-	if present {
-		return result, nil
-	}
-	if profile != nil {
-		work := uint64(len(profile.data))
-		if c.options != nil {
-			for _, data := range c.options.NativeProfiles {
-				work += uint64(len(data))
-			}
-		}
-		if err := c.renderer.charge(work); err != nil {
-			return false, err
-		}
-	}
-	c.mu.Lock()
-	if cached, ok := c.nativeMatch[profile]; ok {
-		c.mu.Unlock()
-		return cached, nil
-	}
-	result = c.matchNative(profile)
-	c.nativeMatch[profile] = result
-	c.mu.Unlock()
-	return result, nil
-}
-
-// matchNative 检查一次完整profile身份，结果由源页运行时缓存
-// 入参: profile 源ICC
-// 返回: bool 是否适用于当前设备条件
-func (c *printColorRuntime) matchNative(profile *iccProfile) bool {
-	if profile == nil || profile.class == "nmcl" || profile.class == "link" || profile.class == "abst" {
-		return false
-	}
-	if c.plan.Management != PrintColorManagementNone && (c.nativeProfile == nil || !bytes.Equal(profile.data, c.nativeProfile.data)) {
-		return false
-	}
-	if c.options == nil || c.options.Conditions == "" || c.device == nil || len(c.options.Colorants) != profile.channels || profile.channels != c.device.channels || profile.space != c.device.profile.space {
-		return false
-	}
-	for _, data := range c.options.NativeProfiles {
-		if bytes.Equal(data, profile.data) {
-			return true
-		}
-	}
-	return false
-}
-
-// sourceIntent 按profile属性、票据及方言缺省决定当前源连接意图
-// 入参: profile 源ICC, raster 是否为图像
-// 返回: RenderingIntent 有效意图
-func (c *printColorRuntime) sourceIntent(profile *iccProfile, raster bool) RenderingIntent {
-	if c.options != nil && c.options.Override && c.target.sourceIntent != IntentDefault {
-		return c.target.sourceIntent
-	}
-	if profile != nil {
-		return RenderingIntent(profile.intent + 1)
-	}
-	if c.plan.Intent != IntentDefault {
-		return c.plan.Intent
-	}
-	if c.format == FormatOpenXPS && raster {
-		return IntentPerceptual
-	}
-	return IntentRelativeColorimetric
-}
-
-// destinationIntent 按页面意图及对象类别决定目标渲染意图
-// 入参: profile 源ICC, raster 是否为图像
-// 返回: RenderingIntent 目标意图
-func (c *printColorRuntime) destinationIntent(profile *iccProfile, raster bool) RenderingIntent {
-	if c.options != nil && c.options.Override && c.target.explicitIntent != IntentDefault {
-		return c.target.explicitIntent
-	}
-	if c.plan.Intent != IntentDefault {
-		return c.plan.Intent
-	}
-	if c.format == FormatOpenXPS && raster && (profile == nil || profile.space == "RGB " || profile.space == "CMYK" || profile.space == "GRAY") {
-		return IntentPerceptual
-	}
-	return IntentRelativeColorimetric
-}
-
-// color 将源分量连接到PCS，已验证的output-ready颜色直接保留设备编码
-// 入参: profile 源ICC，nil表示内建编码, value 原始分量, alpha 透明度, space 内建源编码, raster 是否为图像
-// 返回: printNativeColor 非预乘颜色, error 变换或预算错误
-func (c *printColorRuntime) color(profile *iccProfile, value [iccMaxChannels]float64, alpha float64, space ColorSpace, raster bool) (printNativeColor, error) {
-	return c.colorWith(profile, value, alpha, space, raster, nil, false)
-}
-
-// colorWith 将源分量连接到PCS，对扩展范围图像按DToB优先、矩阵TRC外推、整数LUT防截断规则处理
-// 入参: profile 源ICC，nil表示内建编码, value 原始分量, alpha 透明度, space 内建源编码, raster 是否为图像, source 可选源图像资源, extendedTRC 是否对TRC启用扩展外推
-// 返回: printNativeColor 非预乘颜色, error 变换、扩展范围或预算错误
-func (c *printColorRuntime) colorWith(profile *iccProfile, value [iccMaxChannels]float64, alpha float64, space ColorSpace, raster bool, source *rasterImage, extendedTRC bool) (printNativeColor, error) {
-	result := printNativeColor{value: value, alpha: alpha, blend: c.working, intent: c.destinationIntent(profile, raster)}
-	native, err := c.native(profile)
-	if err != nil {
-		return printNativeColor{}, err
-	}
-	if native {
-		result.space = c.device
-		return result, nil
-	}
-	if alpha == 0 {
-		return printNativeColor{}, nil
-	}
-	if c.plan.Management == PrintColorManagementNone {
-		verified, err := c.native(c.device.profile)
-		if err != nil {
-			return printNativeColor{}, err
-		}
-		if profile == nil && space == ColorSRGB && c.device.channels == 3 && verified {
-			result.space = c.device
-			return result, nil
-		}
-		return printNativeColor{}, fmt.Errorf("%w: unverified already-managed print color", ErrUnsupported)
-	}
-	if c.target.sourceIntent != IntentDefault && c.target.sourceIntent != c.sourceIntent(profile, raster) || c.target.explicitIntent != IntentDefault && c.target.explicitIntent != result.intent {
-		return printNativeColor{}, fmt.Errorf("%w: explicit print intent requires color override", ErrUnsupported)
-	}
-	var xyz [3]float64
-	if profile != nil {
-		transform, e := c.sourceTransform(profile, raster)
-		if e != nil {
-			return printNativeColor{}, e
-		}
-		input := value[:transform.inputChannels()]
-		if source != nil && transform.pipeline != nil && !transform.pipeline.floating && imageRejectClampedLUT(source, input) {
-			return printNativeColor{}, fmt.Errorf("%w: extended-range image requires floating-point ICC DToB or matrix-TRC transform", ErrUnsupported)
-		}
-		if e := c.renderer.charge(printICCSourceWork(transform)); e != nil {
-			return printNativeColor{}, e
-		}
-		xyz, err = transform.toXYZ(input, extendedTRC)
-	} else {
-		builtin := printWorkingSpace{space: space, channels: 3}
-		xyz, err = builtin.xyz(value)
-	}
-	if err != nil {
-		return printNativeColor{}, err
-	}
-	result.value = [iccMaxChannels]float64{xyz[0], xyz[1], xyz[2]}
-	return result, nil
-}
-
-// sourceTransform 按源页实际意图复用准备结果，不在逐像素阶段重新解析profile
-// 入参: profile 已解析源ICC, raster 是否为图像
-// 返回: *iccTransform 源连接, error 表、预算或取消错误
-func (c *printColorRuntime) sourceTransform(profile *iccProfile, raster bool) (*iccTransform, error) {
-	intent := c.sourceIntent(profile, raster)
-	c.mu.RLock()
-	values := c.transforms[profile]
-	transform := values[intent-1]
-	c.mu.RUnlock()
-	if transform != nil {
-		return transform, nil
-	}
-	if err := c.renderer.charge(uint64(len(profile.data))); err != nil {
-		return nil, err
-	}
-	c.mu.Lock()
-	values = c.transforms[profile]
-	if cached := values[intent-1]; cached != nil {
-		c.mu.Unlock()
-		return cached, nil
-	}
-	prepared, err := prepareICCTransform(profile, uint32(intent-1))
-	if err != nil {
-		c.mu.Unlock()
-		return nil, err
-	}
-	values[intent-1] = prepared
-	c.transforms[profile] = values
-	c.mu.Unlock()
-	return prepared, nil
-}
-
 // printPixel 将完整高精度颜色编码为设备分量，只在最终写入时量化并支持十五通道并发输出
 // 入参: x, y 输出坐标, value 合成结果, r 场景渲染器
 // 返回: error 转换、预算或数值错误
@@ -4294,160 +4441,4 @@ func (s *deviceRenderState) printPixel(x, y int, value printNativeColor, r *scen
 	}
 	s.result.Pix[at+s.result.Channels] = alpha
 	return nil
-}
-
-// newPrintColorRuntime 验证页面颜色计划和显式设备目标，准备所有实际需要的连接
-// 入参: plan 页面计划, options 设备条件, colors 共用ICC缓存, r 场景渲染器
-// 返回: *printColorRuntime 页面独立政策, error 目标冲突、资源或能力错误
-func newPrintColorRuntime(plan *PrintColorPlan, options *PrintColorOptions, colors *sceneColorCache, r *sceneRenderer) (*printColorRuntime, error) {
-	if plan == nil {
-		plan = &PrintColorPlan{}
-	}
-	if r.options.device == nil {
-		return nil, fmt.Errorf("%w: print color requires explicit device output", ErrUnsupported)
-	}
-	c := &printColorRuntime{plan: plan, options: options, colors: colors, target: r.options.device, format: r.options.format, renderer: r, transforms: make(map[*iccProfile][4]*iccTransform), nativeMatch: make(map[*iccProfile]bool)}
-	if options != nil && options.Override {
-		c.target.printDiagnostic("PrintColor", "explicit device color override enabled")
-	}
-	for _, test := range []struct {
-		value   string
-		allowed []string
-	}{
-		{plan.Management, []string{"", PrintColorManagementNone, PrintColorManagementDevice, PrintColorManagementDriver, PrintColorManagementSystem}},
-		{plan.DeviceUsage, []string{"", PrintColorDeviceUsageMatchToDefault, PrintColorDeviceUsageOverrideDeviceDefault}},
-		{plan.SourceSpace, []string{"", PrintColorSourceSpaceNone, PrintColorSourceSpaceRGB, PrintColorSourceSpaceCMYK}},
-		{plan.DestinationMode, []string{"", PrintColorDestinationModeApplication, PrintColorDestinationModeDriverConfiguration}},
-		{plan.BlendSpace, []string{"", PrintColorBlendSpaceSRGB, PrintColorBlendSpaceScRGB, PrintColorBlendSpaceICCProfile}},
-	} {
-		valid := false
-		for _, name := range test.allowed {
-			if test.value == name {
-				valid = true
-			}
-		}
-		if !valid {
-			return nil, fmt.Errorf("%w: print color plan option", ErrInvalid)
-		}
-	}
-	if plan.Intent > IntentAbsoluteColorimetric {
-		return nil, fmt.Errorf("%w: print color plan intent", ErrInvalid)
-	}
-	if (plan.Source.URI != "" || len(plan.Source.Data) != 0) && plan.SourceSpace != PrintColorSourceSpaceRGB && plan.SourceSpace != PrintColorSourceSpaceCMYK {
-		return nil, fmt.Errorf("%w: print source profile selection", ErrInvalid)
-	}
-	if (plan.Destination.URI != "" || len(plan.Destination.Data) != 0) && plan.DestinationMode != PrintColorDestinationModeApplication {
-		return nil, fmt.Errorf("%w: print destination profile selection", ErrInvalid)
-	}
-	if options != nil {
-		if len(options.NativeProfiles) > colors.maxProfiles || len(options.Colorants) > iccMaxChannels {
-			return nil, fmt.Errorf("%w: print native profile count", ErrLimit)
-		}
-		remaining := r.options.profileBytes
-		for _, data := range options.NativeProfiles {
-			if int64(len(data)) > remaining {
-				return nil, fmt.Errorf("%w: print native profile bytes", ErrLimit)
-			}
-			remaining -= int64(len(data))
-		}
-		seen := make(map[string]bool)
-		for _, name := range options.Colorants {
-			if name == "" || seen[name] {
-				return nil, fmt.Errorf("%w: print device colorant identity", ErrInvalid)
-			}
-			seen[name] = true
-		}
-		if len(options.NativeProfiles) != 0 && (options.Conditions == "" || len(options.Colorants) != c.target.target.profile.channels) {
-			return nil, fmt.Errorf("%w: print native device conditions", ErrInvalid)
-		}
-	}
-	destination, err := c.profileData(plan.Destination)
-	if err != nil {
-		return nil, err
-	}
-	if plan.DestinationMode == PrintColorDestinationModeApplication && destination == nil {
-		return nil, fmt.Errorf("%w: application print destination", ErrUnsupported)
-	}
-	if destination != nil && !bytes.Equal(destination.data, c.target.target.profile.data) && (options == nil || !options.Override) {
-		return nil, fmt.Errorf("%w: explicit and ticket print destination conflict", ErrUnsupported)
-	}
-	if plan.DestinationMode == PrintColorDestinationModeDriverConfiguration && (options == nil || !bytes.Equal(options.Profile, c.target.target.profile.data)) {
-		return nil, fmt.Errorf("%w: unresolved driver color profile", ErrUnsupported)
-	}
-	c.nativeProfile, err = c.profileData(plan.Device)
-	if err != nil {
-		return nil, err
-	}
-	if plan.DeviceUsage == PrintColorDeviceUsageOverrideDeviceDefault && c.nativeProfile != nil && !bytes.Equal(c.nativeProfile.data, c.target.target.profile.data) && (options == nil || !options.Override) {
-		return nil, fmt.Errorf("%w: override device profile target conflict", ErrUnsupported)
-	}
-	c.source, err = c.profileData(plan.Source)
-	if err != nil {
-		return nil, err
-	}
-	if c.source == nil && (plan.SourceSpace == PrintColorSourceSpaceRGB || plan.SourceSpace == PrintColorSourceSpaceCMYK) {
-		return nil, fmt.Errorf("%w: missing print source profile", ErrUnsupported)
-	}
-	if c.nativeProfile == nil && plan.DeviceUsage == PrintColorDeviceUsageOverrideDeviceDefault {
-		return nil, fmt.Errorf("%w: missing device override profile", ErrUnsupported)
-	}
-	if c.source != nil && (plan.SourceSpace == PrintColorSourceSpaceRGB && c.source.space != "RGB " || plan.SourceSpace == PrintColorSourceSpaceCMYK && c.source.space != "CMYK") {
-		return nil, fmt.Errorf("%w: print source profile model", ErrInvalid)
-	}
-	c.device, err = newPrintWorkingSpace(c.target.target.profile, ColorUnknown, IntentRelativeColorimetric, r)
-	if err != nil {
-		return nil, err
-	}
-	c.working = &printWorkingSpace{space: ColorSRGB, channels: 3, intent: c.destinationIntent(nil, false)}
-	if plan.BlendSpace == PrintColorBlendSpaceScRGB {
-		c.working.space = ColorScRGB
-	}
-	if plan.BlendSpace == PrintColorBlendSpaceICCProfile {
-		p, e := c.profileData(plan.Blend)
-		if e != nil {
-			return nil, e
-		}
-		valid := p != nil && p.class == "prtr"
-		for _, name := range []string{"A2B0", "A2B1", "A2B2", "B2A0", "B2A1", "B2A2"} {
-			if p == nil || p.tag(name) == nil {
-				valid = false
-			}
-		}
-		if valid {
-			c.working, err = newPrintWorkingSpace(p, ColorUnknown, RenderingIntent(p.intent+1), r)
-			if err != nil {
-				return nil, err
-			}
-			if plan.Intent != IntentDefault || options != nil && options.Override && c.target.explicitIntent != IntentDefault {
-				c.working.outputIntent = c.destinationIntent(nil, false)
-			}
-		} else {
-			c.target.printDiagnostic("PageBlendColorSpace", "ICC blend profile ignored: output class and six transform tables required")
-		}
-	}
-	return c, nil
-}
-
-// printICCSourceWork 计算源管线每次求值的保守工作权重，包含全部CLUT角点、浮点矩阵与分段曲线
-// 入参: transform 已准备源连接
-// 返回: uint64 本次求值工作量
-func printICCSourceWork(transform *iccTransform) uint64 {
-	work := uint64(64 + transform.inputChannels()*8)
-	if transform.pipeline != nil {
-		for _, stage := range transform.pipeline.stages {
-			switch stage.kind {
-			case iccStageCLUT:
-				work += uint64((1 << len(stage.grid)) * stage.outputs * 2)
-			case iccStageMatrix:
-				work += 24
-			case iccStageFloatMatrix:
-				work += uint64(stage.inputs*stage.outputs+stage.outputs) * 2
-			case iccStageCurves:
-				work += uint64(len(stage.curves) * 4)
-			case iccStageSegmentedCurves:
-				work += uint64(len(stage.segCurves) * 8)
-			}
-		}
-	}
-	return work
 }

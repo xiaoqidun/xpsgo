@@ -93,14 +93,24 @@ const (
 
 // visualBrushFilterSamples 与同组常量限制视觉画刷平均积分点数及条带均值缓存
 const (
-	visualBrushFilterSamples = 64
-	visualBrushFilterCache   = 8
+	visualBrushFilterSamples    = 64
+	visualBrushFilterCache      = 8
+	visualBrushFilterShards     = 16
+	visualBrushFilterShardSlots = 4
 )
 
 // 预光栅化单瓦片只读查找表的最大尺寸与单元数上限
 const (
 	visualTileMaxDim   = 1024
 	visualTileMaxCells = 1 << 18
+)
+
+// imageDirectNone 等常量标识图像采样器零开销整行双线性插值的直接源像素格式
+const (
+	imageDirectNone uint8 = iota
+	imageDirectNRGBA
+	imageDirectRGBA
+	imageDirectGray
 )
 
 // imageByteToUnit 缓存八位无符号字节到零至一浮点值的查找表
@@ -295,6 +305,20 @@ type imageSampler struct {
 	grayLUTOnce    sync.Once
 	grayLUTReady   bool
 	grayLUT        [256]renderColor
+	bounds         image.Rectangle
+	dx             int
+	dy             int
+	dxF            float64
+	dyF            float64
+	dpiScaleX      float64
+	dpiScaleY      float64
+	axisAligned    bool
+	flipX          bool
+	flipY          bool
+	directKind     uint8
+	nrgbaSrc       *image.NRGBA
+	rgbaSrc        *image.RGBA
+	graySrc        *image.Gray
 	mu             sync.Mutex
 }
 
@@ -351,12 +375,18 @@ type visualBrushFilter struct {
 	opacity    float64
 	constReady atomic.Bool
 	constColor renderColor
-	cache      []visualBrushFilterValue
-	reserved   int
-	next       int
+	shards     [visualBrushFilterShards]visualBrushFilterShard
+	reserved   atomic.Int64
+	cleanOnce  sync.Once
 	read       sceneSample
-	mu         sync.RWMutex
 	constMu    sync.Mutex
+}
+
+// visualBrushFilterShard 保存单分片条带均值缓存及细粒度读写锁，消除多核视觉滤波单锁争用
+type visualBrushFilterShard struct {
+	mu    sync.RWMutex
+	cache []visualBrushFilterValue
+	next  int
 }
 
 // visualBrushFilterValue 保存未平均轴的位置及条带颜色，每项按两个预乘像素计入存活预算
@@ -365,74 +395,6 @@ type visualBrushFilterValue struct {
 	center float64
 	color  renderColor
 	valid  bool
-}
-
-// String 返回画刷种类的名称
-// 返回: string 画刷种类名称
-func (k BrushKind) String() string {
-	switch k {
-	case BrushUnknown:
-		return "Unknown"
-	case BrushSolidColor:
-		return "SolidColor"
-	case BrushLinearGradient:
-		return "LinearGradient"
-	case BrushRadialGradient:
-		return "RadialGradient"
-	case BrushImage:
-		return "Image"
-	case BrushVisual:
-		return "Visual"
-	default:
-		return fmt.Sprintf("BrushKind(%d)", k)
-	}
-}
-
-// String 返回渐变颜色插值模式的名称
-// 返回: string 颜色插值模式名称
-func (m ColorInterpolationMode) String() string {
-	switch m {
-	case ColorInterpolationSRGB:
-		return "SRgbLinearInterpolation"
-	case ColorInterpolationScRGB:
-		return "ScRgbLinearInterpolation"
-	default:
-		return fmt.Sprintf("ColorInterpolationMode(%d)", m)
-	}
-}
-
-// String 返回渐变延展方式的名称
-// 返回: string 渐变延展方式名称
-func (m SpreadMethod) String() string {
-	switch m {
-	case SpreadPad:
-		return "Pad"
-	case SpreadReflect:
-		return "Reflect"
-	case SpreadRepeat:
-		return "Repeat"
-	default:
-		return fmt.Sprintf("SpreadMethod(%d)", m)
-	}
-}
-
-// String 返回画刷平铺模式的名称
-// 返回: string 平铺模式名称
-func (m TileMode) String() string {
-	switch m {
-	case TileNone:
-		return "None"
-	case TileRepeat:
-		return "Tile"
-	case TileFlipX:
-		return "FlipX"
-	case TileFlipY:
-		return "FlipY"
-	case TileFlipXY:
-		return "FlipXY"
-	default:
-		return fmt.Sprintf("TileMode(%d)", m)
-	}
 }
 
 // ResolveBrushTilePattern 计算图像或视觉平铺画刷的单瓦片尺寸、超级瓦片周期、象限局部矩阵及页面映射矩阵
@@ -705,225 +667,6 @@ func ResolveGradientStops(ctx context.Context, r *Reader, brush *Brush, basePart
 		result.FocusOutsideEllipse = brush.GradientOrigin.Y != brush.Center.Y || math.Abs(brush.GradientOrigin.X-brush.Center.X) > brush.RadiusX
 	}
 	return result, nil
-}
-
-// SampleOffset 按渐变的延展方式与插值空间在指定偏移处插值，再按需后置应用负片与打印灰度或黑白转换
-// 入参: offset 渐变轴或椭圆参数偏移
-// 返回: ResolvedColor 插值并完成可选后置色彩处理的颜色, error 参数或算术范围错误
-func (g *ResolvedGradient) SampleOffset(offset float64) (ResolvedColor, error) {
-	if g == nil || len(g.Stops) == 0 || !finite1(offset) {
-		return ResolvedColor{}, fmt.Errorf("%w: invalid resolved gradient sample", ErrInvalid)
-	}
-	var col ResolvedColor
-	if g.Constant {
-		col = cloneResolvedColor(g.ConstantColor)
-	} else {
-		t := offset
-		switch g.SpreadMethod {
-		case SpreadRepeat:
-			t -= math.Floor(t)
-		case SpreadReflect:
-			t = math.Mod(t, 2)
-			if t < 0 {
-				t += 2
-			}
-			if t > 1 {
-				t = 2 - t
-			}
-		}
-		if t < 0 {
-			col = cloneResolvedColor(g.Stops[0].Color)
-		} else if t > 1 {
-			col = cloneResolvedColor(g.Stops[len(g.Stops)-1].Color)
-		} else {
-			i := sort.Search(len(g.Stops), func(i int) bool { return g.Stops[i].Offset > t })
-			if i == 0 {
-				col = cloneResolvedColor(g.Stops[0].Color)
-			} else if i == len(g.Stops) {
-				col = cloneResolvedColor(g.Stops[i-1].Color)
-			} else {
-				lo, hi := g.Stops[i-1], g.Stops[i]
-				if lo.Offset == t {
-					col = cloneResolvedColor(lo.Color)
-				} else {
-					isScRGB := g.ColorInterpolationMode == ColorInterpolationScRGB
-					frac := gradientFraction(t, lo.Offset, hi.Offset)
-					vals := gradientBlend(gradientValuesFromResolved(lo.Color, isScRGB), gradientValuesFromResolved(hi.Color, isScRGB), frac)
-					col = blendResolvedGradientColor(lo.Color, hi.Color, vals, frac, isScRGB)
-				}
-			}
-		}
-	}
-	if g.PostProcessColor {
-		col.HasCMYK = false
-		col.CMYK = [4]float64{}
-		col.SpotName = ""
-		col.SpotColors = nil
-		col.DeviceComponents = nil
-		col.ProfilePart = ""
-		col.ProfileSpace = ""
-		if err := finalizeResolvedColor(&col, col.Linear, ColorResolveOptions{Negative: g.Negative, PrintColor: g.PrintColor}); err != nil {
-			return ResolvedColor{}, err
-		}
-		if g.ColorInterpolationMode == ColorInterpolationScRGB {
-			col.Space = ColorScRGB
-			col.ColorSpace = "scRGB"
-			col.Components = []float64{col.Linear[0], col.Linear[1], col.Linear[2]}
-		} else {
-			col.Space = ColorSRGB
-			col.ColorSpace = "sRGB"
-			col.Components = []float64{
-				renderLinearToSRGB(colorClamp(col.Linear[0])),
-				renderLinearToSRGB(colorClamp(col.Linear[1])),
-				renderLinearToSRGB(colorClamp(col.Linear[2])),
-			}
-		}
-	}
-	return col, nil
-}
-
-// RenderBrushTile 隔离光栅化VisualBrush、ImageBrush或渐变画刷的单个Viewport瓦片到透明背景画布
-// 综合options.DPI（默认96）、options.Transform与平铺画刷Transform的两轴线性尺度确定像素分辨率，渐变画刷保留Transform
-// 入参: ctx 取消Context，nil采用Background, brush 待光栅化画刷, options 绘制参数，nil采用96DPI透明默认配置
-// 返回: *image.NRGBA 透明背景单瓦片图像, Rect 瓦片物理范围矩形, error 参数、画刷、资源、预算或取消错误
-func (r *Reader) RenderBrushTile(ctx context.Context, brush *Brush, options *RenderOptions) (*image.NRGBA, Rect, error) {
-	return r.RenderBrushTileWithState(ctx, brush, "", WalkState{Opacity: 1, Matrix: IdentityMatrix()}, options)
-}
-
-// RenderBrushTileWithState 在指定图形与打印色彩状态下隔离光栅化单个画刷瓦片到透明背景画布
-// 综合options.DPI、options.Transform、state.Matrix与平铺画刷Transform两轴线性尺度计算像素尺寸，并透传PrintColor、PrintColorPlan与Negative
-// 入参: ctx 取消Context，nil采用Background, brush 待光栅化画刷, basePart 相对资源解析基准部件，空值回退brush.Part与state.PagePart, state 图形与打印色彩状态, options 绘制参数，nil采用96DPI透明默认配置
-// 返回: *image.NRGBA 透明背景单瓦片图像, Rect 瓦片物理范围矩形, error 参数、画刷、资源、预算或取消错误
-func (r *Reader) RenderBrushTileWithState(ctx context.Context, brush *Brush, basePart string, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return nil, Rect{}, err
-	}
-	if err := r.readLock(); err != nil {
-		return nil, Rect{}, err
-	}
-	defer r.mu.RUnlock()
-	if brush == nil || !finite1(brush.Opacity) || brush.Opacity < 0 || brush.Opacity > 1 {
-		return nil, Rect{}, fmt.Errorf("%w: brush tile source", ErrInvalid)
-	}
-	if state.EdgeMode != "" && state.EdgeMode != EdgeModeAliased {
-		return nil, Rect{}, fmt.Errorf("%w: brush tile edge mode", ErrInvalid)
-	}
-	if err := validatePrintColor(state.PrintColor); err != nil {
-		return nil, Rect{}, err
-	}
-	effectivePart := brush.Part
-	if effectivePart == "" {
-		effectivePart = basePart
-	}
-	if effectivePart == "" {
-		effectivePart = state.PagePart
-	}
-	if effectivePart != "" {
-		var err error
-		effectivePart, err = opcPartName(effectivePart)
-		if err != nil {
-			return nil, Rect{}, err
-		}
-	}
-	configuration := RenderOptions{}
-	if options != nil {
-		configuration = *options
-	}
-	configuration.Background = color.Transparent
-	settings, _, err := configuration.settings(ctx)
-	if err != nil {
-		return nil, Rect{}, err
-	}
-	settings.outputColor = state.PrintColor.Mode
-	viewport, err := brushTileViewport(brush)
-	if err != nil {
-		return nil, Rect{}, err
-	}
-	scaleMatrix := IdentityMatrix()
-	if configuration.Transform != nil {
-		if geometryMatrixSingular(*configuration.Transform) {
-			return nil, Rect{}, fmt.Errorf("%w: singular brush tile render transform", ErrInvalid)
-		}
-		scaleMatrix = strokePathCompose(scaleMatrix, *configuration.Transform)
-	}
-	if state.Matrix != (Matrix{}) {
-		if !geometryFillMatrixFinite(state.Matrix) {
-			return nil, Rect{}, fmt.Errorf("%w: brush tile state matrix", ErrInvalid)
-		}
-		scaleMatrix = strokePathCompose(scaleMatrix, state.Matrix)
-	}
-	isTileBrush := brush.Kind == BrushVisual || brush.Kind == BrushImage
-	if isTileBrush && brush.Transform != nil {
-		scaleMatrix = strokePathCompose(scaleMatrix, *brush.Transform)
-	}
-	if !geometryFillMatrixFinite(scaleMatrix) {
-		return nil, Rect{}, fmt.Errorf("%w: brush tile scale range", ErrLimit)
-	}
-	axisX := fastHypot(scaleMatrix.A, scaleMatrix.B)
-	axisY := fastHypot(scaleMatrix.C, scaleMatrix.D)
-	if !finite2(axisX, axisY) {
-		return nil, Rect{}, fmt.Errorf("%w: brush tile scale range", ErrLimit)
-	}
-	if viewport.Width == 0 || viewport.Height == 0 || brush.Opacity == 0 || axisX == 0 || axisY == 0 || geometryMatrixSingular(scaleMatrix) {
-		return image.NewNRGBA(image.Rectangle{}), viewport, nil
-	}
-	dpi := configuration.DPI
-	if dpi == 0 {
-		dpi = 96
-	}
-	scale := dpi / 96
-	rawW, rawH := viewport.Width*scale*axisX, viewport.Height*scale*axisY
-	if !finite2(rawW, rawH) || rawW > float64(rasterMaxDimension) || rawH > float64(rasterMaxDimension) {
-		return nil, Rect{}, fmt.Errorf("%w: brush tile pixel dimensions", ErrLimit)
-	}
-	pixelW := max(1, int(math.Ceil(rawW)))
-	pixelH := max(1, int(math.Ceil(rawH)))
-	sx := float64(pixelW) / viewport.Width
-	sy := float64(pixelH) / viewport.Height
-	tileTransform := Matrix{A: sx, D: sy, E: -viewport.X * sx, F: -viewport.Y * sy}
-	if !geometryFillMatrixFinite(tileTransform) || geometryMatrixSingular(tileTransform) {
-		return nil, Rect{}, fmt.Errorf("%w: brush tile mapping range", ErrLimit)
-	}
-	tileBrush := *brush
-	tileBrush.Part = effectivePart
-	if isTileBrush {
-		tileBrush.Transform = nil
-		tileBrush.TileMode = TileNone
-	}
-	var root Element = &Path{
-		ElementProperties: ElementProperties{Part: effectivePart, Opacity: 1},
-		Data:              renderBoxGeometry(viewport),
-		Fill:              &tileBrush,
-	}
-	if state.EdgeMode == EdgeModeAliased {
-		root = &Canvas{ElementProperties: ElementProperties{Part: effectivePart, Opacity: 1}, EdgeMode: EdgeModeAliased, Elements: []Element{root}}
-	}
-	if state.Negative {
-		negCanvas := &Canvas{ElementProperties: ElementProperties{Part: effectivePart, Opacity: 1}, Elements: []Element{root}}
-		settings.negative = map[*Canvas]bool{negCanvas: true}
-		root = negCanvas
-	}
-	view, flush := r.bufferedWarningView()
-	var output *image.NRGBA
-	bounds := image.Rect(0, 0, pixelW, pixelH)
-	if state.PrintColorPlan != nil {
-		planCanvas := &Canvas{ElementProperties: ElementProperties{Part: effectivePart, Opacity: 1}, Elements: []Element{root}}
-		if err := attachPrintColorPlanPreview(ctx, &settings, configuration, planCanvas, state.PrintColorPlan); err != nil {
-			return nil, Rect{}, err
-		}
-		output, err = view.renderLoadedElementsPrintPreview([]Element{planCanvas}, tileTransform, bounds, settings)
-	} else {
-		output, err = view.renderLoadedElements([]Element{root}, tileTransform, bounds, settings)
-	}
-	if err != nil {
-		return nil, Rect{}, err
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, Rect{}, err
-	}
-	flush()
-	return output, viewport, nil
 }
 
 // parseBrushElement 解析画刷元素属性、变换与停靠点，不加载外部资源或展开视觉子树
@@ -1483,37 +1226,6 @@ func newGradientSampler(brush *Brush, transform Matrix) (*gradientSampler, error
 	return s, nil
 }
 
-// buildStopBuckets 为单位区间停靠点预构建精确索引桶，保持与二分搜索逐比特一致的查找结果
-func (s *gradientSampler) buildStopBuckets() {
-	n := len(s.stops)
-	for b := range gradientStopBucketCount {
-		loEdge := float64(b) / gradientStopBucketCount
-		hiEdge := float64(b+1) / gradientStopBucketCount
-		lo := 0
-		hi := n
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			if s.stops[mid].offset >= loEdge {
-				hi = mid
-			} else {
-				lo = mid + 1
-			}
-		}
-		s.bucketLo[b] = uint16(lo)
-		hi = n
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			if s.stops[mid].offset > hiEdge {
-				hi = mid
-			} else {
-				lo = mid + 1
-			}
-		}
-		s.bucketHi[b] = uint16(lo)
-	}
-	s.useBuckets = true
-}
-
 // gradientAverage 精确积分单位区间内的预乘渐变颜色，再还原非预乘分量，避免透明停靠点染色和中间溢出
 // 入参: stops 已排序、补齐零与一端点的停靠点
 // 返回: [4]float64 单位区间均色及平均透明度
@@ -1668,156 +1380,6 @@ func gradientBlend(lo, hi [4]float64, t float64) [4]float64 {
 	return result
 }
 
-// sampleValues 在设备空间零分配求值并返回插值空间内的非预乘RGB及停靠点alpha
-// 入参: point 与构造时有效设备变换对应的设备采样点
-// 返回: [4]float64 非预乘RGB及停靠点alpha, error 非有限输入或计算范围错误
-func (s *gradientSampler) sampleValues(point Point) ([4]float64, error) {
-	if s == nil || !finite2(point.X, point.Y) {
-		return [4]float64{}, fmt.Errorf("%w: invalid gradient sample", ErrInvalid)
-	}
-	if s.constant {
-		return s.average, nil
-	}
-	var t float64
-	var err error
-	if s.kind == BrushLinearGradient {
-		samplePoint := point
-		if !s.singular {
-			samplePoint = s.inverse.Transform(point)
-			if !finite2(samplePoint.X, samplePoint.Y) {
-				return [4]float64{}, fmt.Errorf("%w: gradient inverse coordinate overflow", ErrLimit)
-			}
-		}
-		resolved := false
-		if s.linFast {
-			qx, qy := samplePoint.X-s.start.X, samplePoint.Y-s.start.Y
-			if finite2(qx, qy) {
-				if cand := (qx/s.linScale*s.linX + qy/s.linScale*s.linY) / s.linDenom; finite1(cand) {
-					t, resolved = cand, true
-				}
-			}
-		}
-		if !resolved {
-			t, err = gradientLinearParameter(samplePoint, s.start, s.end)
-		}
-	} else {
-		var inside bool
-		if s.singular {
-			t, inside, err = s.radialSingularParameter(point)
-		} else {
-			p := s.inverse.Transform(point)
-			if !finite2(p.X, p.Y) {
-				return [4]float64{}, fmt.Errorf("%w: gradient inverse coordinate overflow", ErrLimit)
-			}
-			t, inside, err = s.radialParameter(p)
-		}
-		if err == nil && (!inside || s.spread == SpreadPad && t > 1) {
-			if s.spread == SpreadReflect {
-				return s.at(0), nil
-			}
-			return s.at(1), nil
-		}
-	}
-	if err != nil {
-		return [4]float64{}, err
-	}
-	switch s.spread {
-	case SpreadRepeat:
-		t -= math.Floor(t)
-	case SpreadReflect:
-		t = math.Mod(t, 2)
-		if t < 0 {
-			t += 2
-		}
-		if t > 1 {
-			t = 2 - t
-		}
-	}
-	return s.at(t), nil
-}
-
-// sample 在设备空间取点，线性渐变向设备轴投影，径向渐变按变换后的椭圆族求值
-// 入参: point 与构造时有效设备变换对应的设备采样点
-// 返回: Color RGB及已乘画刷Opacity的alpha, error 非有限输入或计算范围错误
-func (s *gradientSampler) sample(point Point) (Color, error) {
-	values, err := s.sampleValues(point)
-	if err != nil {
-		return Color{}, err
-	}
-	return s.color(values), nil
-}
-
-// sampleRenderColor 在设备空间零分配求值并直接转换为目标合成空间的预乘颜色
-// 入参: point 与构造时有效设备变换对应的设备采样点, target 目标合成空间
-// 返回: renderColor 预乘颜色, error 非有限输入、计算范围或颜色空间错误
-func (s *gradientSampler) sampleRenderColor(point Point, target renderColorSpace) (renderColor, error) {
-	values, err := s.sampleValues(point)
-	if err != nil {
-		return renderColor{}, err
-	}
-	return imageRGBToRenderColor(values[0], values[1], values[2], values[3]*s.opacity, s.space, target, 0)
-}
-
-// at 根据已排序停靠点求值，重合停靠点采用右连续规则，Pad外部保留首末颜色
-// 入参: t 已应用延展规则的偏移
-// 返回: [4]float64 非预乘RGB及alpha
-func (s *gradientSampler) at(t float64) [4]float64 {
-	if t < 0 {
-		return s.stops[0].values
-	}
-	if t > 1 {
-		return s.stops[len(s.stops)-1].values
-	}
-	if s.unitStops {
-		if t == 0 {
-			return s.stops[0].values
-		}
-		if t == 1 {
-			return s.stops[1].values
-		}
-		return gradientBlend(s.stops[0].values, s.stops[1].values, t)
-	}
-	lo, hi := 0, len(s.stops)
-	if s.useBuckets {
-		bucket := int(t * gradientStopBucketCount)
-		if bucket >= gradientStopBucketCount {
-			bucket = gradientStopBucketCount - 1
-		}
-		lo, hi = int(s.bucketLo[bucket]), int(s.bucketHi[bucket])
-	}
-	i := lo
-	if hi-lo <= 8 {
-		for i < hi && s.stops[i].offset <= t {
-			i++
-		}
-	} else {
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			if s.stops[mid].offset > t {
-				hi = mid
-			} else {
-				lo = mid + 1
-			}
-		}
-		i = lo
-	}
-	if i == 0 {
-		return s.stops[0].values
-	}
-	if i == len(s.stops) {
-		return s.stops[i-1].values
-	}
-	low, high := s.stops[i-1], s.stops[i]
-	return gradientBlend(low.values, high.values, gradientFraction(t, low.offset, high.offset))
-}
-
-// color 创建不与采样器共享分量切片的输出颜色
-// 入参: values 非预乘RGB及停靠点alpha
-// 返回: Color 插值空间颜色，不带原词法或ICC引用
-func (s *gradientSampler) color(values [4]float64) Color {
-	return Color{Space: s.space, Alpha: values[3] * s.opacity, Components: []float64{values[0], values[1], values[2]}}
-}
-
 // gradientLinearParameter 计算采样点在设备渐变轴上的正交投影，极端量级使用精确有理数
 // 入参: p 设备采样点, start 设备轴起点, end 设备轴终点
 // 返回: float64 渐变参数, error 参数超出有限范围错误
@@ -1842,133 +1404,11 @@ func gradientLinearParameter(p, start, end Point) (float64, error) {
 	return t, nil
 }
 
-// radialParameter 求包含采样点的最小非负插值椭圆，不将外部原点移入椭圆
-// 入参: p 画刷局部采样点
-// 返回: float64 椭圆参数, bool 是否位于插值椭圆并集, error 数值范围错误
-func (s *gradientSampler) radialParameter(p Point) (float64, bool, error) {
-	if p == s.origin {
-		return 0, true, nil
-	}
-	if !s.radFast {
-		return s.radialExact(p)
-	}
-	dx, dy, a := s.radDX, s.radDY, s.radA
-	qx, qy := (p.X-s.origin.X)/s.radius.X, (p.Y-s.origin.Y)/s.radius.Y
-	b, c := qx*dx+qy*dy, qx*qx+qy*qy
-	disc := b*b - a*c
-	if !finite3(b, c, disc) || c < 1e-200 || math.Abs(disc) <= 1e-12*(b*b+math.Abs(a*c)) {
-		return s.radialExact(p)
-	}
-	if disc < 0 || a > 0 && b <= 0 {
-		return 0, false, nil
-	}
-	root := math.Sqrt(disc)
-	t := c / (b + root)
-	if b < 0 {
-		t = (root - b) / -a
-	}
-	if !finite1(t) {
-		return s.radialExact(p)
-	}
-	return t, true, nil
-}
-
 // gradientDifference 对有限浮点输入精确相减，避免中间溢出
 // 入参: a 被减数, b 减数
 // 返回: *big.Rat 精确差值
 func gradientDifference(a, b float64) *big.Rat {
 	return new(big.Rat).Sub(new(big.Rat).SetFloat64(a), new(big.Rat).SetFloat64(b))
-}
-
-// radialSingularParameter 在设备空间求退化椭圆族的最小包含参数，不对不可逆矩阵求逆
-// 入参: p 有限设备采样点
-// 返回: float64 椭圆参数, bool 是否位于退化椭圆族内, error 参数超出有限范围错误
-func (s *gradientSampler) radialSingularParameter(p Point) (float64, bool, error) {
-	m := s.forward
-	if m.A == 0 && m.C == 0 {
-		if p.X != m.E {
-			return 0, false, nil
-		}
-		if m.B == 0 && m.D == 0 {
-			return 0, p.Y == m.F, nil
-		}
-	} else if m.B == 0 && m.D == 0 && p.Y != m.F {
-		return 0, false, nil
-	}
-	x, y := gradientDifference(p.X, m.E), gradientDifference(p.Y, m.F)
-	u, v := m.A, m.B
-	if u == 0 && v == 0 {
-		u, v = m.C, m.D
-	}
-	cross := new(big.Rat).Sub(new(big.Rat).Mul(x, new(big.Rat).SetFloat64(v)), new(big.Rat).Mul(y, new(big.Rat).SetFloat64(u)))
-	if cross.Sign() != 0 {
-		return 0, false, nil
-	}
-	a, b, coordinate := m.A, m.C, x
-	if u == 0 {
-		a, b, coordinate = m.B, m.D, y
-	}
-	aa, bb := new(big.Rat).SetFloat64(a), new(big.Rat).SetFloat64(b)
-	d := new(big.Rat).Add(new(big.Rat).Mul(aa, gradientDifference(s.center.X, s.origin.X)), new(big.Rat).Mul(bb, gradientDifference(s.center.Y, s.origin.Y)))
-	origin := new(big.Rat).Add(new(big.Rat).Mul(aa, new(big.Rat).SetFloat64(s.origin.X)), new(big.Rat).Mul(bb, new(big.Rat).SetFloat64(s.origin.Y)))
-	q := new(big.Rat).Sub(coordinate, origin)
-	rx := new(big.Rat).Mul(aa, new(big.Rat).SetFloat64(s.radius.X))
-	ry := new(big.Rat).Mul(bb, new(big.Rat).SetFloat64(s.radius.Y))
-	radius := new(big.Rat).Add(new(big.Rat).Mul(rx, rx), new(big.Rat).Mul(ry, ry))
-	quadratic := new(big.Rat).Sub(new(big.Rat).Mul(d, d), radius)
-	return gradientRadialRoot(quadratic, new(big.Rat).Mul(q, d), new(big.Rat).Mul(q, q))
-}
-
-// radialExact 精确建立二次不等式并求最小根，兼容零半径、切线和极端量级
-// 入参: p 画刷局部采样点
-// 返回: float64 椭圆参数, bool 是否存在包含点的椭圆, error 参数超出有限范围错误
-func (s *gradientSampler) radialExact(p Point) (float64, bool, error) {
-	d := [2]*big.Rat{gradientDifference(s.center.X, s.origin.X), gradientDifference(s.center.Y, s.origin.Y)}
-	q := [2]*big.Rat{gradientDifference(p.X, s.origin.X), gradientDifference(p.Y, s.origin.Y)}
-	r := [2]float64{s.radius.X, s.radius.Y}
-	var fixed *big.Rat
-	for i := range 2 {
-		if r[i] != 0 {
-			continue
-		}
-		if d[i].Sign() == 0 {
-			if q[i].Sign() != 0 {
-				return 0, false, nil
-			}
-			continue
-		}
-		t := new(big.Rat).Quo(q[i], d[i])
-		if t.Sign() < 0 || fixed != nil && fixed.Cmp(t) != 0 {
-			return 0, false, nil
-		}
-		fixed = t
-	}
-	if fixed != nil {
-		for i := range 2 {
-			if r[i] == 0 {
-				continue
-			}
-			residual := new(big.Rat).Sub(q[i], new(big.Rat).Mul(fixed, d[i]))
-			width := new(big.Rat).Mul(fixed, new(big.Rat).SetFloat64(r[i]))
-			if new(big.Rat).Abs(residual).Cmp(width) > 0 {
-				return 0, false, nil
-			}
-		}
-		t, _ := fixed.Float64()
-		return gradientRadialResult(t)
-	}
-	a, b, c := big.NewRat(-1, 1), new(big.Rat), new(big.Rat)
-	for i := range 2 {
-		if r[i] == 0 {
-			continue
-		}
-		radius := new(big.Rat).SetFloat64(r[i])
-		di, qi := new(big.Rat).Quo(d[i], radius), new(big.Rat).Quo(q[i], radius)
-		a.Add(a, new(big.Rat).Mul(di, di))
-		b.Add(b, new(big.Rat).Mul(qi, di))
-		c.Add(c, new(big.Rat).Mul(qi, qi))
-	}
-	return gradientRadialRoot(a, b, c)
 }
 
 // gradientRadialRoot 求解包含条件a*t²-2*b*t+c不大于零的最小非负根
@@ -2369,6 +1809,36 @@ func newImageSampler(brush *Brush, source *rasterImage, transform Matrix, space 
 			sampler.viewport = Rect{}
 		}
 	}
+	bounds := source.bounds()
+	sampler.bounds = bounds
+	sampler.dx = bounds.Dx()
+	sampler.dy = bounds.Dy()
+	sampler.dxF = float64(sampler.dx)
+	sampler.dyF = float64(sampler.dy)
+	sampler.dpiScaleX = source.dpi.X / 96
+	sampler.dpiScaleY = source.dpi.Y / 96
+	sampler.axisAligned = inverse.B == 0 && inverse.C == 0
+	sampler.flipX = brush.TileMode == TileFlipX || brush.TileMode == TileFlipXY
+	sampler.flipY = brush.TileMode == TileFlipY || brush.TileMode == TileFlipXY
+	if (source.jxr == nil || source.jxr.direct != nil) && source.native == nil && space == renderSRGB && source.transform == nil && cicpTransform == nil && toneMapPeak == 0 && !source.linear && !alphaOnly {
+		switch src := source.pixels.(type) {
+		case *image.NRGBA:
+			if src.Rect == bounds {
+				sampler.directKind = imageDirectNRGBA
+				sampler.nrgbaSrc = src
+			}
+		case *image.RGBA:
+			if src.Rect == bounds {
+				sampler.directKind = imageDirectRGBA
+				sampler.rgbaSrc = src
+			}
+		case *image.Gray:
+			if src.Rect == bounds {
+				sampler.directKind = imageDirectGray
+				sampler.graySrc = src
+			}
+		}
+	}
 	return sampler, nil
 }
 
@@ -2401,6 +1871,1133 @@ func imageSourceBitDepth(source *rasterImage) int {
 	}
 }
 
+// imageTileFraction 计算任意正负图块位置的局部比例，翻转周期为两个图块
+// 入参: value 图块坐标, flip 是否交替镜像
+// 返回: float64 局部比例
+func imageTileFraction(value float64, flip bool) float64 {
+	if !flip {
+		return value - math.Floor(value)
+	}
+	value = math.Mod(value, 2)
+	if value < 0 {
+		value += 2
+	}
+	if value > 1 {
+		value = 2 - value
+	}
+	return value
+}
+
+// jxrHasExtendedFormat 判断JPEG XR图像是否包含定点、浮点或RGBE等扩展范围颜色通道
+// 入参: source JPEG XR图像视图
+// 返回: bool 是否含非无符号扩展范围颜色通道
+func jxrHasExtendedFormat(source *jxrImage) bool {
+	if source == nil || source.direct != nil {
+		return false
+	}
+	for i := range source.channels {
+		if source.components[i].Info().Format != jxrgo.SampleUnsigned {
+			return true
+		}
+	}
+	return false
+}
+
+// imageUseExtendedTRC 判断当前图像采样送入ICC矩阵或灰阶TRC时是否启用无裁剪扩展外推
+// 入参: source 图像资源, mode JPEG XR采样模式
+// 返回: bool 是否启用TRC扩展范围外推
+func imageUseExtendedTRC(source *rasterImage, mode jxrSampleMode) bool {
+	if source.linear || source.native != nil && source.native.floating != nil {
+		return true
+	}
+	return source.jxr != nil && (mode == jxrSampleRGB || jxrHasExtendedFormat(source.jxr))
+}
+
+// imageRejectClampedLUT 判断扩展范围样本送入非浮点整数ICC查找表时是否应拒绝静默裁剪
+// 入参: source 图像资源, input 送入ICC转换的源分量切片
+// 返回: bool 是否需要浮点DToB或矩阵TRC避免整数LUT静默截断
+func imageRejectClampedLUT(source *rasterImage, input []float64) bool {
+	hasExtendedType := source.native != nil && source.native.floating != nil || jxrHasExtendedFormat(source.jxr)
+	if source.linear {
+		if hasExtendedType {
+			return true
+		}
+		for _, value := range input {
+			if value < 0 || value > 1 {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasExtendedType {
+		return false
+	}
+	for _, value := range input {
+		if value < 0 || value > 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// imageRGBToRenderColor 将非预乘RGB分量转换至目标合成空间，并在HDR输出至sRGB时执行BT.2446方法A色调映射
+// 入参: r/g/b 源RGB分量, alpha 透明度, srcSpace 源颜色空间, target 目标合成空间, toneMapPeak HDR峰值亮度，零值不启用色调映射
+// 返回: renderColor 预乘颜色, error 非法数值或颜色空间错误
+func imageRGBToRenderColor(r, g, b, alpha float64, srcSpace ColorSpace, target renderColorSpace, toneMapPeak float64) (renderColor, error) {
+	if target != renderSRGB && target != renderScRGB {
+		return renderColor{}, fmt.Errorf("%w: compositor color space", ErrUnsupported)
+	}
+	if !finite4(alpha, r, g, b) {
+		return renderColor{}, fmt.Errorf("%w: non-finite color component", ErrInvalid)
+	}
+	if srcSpace == ColorSRGB {
+		if r < 0 || r > 1 || g < 0 || g > 1 || b < 0 || b > 1 {
+			return renderColor{}, fmt.Errorf("%w: sRGB component outside unit range", ErrInvalid)
+		}
+		if target == renderScRGB {
+			r = renderSRGBToLinear(r)
+			g = renderSRGBToLinear(g)
+			b = renderSRGBToLinear(b)
+		}
+	} else if target == renderSRGB {
+		if toneMapPeak > 0 {
+			mapped := renderBT2446MethodA([3]float64{r, g, b}, toneMapPeak)
+			r, g, b = mapped[0], mapped[1], mapped[2]
+		}
+		r = renderLinearToSRGB(colorClamp(r))
+		g = renderLinearToSRGB(colorClamp(g))
+		b = renderLinearToSRGB(colorClamp(b))
+	}
+	a := colorClamp(alpha)
+	if a == 0 {
+		return renderColor{}, nil
+	}
+	return renderColor{r * a, g * a, b * a, a}, nil
+}
+
+// imagePixel 读取非预乘16位颜色，索引色板与常见非预乘格式直接读取源条目避免预乘往返失真
+// 入参: source 源图像, x 横坐标, y 纵坐标
+// 返回: color.NRGBA64 非预乘颜色
+func imagePixel(source image.Image, x, y int) color.NRGBA64 {
+	switch value := source.(type) {
+	case *image.NRGBA:
+		c := value.NRGBAAt(x, y)
+		return color.NRGBA64{uint16(c.R) * 257, uint16(c.G) * 257, uint16(c.B) * 257, uint16(c.A) * 257}
+	case *image.NRGBA64:
+		return value.NRGBA64At(x, y)
+	case *image.Paletted:
+		if !image.Pt(x, y).In(value.Rect) || len(value.Palette) == 0 {
+			return color.NRGBA64{}
+		}
+		index := int(value.ColorIndexAt(x, y))
+		if index >= len(value.Palette) {
+			return color.NRGBA64{}
+		}
+		return imageStraightColor(value.Palette[index])
+	case *image.RGBA:
+		c := value.RGBA64At(x, y)
+		return imageStraightPixel(c)
+	case *image.RGBA64:
+		return imageStraightPixel(value.RGBA64At(x, y))
+	case *image.Gray:
+		gray := uint16(value.GrayAt(x, y).Y) * 257
+		return color.NRGBA64{gray, gray, gray, 65535}
+	case *image.Gray16:
+		gray := value.Gray16At(x, y).Y
+		return color.NRGBA64{gray, gray, gray, 65535}
+	case *image.YCbCr:
+		c := value.YCbCrAt(x, y)
+		r, g, b, a := c.RGBA()
+		return color.NRGBA64{uint16(r), uint16(g), uint16(b), uint16(a)}
+	case *image.NYCbCrA:
+		c := value.NYCbCrAAt(x, y)
+		r, g, b, _ := c.YCbCr.RGBA()
+		return color.NRGBA64{uint16(r), uint16(g), uint16(b), uint16(c.A) * 257}
+	default:
+		return imageStraightColor(source.At(x, y))
+	}
+}
+
+// imageStraightColor 直接保留非预乘颜色值，避免调色板等非预乘条目经RGBA预乘量化失真
+// 入参: value 源颜色Interface值
+// 返回: color.NRGBA64 非预乘16位颜色
+func imageStraightColor(value color.Color) color.NRGBA64 {
+	if value == nil {
+		return color.NRGBA64{}
+	}
+	switch c := value.(type) {
+	case color.NRGBA:
+		return color.NRGBA64{uint16(c.R) * 257, uint16(c.G) * 257, uint16(c.B) * 257, uint16(c.A) * 257}
+	case color.NRGBA64:
+		return c
+	case color.RGBA:
+		return imageStraightPixel(color.RGBA64{uint16(c.R) * 257, uint16(c.G) * 257, uint16(c.B) * 257, uint16(c.A) * 257})
+	case color.RGBA64:
+		return imageStraightPixel(c)
+	case color.Gray:
+		gray := uint16(c.Y) * 257
+		return color.NRGBA64{gray, gray, gray, 65535}
+	case color.Gray16:
+		return color.NRGBA64{c.Y, c.Y, c.Y, 65535}
+	default:
+		r, g, b, a := value.RGBA()
+		return imageStraightPixel(color.RGBA64{uint16(r), uint16(g), uint16(b), uint16(a)})
+	}
+}
+
+// imageStraightPixel 将标准图像的预乘16位像素还原为非预乘值
+// 入参: value 预乘颜色
+// 返回: color.NRGBA64 非预乘颜色
+func imageStraightPixel(value color.RGBA64) color.NRGBA64 {
+	if value.A == 0 {
+		return color.NRGBA64{}
+	}
+	a := uint32(value.A)
+	return color.NRGBA64{uint16(uint32(value.R) * 65535 / a), uint16(uint32(value.G) * 65535 / a), uint16(uint32(value.B) * 65535 / a), value.A}
+}
+
+// imageTileCoordinate 计算单轴图块相位，已平均轴不再计算重复图块的相位
+// 入参: value 画刷位置, origin 图块起点, size 图块长度, filtered 是否平均, clip 是否裁剪, tile 平铺方式, flip 是否镜像
+// 返回: float64 局部比例, bool 是否可见, error 未平均轴的数值或相位错误
+func imageTileCoordinate(value, origin, size float64, filtered, clip bool, tile TileMode, flip bool) (float64, bool, error) {
+	if filtered {
+		if tile == TileNone && (size == 0 || clip && (value < origin || value >= origin+size)) {
+			return 0, false, nil
+		}
+		return 0, true, nil
+	}
+	u := (value - origin) / size
+	if !finite1(u) {
+		return 0, false, fmt.Errorf("%w: image tile coordinates", ErrLimit)
+	}
+	if tile == TileNone {
+		if clip && (u < 0 || u >= 1) {
+			return 0, false, nil
+		}
+		return colorClamp(u), true, nil
+	}
+	if math.Abs(u) >= 1<<52 {
+		return 0, false, fmt.Errorf("%w: image tile phase precision", ErrLimit)
+	}
+	return imageTileFraction(u, flip), true, nil
+}
+
+// newImageBrushFilterAxis 将物理viewbox换算为源像素范围，超出源图像的部分仍保留在平均分母内
+// 入参: origin 物理起点, size 物理长度, scale 每物理单位的像素数, count 源轴像素数, average 是否积分
+// 返回: imageBrushFilterAxis 半开像素范围, error 源坐标溢出错误
+func newImageBrushFilterAxis(origin, size, scale float64, count int, average bool) (imageBrushFilterAxis, error) {
+	if count <= 0 || uint64(count) > 1<<52 {
+		return imageBrushFilterAxis{}, fmt.Errorf("%w: image brush filter source precision", ErrLimit)
+	}
+	start, length := origin*scale, size*scale
+	end := start + length
+	if !finite3(start, length, end) {
+		return imageBrushFilterAxis{}, fmt.Errorf("%w: image brush filter source range", ErrLimit)
+	}
+	a := imageBrushFilterAxis{start: start, end: end, length: length, average: average}
+	if average && length > 0 {
+		left, right := max(0, start), min(float64(count), end)
+		if left < right {
+			a.first, a.last = int(math.Floor(left)), int(math.Ceil(right))
+		} else if start == end && start >= 0 && start < float64(count) {
+			a.first = int(math.Floor(start))
+			a.last = a.first + 1
+		}
+	} else {
+		if length == 0 && (start < 0 || start >= float64(count)) || end < 0 || start >= float64(count) {
+			return a, nil
+		}
+		a.first = int(math.Floor(max(0, min(float64(count-1), start-0.5))))
+		a.last = min(count, int(math.Floor(max(0, min(float64(count-1), end-0.5))))+2)
+	}
+	return a, nil
+}
+
+// scenePixelCenter 取得全局设备像素中心，负坐标采用相同的半开像素区间
+// 入参: point 当前设备位置
+// 返回: Point 所属像素中心
+func scenePixelCenter(point Point) Point {
+	return Point{math.Floor(point.X) + 0.5, math.Floor(point.Y) + 0.5}
+}
+
+// buildVisualRegionIndices 递归为视觉画刷子树内的裁剪与填充区域建立Y轴区间加速索引
+// 入参: node 已准备的视觉节点
+func buildVisualRegionIndices(node *sceneNode) {
+	if node == nil {
+		return
+	}
+	if node.clip != nil && node.clipIndex == nil && len(node.clip.edges) >= 64 {
+		node.clipIndex = buildRasterRegionYIndex(*node.clip)
+	}
+	for i := range node.paints {
+		p := &node.paints[i]
+		if len(p.regions) > 0 && p.regionIndices == nil {
+			var indices []*rasterRegionYIndex
+			for j, region := range p.regions {
+				if len(region.edges) >= 64 {
+					if indices == nil {
+						indices = make([]*rasterRegionYIndex, len(p.regions))
+					}
+					indices[j] = buildRasterRegionYIndex(region)
+				}
+			}
+			p.regionIndices = indices
+		}
+	}
+	for _, child := range node.children {
+		buildVisualRegionIndices(child)
+	}
+}
+
+// visualNodeUsesCenter 判断视觉子树是否存在依赖设备像素中心相位(center)的图像、嵌套视觉或锯齿节点
+// 入参: node 视觉子树根节点
+// 返回: bool 是否依赖像素中心相位
+func visualNodeUsesCenter(node *sceneNode) bool {
+	if node == nil {
+		return false
+	}
+	if node.aliased || node.maskImage != nil || (node.mask != nil && node.maskGradient == nil) {
+		return true
+	}
+	for i := range node.paints {
+		p := &node.paints[i]
+		if p.aliased || p.image != nil || (!p.solid && p.gradient == nil) {
+			return true
+		}
+	}
+	for _, child := range node.children {
+		if visualNodeUsesCenter(child) {
+			return true
+		}
+	}
+	return false
+}
+
+// visualFilterAxis 仅在未平均方向计算平铺相位，单图块的覆盖范围保持不变
+// 入参: point 覆盖坐标, center 像素中心, start 图块起点, extent 图块长度, filtered 是否平均, tile 平铺模式, flip 是否翻转
+// 返回: float64 局部覆盖坐标, float64 局部像素中心, bool 是否可见, error 数值错误
+func visualFilterAxis(point, center, start, extent float64, filtered bool, tile TileMode, flip bool) (float64, float64, bool, error) {
+	if filtered && tile != TileNone {
+		return 0.5, 0.5, true, nil
+	}
+	if !finite2(point, center) {
+		return 0, 0, false, fmt.Errorf("%w: visual filter coordinates", ErrLimit)
+	}
+	if tile == TileNone && (extent == 0 || point < start || point >= start+extent) {
+		return 0, 0, false, nil
+	}
+	if filtered {
+		return 0.5, 0.5, true, nil
+	}
+	u, c := (point-start)/extent, (center-start)/extent
+	if !finite2(u, c) {
+		return 0, 0, false, fmt.Errorf("%w: visual filter phase", ErrLimit)
+	}
+	if tile != TileNone {
+		if math.Abs(u) >= 1<<52 {
+			return 0, 0, false, fmt.Errorf("%w: visual filter phase precision", ErrLimit)
+		}
+		index := math.Floor(u)
+		u, c = u-index, c-index
+		if flip && math.Mod(index, 2) != 0 {
+			u, c = 1-u, 1-c
+		}
+	}
+	return u, c, true, nil
+}
+
+// visualFilterPosition 在各分层内交错布置积分点，降低规则细纹与固定采样网格的相位混叠
+// 入参: index 分层序号, extent 参考轴长度
+// 返回: float64 当前积分坐标
+func visualFilterPosition(index int, extent float64) float64 {
+	offset := float64(bits.Reverse64(uint64(index))>>58) + 0.5
+	return (float64(index) + offset/visualBrushFilterSamples) * (extent / visualBrushFilterSamples)
+}
+
+// brushTileViewport 校验画刷属性并确定单瓦片物理范围，渐变画刷在缺省Viewport时结合Transform计算精确采样域
+// 入参: brush 源画刷
+// 返回: Rect 物理采样范围矩形, error 画刷参数或不支持种类错误
+func brushTileViewport(brush *Brush) (Rect, error) {
+	switch brush.Kind {
+	case BrushVisual:
+		if brush.Visual == nil || brush.TileMode > TileFlipXY {
+			return Rect{}, fmt.Errorf("%w: visual brush tile source", ErrInvalid)
+		}
+		if brush.Transform != nil && !geometryFillMatrixFinite(*brush.Transform) {
+			return Rect{}, fmt.Errorf("%w: visual brush tile transform", ErrInvalid)
+		}
+		for _, box := range []Rect{brush.Viewbox, brush.Viewport} {
+			if !finite6(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) || box.Width < 0 || box.Height < 0 {
+				return Rect{}, fmt.Errorf("%w: visual brush tile rectangle", ErrInvalid)
+			}
+		}
+		return brush.Viewport, nil
+	case BrushImage:
+		if brush.ImageSource == "" || brush.TileMode > TileFlipXY {
+			return Rect{}, fmt.Errorf("%w: image brush tile source", ErrInvalid)
+		}
+		if brush.Transform != nil && !geometryFillMatrixFinite(*brush.Transform) {
+			return Rect{}, fmt.Errorf("%w: image brush tile transform", ErrInvalid)
+		}
+		for _, box := range []Rect{brush.Viewbox, brush.Viewport} {
+			if !finite6(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) || box.Width < 0 || box.Height < 0 {
+				return Rect{}, fmt.Errorf("%w: image brush tile rectangle", ErrInvalid)
+			}
+		}
+		return brush.Viewport, nil
+	case BrushLinearGradient:
+		if err := validateBrushTileGradient(brush); err != nil {
+			return Rect{}, err
+		}
+		if !finite4(brush.StartPoint.X, brush.StartPoint.Y, brush.EndPoint.X, brush.EndPoint.Y) {
+			return Rect{}, fmt.Errorf("%w: linear gradient brush points", ErrInvalid)
+		}
+		if brush.Transform != nil && !geometryFillMatrixFinite(*brush.Transform) {
+			return Rect{}, fmt.Errorf("%w: linear gradient brush transform", ErrInvalid)
+		}
+		if brush.Viewport != (Rect{}) {
+			if !finite6(brush.Viewport.X, brush.Viewport.Y, brush.Viewport.Width, brush.Viewport.Height, brush.Viewport.X+brush.Viewport.Width, brush.Viewport.Y+brush.Viewport.Height) || brush.Viewport.Width < 0 || brush.Viewport.Height < 0 {
+				return Rect{}, fmt.Errorf("%w: gradient brush viewport", ErrInvalid)
+			}
+			return brush.Viewport, nil
+		}
+		start, end := brush.StartPoint, brush.EndPoint
+		if brush.Transform != nil {
+			var err error
+			start, err = geometryFillPoint(*brush.Transform, start)
+			if err != nil {
+				return Rect{}, err
+			}
+			end, err = geometryFillPoint(*brush.Transform, end)
+			if err != nil {
+				return Rect{}, err
+			}
+		}
+		minX, maxX := min(start.X, end.X), max(start.X, end.X)
+		minY, maxY := min(start.Y, end.Y), max(start.Y, end.Y)
+		w, h := maxX-minX, maxY-minY
+		if !finite2(w, h) {
+			return Rect{}, fmt.Errorf("%w: linear gradient viewport range", ErrLimit)
+		}
+		if w == 0 {
+			w = 1
+		}
+		if h == 0 {
+			h = 1
+		}
+		return Rect{X: minX, Y: minY, Width: w, Height: h}, nil
+	case BrushRadialGradient:
+		if err := validateBrushTileGradient(brush); err != nil {
+			return Rect{}, err
+		}
+		if !finite6(brush.Center.X, brush.Center.Y, brush.GradientOrigin.X, brush.GradientOrigin.Y, brush.RadiusX, brush.RadiusY) || brush.RadiusX < 0 || brush.RadiusY < 0 {
+			return Rect{}, fmt.Errorf("%w: radial gradient brush geometry", ErrInvalid)
+		}
+		if brush.Transform != nil && !geometryFillMatrixFinite(*brush.Transform) {
+			return Rect{}, fmt.Errorf("%w: radial gradient brush transform", ErrInvalid)
+		}
+		if brush.Viewport != (Rect{}) {
+			if !finite6(brush.Viewport.X, brush.Viewport.Y, brush.Viewport.Width, brush.Viewport.Height, brush.Viewport.X+brush.Viewport.Width, brush.Viewport.Y+brush.Viewport.Height) || brush.Viewport.Width < 0 || brush.Viewport.Height < 0 {
+				return Rect{}, fmt.Errorf("%w: gradient brush viewport", ErrInvalid)
+			}
+			return brush.Viewport, nil
+		}
+		center, origin := brush.Center, brush.GradientOrigin
+		rx, ry := brush.RadiusX, brush.RadiusY
+		if brush.Transform != nil {
+			m := *brush.Transform
+			var err error
+			center, err = geometryFillPoint(m, center)
+			if err != nil {
+				return Rect{}, err
+			}
+			origin, err = geometryFillPoint(m, origin)
+			if err != nil {
+				return Rect{}, err
+			}
+			rx = fastHypot(m.A*brush.RadiusX, m.C*brush.RadiusY)
+			ry = fastHypot(m.B*brush.RadiusX, m.D*brush.RadiusY)
+			if !finite2(rx, ry) {
+				return Rect{}, fmt.Errorf("%w: radial gradient viewport range", ErrLimit)
+			}
+		}
+		minX := min(center.X-rx, origin.X)
+		maxX := max(center.X+rx, origin.X)
+		minY := min(center.Y-ry, origin.Y)
+		maxY := max(center.Y+ry, origin.Y)
+		w, h := maxX-minX, maxY-minY
+		if !finite2(w, h) {
+			return Rect{}, fmt.Errorf("%w: radial gradient viewport range", ErrLimit)
+		}
+		if w == 0 {
+			w = 1
+		}
+		if h == 0 {
+			h = 1
+		}
+		return Rect{X: minX, Y: minY, Width: w, Height: h}, nil
+	case BrushSolidColor:
+		if err := validateBrushTileColor(brush.Color); err != nil {
+			return Rect{}, err
+		}
+		if brush.Viewport != (Rect{}) {
+			if !finite6(brush.Viewport.X, brush.Viewport.Y, brush.Viewport.Width, brush.Viewport.Height, brush.Viewport.X+brush.Viewport.Width, brush.Viewport.Y+brush.Viewport.Height) || brush.Viewport.Width < 0 || brush.Viewport.Height < 0 {
+				return Rect{}, fmt.Errorf("%w: solid brush viewport", ErrInvalid)
+			}
+			return brush.Viewport, nil
+		}
+		return Rect{Width: 1, Height: 1}, nil
+	default:
+		return Rect{}, fmt.Errorf("%w: unsupported brush tile kind %d", ErrUnsupported, brush.Kind)
+	}
+}
+
+// validateBrushTileGradient 校验渐变画刷的插值模式、延展方式与停靠点基础合法性，防止零透明度提前返回跳过错误校验
+// 入参: brush 线性或径向渐变画刷
+// 返回: error 渐变属性或停靠点错误
+func validateBrushTileGradient(brush *Brush) error {
+	if brush.ColorInterpolationMode > ColorInterpolationScRGB || brush.SpreadMethod > SpreadRepeat || len(brush.Stops) < 2 {
+		return fmt.Errorf("%w: invalid gradient attributes or stops", ErrInvalid)
+	}
+	for i, stop := range brush.Stops {
+		if !finite1(stop.Offset) {
+			return fmt.Errorf("%w: gradient stop %d offset", ErrInvalid, i)
+		}
+		if err := validateBrushTileColor(stop.Color); err != nil {
+			return fmt.Errorf("gradient stop %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+// validateBrushTileColor 校验单瓦片画刷中纯色或渐变停靠点颜色的色彩空间、透明度与分量有限性
+// 入参: value 待校验颜色
+// 返回: error 颜色格式、空间或分量范围错误
+func validateBrushTileColor(value Color) error {
+	if !finite1(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
+		return fmt.Errorf("%w: invalid brush color alpha", ErrInvalid)
+	}
+	for _, component := range value.Components {
+		if !finite1(component) {
+			return fmt.Errorf("%w: non-finite brush color component", ErrInvalid)
+		}
+	}
+	switch value.Space {
+	case ColorSRGB:
+		if len(value.Components) != 3 {
+			return fmt.Errorf("%w: sRGB color requires three components", ErrInvalid)
+		}
+		for _, component := range value.Components {
+			if component < 0 || component > 1 {
+				return fmt.Errorf("%w: sRGB component outside unit range", ErrInvalid)
+			}
+		}
+		return nil
+	case ColorScRGB:
+		if len(value.Components) != 3 {
+			return fmt.Errorf("%w: scRGB color requires three components", ErrInvalid)
+		}
+		return nil
+	case ColorContext:
+		if strings.Trim(value.ProfileURI, " \t\r\n") == "" || len(value.Components) == 0 || len(value.Components) > iccMaxChannels {
+			return fmt.Errorf("%w: invalid ContextColor profile or components", ErrInvalid)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown brush color space", ErrInvalid)
+	}
+}
+
+// String 返回画刷种类的名称
+// 返回: string 画刷种类名称
+func (k BrushKind) String() string {
+	switch k {
+	case BrushUnknown:
+		return "Unknown"
+	case BrushSolidColor:
+		return "SolidColor"
+	case BrushLinearGradient:
+		return "LinearGradient"
+	case BrushRadialGradient:
+		return "RadialGradient"
+	case BrushImage:
+		return "Image"
+	case BrushVisual:
+		return "Visual"
+	default:
+		return fmt.Sprintf("BrushKind(%d)", k)
+	}
+}
+
+// String 返回渐变颜色插值模式的名称
+// 返回: string 颜色插值模式名称
+func (m ColorInterpolationMode) String() string {
+	switch m {
+	case ColorInterpolationSRGB:
+		return "SRgbLinearInterpolation"
+	case ColorInterpolationScRGB:
+		return "ScRgbLinearInterpolation"
+	default:
+		return fmt.Sprintf("ColorInterpolationMode(%d)", m)
+	}
+}
+
+// String 返回渐变延展方式的名称
+// 返回: string 渐变延展方式名称
+func (m SpreadMethod) String() string {
+	switch m {
+	case SpreadPad:
+		return "Pad"
+	case SpreadReflect:
+		return "Reflect"
+	case SpreadRepeat:
+		return "Repeat"
+	default:
+		return fmt.Sprintf("SpreadMethod(%d)", m)
+	}
+}
+
+// String 返回画刷平铺模式的名称
+// 返回: string 平铺模式名称
+func (m TileMode) String() string {
+	switch m {
+	case TileNone:
+		return "None"
+	case TileRepeat:
+		return "Tile"
+	case TileFlipX:
+		return "FlipX"
+	case TileFlipY:
+		return "FlipY"
+	case TileFlipXY:
+		return "FlipXY"
+	default:
+		return fmt.Sprintf("TileMode(%d)", m)
+	}
+}
+
+// SampleOffset 按渐变的延展方式与插值空间在指定偏移处插值，再按需后置应用负片与打印灰度或黑白转换
+// 入参: offset 渐变轴或椭圆参数偏移
+// 返回: ResolvedColor 插值并完成可选后置色彩处理的颜色, error 参数或算术范围错误
+func (g *ResolvedGradient) SampleOffset(offset float64) (ResolvedColor, error) {
+	if g == nil || len(g.Stops) == 0 || !finite1(offset) {
+		return ResolvedColor{}, fmt.Errorf("%w: invalid resolved gradient sample", ErrInvalid)
+	}
+	var col ResolvedColor
+	if g.Constant {
+		col = cloneResolvedColor(g.ConstantColor)
+	} else {
+		t := offset
+		switch g.SpreadMethod {
+		case SpreadRepeat:
+			t -= math.Floor(t)
+		case SpreadReflect:
+			t = math.Mod(t, 2)
+			if t < 0 {
+				t += 2
+			}
+			if t > 1 {
+				t = 2 - t
+			}
+		}
+		if t < 0 {
+			col = cloneResolvedColor(g.Stops[0].Color)
+		} else if t > 1 {
+			col = cloneResolvedColor(g.Stops[len(g.Stops)-1].Color)
+		} else {
+			i := sort.Search(len(g.Stops), func(i int) bool { return g.Stops[i].Offset > t })
+			if i == 0 {
+				col = cloneResolvedColor(g.Stops[0].Color)
+			} else if i == len(g.Stops) {
+				col = cloneResolvedColor(g.Stops[i-1].Color)
+			} else {
+				lo, hi := g.Stops[i-1], g.Stops[i]
+				if lo.Offset == t {
+					col = cloneResolvedColor(lo.Color)
+				} else {
+					isScRGB := g.ColorInterpolationMode == ColorInterpolationScRGB
+					frac := gradientFraction(t, lo.Offset, hi.Offset)
+					vals := gradientBlend(gradientValuesFromResolved(lo.Color, isScRGB), gradientValuesFromResolved(hi.Color, isScRGB), frac)
+					col = blendResolvedGradientColor(lo.Color, hi.Color, vals, frac, isScRGB)
+				}
+			}
+		}
+	}
+	if g.PostProcessColor {
+		col.HasCMYK = false
+		col.CMYK = [4]float64{}
+		col.SpotName = ""
+		col.SpotColors = nil
+		col.DeviceComponents = nil
+		col.ProfilePart = ""
+		col.ProfileSpace = ""
+		if err := finalizeResolvedColor(&col, col.Linear, ColorResolveOptions{Negative: g.Negative, PrintColor: g.PrintColor}); err != nil {
+			return ResolvedColor{}, err
+		}
+		if g.ColorInterpolationMode == ColorInterpolationScRGB {
+			col.Space = ColorScRGB
+			col.ColorSpace = "scRGB"
+			col.Components = []float64{col.Linear[0], col.Linear[1], col.Linear[2]}
+		} else {
+			col.Space = ColorSRGB
+			col.ColorSpace = "sRGB"
+			col.Components = []float64{
+				renderLinearToSRGB(colorClamp(col.Linear[0])),
+				renderLinearToSRGB(colorClamp(col.Linear[1])),
+				renderLinearToSRGB(colorClamp(col.Linear[2])),
+			}
+		}
+	}
+	return col, nil
+}
+
+// RenderBrushTile 隔离光栅化VisualBrush、ImageBrush或渐变画刷的单个Viewport瓦片到透明背景画布
+// 综合options.DPI（默认96）、options.Transform与平铺画刷Transform的两轴线性尺度确定像素分辨率，渐变画刷保留Transform
+// 入参: ctx 取消Context，nil采用Background, brush 待光栅化画刷, options 绘制参数，nil采用96DPI透明默认配置
+// 返回: *image.NRGBA 透明背景单瓦片图像, Rect 瓦片物理范围矩形, error 参数、画刷、资源、预算或取消错误
+func (r *Reader) RenderBrushTile(ctx context.Context, brush *Brush, options *RenderOptions) (*image.NRGBA, Rect, error) {
+	return r.RenderBrushTileWithState(ctx, brush, "", WalkState{Opacity: 1, Matrix: IdentityMatrix()}, options)
+}
+
+// RenderBrushTileWithState 在指定图形与打印色彩状态下隔离光栅化单个画刷瓦片到透明背景画布
+// 综合options.DPI、options.Transform、state.Matrix与平铺画刷Transform两轴线性尺度计算像素尺寸，并透传PrintColor、PrintColorPlan与Negative
+// 入参: ctx 取消Context，nil采用Background, brush 待光栅化画刷, basePart 相对资源解析基准部件，空值回退brush.Part与state.PagePart, state 图形与打印色彩状态, options 绘制参数，nil采用96DPI透明默认配置
+// 返回: *image.NRGBA 透明背景单瓦片图像, Rect 瓦片物理范围矩形, error 参数、画刷、资源、预算或取消错误
+func (r *Reader) RenderBrushTileWithState(ctx context.Context, brush *Brush, basePart string, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, Rect{}, err
+	}
+	if err := r.readLock(); err != nil {
+		return nil, Rect{}, err
+	}
+	defer r.mu.RUnlock()
+	if brush == nil || !finite1(brush.Opacity) || brush.Opacity < 0 || brush.Opacity > 1 {
+		return nil, Rect{}, fmt.Errorf("%w: brush tile source", ErrInvalid)
+	}
+	if state.EdgeMode != "" && state.EdgeMode != EdgeModeAliased {
+		return nil, Rect{}, fmt.Errorf("%w: brush tile edge mode", ErrInvalid)
+	}
+	if err := validatePrintColor(state.PrintColor); err != nil {
+		return nil, Rect{}, err
+	}
+	effectivePart := brush.Part
+	if effectivePart == "" {
+		effectivePart = basePart
+	}
+	if effectivePart == "" {
+		effectivePart = state.PagePart
+	}
+	if effectivePart != "" {
+		var err error
+		effectivePart, err = opcPartName(effectivePart)
+		if err != nil {
+			return nil, Rect{}, err
+		}
+	}
+	configuration := RenderOptions{}
+	if options != nil {
+		configuration = *options
+	}
+	configuration.Background = color.Transparent
+	settings, _, err := configuration.settings(ctx)
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	settings.outputColor = state.PrintColor.Mode
+	viewport, err := brushTileViewport(brush)
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	scaleMatrix := IdentityMatrix()
+	if configuration.Transform != nil {
+		if geometryMatrixSingular(*configuration.Transform) {
+			return nil, Rect{}, fmt.Errorf("%w: singular brush tile render transform", ErrInvalid)
+		}
+		scaleMatrix = strokePathCompose(scaleMatrix, *configuration.Transform)
+	}
+	if state.Matrix != (Matrix{}) {
+		if !geometryFillMatrixFinite(state.Matrix) {
+			return nil, Rect{}, fmt.Errorf("%w: brush tile state matrix", ErrInvalid)
+		}
+		scaleMatrix = strokePathCompose(scaleMatrix, state.Matrix)
+	}
+	isTileBrush := brush.Kind == BrushVisual || brush.Kind == BrushImage
+	if isTileBrush && brush.Transform != nil {
+		scaleMatrix = strokePathCompose(scaleMatrix, *brush.Transform)
+	}
+	if !geometryFillMatrixFinite(scaleMatrix) {
+		return nil, Rect{}, fmt.Errorf("%w: brush tile scale range", ErrLimit)
+	}
+	axisX := fastHypot(scaleMatrix.A, scaleMatrix.B)
+	axisY := fastHypot(scaleMatrix.C, scaleMatrix.D)
+	if !finite2(axisX, axisY) {
+		return nil, Rect{}, fmt.Errorf("%w: brush tile scale range", ErrLimit)
+	}
+	if viewport.Width == 0 || viewport.Height == 0 || brush.Opacity == 0 || axisX == 0 || axisY == 0 || geometryMatrixSingular(scaleMatrix) {
+		return image.NewNRGBA(image.Rectangle{}), viewport, nil
+	}
+	dpi := configuration.DPI
+	if dpi == 0 {
+		dpi = 96
+	}
+	scale := dpi / 96
+	rawW, rawH := viewport.Width*scale*axisX, viewport.Height*scale*axisY
+	if !finite2(rawW, rawH) || rawW > float64(rasterMaxDimension) || rawH > float64(rasterMaxDimension) {
+		return nil, Rect{}, fmt.Errorf("%w: brush tile pixel dimensions", ErrLimit)
+	}
+	pixelW := max(1, int(math.Ceil(rawW)))
+	pixelH := max(1, int(math.Ceil(rawH)))
+	sx := float64(pixelW) / viewport.Width
+	sy := float64(pixelH) / viewport.Height
+	tileTransform := Matrix{A: sx, D: sy, E: -viewport.X * sx, F: -viewport.Y * sy}
+	if !geometryFillMatrixFinite(tileTransform) || geometryMatrixSingular(tileTransform) {
+		return nil, Rect{}, fmt.Errorf("%w: brush tile mapping range", ErrLimit)
+	}
+	tileBrush := *brush
+	tileBrush.Part = effectivePart
+	if isTileBrush {
+		tileBrush.Transform = nil
+		tileBrush.TileMode = TileNone
+	}
+	var root Element = &Path{
+		ElementProperties: ElementProperties{Part: effectivePart, Opacity: 1},
+		Data:              renderBoxGeometry(viewport),
+		Fill:              &tileBrush,
+	}
+	if state.EdgeMode == EdgeModeAliased {
+		root = &Canvas{ElementProperties: ElementProperties{Part: effectivePart, Opacity: 1}, EdgeMode: EdgeModeAliased, Elements: []Element{root}}
+	}
+	if state.Negative {
+		negCanvas := &Canvas{ElementProperties: ElementProperties{Part: effectivePart, Opacity: 1}, Elements: []Element{root}}
+		settings.negative = map[*Canvas]bool{negCanvas: true}
+		root = negCanvas
+	}
+	view, flush := r.bufferedWarningView()
+	var output *image.NRGBA
+	bounds := image.Rect(0, 0, pixelW, pixelH)
+	if state.PrintColorPlan != nil {
+		planCanvas := &Canvas{ElementProperties: ElementProperties{Part: effectivePart, Opacity: 1}, Elements: []Element{root}}
+		if err := attachPrintColorPlanPreview(ctx, &settings, configuration, planCanvas, state.PrintColorPlan); err != nil {
+			return nil, Rect{}, err
+		}
+		output, err = view.renderLoadedElementsPrintPreview([]Element{planCanvas}, tileTransform, bounds, settings)
+	} else {
+		output, err = view.renderLoadedElements([]Element{root}, tileTransform, bounds, settings)
+	}
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, Rect{}, err
+	}
+	flush()
+	return output, viewport, nil
+}
+
+// buildStopBuckets 为单位区间停靠点预构建精确索引桶，保持与二分搜索逐比特一致的查找结果
+func (s *gradientSampler) buildStopBuckets() {
+	n := len(s.stops)
+	for b := range gradientStopBucketCount {
+		loEdge := float64(b) / gradientStopBucketCount
+		hiEdge := float64(b+1) / gradientStopBucketCount
+		lo := 0
+		hi := n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if s.stops[mid].offset >= loEdge {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		s.bucketLo[b] = uint16(lo)
+		hi = n
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if s.stops[mid].offset > hiEdge {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		s.bucketHi[b] = uint16(lo)
+	}
+	s.useBuckets = true
+}
+
+// sampleValues 在设备空间零分配求值并返回插值空间内的非预乘RGB及停靠点alpha
+// 入参: point 与构造时有效设备变换对应的设备采样点
+// 返回: [4]float64 非预乘RGB及停靠点alpha, error 非有限输入或计算范围错误
+func (s *gradientSampler) sampleValues(point Point) ([4]float64, error) {
+	if s == nil || !finite2(point.X, point.Y) {
+		return [4]float64{}, fmt.Errorf("%w: invalid gradient sample", ErrInvalid)
+	}
+	if s.constant {
+		return s.average, nil
+	}
+	var t float64
+	var err error
+	if s.kind == BrushLinearGradient {
+		samplePoint := point
+		if !s.singular {
+			samplePoint = s.inverse.Transform(point)
+			if !finite2(samplePoint.X, samplePoint.Y) {
+				return [4]float64{}, fmt.Errorf("%w: gradient inverse coordinate overflow", ErrLimit)
+			}
+		}
+		resolved := false
+		if s.linFast {
+			qx, qy := samplePoint.X-s.start.X, samplePoint.Y-s.start.Y
+			if finite2(qx, qy) {
+				if cand := (qx/s.linScale*s.linX + qy/s.linScale*s.linY) / s.linDenom; finite1(cand) {
+					t, resolved = cand, true
+				}
+			}
+		}
+		if !resolved {
+			t, err = gradientLinearParameter(samplePoint, s.start, s.end)
+		}
+	} else {
+		var inside bool
+		if s.singular {
+			t, inside, err = s.radialSingularParameter(point)
+		} else {
+			p := s.inverse.Transform(point)
+			if !finite2(p.X, p.Y) {
+				return [4]float64{}, fmt.Errorf("%w: gradient inverse coordinate overflow", ErrLimit)
+			}
+			t, inside, err = s.radialParameter(p)
+		}
+		if err == nil && (!inside || s.spread == SpreadPad && t > 1) {
+			if s.spread == SpreadReflect {
+				return s.at(0), nil
+			}
+			return s.at(1), nil
+		}
+	}
+	if err != nil {
+		return [4]float64{}, err
+	}
+	switch s.spread {
+	case SpreadRepeat:
+		t -= math.Floor(t)
+	case SpreadReflect:
+		t = math.Mod(t, 2)
+		if t < 0 {
+			t += 2
+		}
+		if t > 1 {
+			t = 2 - t
+		}
+	}
+	return s.at(t), nil
+}
+
+// sample 在设备空间取点，线性渐变向设备轴投影，径向渐变按变换后的椭圆族求值
+// 入参: point 与构造时有效设备变换对应的设备采样点
+// 返回: Color RGB及已乘画刷Opacity的alpha, error 非有限输入或计算范围错误
+func (s *gradientSampler) sample(point Point) (Color, error) {
+	values, err := s.sampleValues(point)
+	if err != nil {
+		return Color{}, err
+	}
+	return s.color(values), nil
+}
+
+// sampleRenderColor 在设备空间零分配求值并直接转换为目标合成空间的预乘颜色
+// 入参: point 与构造时有效设备变换对应的设备采样点, target 目标合成空间
+// 返回: renderColor 预乘颜色, error 非有限输入、计算范围或颜色空间错误
+func (s *gradientSampler) sampleRenderColor(point Point, target renderColorSpace) (renderColor, error) {
+	values, err := s.sampleValues(point)
+	if err != nil {
+		return renderColor{}, err
+	}
+	return imageRGBToRenderColor(values[0], values[1], values[2], values[3]*s.opacity, s.space, target, 0)
+}
+
+// at 根据已排序停靠点求值，重合停靠点采用右连续规则，Pad外部保留首末颜色
+// 入参: t 已应用延展规则的偏移
+// 返回: [4]float64 非预乘RGB及alpha
+func (s *gradientSampler) at(t float64) [4]float64 {
+	if t < 0 {
+		return s.stops[0].values
+	}
+	if t > 1 {
+		return s.stops[len(s.stops)-1].values
+	}
+	if s.unitStops {
+		if t == 0 {
+			return s.stops[0].values
+		}
+		if t == 1 {
+			return s.stops[1].values
+		}
+		return gradientBlend(s.stops[0].values, s.stops[1].values, t)
+	}
+	lo, hi := 0, len(s.stops)
+	if s.useBuckets {
+		bucket := int(t * gradientStopBucketCount)
+		if bucket >= gradientStopBucketCount {
+			bucket = gradientStopBucketCount - 1
+		}
+		lo, hi = int(s.bucketLo[bucket]), int(s.bucketHi[bucket])
+	}
+	i := lo
+	if hi-lo <= 8 {
+		for i < hi && s.stops[i].offset <= t {
+			i++
+		}
+	} else {
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if s.stops[mid].offset > t {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		i = lo
+	}
+	if i == 0 {
+		return s.stops[0].values
+	}
+	if i == len(s.stops) {
+		return s.stops[i-1].values
+	}
+	low, high := s.stops[i-1], s.stops[i]
+	return gradientBlend(low.values, high.values, gradientFraction(t, low.offset, high.offset))
+}
+
+// color 创建不与采样器共享分量切片的输出颜色
+// 入参: values 非预乘RGB及停靠点alpha
+// 返回: Color 插值空间颜色，不带原词法或ICC引用
+func (s *gradientSampler) color(values [4]float64) Color {
+	return Color{Space: s.space, Alpha: values[3] * s.opacity, Components: []float64{values[0], values[1], values[2]}}
+}
+
+// radialParameter 求包含采样点的最小非负插值椭圆，不将外部原点移入椭圆
+// 入参: p 画刷局部采样点
+// 返回: float64 椭圆参数, bool 是否位于插值椭圆并集, error 数值范围错误
+func (s *gradientSampler) radialParameter(p Point) (float64, bool, error) {
+	if p == s.origin {
+		return 0, true, nil
+	}
+	if !s.radFast {
+		return s.radialExact(p)
+	}
+	dx, dy, a := s.radDX, s.radDY, s.radA
+	qx, qy := (p.X-s.origin.X)/s.radius.X, (p.Y-s.origin.Y)/s.radius.Y
+	b, c := qx*dx+qy*dy, qx*qx+qy*qy
+	disc := b*b - a*c
+	if !finite3(b, c, disc) || c < 1e-200 || math.Abs(disc) <= 1e-12*(b*b+math.Abs(a*c)) {
+		return s.radialExact(p)
+	}
+	if disc < 0 || a > 0 && b <= 0 {
+		return 0, false, nil
+	}
+	root := math.Sqrt(disc)
+	t := c / (b + root)
+	if b < 0 {
+		t = (root - b) / -a
+	}
+	if !finite1(t) {
+		return s.radialExact(p)
+	}
+	return t, true, nil
+}
+
+// radialSingularParameter 在设备空间求退化椭圆族的最小包含参数，不对不可逆矩阵求逆
+// 入参: p 有限设备采样点
+// 返回: float64 椭圆参数, bool 是否位于退化椭圆族内, error 参数超出有限范围错误
+func (s *gradientSampler) radialSingularParameter(p Point) (float64, bool, error) {
+	m := s.forward
+	if m.A == 0 && m.C == 0 {
+		if p.X != m.E {
+			return 0, false, nil
+		}
+		if m.B == 0 && m.D == 0 {
+			return 0, p.Y == m.F, nil
+		}
+	} else if m.B == 0 && m.D == 0 && p.Y != m.F {
+		return 0, false, nil
+	}
+	x, y := gradientDifference(p.X, m.E), gradientDifference(p.Y, m.F)
+	u, v := m.A, m.B
+	if u == 0 && v == 0 {
+		u, v = m.C, m.D
+	}
+	cross := new(big.Rat).Sub(new(big.Rat).Mul(x, new(big.Rat).SetFloat64(v)), new(big.Rat).Mul(y, new(big.Rat).SetFloat64(u)))
+	if cross.Sign() != 0 {
+		return 0, false, nil
+	}
+	a, b, coordinate := m.A, m.C, x
+	if u == 0 {
+		a, b, coordinate = m.B, m.D, y
+	}
+	aa, bb := new(big.Rat).SetFloat64(a), new(big.Rat).SetFloat64(b)
+	d := new(big.Rat).Add(new(big.Rat).Mul(aa, gradientDifference(s.center.X, s.origin.X)), new(big.Rat).Mul(bb, gradientDifference(s.center.Y, s.origin.Y)))
+	origin := new(big.Rat).Add(new(big.Rat).Mul(aa, new(big.Rat).SetFloat64(s.origin.X)), new(big.Rat).Mul(bb, new(big.Rat).SetFloat64(s.origin.Y)))
+	q := new(big.Rat).Sub(coordinate, origin)
+	rx := new(big.Rat).Mul(aa, new(big.Rat).SetFloat64(s.radius.X))
+	ry := new(big.Rat).Mul(bb, new(big.Rat).SetFloat64(s.radius.Y))
+	radius := new(big.Rat).Add(new(big.Rat).Mul(rx, rx), new(big.Rat).Mul(ry, ry))
+	quadratic := new(big.Rat).Sub(new(big.Rat).Mul(d, d), radius)
+	return gradientRadialRoot(quadratic, new(big.Rat).Mul(q, d), new(big.Rat).Mul(q, q))
+}
+
+// radialExact 精确建立二次不等式并求最小根，兼容零半径、切线和极端量级
+// 入参: p 画刷局部采样点
+// 返回: float64 椭圆参数, bool 是否存在包含点的椭圆, error 参数超出有限范围错误
+func (s *gradientSampler) radialExact(p Point) (float64, bool, error) {
+	d := [2]*big.Rat{gradientDifference(s.center.X, s.origin.X), gradientDifference(s.center.Y, s.origin.Y)}
+	q := [2]*big.Rat{gradientDifference(p.X, s.origin.X), gradientDifference(p.Y, s.origin.Y)}
+	r := [2]float64{s.radius.X, s.radius.Y}
+	var fixed *big.Rat
+	for i := range 2 {
+		if r[i] != 0 {
+			continue
+		}
+		if d[i].Sign() == 0 {
+			if q[i].Sign() != 0 {
+				return 0, false, nil
+			}
+			continue
+		}
+		t := new(big.Rat).Quo(q[i], d[i])
+		if t.Sign() < 0 || fixed != nil && fixed.Cmp(t) != 0 {
+			return 0, false, nil
+		}
+		fixed = t
+	}
+	if fixed != nil {
+		for i := range 2 {
+			if r[i] == 0 {
+				continue
+			}
+			residual := new(big.Rat).Sub(q[i], new(big.Rat).Mul(fixed, d[i]))
+			width := new(big.Rat).Mul(fixed, new(big.Rat).SetFloat64(r[i]))
+			if new(big.Rat).Abs(residual).Cmp(width) > 0 {
+				return 0, false, nil
+			}
+		}
+		t, _ := fixed.Float64()
+		return gradientRadialResult(t)
+	}
+	a, b, c := big.NewRat(-1, 1), new(big.Rat), new(big.Rat)
+	for i := range 2 {
+		if r[i] == 0 {
+			continue
+		}
+		radius := new(big.Rat).SetFloat64(r[i])
+		di, qi := new(big.Rat).Quo(d[i], radius), new(big.Rat).Quo(q[i], radius)
+		a.Add(a, new(big.Rat).Mul(di, di))
+		b.Add(b, new(big.Rat).Mul(qi, di))
+		c.Add(c, new(big.Rat).Mul(qi, qi))
+	}
+	return gradientRadialRoot(a, b, c)
+}
+
 // coordinate 将设备位置映射到源图像像素坐标，平铺位置直接计算以避免累计取整误差
 // 入参: point 设备位置, clip 是否裁去单图块外部
 // 返回: Point 源像素坐标, bool 是否位于图块内, error 坐标范围错误
@@ -2422,23 +3019,6 @@ func (s *imageSampler) coordinate(point Point, clip bool) (Point, bool, error) {
 		return Point{}, false, fmt.Errorf("%w: image source coordinates", ErrLimit)
 	}
 	return p, true, nil
-}
-
-// imageTileFraction 计算任意正负图块位置的局部比例，翻转周期为两个图块
-// 入参: value 图块坐标, flip 是否交替镜像
-// 返回: float64 局部比例
-func imageTileFraction(value float64, flip bool) float64 {
-	if !flip {
-		return value - math.Floor(value)
-	}
-	value = math.Mod(value, 2)
-	if value < 0 {
-		value += 2
-	}
-	if value > 1 {
-		value = 2 - value
-	}
-	return value
 }
 
 // sampleAt 分别判断当前覆盖位置和指定像素中心的颜色，供嵌套视觉图块保持设备采样相位
@@ -2523,6 +3103,374 @@ func (s *imageSampler) sampleAtWith(point, center Point, lastPoint *Point, lastC
 		return c, nil
 	}
 	return renderColorModulate(c, s.opacity, 1)
+}
+
+// axisVisMask 计算轴对齐单轴单个输出像素内各子像素的可见性位掩模，全可见或全不可见区间仅检测两端点
+// 入参: outCoord 输出像素坐标, samples 线性采样倍率, scale 子像素缩放倍率, a 逆变换线性项, e 逆变换平移项, origin 视口起点, size 视口长度, vbOrigin 视图框起点, vbSize 视图框长度, dpiScale 物理DPI缩放因子, maxPix 源图像轴像素上限, flip 是否交替镜像
+// 返回: uint8 低samples位可见性掩模, error 坐标或相位溢出错误
+func (s *imageSampler) axisVisMask(outCoord, samples int, scale, a, e, origin, size, vbOrigin, vbSize, dpiScale, maxPix float64, flip bool) (uint8, error) {
+	fullMask := uint8((1 << uint(samples)) - 1)
+	sub0 := (float64(outCoord*samples) + 0.5) / scale
+	sub1 := (float64(outCoord*samples+samples-1) + 0.5) / scale
+	u0 := (a*sub0 + e - origin) / size
+	u1 := (a*sub1 + e - origin) / size
+	if !finite2(u0, u1) {
+		return 0, fmt.Errorf("%w: image tile coordinates", ErrLimit)
+	}
+	if s.tile == TileNone {
+		if u0 < 0 && u1 < 0 || u0 >= 1 && u1 >= 1 {
+			return 0, nil
+		}
+		if u0 >= 0 && u0 < 1 && u1 >= 0 && u1 < 1 {
+			src0 := (vbOrigin + u0*vbSize) * dpiScale
+			src1 := (vbOrigin + u1*vbSize) * dpiScale
+			if !finite2(src0, src1) {
+				return 0, fmt.Errorf("%w: image source coordinates", ErrLimit)
+			}
+			if src0 >= 0 && src0 < maxPix && src1 >= 0 && src1 < maxPix {
+				return fullMask, nil
+			}
+			if src0 < 0 && src1 < 0 || src0 >= maxPix && src1 >= maxPix {
+				return 0, nil
+			}
+		}
+		var mask uint8
+		for k := range samples {
+			p := (float64(outCoord*samples+k) + 0.5) / scale
+			u := (a*p + e - origin) / size
+			if !finite1(u) {
+				return 0, fmt.Errorf("%w: image tile coordinates", ErrLimit)
+			}
+			if u < 0 || u >= 1 {
+				continue
+			}
+			src := (vbOrigin + u*vbSize) * dpiScale
+			if !finite1(src) {
+				return 0, fmt.Errorf("%w: image source coordinates", ErrLimit)
+			}
+			if src >= 0 && src < maxPix {
+				mask |= 1 << uint(k)
+			}
+		}
+		return mask, nil
+	}
+	if math.Abs(u0) >= 1<<52 || math.Abs(u1) >= 1<<52 {
+		return 0, fmt.Errorf("%w: image tile phase precision", ErrLimit)
+	}
+	if vbOrigin >= 0 && vbSize >= 0 {
+		lo := vbOrigin * dpiScale
+		hi := (vbOrigin + vbSize) * dpiScale
+		if finite2(lo, hi) && lo >= 0 && hi < maxPix {
+			return fullMask, nil
+		}
+	}
+	var mask uint8
+	for k := range samples {
+		p := (float64(outCoord*samples+k) + 0.5) / scale
+		u := (a*p + e - origin) / size
+		if !finite1(u) {
+			return 0, fmt.Errorf("%w: image tile coordinates", ErrLimit)
+		}
+		if math.Abs(u) >= 1<<52 {
+			return 0, fmt.Errorf("%w: image tile phase precision", ErrLimit)
+		}
+		frac := imageTileFraction(u, flip)
+		src := (vbOrigin + frac*vbSize) * dpiScale
+		if !finite1(src) {
+			return 0, fmt.Errorf("%w: image source coordinates", ErrLimit)
+		}
+		if src >= 0 && src < maxPix {
+			mask |= 1 << uint(k)
+		}
+	}
+	return mask, nil
+}
+
+// directRowPixel 从直接源像素行切片读取单个像素的预乘sRGB颜色，逐比特等价于pixelColorWithCache
+// 入参: row 源像素行切片, x 源行内列索引
+// 返回: renderColor 预乘sRGB颜色
+func (s *imageSampler) directRowPixel(row []byte, x int) renderColor {
+	switch s.directKind {
+	case imageDirectNRGBA:
+		i := x * 4
+		a := row[i+3]
+		if a == 0 {
+			return renderColor{}
+		}
+		if a == 255 {
+			return renderColor{imageByteToUnit[row[i]], imageByteToUnit[row[i+1]], imageByteToUnit[row[i+2]], 1}
+		}
+		av := imageByteToUnit[a]
+		return renderColor{imageByteToUnit[row[i]] * av, imageByteToUnit[row[i+1]] * av, imageByteToUnit[row[i+2]] * av, av}
+	case imageDirectRGBA:
+		i := x * 4
+		a := row[i+3]
+		if a == 0 {
+			return renderColor{}
+		}
+		if a == 255 {
+			return renderColor{imageByteToUnit[row[i]], imageByteToUnit[row[i+1]], imageByteToUnit[row[i+2]], 1}
+		}
+		av := imageByteToUnit[a]
+		a16 := uint32(a) * 257
+		r := float64(uint16(uint32(row[i])*257*65535/a16)) / 65535
+		g := float64(uint16(uint32(row[i+1])*257*65535/a16)) / 65535
+		b := float64(uint16(uint32(row[i+2])*257*65535/a16)) / 65535
+		return renderColor{r * av, g * av, b * av, av}
+	default:
+		v := imageByteToUnit[row[x]]
+		return renderColor{v, v, v, 1}
+	}
+}
+
+// bilinearDirectRow 在已定位的两条源像素行上执行双线性插值，严格保持与bilinearWithCache相同的浮点求值顺序
+// 入参: row0 上源行字节切片, row1 下源行字节切片, srcCX 源横坐标, ty 纵向插值权重, wy0 上行权重(1-ty), wy1 下行权重(ty)
+// 返回: renderColor 插值后的预乘sRGB颜色
+func (s *imageSampler) bilinearDirectRow(row0, row1 []byte, srcCX, ty, wy0, wy1 float64) renderColor {
+	x := max(0, min(s.dxF-1, srcCX-0.5))
+	x0 := int(math.Floor(x))
+	tx := x - float64(x0)
+	if tx == 0 && ty == 0 {
+		c := s.directRowPixel(row0, x0)
+		c.a = colorClamp(c.a)
+		return c
+	}
+	x1 := min(x0+1, s.dx-1)
+	if ty == 0 {
+		c0 := s.directRowPixel(row0, x0)
+		c1 := s.directRowPixel(row0, x1)
+		w0 := 1 - tx
+		return renderColor{c0.r*w0 + c1.r*tx, c0.g*w0 + c1.g*tx, c0.b*w0 + c1.b*tx, colorClamp(c0.a*w0 + c1.a*tx)}
+	}
+	if tx == 0 {
+		c0 := s.directRowPixel(row0, x0)
+		c1 := s.directRowPixel(row1, x0)
+		return renderColor{c0.r*wy0 + c1.r*ty, c0.g*wy0 + c1.g*ty, c0.b*wy0 + c1.b*ty, colorClamp(c0.a*wy0 + c1.a*ty)}
+	}
+	wx0, wx1 := 1-tx, tx
+	c00 := s.directRowPixel(row0, x0)
+	c10 := s.directRowPixel(row0, x1)
+	c01 := s.directRowPixel(row1, x0)
+	c11 := s.directRowPixel(row1, x1)
+	w00, w10, w01, w11 := wx0*wy0, wx1*wy0, wx0*wy1, wx1*wy1
+	return renderColor{
+		((c00.r*w00 + c10.r*w10) + c01.r*w01) + c11.r*w11,
+		((c00.g*w00 + c10.g*w10) + c01.g*w01) + c11.g*w11,
+		((c00.b*w00 + c10.b*w10) + c01.b*w01) + c11.b*w11,
+		colorClamp(((c00.a*w00 + c10.a*w10) + c01.a*w01) + c11.a*w11),
+	}
+}
+
+// sampleCenterRowAxisAligned 对轴对齐无过滤图像整行连续采样输出像素中心颜色及各列子像素可见性掩模
+// 入参: outY 输出像素纵坐标, outX0 起始输出像素横坐标, outX1 结束输出像素横坐标, samples 线性采样倍率, scale 子像素缩放倍率, activeCols 相对outX0需采样的输出列位图, colors 长度不小于列数的输出颜色切片, xMasks 长度不小于列数的输出列可见性掩模切片, jxr 工作Goroutine独占JPEG XR行缓存
+// 返回: uint8 当前输出行纵轴子像素可见性掩模, bool 整行是否存在任意可见像素, error 坐标、相位或颜色错误
+func (s *imageSampler) sampleCenterRowAxisAligned(outY, outX0, outX1, samples int, scale float64, activeCols uint32, colors []renderColor, xMasks []uint8, jxr *jxrRowCache) (uint8, bool, error) {
+	colCount := outX1 - outX0
+	if colCount <= 0 || activeCols == 0 {
+		return 0, false, nil
+	}
+	firstCol := bits.TrailingZeros32(activeCols)
+	lastCol := 31 - bits.LeadingZeros32(activeCols)
+	if lastCol >= colCount {
+		lastCol = colCount - 1
+	}
+	pxLo := (float64((outX0+firstCol)*samples) + 0.5) / scale
+	pxHi := (float64((outX0+lastCol+1)*samples-1) + 0.5) / scale
+	uLo := (s.inverse.A*pxLo + s.inverse.E - s.viewport.X) / s.viewport.Width
+	uHi := (s.inverse.A*pxHi + s.inverse.E - s.viewport.X) / s.viewport.Width
+	if !finite2(uLo, uHi) {
+		return 0, false, fmt.Errorf("%w: image tile coordinates", ErrLimit)
+	}
+	if s.tile != TileNone && (math.Abs(uLo) >= 1<<52 || math.Abs(uHi) >= 1<<52) {
+		return 0, false, fmt.Errorf("%w: image tile phase precision", ErrLimit)
+	}
+	yMask, err := s.axisVisMask(outY, samples, scale, s.inverse.D, s.inverse.F, s.viewport.Y, s.viewport.Height, s.viewbox.Y, s.viewbox.Height, s.dpiScaleY, s.dyF, s.flipY)
+	if err != nil || yMask == 0 {
+		return 0, false, err
+	}
+	cy := float64(outY) + 0.5
+	vCenter, _, err := imageTileCoordinate(s.inverse.D*cy+s.inverse.F, s.viewport.Y, s.viewport.Height, false, false, s.tile, s.flipY)
+	if err != nil {
+		return 0, false, err
+	}
+	srcCY := (s.viewbox.Y + vCenter*s.viewbox.Height) * s.dpiScaleY
+	if !finite1(srcCY) {
+		return 0, false, fmt.Errorf("%w: image source coordinates", ErrLimit)
+	}
+	var row0, row1 []byte
+	var ty, wy0, wy1 float64
+	useDirect := s.directKind != imageDirectNone && s.convert == nil
+	if useDirect {
+		sy := max(0, min(s.dyF-1, srcCY-0.5))
+		y0 := int(math.Floor(sy))
+		ty = sy - float64(y0)
+		y1 := min(y0+1, s.dy-1)
+		wy0, wy1 = 1-ty, ty
+		switch s.directKind {
+		case imageDirectNRGBA:
+			row0 = s.nrgbaSrc.Pix[y0*s.nrgbaSrc.Stride : y0*s.nrgbaSrc.Stride+s.dx*4]
+			row1 = s.nrgbaSrc.Pix[y1*s.nrgbaSrc.Stride : y1*s.nrgbaSrc.Stride+s.dx*4]
+		case imageDirectRGBA:
+			row0 = s.rgbaSrc.Pix[y0*s.rgbaSrc.Stride : y0*s.rgbaSrc.Stride+s.dx*4]
+			row1 = s.rgbaSrc.Pix[y1*s.rgbaSrc.Stride : y1*s.rgbaSrc.Stride+s.dx*4]
+		case imageDirectGray:
+			row0 = s.graySrc.Pix[y0*s.graySrc.Stride : y0*s.graySrc.Stride+s.dx]
+			row1 = s.graySrc.Pix[y1*s.graySrc.Stride : y1*s.graySrc.Stride+s.dx]
+		}
+	}
+	noModulate := s.space == renderSRGB && s.opacity == 1
+	anyVis := false
+	for col := range colCount {
+		if activeCols&(uint32(1)<<uint(col)) == 0 {
+			xMasks[col] = 0
+			continue
+		}
+		outX := outX0 + col
+		xm, err := s.axisVisMask(outX, samples, scale, s.inverse.A, s.inverse.E, s.viewport.X, s.viewport.Width, s.viewbox.X, s.viewbox.Width, s.dpiScaleX, s.dxF, s.flipX)
+		if err != nil {
+			return 0, false, err
+		}
+		xMasks[col] = xm
+		if xm == 0 {
+			continue
+		}
+		anyVis = true
+		cx := float64(outX) + 0.5
+		uCenter, _, err := imageTileCoordinate(s.inverse.A*cx+s.inverse.E, s.viewport.X, s.viewport.Width, false, false, s.tile, s.flipX)
+		if err != nil {
+			return 0, false, err
+		}
+		srcCX := (s.viewbox.X + uCenter*s.viewbox.Width) * s.dpiScaleX
+		if !finite1(srcCX) {
+			return 0, false, fmt.Errorf("%w: image source coordinates", ErrLimit)
+		}
+		var c renderColor
+		if useDirect {
+			c = s.bilinearDirectRow(row0, row1, srcCX, ty, wy0, wy1)
+		} else {
+			c, err = s.bilinearWithCache(Point{srcCX, srcCY}, jxr)
+			if err != nil {
+				return 0, false, err
+			}
+		}
+		if !(noModulate && (c.a > 0 || c == (renderColor{}))) {
+			c, err = renderColorModulate(c, s.opacity, 1)
+			if err != nil {
+				return 0, false, err
+			}
+		}
+		colors[col] = c
+	}
+	return yMask, anyVis, nil
+}
+
+// sampleOutputPixelRotated 对旋转或错切无过滤图像的单个输出像素判定子像素可见性并共享一次中心双线性采样
+// 入参: outX 输出像素横坐标, outY 输出像素纵坐标, samples 线性采样倍率(2/4/8), scale 子像素缩放倍率, jxr 工作Goroutine独占JPEG XR行缓存
+// 返回: renderColor 输出像素中心颜色, uint64 按sy*samples+sx排布的子像素可见性位图, bool 是否全部子像素可见, bool 是否存在任意可见子像素, error 坐标、相位或颜色错误
+func (s *imageSampler) sampleOutputPixelRotated(outX, outY, samples int, scale float64, jxr *jxrRowCache) (renderColor, uint64, bool, bool, error) {
+	allVis := false
+	anyVis := false
+	var visMask uint64
+	if s.tile == TileNone {
+		px0 := (float64(outX*samples) + 0.5) / scale
+		px1 := (float64(outX*samples+samples-1) + 0.5) / scale
+		py0 := (float64(outY*samples) + 0.5) / scale
+		py1 := (float64(outY*samples+samples-1) + 0.5) / scale
+		corners := [4]Point{{px0, py0}, {px1, py0}, {px0, py1}, {px1, py1}}
+		allIn := true
+		allULo, allUHi, allVLo, allVHi := true, true, true, true
+		allInUV := true
+		allXLo, allXHi, allYLo, allYHi := true, true, true, true
+		for _, pt := range corners {
+			tp := s.inverse.Transform(pt)
+			u := (tp.X - s.viewport.X) / s.viewport.Width
+			v := (tp.Y - s.viewport.Y) / s.viewport.Height
+			if !finite2(u, v) {
+				return renderColor{}, 0, false, false, fmt.Errorf("%w: image tile coordinates", ErrLimit)
+			}
+			if u >= 0 {
+				allULo = false
+			}
+			if u < 1 {
+				allUHi = false
+			}
+			if v >= 0 {
+				allVLo = false
+			}
+			if v < 1 {
+				allVHi = false
+			}
+			if u < 0 || u >= 1 || v < 0 || v >= 1 {
+				allIn = false
+				allInUV = false
+				continue
+			}
+			srcX := (s.viewbox.X + u*s.viewbox.Width) * s.dpiScaleX
+			srcY := (s.viewbox.Y + v*s.viewbox.Height) * s.dpiScaleY
+			if !finite2(srcX, srcY) {
+				return renderColor{}, 0, false, false, fmt.Errorf("%w: image source coordinates", ErrLimit)
+			}
+			if srcX >= 0 {
+				allXLo = false
+			}
+			if srcX < s.dxF {
+				allXHi = false
+			}
+			if srcY >= 0 {
+				allYLo = false
+			}
+			if srcY < s.dyF {
+				allYHi = false
+			}
+			if srcX < 0 || srcX >= s.dxF || srcY < 0 || srcY >= s.dyF {
+				allIn = false
+			}
+		}
+		if allIn {
+			allVis = true
+			anyVis = true
+		} else if allULo || allUHi || allVLo || allVHi || allInUV && (allXLo || allXHi || allYLo || allYHi) {
+			return renderColor{}, 0, false, false, nil
+		}
+	}
+	if !allVis {
+		for sy := range samples {
+			py := (float64(outY*samples+sy) + 0.5) / scale
+			for sx := range samples {
+				px := (float64(outX*samples+sx) + 0.5) / scale
+				p, visible, err := s.coordinate(Point{px, py}, true)
+				if err != nil {
+					return renderColor{}, 0, false, false, err
+				}
+				if visible && p.X >= 0 && p.X < s.dxF && p.Y >= 0 && p.Y < s.dyF {
+					visMask |= 1 << uint(sy*samples+sx)
+				}
+			}
+		}
+		if visMask == 0 {
+			return renderColor{}, 0, false, false, nil
+		}
+		anyVis = true
+		if samples == 8 && visMask == ^uint64(0) || samples < 8 && visMask == (uint64(1)<<uint(samples*samples))-1 {
+			allVis = true
+		}
+	}
+	center := Point{float64(outX) + 0.5, float64(outY) + 0.5}
+	pCenter, _, err := s.coordinate(center, false)
+	if err != nil {
+		return renderColor{}, 0, false, false, err
+	}
+	c, err := s.bilinearWithCache(pCenter, jxr)
+	if err != nil {
+		return renderColor{}, 0, false, false, err
+	}
+	if !(s.space == renderSRGB && s.opacity == 1 && (c.a > 0 || c == (renderColor{}))) {
+		c, err = renderColorModulate(c, s.opacity, 1)
+		if err != nil {
+			return renderColor{}, 0, false, false, err
+		}
+	}
+	return c, visMask, allVis, anyVis, nil
 }
 
 // bilinearWithCache 对源像素中心作预乘双线性插值，JPEG XR源可复用工作Goroutine滑动行缓存
@@ -2910,200 +3858,6 @@ func (s *imageSampler) pixelColorWithCache(x, y int, jxrCache *jxrRowCache) (ren
 	return imageRGBToRenderColor(components[0], components[1], components[2], alpha, space, s.space, s.toneMapPeak)
 }
 
-// jxrHasExtendedFormat 判断JPEG XR图像是否包含定点、浮点或RGBE等扩展范围颜色通道
-// 入参: source JPEG XR图像视图
-// 返回: bool 是否含非无符号扩展范围颜色通道
-func jxrHasExtendedFormat(source *jxrImage) bool {
-	if source == nil || source.direct != nil {
-		return false
-	}
-	for i := range source.channels {
-		if source.components[i].Info().Format != jxrgo.SampleUnsigned {
-			return true
-		}
-	}
-	return false
-}
-
-// imageUseExtendedTRC 判断当前图像采样送入ICC矩阵或灰阶TRC时是否启用无裁剪扩展外推
-// 入参: source 图像资源, mode JPEG XR采样模式
-// 返回: bool 是否启用TRC扩展范围外推
-func imageUseExtendedTRC(source *rasterImage, mode jxrSampleMode) bool {
-	if source.linear || source.native != nil && source.native.floating != nil {
-		return true
-	}
-	return source.jxr != nil && (mode == jxrSampleRGB || jxrHasExtendedFormat(source.jxr))
-}
-
-// imageRejectClampedLUT 判断扩展范围样本送入非浮点整数ICC查找表时是否应拒绝静默裁剪
-// 入参: source 图像资源, input 送入ICC转换的源分量切片
-// 返回: bool 是否需要浮点DToB或矩阵TRC避免整数LUT静默截断
-func imageRejectClampedLUT(source *rasterImage, input []float64) bool {
-	hasExtendedType := source.native != nil && source.native.floating != nil || jxrHasExtendedFormat(source.jxr)
-	if source.linear {
-		if hasExtendedType {
-			return true
-		}
-		for _, value := range input {
-			if value < 0 || value > 1 {
-				return true
-			}
-		}
-		return false
-	}
-	if !hasExtendedType {
-		return false
-	}
-	for _, value := range input {
-		if value < 0 || value > 1 {
-			return true
-		}
-	}
-	return false
-}
-
-// imageRGBToRenderColor 将非预乘RGB分量转换至目标合成空间，并在HDR输出至sRGB时执行BT.2446方法A色调映射
-// 入参: r, g, b 源RGB分量, alpha 透明度, srcSpace 源颜色空间, target 目标合成空间, toneMapPeak HDR峰值亮度，零值不启用色调映射
-// 返回: renderColor 预乘颜色, error 非法数值或颜色空间错误
-func imageRGBToRenderColor(r, g, b, alpha float64, srcSpace ColorSpace, target renderColorSpace, toneMapPeak float64) (renderColor, error) {
-	if target != renderSRGB && target != renderScRGB {
-		return renderColor{}, fmt.Errorf("%w: compositor color space", ErrUnsupported)
-	}
-	if !finite4(alpha, r, g, b) {
-		return renderColor{}, fmt.Errorf("%w: non-finite color component", ErrInvalid)
-	}
-	if srcSpace == ColorSRGB {
-		if r < 0 || r > 1 || g < 0 || g > 1 || b < 0 || b > 1 {
-			return renderColor{}, fmt.Errorf("%w: sRGB component outside unit range", ErrInvalid)
-		}
-		if target == renderScRGB {
-			r = renderSRGBToLinear(r)
-			g = renderSRGBToLinear(g)
-			b = renderSRGBToLinear(b)
-		}
-	} else if target == renderSRGB {
-		if toneMapPeak > 0 {
-			mapped := renderBT2446MethodA([3]float64{r, g, b}, toneMapPeak)
-			r, g, b = mapped[0], mapped[1], mapped[2]
-		}
-		r = renderLinearToSRGB(colorClamp(r))
-		g = renderLinearToSRGB(colorClamp(g))
-		b = renderLinearToSRGB(colorClamp(b))
-	}
-	a := colorClamp(alpha)
-	if a == 0 {
-		return renderColor{}, nil
-	}
-	return renderColor{r * a, g * a, b * a, a}, nil
-}
-
-// imagePixel 读取非预乘16位颜色，索引色板与常见非预乘格式直接读取源条目避免预乘往返失真
-// 入参: source 源图像, x 横坐标, y 纵坐标
-// 返回: color.NRGBA64 非预乘颜色
-func imagePixel(source image.Image, x, y int) color.NRGBA64 {
-	switch value := source.(type) {
-	case *image.NRGBA:
-		c := value.NRGBAAt(x, y)
-		return color.NRGBA64{uint16(c.R) * 257, uint16(c.G) * 257, uint16(c.B) * 257, uint16(c.A) * 257}
-	case *image.NRGBA64:
-		return value.NRGBA64At(x, y)
-	case *image.Paletted:
-		if !image.Pt(x, y).In(value.Rect) || len(value.Palette) == 0 {
-			return color.NRGBA64{}
-		}
-		index := int(value.ColorIndexAt(x, y))
-		if index >= len(value.Palette) {
-			return color.NRGBA64{}
-		}
-		return imageStraightColor(value.Palette[index])
-	case *image.RGBA:
-		c := value.RGBA64At(x, y)
-		return imageStraightPixel(c)
-	case *image.RGBA64:
-		return imageStraightPixel(value.RGBA64At(x, y))
-	case *image.Gray:
-		gray := uint16(value.GrayAt(x, y).Y) * 257
-		return color.NRGBA64{gray, gray, gray, 65535}
-	case *image.Gray16:
-		gray := value.Gray16At(x, y).Y
-		return color.NRGBA64{gray, gray, gray, 65535}
-	case *image.YCbCr:
-		c := value.YCbCrAt(x, y)
-		r, g, b, a := c.RGBA()
-		return color.NRGBA64{uint16(r), uint16(g), uint16(b), uint16(a)}
-	case *image.NYCbCrA:
-		c := value.NYCbCrAAt(x, y)
-		r, g, b, _ := c.YCbCr.RGBA()
-		return color.NRGBA64{uint16(r), uint16(g), uint16(b), uint16(c.A) * 257}
-	default:
-		return imageStraightColor(source.At(x, y))
-	}
-}
-
-// imageStraightColor 直接保留非预乘颜色值，避免调色板等非预乘条目经RGBA预乘量化失真
-// 入参: value 源颜色Interface值
-// 返回: color.NRGBA64 非预乘16位颜色
-func imageStraightColor(value color.Color) color.NRGBA64 {
-	if value == nil {
-		return color.NRGBA64{}
-	}
-	switch c := value.(type) {
-	case color.NRGBA:
-		return color.NRGBA64{uint16(c.R) * 257, uint16(c.G) * 257, uint16(c.B) * 257, uint16(c.A) * 257}
-	case color.NRGBA64:
-		return c
-	case color.RGBA:
-		return imageStraightPixel(color.RGBA64{uint16(c.R) * 257, uint16(c.G) * 257, uint16(c.B) * 257, uint16(c.A) * 257})
-	case color.RGBA64:
-		return imageStraightPixel(c)
-	case color.Gray:
-		gray := uint16(c.Y) * 257
-		return color.NRGBA64{gray, gray, gray, 65535}
-	case color.Gray16:
-		return color.NRGBA64{c.Y, c.Y, c.Y, 65535}
-	default:
-		r, g, b, a := value.RGBA()
-		return imageStraightPixel(color.RGBA64{uint16(r), uint16(g), uint16(b), uint16(a)})
-	}
-}
-
-// imageStraightPixel 将标准图像的预乘16位像素还原为非预乘值
-// 入参: value 预乘颜色
-// 返回: color.NRGBA64 非预乘颜色
-func imageStraightPixel(value color.RGBA64) color.NRGBA64 {
-	if value.A == 0 {
-		return color.NRGBA64{}
-	}
-	a := uint32(value.A)
-	return color.NRGBA64{uint16(uint32(value.R) * 65535 / a), uint16(uint32(value.G) * 65535 / a), uint16(uint32(value.B) * 65535 / a), value.A}
-}
-
-// imageTileCoordinate 计算单轴图块相位，已平均轴不再计算重复图块的相位
-// 入参: value 画刷位置, origin 图块起点, size 图块长度, filtered 是否平均, clip 是否裁剪, tile 平铺方式, flip 是否镜像
-// 返回: float64 局部比例, bool 是否可见, error 未平均轴的数值或相位错误
-func imageTileCoordinate(value, origin, size float64, filtered, clip bool, tile TileMode, flip bool) (float64, bool, error) {
-	if filtered {
-		if tile == TileNone && (size == 0 || clip && (value < origin || value >= origin+size)) {
-			return 0, false, nil
-		}
-		return 0, true, nil
-	}
-	u := (value - origin) / size
-	if !finite1(u) {
-		return 0, false, fmt.Errorf("%w: image tile coordinates", ErrLimit)
-	}
-	if tile == TileNone {
-		if clip && (u < 0 || u >= 1) {
-			return 0, false, nil
-		}
-		return colorClamp(u), true, nil
-	}
-	if math.Abs(u) >= 1<<52 {
-		return 0, false, fmt.Errorf("%w: image tile phase precision", ErrLimit)
-	}
-	return imageTileFraction(u, flip), true, nil
-}
-
 // imageFilterCharge 在分配及积分前扣除共享工作量，并限制独立采样器的累计工作量
 // 入参: amount 本次工作量，零值仅检查取消状态
 // 返回: error 共享预算、取消或内部工作上限错误
@@ -3125,57 +3879,6 @@ func (s *imageSampler) imageFilterCharge(amount uint64) error {
 		}
 	}
 	return nil
-}
-
-// newImageBrushFilterAxis 将物理viewbox换算为源像素范围，超出源图像的部分仍保留在平均分母内
-// 入参: origin 物理起点, size 物理长度, scale 每物理单位的像素数, count 源轴像素数, average 是否积分
-// 返回: imageBrushFilterAxis 半开像素范围, error 源坐标溢出错误
-func newImageBrushFilterAxis(origin, size, scale float64, count int, average bool) (imageBrushFilterAxis, error) {
-	if count <= 0 || uint64(count) > 1<<52 {
-		return imageBrushFilterAxis{}, fmt.Errorf("%w: image brush filter source precision", ErrLimit)
-	}
-	start, length := origin*scale, size*scale
-	end := start + length
-	if !finite3(start, length, end) {
-		return imageBrushFilterAxis{}, fmt.Errorf("%w: image brush filter source range", ErrLimit)
-	}
-	a := imageBrushFilterAxis{start: start, end: end, length: length, average: average}
-	if average && length > 0 {
-		left, right := max(0, start), min(float64(count), end)
-		if left < right {
-			a.first, a.last = int(math.Floor(left)), int(math.Ceil(right))
-		} else if start == end && start >= 0 && start < float64(count) {
-			a.first = int(math.Floor(start))
-			a.last = a.first + 1
-		}
-	} else {
-		if length == 0 && (start < 0 || start >= float64(count)) || end < 0 || start >= float64(count) {
-			return a, nil
-		}
-		a.first = int(math.Floor(max(0, min(float64(count-1), start-0.5))))
-		a.last = min(count, int(math.Floor(max(0, min(float64(count-1), end-0.5))))+2)
-	}
-	return a, nil
-}
-
-// weight 返回实际源像素覆盖权重，零viewbox轴沿像素中心作线性点采样
-// 入参: index 源轴像素索引
-// 返回: float64 包含透明越界分母的归一化权重
-func (a imageBrushFilterAxis) weight(index int) float64 {
-	if !a.average {
-		return 1
-	}
-	if a.length > 0 {
-		if a.start >= float64(index) && a.start < float64(index+1) {
-			return min(a.length, float64(index+1)-a.start) / a.length
-		}
-		return max(0, min(float64(index+1), a.end)-max(float64(index), a.start)) / a.length
-	}
-	t := min(float64(a.last-1), max(0, a.start-0.5)) - float64(a.first)
-	if index == a.first {
-		return 1 - min(1, t)
-	}
-	return min(1, t)
 }
 
 // prepareImageFilter 延迟构建小图块面积加权均值缓存，零尺寸视口轴保留点或线采样
@@ -3323,11 +4026,24 @@ func (s *imageSampler) filteredColor(point Point) (renderColor, error) {
 	return renderColor{a.r*(1-t) + b.r*t, a.g*(1-t) + b.g*t, a.b*(1-t) + b.b*t, colorClamp(a.a*(1-t) + b.a*t)}, nil
 }
 
-// scenePixelCenter 取得全局设备像素中心，负坐标采用相同的半开像素区间
-// 入参: point 当前设备位置
-// 返回: Point 所属像素中心
-func scenePixelCenter(point Point) Point {
-	return Point{math.Floor(point.X) + 0.5, math.Floor(point.Y) + 0.5}
+// weight 返回实际源像素覆盖权重，零viewbox轴沿像素中心作线性点采样
+// 入参: index 源轴像素索引
+// 返回: float64 包含透明越界分母的归一化权重
+func (a imageBrushFilterAxis) weight(index int) float64 {
+	if !a.average {
+		return 1
+	}
+	if a.length > 0 {
+		if a.start >= float64(index) && a.start < float64(index+1) {
+			return min(a.length, float64(index+1)-a.start) / a.length
+		}
+		return max(0, min(float64(index+1), a.end)-max(float64(index), a.start)) / a.length
+	}
+	t := min(float64(a.last-1), max(0, a.start-0.5)) - float64(a.first)
+	if index == a.first {
+		return 1 - min(1, t)
+	}
+	return min(1, t)
 }
 
 // visualBrush 在使用位置准备视觉内容并向子树透传透明度掩模状态，图块映射先于视觉自身的变换
@@ -3408,7 +4124,6 @@ func (r *sceneRenderer) visualBrush(brush *Brush, transform Matrix, aliased bool
 			value.alpha *= s.opacity
 			return value, err
 		}
-		r.brushMeta.visual = true
 		r.brushMeta.sampleCached = s.sampleCached
 		return s.sample, nil
 	}
@@ -3416,71 +4131,16 @@ func (r *sceneRenderer) visualBrush(brush *Brush, transform Matrix, aliased bool
 		if tiled, ok, tileErr := r.tryPreRasterVisualTile(s); tileErr != nil {
 			return nil, tileErr
 		} else if ok {
-			r.brushMeta.visual = false
 			r.brushMeta.visualTile = tiled
 			r.brushMeta.sampleCached = tiled.sampleCached
 			return tiled.sample, nil
 		}
 	}
-	r.brushMeta.visual = false
 	r.brushMeta.sampleCached = s.sampleCached
 	return s.sample, nil
 }
 
-// buildVisualRegionIndices 递归为视觉画刷子树内的裁剪与填充区域建立Y轴区间加速索引
-// 入参: node 已准备的视觉节点
-func buildVisualRegionIndices(node *sceneNode) {
-	if node == nil {
-		return
-	}
-	if node.clip != nil && node.clipIndex == nil && len(node.clip.edges) >= 6 {
-		node.clipIndex = buildRasterRegionYIndex(*node.clip)
-	}
-	for i := range node.paints {
-		p := &node.paints[i]
-		if len(p.regions) > 0 && p.regionIndices == nil {
-			var indices []*rasterRegionYIndex
-			for j, region := range p.regions {
-				if len(region.edges) >= 6 {
-					if indices == nil {
-						indices = make([]*rasterRegionYIndex, len(p.regions))
-					}
-					indices[j] = buildRasterRegionYIndex(region)
-				}
-			}
-			p.regionIndices = indices
-		}
-	}
-	for _, child := range node.children {
-		buildVisualRegionIndices(child)
-	}
-}
-
-// visualNodeUsesCenter 判断视觉子树是否存在依赖设备像素中心相位(center)的图像、嵌套视觉或锯齿节点
-// 入参: node 视觉子树根节点
-// 返回: bool 是否依赖像素中心相位
-func visualNodeUsesCenter(node *sceneNode) bool {
-	if node == nil {
-		return false
-	}
-	if node.aliased || node.maskImage != nil || node.maskVisual {
-		return true
-	}
-	for i := range node.paints {
-		p := &node.paints[i]
-		if p.aliased || p.image != nil || p.visual || (!p.solid && p.gradient == nil) {
-			return true
-		}
-	}
-	for _, child := range node.children {
-		if visualNodeUsesCenter(child) {
-			return true
-		}
-	}
-	return false
-}
-
-// tryPreRasterVisualTile 对轴对齐、整数对齐且尺寸有界的平铺VisualBrush在当前子像素分辨率下预光栅化单瓦片只读查找表
+// tryPreRasterVisualTile 对轴对齐、整数对齐且尺寸有界的平铺VisualBrush预光栅化单瓦片只读查找表，精确对齐时使用独立扫描线光栅化
 // 入参: s 已准备完成的常规视觉采样器
 // 返回: *visualTileSampler 无锁单瓦片采样器, bool 是否成功启用预光栅化, error 取消或非预算绘制错误
 func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSampler, bool, error) {
@@ -3525,6 +4185,70 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 	}
 	cells := make([]renderColor, total)
 	rowEmpty := make([]bool, tileH)
+	exactSubOriginX := int(math.Round(originSubX))
+	exactSubOriginY := int(math.Round(originSubY))
+	if m.A > 0 && m.D > 0 && subW == float64(tileW) && subH == float64(tileH) && originSubX == float64(exactSubOriginX) && originSubY == float64(exactSubOriginY) && !s.node.negative {
+		tileSubBounds := image.Rect(exactSubOriginX, exactSubOriginY, exactSubOriginX+tileW, exactSubOriginY+tileH)
+		tileOutBounds := image.Rect(renderFloorDiv(tileSubBounds.Min.X, samples), renderFloorDiv(tileSubBounds.Min.Y, samples), renderCeilDiv(tileSubBounds.Max.X, samples), renderCeilDiv(tileSubBounds.Max.Y, samples))
+		tileSurface := &renderSurface{bounds: tileSubBounds, space: r.options.space, pixels: cells}
+		worker := acquireSceneWorker()
+		drawErr := r.draw(s.node, tileSurface, tileOutBounds, tileSubBounds, nil, 0, 0, worker)
+		releaseSceneWorker(worker)
+		if drawErr != nil {
+			r.releaseLive(total)
+			if drawErr == context.Canceled || drawErr == context.DeadlineExceeded {
+				return nil, false, drawErr
+			}
+			return nil, false, nil
+		}
+		if tileSurface.pixelMode {
+			tileSurface.leavePixelMode()
+		}
+		if tileSurface.lazy {
+			tileSurface.materializeAll()
+		}
+		for ty := range tileH {
+			row := cells[ty*tileW : (ty+1)*tileW]
+			empty := true
+			if s.opacity == 1 {
+				for tx := range row {
+					if row[tx].a != 0 {
+						empty = false
+						break
+					}
+				}
+			} else {
+				for tx, col := range row {
+					if col.a == 0 {
+						continue
+					}
+					mod, err := renderColorModulate(col, s.opacity, 1)
+					if err != nil {
+						r.releaseLive(total)
+						return nil, false, err
+					}
+					row[tx] = mod
+					if mod.a != 0 {
+						empty = false
+					}
+				}
+			}
+			rowEmpty[ty] = empty
+		}
+		ts := &visualTileSampler{
+			renderer: r,
+			inverse:  s.inverse,
+			viewport: s.viewport,
+			tile:     s.tile,
+			tileW:    tileW,
+			tileH:    tileH,
+			cells:    cells,
+			rowEmpty: rowEmpty,
+			reserved: total,
+		}
+		r.registerCleanup(ts.release)
+		return ts, true, nil
+	}
 	invW := 1.0 / float64(tileW)
 	invH := 1.0 / float64(tileH)
 	for ty := range tileH {
@@ -3571,165 +4295,29 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 	return ts, true, nil
 }
 
-// release 释放预光栅化单瓦片只读缓冲并归还存活像素预算
-func (s *visualTileSampler) release() {
-	s.cells = nil
-	s.rowEmpty = nil
-	if s.reserved != 0 {
-		count := s.reserved
-		s.reserved = 0
-		s.renderer.releaseLive(count)
-	}
-}
-
-// sample 执行无锁预光栅化单瓦片采样
-// 入参: point 当前设备子像素位置, center 设备像素中心
-// 返回: renderColor 预乘合成颜色, error 数值或取消错误
-func (s *visualTileSampler) sample(point, center Point) (renderColor, error) {
-	return s.sampleCached(point, center, nil)
-}
-
-// sampleCached 在完全无锁状态下按平铺相位O(1)查询预光栅化单瓦片颜色
-// 入参: point 当前设备子像素位置, center 设备像素中心, cache 可选工作缓存
-// 返回: renderColor 预乘合成颜色, error 数值或取消错误
-func (s *visualTileSampler) sampleCached(point, center Point, cache *imageSampleCache) (renderColor, error) {
-	if s.renderer.concurrent {
-		if s.renderer.cancelled.Load() {
-			return renderColor{}, context.Canceled
-		}
-	} else if s.renderer.options.context != nil {
-		if err := s.renderer.options.context.Err(); err != nil {
-			return renderColor{}, err
-		}
-	}
-	if !finite4(point.X, point.Y, center.X, center.Y) {
-		return renderColor{}, fmt.Errorf("%w: visual tile coordinates", ErrLimit)
-	}
-	p := s.inverse.Transform(point)
-	u := (p.X - s.viewport.X) / s.viewport.Width
-	v := (p.Y - s.viewport.Y) / s.viewport.Height
-	if !finite2(u, v) {
-		return renderColor{}, fmt.Errorf("%w: visual tile coordinates", ErrLimit)
-	}
-	if math.Abs(u) >= 1<<52 || math.Abs(v) >= 1<<52 {
-		return renderColor{}, fmt.Errorf("%w: visual tile phase precision", ErrLimit)
-	}
-	col, row := math.Floor(u), math.Floor(v)
-	u -= col
-	v -= row
-	if (s.tile == TileFlipX || s.tile == TileFlipXY) && math.Mod(col, 2) != 0 {
-		u = 1 - u
-	}
-	if (s.tile == TileFlipY || s.tile == TileFlipXY) && math.Mod(row, 2) != 0 {
-		v = 1 - v
-	}
-	tx := int(math.Floor(u * float64(s.tileW)))
-	if tx < 0 {
-		tx = 0
-	} else if tx >= s.tileW {
-		tx = s.tileW - 1
-	}
-	ty := int(math.Floor(v * float64(s.tileH)))
-	if ty < 0 {
-		ty = 0
-	} else if ty >= s.tileH {
-		ty = s.tileH - 1
-	}
-	return s.cells[ty*s.tileW+tx], nil
-}
-
-// sample 按当前图块映射视觉和像素中心，内部合成完成后只施加一次画刷透明度
-// 入参: point 当前覆盖位置, center 原设备像素中心
-// 返回: renderColor 隔离合成后的预乘颜色, error 采样或资源错误
-func (s *visualSampler) sample(point, center Point) (renderColor, error) {
-	return s.sampleCached(point, center, nil)
-}
-
-// sampleCached 使用调用方提供的图像采样缓存映射并合成视觉图块
-// 入参: point 当前覆盖位置, center 原设备像素中心, cache 可选工作Goroutine图像缓存
-// 返回: renderColor 隔离合成后的预乘颜色, error 采样或资源错误
-func (s *visualSampler) sampleCached(point, center Point, cache *imageSampleCache) (renderColor, error) {
-	p, c, visible, err := s.coordinate(point, center)
-	if err != nil || !visible {
-		return renderColor{}, err
-	}
-	color, err := s.renderer.sampleNode(s.node, p, c, cache)
-	if err != nil {
-		return renderColor{}, err
-	}
-	return renderColorModulate(color, s.opacity, 1)
-}
-
-// coordinate 将位置和像素中心映射到同一个基准图块，翻转在画刷变换之前进行
-// 入参: point 当前覆盖位置, center 原设备像素中心
-// 返回: Point 基准图块位置, Point 同图块像素中心, bool 是否可见, error 数值错误
-func (s *visualSampler) coordinate(point, center Point) (Point, Point, bool, error) {
-	same := point == center
-	p := s.inverse.Transform(point)
-	c := p
-	if !same {
-		c = s.inverse.Transform(center)
-	}
-	u, v := (p.X-s.viewport.X)/s.viewport.Width, (p.Y-s.viewport.Y)/s.viewport.Height
-	x, y := u, v
-	if !same {
-		x, y = (c.X-s.viewport.X)/s.viewport.Width, (c.Y-s.viewport.Y)/s.viewport.Height
-	}
-	if !finite4(u, v, x, y) {
-		return Point{}, Point{}, false, fmt.Errorf("%w: visual tile coordinates", ErrLimit)
-	}
-	if s.tile == TileNone {
-		if u < 0 || u >= 1 || v < 0 || v >= 1 {
-			return Point{}, Point{}, false, nil
-		}
-	} else {
-		if math.Abs(u) >= 1<<52 || math.Abs(v) >= 1<<52 {
-			return Point{}, Point{}, false, fmt.Errorf("%w: visual tile phase precision", ErrLimit)
-		}
-		column, row := math.Floor(u), math.Floor(v)
-		u, v, x, y = u-column, v-row, x-column, y-row
-		if (s.tile == TileFlipX || s.tile == TileFlipXY) && math.Mod(column, 2) != 0 {
-			u, x = 1-u, 1-x
-		}
-		if (s.tile == TileFlipY || s.tile == TileFlipXY) && math.Mod(row, 2) != 0 {
-			v, y = 1-v, 1-y
-		}
-	}
-	p = s.transform.Transform(Point{s.viewport.X + u*s.viewport.Width, s.viewport.Y + v*s.viewport.Height})
-	if same {
-		c = p
-	} else {
-		c = s.transform.Transform(Point{s.viewport.X + x*s.viewport.Width, s.viewport.Y + y*s.viewport.Height})
-	}
-	if !finite4(p.X, p.Y, c.X, c.Y) {
-		return Point{}, Point{}, false, fmt.Errorf("%w: visual tile mapped coordinates", ErrLimit)
-	}
-	return p, c, true, nil
-}
-
-// chargeSample 在并发模式下从工作缓存批量预支渲染预算，非并发模式直接精确扣减
+// chargeSample 在并发模式下从工作缓存以64K批次预支渲染预算，非并发模式直接精确扣减
 // 入参: cache 可选工作Goroutine独占缓存, count 待扣减工作量
 // 返回: error 取消或预算不足错误
 func (r *sceneRenderer) chargeSample(cache *imageSampleCache, count uint64) error {
 	if cache == nil || !r.concurrent || !r.workAtomicMode {
 		return r.charge(count)
 	}
-	if r.cancelled.Load() {
-		return context.Canceled
-	}
-	cache.ctxTick++
-	if cache.ctxTick&63 == 0 && r.options.context != nil {
+	if contextHasCancel(r.options.context) {
 		if err := r.options.context.Err(); err != nil {
 			r.cancelled.Store(true)
 			return err
 		}
 	}
-	if count == 0 {
-		return nil
+	cache.ctxTick++
+	if cache.ctxTick&63 == 0 && r.cancelled.Load() {
+		return context.Canceled
 	}
 	if cache.workLocal >= count {
 		cache.workLocal -= count
 		return nil
+	}
+	if r.cancelled.Load() {
+		return context.Canceled
 	}
 	need := count - cache.workLocal
 	for {
@@ -3737,7 +4325,7 @@ func (r *sceneRenderer) chargeSample(cache *imageSampleCache, count uint64) erro
 		if need > cur {
 			return fmt.Errorf("%w: scene work budget", ErrLimit)
 		}
-		take := min(cur, max(need, uint64(4096)))
+		take := min(cur, max(need, uint64(65536)))
 		if capShare := cur / (r.workerCount * 2); capShare > need && capShare < take {
 			take = capShare
 		} else if capShare <= need {
@@ -3856,13 +4444,6 @@ func (r *sceneRenderer) sampleNodeCore(node *sceneNode, point, center Point, cac
 		alpha = col.a
 	}
 	return renderColorModulate(result, node.opacity, alpha)
-}
-
-// regionContains 按栅格化器相同的半开边界规则检查区域，并累计精确计算及扫描预算
-// 入参: region 独立填充区域, point 当前位置, center 设备像素中心, aliased 是否采用像素中心
-// 返回: bool 是否命中区域, error 精确计算或资源错误
-func (r *sceneRenderer) regionContains(region rasterRegion, point, center Point, aliased bool) (bool, error) {
-	return r.regionContainsIndexed(region, nil, point, center, aliased, nil)
 }
 
 // regionContainsIndexed 使用可选Y轴排序区间索引与无锁原子精确预算执行快速射线包含判定
@@ -4012,53 +4593,145 @@ func (r *sceneRenderer) filteredVisualBrush(brush *Brush, transform Matrix, alia
 	s := &visualBrushFilter{renderer: r, node: nodes[0], inverse: inverse, viewport: brush.Viewport, width: w, height: h, filterX: filterX, filterY: filterY, pointX: brush.Viewbox.Width == 0, pointY: brush.Viewbox.Height == 0, tile: brush.TileMode, opacity: brush.Opacity}
 	if r.printRuntime != nil {
 		r.nativeSample = r.printRuntime.filteredVisual(s)
-		r.brushMeta.visual = true
-	} else {
-		r.brushMeta.visual = false
 	}
 	r.brushMeta.sampleCached = s.sampleCached
 	return s.sample, nil
 }
 
-// visualFilterAxis 仅在未平均方向计算平铺相位，单图块的覆盖范围保持不变
-// 入参: point 覆盖坐标, center 像素中心, start 图块起点, extent 图块长度, filtered 是否平均, tile 平铺模式, flip 是否翻转
-// 返回: float64 局部覆盖坐标, float64 局部像素中心, bool 是否可见, error 数值错误
-func visualFilterAxis(point, center, start, extent float64, filtered bool, tile TileMode, flip bool) (float64, float64, bool, error) {
-	if filtered && tile != TileNone {
-		return 0.5, 0.5, true, nil
+// release 释放预光栅化单瓦片只读缓冲并归还存活像素预算
+func (s *visualTileSampler) release() {
+	s.cells = nil
+	s.rowEmpty = nil
+	if s.reserved != 0 {
+		count := s.reserved
+		s.reserved = 0
+		s.renderer.releaseLive(count)
 	}
-	if !finite2(point, center) {
-		return 0, 0, false, fmt.Errorf("%w: visual filter coordinates", ErrLimit)
-	}
-	if tile == TileNone && (extent == 0 || point < start || point >= start+extent) {
-		return 0, 0, false, nil
-	}
-	if filtered {
-		return 0.5, 0.5, true, nil
-	}
-	u, c := (point-start)/extent, (center-start)/extent
-	if !finite2(u, c) {
-		return 0, 0, false, fmt.Errorf("%w: visual filter phase", ErrLimit)
-	}
-	if tile != TileNone {
-		if math.Abs(u) >= 1<<52 {
-			return 0, 0, false, fmt.Errorf("%w: visual filter phase precision", ErrLimit)
-		}
-		index := math.Floor(u)
-		u, c = u-index, c-index
-		if flip && math.Mod(index, 2) != 0 {
-			u, c = 1-u, 1-c
-		}
-	}
-	return u, c, true, nil
 }
 
-// visualFilterPosition 在各分层内交错布置积分点，降低规则细纹与固定采样网格的相位混叠
-// 入参: index 分层序号, extent 参考轴长度
-// 返回: float64 当前积分坐标
-func visualFilterPosition(index int, extent float64) float64 {
-	offset := float64(bits.Reverse64(uint64(index))>>58) + 0.5
-	return (float64(index) + offset/visualBrushFilterSamples) * (extent / visualBrushFilterSamples)
+// sample 执行无锁预光栅化单瓦片采样
+// 入参: point 当前设备子像素位置, center 设备像素中心
+// 返回: renderColor 预乘合成颜色, error 数值或取消错误
+func (s *visualTileSampler) sample(point, center Point) (renderColor, error) {
+	return s.sampleCached(point, center, nil)
+}
+
+// sampleCached 在完全无锁状态下按平铺相位O(1)查询预光栅化单瓦片颜色
+// 入参: point 当前设备子像素位置, center 设备像素中心, cache 可选工作缓存
+// 返回: renderColor 预乘合成颜色, error 数值或取消错误
+func (s *visualTileSampler) sampleCached(point, center Point, cache *imageSampleCache) (renderColor, error) {
+	if s.renderer.concurrent {
+		if s.renderer.cancelled.Load() {
+			return renderColor{}, context.Canceled
+		}
+	} else if s.renderer.options.context != nil {
+		if err := s.renderer.options.context.Err(); err != nil {
+			return renderColor{}, err
+		}
+	}
+	if !finite4(point.X, point.Y, center.X, center.Y) {
+		return renderColor{}, fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+	}
+	p := s.inverse.Transform(point)
+	u := (p.X - s.viewport.X) / s.viewport.Width
+	v := (p.Y - s.viewport.Y) / s.viewport.Height
+	if !finite2(u, v) {
+		return renderColor{}, fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+	}
+	if math.Abs(u) >= 1<<52 || math.Abs(v) >= 1<<52 {
+		return renderColor{}, fmt.Errorf("%w: visual tile phase precision", ErrLimit)
+	}
+	col, row := math.Floor(u), math.Floor(v)
+	u -= col
+	v -= row
+	if (s.tile == TileFlipX || s.tile == TileFlipXY) && math.Mod(col, 2) != 0 {
+		u = 1 - u
+	}
+	if (s.tile == TileFlipY || s.tile == TileFlipXY) && math.Mod(row, 2) != 0 {
+		v = 1 - v
+	}
+	tx := int(math.Floor(u * float64(s.tileW)))
+	if tx < 0 {
+		tx = 0
+	} else if tx >= s.tileW {
+		tx = s.tileW - 1
+	}
+	ty := int(math.Floor(v * float64(s.tileH)))
+	if ty < 0 {
+		ty = 0
+	} else if ty >= s.tileH {
+		ty = s.tileH - 1
+	}
+	return s.cells[ty*s.tileW+tx], nil
+}
+
+// sample 按当前图块映射视觉和像素中心，内部合成完成后只施加一次画刷透明度
+// 入参: point 当前覆盖位置, center 原设备像素中心
+// 返回: renderColor 隔离合成后的预乘颜色, error 采样或资源错误
+func (s *visualSampler) sample(point, center Point) (renderColor, error) {
+	return s.sampleCached(point, center, nil)
+}
+
+// sampleCached 使用调用方提供的图像采样缓存映射并合成视觉图块
+// 入参: point 当前覆盖位置, center 原设备像素中心, cache 可选工作Goroutine图像缓存
+// 返回: renderColor 隔离合成后的预乘颜色, error 采样或资源错误
+func (s *visualSampler) sampleCached(point, center Point, cache *imageSampleCache) (renderColor, error) {
+	p, c, visible, err := s.coordinate(point, center)
+	if err != nil || !visible {
+		return renderColor{}, err
+	}
+	color, err := s.renderer.sampleNode(s.node, p, c, cache)
+	if err != nil {
+		return renderColor{}, err
+	}
+	return renderColorModulate(color, s.opacity, 1)
+}
+
+// coordinate 将位置和像素中心映射到同一个基准图块，翻转在画刷变换之前进行
+// 入参: point 当前覆盖位置, center 原设备像素中心
+// 返回: Point 基准图块位置, Point 同图块像素中心, bool 是否可见, error 数值错误
+func (s *visualSampler) coordinate(point, center Point) (Point, Point, bool, error) {
+	same := point == center
+	p := s.inverse.Transform(point)
+	c := p
+	if !same {
+		c = s.inverse.Transform(center)
+	}
+	u, v := (p.X-s.viewport.X)/s.viewport.Width, (p.Y-s.viewport.Y)/s.viewport.Height
+	x, y := u, v
+	if !same {
+		x, y = (c.X-s.viewport.X)/s.viewport.Width, (c.Y-s.viewport.Y)/s.viewport.Height
+	}
+	if !finite4(u, v, x, y) {
+		return Point{}, Point{}, false, fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+	}
+	if s.tile == TileNone {
+		if u < 0 || u >= 1 || v < 0 || v >= 1 {
+			return Point{}, Point{}, false, nil
+		}
+	} else {
+		if math.Abs(u) >= 1<<52 || math.Abs(v) >= 1<<52 {
+			return Point{}, Point{}, false, fmt.Errorf("%w: visual tile phase precision", ErrLimit)
+		}
+		column, row := math.Floor(u), math.Floor(v)
+		u, v, x, y = u-column, v-row, x-column, y-row
+		if (s.tile == TileFlipX || s.tile == TileFlipXY) && math.Mod(column, 2) != 0 {
+			u, x = 1-u, 1-x
+		}
+		if (s.tile == TileFlipY || s.tile == TileFlipXY) && math.Mod(row, 2) != 0 {
+			v, y = 1-v, 1-y
+		}
+	}
+	p = s.transform.Transform(Point{s.viewport.X + u*s.viewport.Width, s.viewport.Y + v*s.viewport.Height})
+	if same {
+		c = p
+	} else {
+		c = s.transform.Transform(Point{s.viewport.X + x*s.viewport.Width, s.viewport.Y + y*s.viewport.Height})
+	}
+	if !finite4(p.X, p.Y, c.X, c.Y) {
+		return Point{}, Point{}, false, fmt.Errorf("%w: visual tile mapped coordinates", ErrLimit)
+	}
+	return p, c, true, nil
 }
 
 // sample 对缩小方向作有界分层积分，在预乘合成后施加一次画刷透明度
@@ -4126,42 +4799,50 @@ func (s *visualBrushFilter) sampleCached(point, center Point, cache *imageSample
 	if err := s.renderer.chargeSample(cache, 1); err != nil {
 		return renderColor{}, err
 	}
+	shard := &s.shards[0]
+	slots := visualBrushFilterCache
 	if s.renderer.concurrent {
-		s.mu.RLock()
+		hash := math.Float64bits(position)*0x9e3779b97f4a7c15 ^ math.Float64bits(midpoint)*0xbf58476d1ce4e5b9
+		shard = &s.shards[(hash>>48)&(visualBrushFilterShards-1)]
+		slots = visualBrushFilterShardSlots
+		shard.mu.RLock()
 	}
-	for _, value := range s.cache {
+	for _, value := range shard.cache {
 		if value.valid && value.point == position && value.center == midpoint {
 			if s.renderer.concurrent {
-				s.mu.RUnlock()
+				shard.mu.RUnlock()
 			}
 			return value.color, nil
 		}
 	}
 	if s.renderer.concurrent {
-		s.mu.RUnlock()
+		shard.mu.RUnlock()
 	}
 	res, err := s.integrate(p, c, cache)
 	if err != nil {
 		return renderColor{}, err
 	}
 	if s.renderer.concurrent {
-		s.mu.Lock()
+		shard.mu.Lock()
 	}
-	if s.cache == nil {
-		if err := s.renderer.reservePixels(visualBrushFilterCache * 2); err != nil {
+	if shard.cache == nil {
+		reserveCount := slots * 2
+		if err := s.renderer.reservePixels(reserveCount); err != nil {
 			if s.renderer.concurrent {
-				s.mu.Unlock()
+				shard.mu.Unlock()
 			}
 			return renderColor{}, err
 		}
-		s.reserved += visualBrushFilterCache * 2
-		s.renderer.registerCleanup(s.releaseFilter)
-		s.cache = make([]visualBrushFilterValue, visualBrushFilterCache)
+		s.reserved.Add(int64(reserveCount))
+		s.cleanOnce.Do(func() {
+			s.renderer.registerCleanup(s.releaseFilter)
+		})
+		shard.cache = make([]visualBrushFilterValue, slots)
 	}
-	s.cache[s.next] = visualBrushFilterValue{point: position, center: midpoint, color: res, valid: true}
-	s.next = (s.next + 1) % len(s.cache)
+	shard.cache[shard.next] = visualBrushFilterValue{point: position, center: midpoint, color: res, valid: true}
+	shard.next = (shard.next + 1) % len(shard.cache)
 	if s.renderer.concurrent {
-		s.mu.Unlock()
+		shard.mu.Unlock()
 	}
 	return res, nil
 }
@@ -4215,206 +4896,13 @@ func (s *visualBrushFilter) integrate(p, c Point, cache *imageSampleCache) (rend
 	return renderColorModulate(result, s.opacity, 1)
 }
 
-// releaseFilter 释放视觉画刷条带均值缓存并归还存活像素预算
+// releaseFilter 释放视觉画刷全部分片条带均值缓存并归还存活像素预算
 func (s *visualBrushFilter) releaseFilter() {
-	s.cache = nil
-	if s.reserved != 0 {
-		count := s.reserved
-		s.reserved = 0
+	for i := range s.shards {
+		s.shards[i].cache = nil
+		s.shards[i].next = 0
+	}
+	if count := int(s.reserved.Swap(0)); count != 0 {
 		s.renderer.releaseLive(count)
-	}
-}
-
-// brushTileViewport 校验画刷属性并确定单瓦片物理范围，渐变画刷在缺省Viewport时结合Transform计算精确采样域
-// 入参: brush 源画刷
-// 返回: Rect 物理采样范围矩形, error 画刷参数或不支持种类错误
-func brushTileViewport(brush *Brush) (Rect, error) {
-	switch brush.Kind {
-	case BrushVisual:
-		if brush.Visual == nil || brush.TileMode > TileFlipXY {
-			return Rect{}, fmt.Errorf("%w: visual brush tile source", ErrInvalid)
-		}
-		if brush.Transform != nil && !geometryFillMatrixFinite(*brush.Transform) {
-			return Rect{}, fmt.Errorf("%w: visual brush tile transform", ErrInvalid)
-		}
-		for _, box := range []Rect{brush.Viewbox, brush.Viewport} {
-			if !finite6(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) || box.Width < 0 || box.Height < 0 {
-				return Rect{}, fmt.Errorf("%w: visual brush tile rectangle", ErrInvalid)
-			}
-		}
-		return brush.Viewport, nil
-	case BrushImage:
-		if brush.ImageSource == "" || brush.TileMode > TileFlipXY {
-			return Rect{}, fmt.Errorf("%w: image brush tile source", ErrInvalid)
-		}
-		if brush.Transform != nil && !geometryFillMatrixFinite(*brush.Transform) {
-			return Rect{}, fmt.Errorf("%w: image brush tile transform", ErrInvalid)
-		}
-		for _, box := range []Rect{brush.Viewbox, brush.Viewport} {
-			if !finite6(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) || box.Width < 0 || box.Height < 0 {
-				return Rect{}, fmt.Errorf("%w: image brush tile rectangle", ErrInvalid)
-			}
-		}
-		return brush.Viewport, nil
-	case BrushLinearGradient:
-		if err := validateBrushTileGradient(brush); err != nil {
-			return Rect{}, err
-		}
-		if !finite4(brush.StartPoint.X, brush.StartPoint.Y, brush.EndPoint.X, brush.EndPoint.Y) {
-			return Rect{}, fmt.Errorf("%w: linear gradient brush points", ErrInvalid)
-		}
-		if brush.Transform != nil && !geometryFillMatrixFinite(*brush.Transform) {
-			return Rect{}, fmt.Errorf("%w: linear gradient brush transform", ErrInvalid)
-		}
-		if brush.Viewport != (Rect{}) {
-			if !finite6(brush.Viewport.X, brush.Viewport.Y, brush.Viewport.Width, brush.Viewport.Height, brush.Viewport.X+brush.Viewport.Width, brush.Viewport.Y+brush.Viewport.Height) || brush.Viewport.Width < 0 || brush.Viewport.Height < 0 {
-				return Rect{}, fmt.Errorf("%w: gradient brush viewport", ErrInvalid)
-			}
-			return brush.Viewport, nil
-		}
-		start, end := brush.StartPoint, brush.EndPoint
-		if brush.Transform != nil {
-			var err error
-			start, err = geometryFillPoint(*brush.Transform, start)
-			if err != nil {
-				return Rect{}, err
-			}
-			end, err = geometryFillPoint(*brush.Transform, end)
-			if err != nil {
-				return Rect{}, err
-			}
-		}
-		minX, maxX := min(start.X, end.X), max(start.X, end.X)
-		minY, maxY := min(start.Y, end.Y), max(start.Y, end.Y)
-		w, h := maxX-minX, maxY-minY
-		if !finite2(w, h) {
-			return Rect{}, fmt.Errorf("%w: linear gradient viewport range", ErrLimit)
-		}
-		if w == 0 {
-			w = 1
-		}
-		if h == 0 {
-			h = 1
-		}
-		return Rect{X: minX, Y: minY, Width: w, Height: h}, nil
-	case BrushRadialGradient:
-		if err := validateBrushTileGradient(brush); err != nil {
-			return Rect{}, err
-		}
-		if !finite6(brush.Center.X, brush.Center.Y, brush.GradientOrigin.X, brush.GradientOrigin.Y, brush.RadiusX, brush.RadiusY) || brush.RadiusX < 0 || brush.RadiusY < 0 {
-			return Rect{}, fmt.Errorf("%w: radial gradient brush geometry", ErrInvalid)
-		}
-		if brush.Transform != nil && !geometryFillMatrixFinite(*brush.Transform) {
-			return Rect{}, fmt.Errorf("%w: radial gradient brush transform", ErrInvalid)
-		}
-		if brush.Viewport != (Rect{}) {
-			if !finite6(brush.Viewport.X, brush.Viewport.Y, brush.Viewport.Width, brush.Viewport.Height, brush.Viewport.X+brush.Viewport.Width, brush.Viewport.Y+brush.Viewport.Height) || brush.Viewport.Width < 0 || brush.Viewport.Height < 0 {
-				return Rect{}, fmt.Errorf("%w: gradient brush viewport", ErrInvalid)
-			}
-			return brush.Viewport, nil
-		}
-		center, origin := brush.Center, brush.GradientOrigin
-		rx, ry := brush.RadiusX, brush.RadiusY
-		if brush.Transform != nil {
-			m := *brush.Transform
-			var err error
-			center, err = geometryFillPoint(m, center)
-			if err != nil {
-				return Rect{}, err
-			}
-			origin, err = geometryFillPoint(m, origin)
-			if err != nil {
-				return Rect{}, err
-			}
-			rx = fastHypot(m.A*brush.RadiusX, m.C*brush.RadiusY)
-			ry = fastHypot(m.B*brush.RadiusX, m.D*brush.RadiusY)
-			if !finite2(rx, ry) {
-				return Rect{}, fmt.Errorf("%w: radial gradient viewport range", ErrLimit)
-			}
-		}
-		minX := min(center.X-rx, origin.X)
-		maxX := max(center.X+rx, origin.X)
-		minY := min(center.Y-ry, origin.Y)
-		maxY := max(center.Y+ry, origin.Y)
-		w, h := maxX-minX, maxY-minY
-		if !finite2(w, h) {
-			return Rect{}, fmt.Errorf("%w: radial gradient viewport range", ErrLimit)
-		}
-		if w == 0 {
-			w = 1
-		}
-		if h == 0 {
-			h = 1
-		}
-		return Rect{X: minX, Y: minY, Width: w, Height: h}, nil
-	case BrushSolidColor:
-		if err := validateBrushTileColor(brush.Color); err != nil {
-			return Rect{}, err
-		}
-		if brush.Viewport != (Rect{}) {
-			if !finite6(brush.Viewport.X, brush.Viewport.Y, brush.Viewport.Width, brush.Viewport.Height, brush.Viewport.X+brush.Viewport.Width, brush.Viewport.Y+brush.Viewport.Height) || brush.Viewport.Width < 0 || brush.Viewport.Height < 0 {
-				return Rect{}, fmt.Errorf("%w: solid brush viewport", ErrInvalid)
-			}
-			return brush.Viewport, nil
-		}
-		return Rect{Width: 1, Height: 1}, nil
-	default:
-		return Rect{}, fmt.Errorf("%w: unsupported brush tile kind %d", ErrUnsupported, brush.Kind)
-	}
-}
-
-// validateBrushTileGradient 校验渐变画刷的插值模式、延展方式与停靠点基础合法性，防止零透明度提前返回跳过错误校验
-// 入参: brush 线性或径向渐变画刷
-// 返回: error 渐变属性或停靠点错误
-func validateBrushTileGradient(brush *Brush) error {
-	if brush.ColorInterpolationMode > ColorInterpolationScRGB || brush.SpreadMethod > SpreadRepeat || len(brush.Stops) < 2 {
-		return fmt.Errorf("%w: invalid gradient attributes or stops", ErrInvalid)
-	}
-	for i, stop := range brush.Stops {
-		if !finite1(stop.Offset) {
-			return fmt.Errorf("%w: gradient stop %d offset", ErrInvalid, i)
-		}
-		if err := validateBrushTileColor(stop.Color); err != nil {
-			return fmt.Errorf("gradient stop %d: %w", i, err)
-		}
-	}
-	return nil
-}
-
-// validateBrushTileColor 校验单瓦片画刷中纯色或渐变停靠点颜色的色彩空间、透明度与分量有限性
-// 入参: value 待校验颜色
-// 返回: error 颜色格式、空间或分量范围错误
-func validateBrushTileColor(value Color) error {
-	if !finite1(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
-		return fmt.Errorf("%w: invalid brush color alpha", ErrInvalid)
-	}
-	for _, component := range value.Components {
-		if !finite1(component) {
-			return fmt.Errorf("%w: non-finite brush color component", ErrInvalid)
-		}
-	}
-	switch value.Space {
-	case ColorSRGB:
-		if len(value.Components) != 3 {
-			return fmt.Errorf("%w: sRGB color requires three components", ErrInvalid)
-		}
-		for _, component := range value.Components {
-			if component < 0 || component > 1 {
-				return fmt.Errorf("%w: sRGB component outside unit range", ErrInvalid)
-			}
-		}
-		return nil
-	case ColorScRGB:
-		if len(value.Components) != 3 {
-			return fmt.Errorf("%w: scRGB color requires three components", ErrInvalid)
-		}
-		return nil
-	case ColorContext:
-		if strings.Trim(value.ProfileURI, " \t\r\n") == "" || len(value.Components) == 0 || len(value.Components) > iccMaxChannels {
-			return fmt.Errorf("%w: invalid ContextColor profile or components", ErrInvalid)
-		}
-		return nil
-	default:
-		return fmt.Errorf("%w: unknown brush color space", ErrInvalid)
 	}
 }

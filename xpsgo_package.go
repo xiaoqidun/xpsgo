@@ -179,6 +179,7 @@ type packageReader struct {
 	files       []*zip.File
 	comment     string
 	parts       map[string][]*zip.File
+	singleParts map[string]*zip.File
 	names       map[string]string
 	exactKeys   map[string]string
 	data        map[string][]byte
@@ -300,243 +301,6 @@ type requiredResource struct {
 	Attribute  string
 }
 
-// Read 从底层池化高速FlateReader读取解压后的字节
-// 入参: dst 目标字节切片
-// 返回: int 实际读取字节数, error 读取或EOF错误
-func (p *pooledFlateReadCloser) Read(dst []byte) (int, error) {
-	if p.closed || p.fr == nil {
-		return 0, io.EOF
-	}
-	return p.fr.Read(dst)
-}
-
-// Close 关闭底层高速FlateReader并安全归还gfxgo热池
-// 返回: error 关闭错误
-func (p *pooledFlateReadCloser) Close() error {
-	if p.closed || p.fr == nil {
-		return nil
-	}
-	p.closed = true
-	fr := p.fr
-	p.fr = nil
-	err := fr.Close()
-	gfxgo.ReleaseFlateReader(fr)
-	return err
-}
-
-// Read 从底层精确不超读池化flate解压流读取解压后的字节
-// 入参: dst 目标字节切片
-// 返回: int 实际读取字节数, error 读取或EOF错误
-func (p *exactPooledFlateReadCloser) Read(dst []byte) (int, error) {
-	if p.closed || p.rc == nil {
-		return 0, io.EOF
-	}
-	return p.rc.Read(dst)
-}
-
-// Close 关闭底层精确不超读flate解压流、清空源引用并安全归还对象池
-// 返回: error 关闭错误
-func (p *exactPooledFlateReadCloser) Close() error {
-	if p.closed || p.rc == nil {
-		return nil
-	}
-	p.closed = true
-	rc := p.rc
-	p.rc = nil
-	err := rc.Close()
-	if resetter, ok := rc.(flate.Resetter); ok {
-		_ = resetter.Reset(emptyFlateSource, nil)
-		xpsgoExactFlateReaderPool.Put(rc)
-	}
-	return err
-}
-
-// Error 返回原读取错误的说明
-// 返回: string 错误说明
-func (e *packageReadError) Error() string { return e.err.Error() }
-
-// Unwrap 保留底层错误及已有错误分类
-// 返回: error 原读取错误
-func (e *packageReadError) Unwrap() error { return e.err }
-
-// Parts 返回按部件URI排列的独立索引，包含关系及未知部件，不包含目录、物理分片或内容类型流
-// 大小写按包中首次出现的部件名称保留，百分号编码统一为大写
-// 返回: []PartInfo 部件索引, error 阅读器关闭或索引错误
-func (r *Reader) Parts() ([]PartInfo, error) {
-	pkg, release, err := r.readAcquire()
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	keys := make([]string, 0, len(pkg.parts))
-	for key := range pkg.parts {
-		if key != strings.ToLower(opcTypesName) {
-			keys = append(keys, key)
-		}
-	}
-	slices.Sort(keys)
-	result := make([]PartInfo, 0, len(keys))
-	for _, key := range keys {
-		name := pkg.names[key]
-		if pkg.isSkippedUntypedPart(name, pkg.warning != nil) {
-			continue
-		}
-		media, err := pkg.contentType(name)
-		if err != nil {
-			return nil, err
-		}
-		size, err := pkg.partSize(key)
-		if err != nil {
-			return nil, err
-		}
-		result = append(result, PartInfo{Name: name, ContentType: media, Size: int64(size)})
-	}
-	return result, nil
-}
-
-// OpenPart 打开独立逻辑部件读取流并按序拼接分片，使用后须关闭流，读取至EOF后完成全部CRC与尺寸校验
-// 关闭流不影响阅读器，阅读器关闭后流不可读；同一流的Read和Close可并发调用
-// 入参: ctx 取消Context，nil采用Background, name 部件URI, options 读取参数，nil采用默认值
-// 返回: io.ReadCloser 部件流，失败为nil, error 部件、预算、关闭或取消错误
-func (r *Reader) OpenPart(ctx context.Context, name string, options *PartReadOptions) (io.ReadCloser, error) {
-	ctx = normalizeContext(ctx)
-	pkg, release, err := r.readAcquire()
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	part, err := opcPartName(name)
-	if err != nil {
-		return nil, err
-	}
-	if pkg.warning != nil {
-		if _, err := pkg.contentType(part); err != nil {
-			return nil, err
-		}
-	}
-	configuration := PartReadOptions{MaxBytes: r.limits.MaxPartBytes}
-	if options != nil && options.MaxBytes != 0 {
-		configuration.MaxBytes = options.MaxBytes
-	}
-	stream, err := pkg.openPartStream(ctx, strings.ToLower(part), configuration)
-	if err != nil {
-		return nil, err
-	}
-	stream.owner = r
-	return stream, nil
-}
-
-// Read 顺序读取当前分片，空分片不产生无进展读取，错误及EOF在后续读取中保持不变
-// 入参: output 读取缓冲
-// 返回: int 已读字节数, error 封装、尺寸、CRC、关闭或取消错误
-func (s *partStream) Read(output []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return 0, ErrClosed
-	}
-	if s.owner != nil {
-		_, mem, err := s.owner.readAcquireFast()
-		if err != nil {
-			return 0, s.finish(err)
-		}
-		defer s.owner.readReleaseFast(mem)
-	}
-	if s.terminal != nil {
-		return 0, s.terminal
-	}
-	if err := checkContext(s.context); err != nil {
-		return 0, s.finish(err)
-	}
-	if len(output) == 0 {
-		return 0, nil
-	}
-	if s.memory != nil {
-		n, err := s.memory.Read(output)
-		if err != nil {
-			s.terminal = err
-		}
-		return n, err
-	}
-	if s.logical {
-		return s.readLogical(output)
-	}
-	for {
-		if err := checkContext(s.context); err != nil {
-			return 0, s.finish(err)
-		}
-		if s.input == nil {
-			if s.index == len(s.pkg.parts[s.key]) {
-				if s.partBytes != 0 {
-					return 0, s.finish(s.streamError(errors.New("part stream size")))
-				}
-				return 0, s.finish(io.EOF)
-			}
-			var err error
-			s.input, err = s.pkg.openZIPPieceReader(s.pkg.parts[s.key][s.index])
-			if err != nil {
-				return 0, s.finish(s.streamError(&packageReadError{err: err}))
-			}
-			s.pieceRead = 0
-		}
-		file := s.pkg.parts[s.key][s.index]
-		remaining := min(s.partBytes, file.UncompressedSize64-s.pieceRead)
-		target := output
-		var probe [1]byte
-		if remaining == 0 {
-			target = probe[:]
-		} else if uint64(len(target)) > remaining {
-			target = target[:int(remaining)]
-		}
-		n, err := s.input.Read(target)
-		if uint64(n) > s.partBytes || uint64(n) > file.UncompressedSize64-s.pieceRead {
-			return 0, s.finish(s.streamError(errors.New("part stream declared size")))
-		}
-		s.partBytes -= uint64(n)
-		s.pieceRead += uint64(n)
-		if err != nil {
-			if err != io.EOF {
-				return n, s.finish(s.streamError(&packageReadError{err: err}))
-			}
-			closeErr := s.input.Close()
-			s.input = nil
-			if closeErr != nil {
-				return n, s.finish(s.streamError(&packageReadError{err: closeErr}))
-			}
-			if s.pieceRead != file.UncompressedSize64 {
-				return n, s.finish(s.streamError(errors.New("part stream piece size or close")))
-			}
-			s.index++
-			if n != 0 {
-				return n, nil
-			}
-			continue
-		}
-		if n == 0 {
-			return 0, s.finish(s.streamError(&packageReadError{err: io.ErrNoProgress}))
-		}
-		return n, nil
-	}
-}
-
-// Close 释放当前解压器，不接管包输入或阅读器的关闭责任，重复关闭无副作用
-// 返回: error 当前分片关闭错误
-func (s *partStream) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil
-	}
-	s.closed = true
-	s.memory, s.pkg, s.owner, s.context = nil, nil, nil, nil
-	if s.input != nil {
-		err := s.input.Close()
-		s.input = nil
-		return err
-	}
-	return nil
-}
-
 // CanonicalResourceKey 生成部件与可选片段的规范化去重键，部件路径统一规范为小写OPC名称
 // 入参: part 部件URI, fragment 可选片段标识
 // 返回: string 用于跨页资源复用的规范化去重键
@@ -626,19 +390,20 @@ func newPackageReaderCore(ctx context.Context, r io.ReaderAt, rawData []byte, si
 		return nil, fmt.Errorf("%w: ZIP has more than %d entries", ErrLimit, limits.MaxPartCount)
 	}
 	p := &packageReader{
-		input:      r,
-		rawData:    rawData,
-		files:      z.File,
-		comment:    z.Comment,
-		parts:      make(map[string][]*zip.File, len(z.File)),
-		names:      make(map[string]string, len(z.File)),
-		exactKeys:  make(map[string]string, len(z.File)),
-		defaults:   make(map[string]string),
-		overrides:  make(map[string]string),
-		limits:     limits,
-		baseLimits: limits,
-		warning:    warning,
-		metaCache:  &packageMetaCache{},
+		input:       r,
+		rawData:     rawData,
+		files:       z.File,
+		comment:     z.Comment,
+		parts:       make(map[string][]*zip.File, len(z.File)),
+		singleParts: make(map[string]*zip.File, len(z.File)),
+		names:       make(map[string]string, len(z.File)),
+		exactKeys:   make(map[string]string, len(z.File)),
+		defaults:    make(map[string]string),
+		overrides:   make(map[string]string),
+		limits:      limits,
+		baseLimits:  limits,
+		warning:     warning,
+		metaCache:   &packageMetaCache{},
 	}
 	var pieces map[string][]opcPiece
 	seen := make(map[string]bool, len(z.File))
@@ -704,6 +469,7 @@ func newPackageReaderCore(ctx context.Context, r io.ReaderAt, rawData []byte, si
 				return nil, fmt.Errorf("%w: duplicate part %q", ErrInvalid, name)
 			}
 			p.parts[key] = []*zip.File{file}
+			p.singleParts[key] = file
 		}
 	}
 	for name, list := range pieces {
@@ -787,17 +553,6 @@ func newPackageReaderCore(ctx context.Context, r io.ReaderAt, rawData []byte, si
 	return p, nil
 }
 
-// emitDiagnostics 按序将打开阶段暂存的非标准恢复诊断转发至警告回调并清空缓存
-func (p *packageReader) emitDiagnostics() {
-	if p == nil || p.warning == nil || len(p.diagnostics) == 0 {
-		return
-	}
-	for _, diag := range p.diagnostics {
-		emitWarning(p.warning, diag)
-	}
-	p.diagnostics = nil
-}
-
 // opcPieceName 识别OPC分片后缀，拒绝前导零、溢出及不完整的分片名称
 // 入参: name ZIP条目名称
 // 返回: string 部件名称, int 分片编号，非分片为 -1, bool 是否末片, error 错误信息
@@ -825,155 +580,6 @@ func opcPieceName(name string) (string, int, bool, error) {
 		return "", 0, false, fmt.Errorf("%w: invalid piece number %q", ErrInvalid, name)
 	}
 	return name[:slash], int(index), base[end:] == "].last.piece", nil
-}
-
-// readPart 读取完整逻辑部件，逐片校验ZIP校验和并限制实际解压量
-// 入参: name 部件的包根URI
-// 返回: []byte 独立的部件数据, error 错误信息
-func (p *packageReader) readPart(name string) ([]byte, error) {
-	return p.readPartContext(nil, name)
-}
-
-// resolveCanonicalKey 优先命中包内只读规范键表免除规范化与小写分配，未命中时回退完整OPC校验
-// 入参: name 部件URI
-// 返回: string 规范包根URI, string 小写部件键, error 部件名称错误
-func (p *packageReader) resolveCanonicalKey(name string) (string, string, error) {
-	if key, ok := p.exactKeys[name]; ok {
-		return name, key, nil
-	}
-	canonical, err := opcPartName(name)
-	if err != nil {
-		return "", "", err
-	}
-	return canonical, strings.ToLower(canonical), nil
-}
-
-// readPartContext 在取消检查下读取完整逻辑部件，逐片校验ZIP校验和并限制实际解压量
-// 入参: ctx 取消Context, name 部件的包根URI
-// 返回: []byte 独立的部件数据, error 错误信息
-func (p *packageReader) readPartContext(ctx context.Context, name string) ([]byte, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	canonical, key, err := p.resolveCanonicalKey(name)
-	if err != nil {
-		return nil, err
-	}
-	if p.warning != nil {
-		if _, err := p.contentType(canonical); err != nil {
-			return nil, err
-		}
-	}
-	limit := p.limits.MaxPartBytes
-	if opcRelationshipName(canonical) {
-		limit = min(limit, p.limits.MaxMetadataBytes)
-	}
-	return p.readItemsContext(ctx, key, limit)
-}
-
-// readItems 按顺序读取底层条目，不信任中央目录中的解压尺寸
-// 入参: key 已规范化的小写索引键, limit 本次读取的字节上限
-// 返回: []byte 拼接数据, error 错误信息
-func (p *packageReader) readItems(key string, limit int64) ([]byte, error) {
-	return p.readItemsContext(nil, key, limit)
-}
-
-// readItemsContext 在取消检查下按顺序读取底层条目，不信任中央目录中的解压尺寸
-// 入参: ctx 取消Context, key 已规范化的小写索引键, limit 本次读取的字节上限
-// 返回: []byte 拼接数据, error 错误信息
-func (p *packageReader) readItemsContext(ctx context.Context, key string, limit int64) ([]byte, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if p.open != nil || p.cache != nil {
-		stream, err := p.openPartStream(ctx, key, PartReadOptions{MaxBytes: limit})
-		if err != nil {
-			return nil, err
-		}
-		data, err := io.ReadAll(stream)
-		closeErr := stream.Close()
-		if err != nil {
-			return nil, err
-		}
-		if closeErr != nil {
-			return nil, closeErr
-		}
-		if p.cache != nil {
-			media, _ := p.contentType(p.names[key])
-			p.cache.put(key, data, graphicResourceMedia(media))
-		}
-		return data, nil
-	}
-	files, ok := p.parts[key]
-	if !ok {
-		return nil, fmt.Errorf("%w: part %q: %w", ErrNotFound, key, fs.ErrNotExist)
-	}
-	limit = min(limit, p.limits.MaxPackageBytes)
-	if data, exists := p.data[key]; exists {
-		if p.beforeRead != nil {
-			allowed, err := p.beforeRead(key, uint64(len(data)), limit)
-			if err != nil {
-				return nil, err
-			}
-			if allowed < 0 {
-				return nil, fmt.Errorf("%w: part read allowance", ErrLimit)
-			}
-			limit = min(limit, allowed)
-		}
-		if int64(len(data)) > limit {
-			return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
-		}
-		return append([]byte(nil), data...), nil
-	}
-	if p.beforeRead != nil {
-		size, err := p.partSize(key)
-		if err != nil {
-			return nil, err
-		}
-		allowed, err := p.beforeRead(key, size, limit)
-		if err != nil {
-			return nil, err
-		}
-		if allowed < 0 {
-			return nil, fmt.Errorf("%w: part read allowance", ErrLimit)
-		}
-		limit = min(limit, allowed)
-	}
-	if len(files) == 1 {
-		file := files[0]
-		if file.UncompressedSize64 > uint64(limit) {
-			return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
-		}
-		return p.readPackageZIPFileBounded(ctx, key, file, limit)
-	}
-	var totalDeclared uint64
-	for _, file := range files {
-		if file.UncompressedSize64 > uint64(limit)-totalDeclared {
-			return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
-		}
-		totalDeclared += file.UncompressedSize64
-	}
-	result := make([]byte, 0, int(min(totalDeclared, packageZIPMaxPrealloc)))
-	for i, file := range files {
-		if i > 0 {
-			if err := checkContext(ctx); err != nil {
-				return nil, err
-			}
-		}
-		remaining := limit - int64(len(result))
-		if file.UncompressedSize64 > uint64(remaining) {
-			return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
-		}
-		var err error
-		result, err = p.appendPackageZIPFileBounded(key, file, remaining, result)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	return result, nil
 }
 
 // acquireZIPCompBuf 从对象池借用压缩载荷缓冲，满足单次ReadAt读取压缩条目需求
@@ -1006,176 +612,6 @@ func releaseZIPCompBuf(holder *[]byte) {
 	zipCompBufPool.Put(holder)
 }
 
-// loadZIPCompressedPayload 利用已校验物理偏移获取条目压缩字节，优先零拷贝内存视图，否则单次ReadAt读入池化缓冲
-// 入参: file ZIP条目
-// 返回: []byte 压缩载荷视图, *[]byte 池句柄（零拷贝或回退时为nil）, bool 是否已直读载荷, error 读取错误
-func (p *packageReader) loadZIPCompressedPayload(file *zip.File) ([]byte, *[]byte, bool, error) {
-	if p == nil || p.fileLocals == nil {
-		return nil, nil, false, nil
-	}
-	loc, ok := p.fileLocals[file]
-	if !ok || loc.data < 0 || loc.end < loc.data || uint64(loc.end-loc.data) != file.CompressedSize64 {
-		return nil, nil, false, nil
-	}
-	if p.rawData != nil && loc.end <= int64(len(p.rawData)) {
-		return p.rawData[loc.data:loc.end], nil, true, nil
-	}
-	if p.input == nil || file.CompressedSize64 > packageZIPMaxPrealloc {
-		return nil, nil, false, nil
-	}
-	compLen := int(file.CompressedSize64)
-	if compLen == 0 {
-		return nil, nil, true, nil
-	}
-	buf, holder := acquireZIPCompBuf(compLen)
-	n, err := p.input.ReadAt(buf, loc.data)
-	if n != compLen || (err != nil && err != io.EOF) {
-		releaseZIPCompBuf(holder)
-		if err == nil || err == io.EOF {
-			err = io.ErrUnexpectedEOF
-		}
-		return nil, nil, true, &packageReadError{err: fmt.Errorf("%w: read %q: %w", ErrInvalid, file.Name, err)}
-	}
-	return buf, holder, true, nil
-}
-
-// openZIPPieceReader 为流式分片读取构造优先基于内存或单次ReadAt的解压校验流，超大条目回退标准file.Open
-// 入参: file ZIP条目
-// 返回: io.ReadCloser 分片解压流, error 打开或读取错误
-func (p *packageReader) openZIPPieceReader(file *zip.File) (io.ReadCloser, error) {
-	if file.Method != zip.Store && file.Method != zip.Deflate {
-		return nil, zip.ErrAlgorithm
-	}
-	comp, holder, ok, err := p.loadZIPCompressedPayload(file)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return file.Open()
-	}
-	reader := &memoryPieceReader{file: file, compHolder: holder}
-	reader.raw.Reset(comp)
-	if file.Method == zip.Deflate {
-		reader.flate = gfxgo.AcquireFlateReader(&reader.raw)
-	}
-	return reader, nil
-}
-
-// Read 从内存压缩载荷中读取解压数据并增量累加CRC32，读至EOF时严格核对尺寸与校验和
-// 入参: dst 目标输出缓冲
-// 返回: int 实际读取字节数, error 解压、尺寸、校验和或EOF错误
-func (m *memoryPieceReader) Read(dst []byte) (int, error) {
-	if m.closed {
-		return 0, io.EOF
-	}
-	var n int
-	var err error
-	if m.flate != nil {
-		n, err = m.flate.Read(dst)
-	} else {
-		n, err = m.raw.Read(dst)
-	}
-	if n > 0 {
-		m.crc = crc32.Update(m.crc, crc32.IEEETable, dst[:n])
-		m.readBytes += uint64(n)
-	}
-	if err == io.EOF {
-		if m.readBytes != m.file.UncompressedSize64 {
-			return n, io.ErrUnexpectedEOF
-		}
-		if m.crc != m.file.CRC32 {
-			return n, zip.ErrChecksum
-		}
-	}
-	return n, err
-}
-
-// Close 归还池化解压器与压缩载荷缓冲，重复关闭无副作用
-// 返回: error 关闭错误
-func (m *memoryPieceReader) Close() error {
-	if m.closed {
-		return nil
-	}
-	m.closed = true
-	var err error
-	if m.flate != nil {
-		err = m.flate.Close()
-		gfxgo.ReleaseFlateReader(m.flate)
-		m.flate = nil
-	}
-	if m.compHolder != nil {
-		releaseZIPCompBuf(m.compHolder)
-		m.compHolder = nil
-	}
-	m.raw.Reset(nil)
-	return err
-}
-
-// readPackageZIPFileBounded 有界预分配并读取单个ZIP条目载荷，优先零拷贝内存视图或单次ReadAt
-// 入参: ctx 取消Context, key 部件小写键, file ZIP条目, limit 最大允许字节数
-// 返回: []byte 完整条目载荷, error 限额、读取或关闭错误
-func (p *packageReader) readPackageZIPFileBounded(ctx context.Context, key string, file *zip.File, limit int64) ([]byte, error) {
-	if limit < 0 {
-		return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
-	}
-	hint := int(min(file.UncompressedSize64, uint64(limit), packageZIPMaxPrealloc))
-	if file.Method == zip.Deflate && file.CompressedSize64 > 0 && file.CompressedSize64 <= packageZIPFlateDirectMaxComp && file.CompressedSize64*packageZIPFlateMaxRatio <= uint64(limit) {
-		hint = max(hint, int(file.CompressedSize64)*2) + packageZIPFlateDirectSlack
-	}
-	buf := make([]byte, 0, hint)
-	data, err := p.appendPackageZIPFileBounded(key, file, limit, buf)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	return data, nil
-}
-
-// readPackageZIPFilePooled 借用可回收字节缓冲读取单个ZIP条目供短生命周期XML解析，调用方须在解析后归还缓冲句柄
-// 入参: ctx 取消Context, key 部件小写键, file ZIP条目, limit 最大允许字节数
-// 返回: []byte 条目载荷视图, *[]byte 归还池句柄, error 限额、读取或关闭错误
-func (p *packageReader) readPackageZIPFilePooled(ctx context.Context, key string, file *zip.File, limit int64) ([]byte, *[]byte, error) {
-	if limit < 0 {
-		return nil, nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
-	}
-	hint := int(min(file.UncompressedSize64, uint64(limit), packageZIPMaxPrealloc))
-	if file.Method == zip.Deflate && file.CompressedSize64 > 0 && file.CompressedSize64 <= packageZIPFlateDirectMaxComp && file.CompressedSize64*packageZIPFlateMaxRatio <= uint64(limit) {
-		hint = max(hint, int(file.CompressedSize64)*2) + packageZIPFlateDirectSlack
-	}
-	var holder *[]byte
-	if pooled := zipReadBufPool.Get(); pooled != nil {
-		holder = pooled.(*[]byte)
-	} else {
-		holder = new([]byte)
-	}
-	buf := (*holder)[:0]
-	if cap(buf) < hint {
-		buf = make([]byte, 0, hint)
-	}
-	data, err := p.appendPackageZIPFileBounded(key, file, limit, buf)
-	if err != nil {
-		if cap(buf) <= packageZIPMaxPrealloc {
-			*holder = buf[:0]
-			zipReadBufPool.Put(holder)
-		}
-		return nil, nil, err
-	}
-	if err := checkContext(ctx); err != nil {
-		if cap(data) <= packageZIPMaxPrealloc {
-			*holder = data[:0]
-			zipReadBufPool.Put(holder)
-		}
-		return nil, nil, err
-	}
-	if cap(data) <= packageZIPMaxPrealloc {
-		*holder = data[:0]
-		return data, holder, nil
-	}
-	return data, nil, nil
-}
-
 // releasePackageZIPReadBuf 将短生命周期ZIP读取缓冲安全归还复用池
 // 入参: holder 缓冲池句柄，nil时忽略
 func releasePackageZIPReadBuf(holder *[]byte) {
@@ -1184,23 +620,6 @@ func releasePackageZIPReadBuf(holder *[]byte) {
 	}
 	*holder = (*holder)[:0]
 	zipReadBufPool.Put(holder)
-}
-
-// appendPackageZIPFileBounded 读取单个ZIP条目并追加到目标切片，优先走单次ReadAt内存解压并严格校验尺寸、预算与CRC32
-// 入参: key 部件小写键, file ZIP条目, remaining 当前剩余允许字节数, dst 目标切片
-// 返回: []byte 追加后的切片, error 限额、读取、校验或关闭错误
-func (p *packageReader) appendPackageZIPFileBounded(key string, file *zip.File, remaining int64, dst []byte) ([]byte, error) {
-	comp, holder, direct, err := p.loadZIPCompressedPayload(file)
-	if err != nil {
-		return nil, err
-	}
-	if direct {
-		if holder != nil {
-			defer releaseZIPCompBuf(holder)
-		}
-		return appendZIPPayloadMemoryBounded(key, file, comp, remaining, dst)
-	}
-	return appendPackageZIPFileStreamBounded(key, file, remaining, dst)
 }
 
 // appendZIPPayloadMemoryBounded 在纯内存中解压并校验已读入的ZIP条目载荷，零额外系统调用
@@ -1431,179 +850,6 @@ func readPackageZIPStreamTail(key, name string, stream io.ReadCloser, remaining 
 	return dst, nil
 }
 
-// partSize 返回内存部件或交错ZIP部件的解压尺寸，供读取前预算检查使用
-// 入参: key 已规范化的小写索引键
-// 返回: uint64 声明或实际数据长度, error 缺失或尺寸溢出错误
-func (p *packageReader) partSize(key string) (uint64, error) {
-	if data, exists := p.data[key]; exists {
-		return uint64(len(data)), nil
-	}
-	files, exists := p.parts[key]
-	if !exists {
-		if p.missing != nil {
-			p.missing(key)
-		}
-		return 0, fmt.Errorf("%w: part %q: %w", ErrNotFound, key, fs.ErrNotExist)
-	}
-	var size uint64
-	for _, file := range files {
-		if file.UncompressedSize64 > ^uint64(0)-size {
-			return 0, fmt.Errorf("%w: part size overflow", ErrLimit)
-		}
-		size += file.UncompressedSize64
-	}
-	return size, nil
-}
-
-// contentType 获取已存在部件的内容类型，Override优先于Default，名称按ASCII不区分大小写
-// 入参: name 部件的包根URI
-// 返回: string 内容类型, error 错误信息
-func (p *packageReader) contentType(name string) (string, error) {
-	_, key, err := p.resolveCanonicalKey(name)
-	if err != nil {
-		return "", err
-	}
-	if _, ok := p.parts[key]; !ok {
-		if p.missing != nil {
-			p.missing(key)
-		}
-		return "", fmt.Errorf("%w: part %q: %w", ErrNotFound, key, fs.ErrNotExist)
-	}
-	value := p.declaredContentTypeKey(key)
-	if value == "" {
-		return "", fmt.Errorf("%w: no content type for %q", ErrInvalid, name)
-	}
-	if opcRelationshipName(key) {
-		if !strings.EqualFold(value, opcRelsType) {
-			return "", fmt.Errorf("%w: incorrect relationship content type for %q", ErrInvalid, name)
-		}
-		return opcRelsType, nil
-	}
-	return value, nil
-}
-
-// declaredContentType 查询规范部件名的类型声明，未命中Override或Default时返回空字符串
-// 入参: name 规范部件URI
-// 返回: string 声明媒体类型，无声明时为空
-func (p *packageReader) declaredContentType(name string) string {
-	key, ok := p.exactKeys[name]
-	if !ok {
-		key = strings.ToLower(name)
-	}
-	return p.declaredContentTypeKey(key)
-}
-
-// declaredContentTypeKey 按已规范化小写部件键查询Override或Default媒体类型声明
-// 入参: key 小写部件键
-// 返回: string 声明媒体类型，无声明时为空
-func (p *packageReader) declaredContentTypeKey(key string) string {
-	value := p.overrides[key]
-	if value == "" {
-		base := key[strings.LastIndexByte(key, '/')+1:]
-		if dot := strings.LastIndexByte(base, '.'); dot >= 0 {
-			value = p.defaults[base[dot+1:]]
-		}
-	}
-	return value
-}
-
-// isSkippedUntypedPart 判断在非标准恢复模式下是否应跳过无声明ContentType的孤立部件或其附属关系部件
-// 入参: name 规范部件URI, warning 是否启用非标准恢复
-// 返回: bool 是否应作为未引用无类型孤立部件跳过
-func (p *packageReader) isSkippedUntypedPart(name string, warning bool) bool {
-	if !warning || strings.EqualFold(name, opcTypesName) {
-		return false
-	}
-	if p.declaredContentType(name) == "" {
-		return true
-	}
-	if opcRelationshipName(name) {
-		source := relationshipSource(name)
-		if source != "/" {
-			if srcName, exists := p.names[strings.ToLower(source)]; exists && p.declaredContentType(srcName) == "" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// parseContentTypes 解析OPC内容类型索引，检查命名空间、属性及重复定义
-// 入参: data 内容类型XML
-// 返回: error 错误信息
-func (p *packageReader) parseContentTypes(data []byte) error {
-	return p.parseContentTypesContext(nil, data)
-}
-
-// parseContentTypesContext 在取消检查下解析OPC内容类型索引，检查命名空间、属性及重复定义
-// 入参: ctx 取消Context, data 内容类型XML
-// 返回: error 错误信息
-func (p *packageReader) parseContentTypesContext(ctx context.Context, data []byte) error {
-	count := 0
-	err := opcMetadataContext(ctx, data, p.limits, opcTypesNS, "Types", func(element xml.StartElement, attrs map[string]string) error {
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
-		if _, _, err := p.registerContentTypeElement(element, attrs); err != nil {
-			return err
-		}
-		count++
-		return nil
-	})
-	if err == nil && count == 0 {
-		return fmt.Errorf("%w: empty content types stream", ErrInvalid)
-	}
-	return err
-}
-
-// registerContentTypeElement 校验并登记单条Default或Override内容类型声明，供全量及交错流式解析共用
-// 入参: element 已过滤元素, attrs 无命名空间属性映射
-// 返回: string 命中的规范部件键（仅Override非空）, string 声明媒体类型, error 属性、MIME、扩展名或重复定义错误
-func (p *packageReader) registerContentTypeElement(element xml.StartElement, attrs map[string]string) (string, string, error) {
-	if err := opcAttributes(attrs, "ContentType", "Extension", "PartName"); err != nil {
-		return "", "", err
-	}
-	value := attrs["ContentType"]
-	mediaType, parameters, err := mime.ParseMediaType(value)
-	baseMedia, _, hasParams := strings.Cut(value, ";")
-	if err != nil || !strings.Contains(mediaType, "/") || strings.ContainsAny(value, "\r\n\t") || strings.TrimSpace(value) != value || strings.ContainsAny(strings.TrimRight(baseMedia, " "), " ") || hasParams && strings.Count(value, ";") != len(parameters) {
-		return "", "", fmt.Errorf("%w: invalid content type %q", ErrInvalid, value)
-	}
-	if len(parameters) != 0 && opcSpecificContentType(mediaType) {
-		return "", "", fmt.Errorf("%w: parameters on package-specific content type %q", ErrInvalid, value)
-	}
-	switch element.Name.Local {
-	case "Default":
-		ext := attrs["Extension"]
-		if len(attrs) != 2 || ext == "" {
-			return "", "", fmt.Errorf("%w: invalid Default attributes", ErrInvalid)
-		}
-		normalized, ok := opcNormalizeExtension(ext)
-		if !ok {
-			return "", "", fmt.Errorf("%w: invalid extension %q", ErrInvalid, ext)
-		}
-		key := strings.ToLower(normalized)
-		if _, exists := p.defaults[key]; exists {
-			return "", "", fmt.Errorf("%w: duplicate content type default %q", ErrInvalid, ext)
-		}
-		p.defaults[key] = value
-		return "", value, nil
-	case "Override":
-		name, err := opcPartName(attrs["PartName"])
-		if err != nil || len(attrs) != 2 {
-			return "", "", fmt.Errorf("%w: invalid Override part name or attributes", ErrInvalid)
-		}
-		key := strings.ToLower(name)
-		if _, exists := p.overrides[key]; exists {
-			return "", "", fmt.Errorf("%w: duplicate content type override %q", ErrInvalid, name)
-		}
-		p.overrides[key] = value
-		return key, value, nil
-	default:
-		return "", "", fmt.Errorf("%w: unexpected content type element %q", ErrInvalid, element.Name.Local)
-	}
-}
-
 // opcSpecificContentType 判断OPC自身定义且不允许参数的内容类型，不限制普通资源的MIME参数
 // 入参: media 已解析并转为小写的MIME类型
 // 返回: bool 是否为包专用内容类型
@@ -1663,172 +909,6 @@ func opcNormalizeExtension(value string) (string, bool) {
 		}
 	}
 	return b.String(), true
-}
-
-// relationships 获取指定源的OPC关系，外部目标仅保留元数据，不访问网络或文件系统
-// 入参: source 源部件的包根URI，包级关系使用/
-// 返回: []Relationship 关系列表，无关系部件时为空, error 错误信息
-func (p *packageReader) relationships(source string) ([]Relationship, error) {
-	return p.relationshipsContext(nil, source)
-}
-
-// canUseMetaCache 判断当前包视图是否处于无钩子、无覆写且全部相关限额与基线严格一致的纯不可变只读状态
-// 返回: bool 是否允许读写共享并发元数据缓存
-func (p *packageReader) canUseMetaCache() bool {
-	return p != nil && p.metaCache != nil && p.relation == nil && p.beforeRead == nil && p.open == nil && p.missing == nil && p.warning == nil && len(p.data) == 0 && p.limits.MaxMetadataBytes == p.baseLimits.MaxMetadataBytes && p.limits.MaxPartBytes == p.baseLimits.MaxPartBytes && p.limits.MaxPackageBytes == p.baseLimits.MaxPackageBytes && p.limits.MaxXMLNodes == p.baseLimits.MaxXMLNodes && p.limits.MaxXMLDepth == p.baseLimits.MaxXMLDepth && p.limits.MaxXMLBindings == p.baseLimits.MaxXMLBindings
-}
-
-// relationshipsContext 在取消检查下获取指定源的OPC关系副本，优先命中并发只读缓存
-// 入参: ctx 取消Context, source 源部件的包根URI，包级关系使用/
-// 返回: []Relationship 独立关系列表，无关系部件时为空, error 错误信息
-func (p *packageReader) relationshipsContext(ctx context.Context, source string) ([]Relationship, error) {
-	items, err := p.relationshipsReadOnlyContext(ctx, source)
-	if err != nil || len(items) == 0 {
-		return items, err
-	}
-	return slices.Clone(items), nil
-}
-
-// relationshipsReadOnlyContext 在取消检查下获取指定源的只读OPC关系视图，优先命中并发只读缓存，调用方不得修改返回切片
-// 入参: ctx 取消Context, source 源部件的包根URI，包级关系使用/
-// 返回: []Relationship 只读关系列表，无关系部件时为空, error 错误信息
-func (p *packageReader) relationshipsReadOnlyContext(ctx context.Context, source string) ([]Relationship, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	name := "/_rels/.rels"
-	sourceKey := "/"
-	if source != "/" {
-		canonical, key, err := p.resolveCanonicalKey(source)
-		if err != nil {
-			return nil, err
-		}
-		if opcRelationshipName(canonical) {
-			return nil, fmt.Errorf("%w: relationships cannot originate from a relationships part", ErrInvalid)
-		}
-		source = canonical
-		sourceKey = key
-	}
-	if p.relation != nil {
-		if items, handled, err := p.relation(source); handled || err != nil {
-			return items, err
-		}
-	}
-	if source != "/" {
-		if _, ok := p.parts[sourceKey]; !ok {
-			return nil, fmt.Errorf("%w: part %q: %w", ErrNotFound, sourceKey, fs.ErrNotExist)
-		}
-	}
-	useCache := p.canUseMetaCache()
-	if useCache {
-		p.metaCache.relsMu.RLock()
-		cached, hit := p.metaCache.rels[sourceKey]
-		p.metaCache.relsMu.RUnlock()
-		if hit {
-			if cached.none {
-				return nil, nil
-			}
-			return cached.items, nil
-		}
-	}
-	if source != "/" {
-		if p.warning != nil {
-			if _, err := p.contentType(source); err != nil {
-				return nil, err
-			}
-		}
-		slash := strings.LastIndexByte(source, '/')
-		name = source[:slash+1] + "_rels/" + source[slash+1:] + ".rels"
-	}
-	key := strings.ToLower(name)
-	if _, ok := p.parts[key]; !ok {
-		if p.missing != nil {
-			p.missing(key)
-		}
-		if useCache {
-			p.metaCache.relsMu.Lock()
-			if p.metaCache.rels == nil {
-				p.metaCache.rels = make(map[string]cachedRelationships, 16)
-			}
-			p.metaCache.rels[sourceKey] = cachedRelationships{none: true}
-			p.metaCache.relsMu.Unlock()
-		}
-		return nil, nil
-	}
-	items, err := p.readRelationshipsContext(ctx, source, name)
-	if err != nil {
-		return nil, err
-	}
-	if useCache {
-		p.metaCache.relsMu.Lock()
-		if p.metaCache.rels == nil {
-			p.metaCache.rels = make(map[string]cachedRelationships, 16)
-		}
-		p.metaCache.rels[sourceKey] = cachedRelationships{items: items}
-		p.metaCache.relsMu.Unlock()
-	}
-	return items, nil
-}
-
-// readRelationships 共用完整关系部件解析，源存在性由普通读取器或临时关系后端验证
-// 入参: source 已校验源URI, name 完整关系部件URI
-// 返回: []Relationship 完整关系, error 读取、XML、结构或关系错误
-func (p *packageReader) readRelationships(source, name string) ([]Relationship, error) {
-	return p.readRelationshipsContext(nil, source, name)
-}
-
-// readRelationshipsContext 在取消检查下共用完整关系部件解析，优先走零反射快速关系解析器
-// 入参: ctx 取消Context, source 已校验源URI, name 完整关系部件URI
-// 返回: []Relationship 完整关系, error 读取、XML、结构或关系错误
-func (p *packageReader) readRelationshipsContext(ctx context.Context, source, name string) ([]Relationship, error) {
-	if p.warning != nil {
-		if _, err := p.contentType(name); err != nil {
-			return nil, err
-		}
-	}
-	key := strings.ToLower(name)
-	limit := min(p.limits.MaxPartBytes, p.limits.MaxMetadataBytes)
-	var data []byte
-	var holder *[]byte
-	var err error
-	if p.open == nil && p.cache == nil && p.beforeRead == nil && len(p.data) == 0 {
-		if files := p.parts[key]; len(files) == 1 && files[0] != nil && files[0].UncompressedSize64 <= uint64(min(limit, p.limits.MaxPackageBytes)) && files[0].UncompressedSize64 <= packageZIPMaxPrealloc {
-			data, holder, err = p.readPackageZIPFilePooled(ctx, key, files[0], min(limit, p.limits.MaxPackageBytes))
-			if err != nil {
-				return nil, err
-			}
-			defer releasePackageZIPReadBuf(holder)
-		}
-	}
-	if data == nil {
-		data, err = p.readItemsContext(ctx, key, limit)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if fastRels, handled, fastErr := parseFastRelationshipsContext(ctx, data, p.limits, source); handled {
-		if fastErr != nil {
-			return nil, fmt.Errorf("relationship part %q: %w", name, fastErr)
-		}
-		return fastRels, nil
-	}
-	var result []Relationship
-	ids := make(map[string]bool)
-	err = opcMetadataContext(ctx, data, p.limits, opcRelsNS, "Relationships", func(element xml.StartElement, attrs map[string]string) error {
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
-		rel, err := parseRelationship(source, element, attrs, ids)
-		if err != nil {
-			return err
-		}
-		result = append(result, rel)
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("relationship part %q: %w", name, err)
-	}
-	return result, nil
 }
 
 // isStandardRelationshipTypeURI 零分配识别高频标准OPC与XPS关系类型绝对URI
@@ -2587,150 +1667,6 @@ func opcAttributes(attrs map[string]string, allowed ...string) error {
 	return nil
 }
 
-// readXMLPart 从逻辑部件流解析XML树，远程字典复用有界缓存，调用方须保证包索引稳定
-// 入参: name 部件URI, ctx 取消Context
-// 返回: *xmlElement 完整根元素，失败为nil, error 部件、XML、CRC、预算或取消错误
-func (p *packageReader) readXMLPart(name string, ctx context.Context) (*xmlElement, error) {
-	canonical, key, err := p.resolveCanonicalKey(name)
-	if err != nil {
-		return nil, err
-	}
-	if p.cache != nil {
-		media, err := p.contentType(canonical)
-		if err != nil {
-			return nil, err
-		}
-		if strings.EqualFold(opcMediaTypeBase(media), resourceDictionaryContentType) {
-			data, err := p.readItemsContext(ctx, key, p.limits.MaxPartBytes)
-			if err != nil {
-				return nil, err
-			}
-			return decodeXMLContext(data, p.limits, ctx)
-		}
-	}
-	root, err := p.readXMLPartLimits(canonical, ctx, p.limits, nil)
-	if err == nil && p.cache != nil {
-		p.cache.mark(key)
-	}
-	return root, err
-}
-
-// readXMLPartFlat 优先解析逻辑部件为全标量无指针扁平XML文档并移交池化ZIP读缓冲所有权，遇非快速路径自动回退xmlElement
-// 入参: name 部件URI, ctx 取消Context, limits 本次解析上限
-// 返回: *flatXMLDoc 无指针扁平文档（调用方须Defer归还）, *xmlElement 回退路径根元素（二选一非nil）, error 部件、XML、CRC、预算或取消错误
-func (p *packageReader) readXMLPartFlat(name string, ctx context.Context, limits Limits) (*flatXMLDoc, *xmlElement, error) {
-	_, key, err := p.resolveCanonicalKey(name)
-	if err != nil {
-		return nil, nil, err
-	}
-	if p.beforeRead == nil && limits.MaxPartBytes > 0 && limits.MaxPackageBytes > 0 && limits.MaxXMLDepth > 0 && limits.MaxXMLNodes > 0 {
-		limit := min(limits.MaxPartBytes, p.limits.MaxPartBytes, limits.MaxPackageBytes, p.limits.MaxPackageBytes)
-		if opcRelationshipName(p.names[key]) || key == opcTypesKey {
-			limit = min(limit, p.limits.MaxMetadataBytes)
-		}
-		if data, present := p.data[key]; present {
-			if int64(len(data)) > limit {
-				return nil, nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
-			}
-			if doc, handled, derr := decodeXMLFlatContext(data, limits, ctx); handled {
-				return doc, nil, derr
-			}
-			root, derr := decodeXMLContext(data, limits, ctx)
-			return nil, root, derr
-		}
-		if p.cache != nil {
-			if data, present := p.cache.get(key); present {
-				if int64(len(data)) > limit {
-					return nil, nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
-				}
-				if doc, handled, derr := decodeXMLFlatContext(data, limits, ctx); handled {
-					return doc, nil, derr
-				}
-				root, derr := decodeXMLContext(data, limits, ctx)
-				return nil, root, derr
-			}
-		} else if p.open == nil {
-			if size, sizeErr := p.partSize(key); sizeErr == nil && size <= packageZIPMaxPrealloc && size <= uint64(limit) {
-				items := p.parts[key]
-				if len(items) == 1 && items[0] != nil {
-					data, holder, readErr := p.readPackageZIPFilePooled(ctx, key, items[0], limit)
-					if readErr != nil {
-						return nil, nil, readErr
-					}
-					if doc, handled, derr := decodeXMLFlatContext(data, limits, ctx); handled {
-						if derr != nil {
-							releasePackageZIPReadBuf(holder)
-							return nil, nil, derr
-						}
-						doc.zipBufHolder = holder
-						return doc, nil, nil
-					}
-					root, derr := decodeXMLContext(data, limits, ctx)
-					releasePackageZIPReadBuf(holder)
-					return nil, root, derr
-				}
-			}
-		}
-	}
-	root, err := p.readXMLPartLimits(name, ctx, limits, nil)
-	return nil, root, err
-}
-
-// readXMLPartLimits 通过独立流按调用方的只读上限解析XML，不填充共享字节缓存
-// 入参: name 部件URI, ctx 取消Context, limits 本次解析上限, visit 可选词元访问器
-// 返回: *xmlElement 完整根元素，失败为nil, error 部件、XML、CRC、预算或取消错误
-func (p *packageReader) readXMLPartLimits(name string, ctx context.Context, limits Limits, visit xmlTokenSpanVisitor) (*xmlElement, error) {
-	_, key, err := p.resolveCanonicalKey(name)
-	if err != nil {
-		return nil, err
-	}
-	if visit == nil && p.beforeRead == nil && limits.MaxPartBytes > 0 && limits.MaxPackageBytes > 0 && limits.MaxXMLDepth > 0 && limits.MaxXMLNodes > 0 {
-		limit := min(limits.MaxPartBytes, p.limits.MaxPartBytes, limits.MaxPackageBytes, p.limits.MaxPackageBytes)
-		if opcRelationshipName(p.names[key]) || key == opcTypesKey {
-			limit = min(limit, p.limits.MaxMetadataBytes)
-		}
-		if data, present := p.data[key]; present {
-			if int64(len(data)) > limit {
-				return nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
-			}
-			return decodeXMLContext(data, limits, ctx)
-		}
-		if p.cache != nil {
-			if data, present := p.cache.get(key); present {
-				if int64(len(data)) > limit {
-					return nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
-				}
-				return decodeXMLContext(data, limits, ctx)
-			}
-		} else if p.open == nil {
-			if size, sizeErr := p.partSize(key); sizeErr == nil && size <= packageZIPMaxPrealloc && size <= uint64(limit) {
-				items := p.parts[key]
-				if len(items) == 1 && items[0] != nil {
-					data, holder, readErr := p.readPackageZIPFilePooled(ctx, key, items[0], limit)
-					if readErr != nil {
-						return nil, readErr
-					}
-					defer releasePackageZIPReadBuf(holder)
-					return decodeXMLContext(data, limits, ctx)
-				}
-			}
-		}
-	}
-	input, err := p.openPartStream(ctx, key, PartReadOptions{MaxBytes: limits.MaxPartBytes})
-	if err != nil {
-		return nil, err
-	}
-	root, err := decodeXMLReader(input, limits, ctx, visit)
-	closeErr := input.Close()
-	if err != nil {
-		return nil, err
-	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	return root, nil
-}
-
 // validateZIPMetadata 校验单个ZIP物理头的名称、扩展字段与注释字节总长不超过上限
 // 入参: nameBytes 名称字节数, extraBytes 扩展字段字节数, commentBytes 注释字节数，本地头为零
 // 返回: error 非法长度或超过65535字节的格式错误
@@ -2792,134 +1728,6 @@ func releasePackageZIPWindow(holder *[]byte) {
 	}
 	*holder = (*holder)[:0]
 	packageZIPWindowPool.Put(holder)
-}
-
-// close 归还顺序窗口借用的池化缓冲并解除底层切片引用
-func (r *packageZIPWindowReader) close() {
-	if r.holder != nil {
-		releasePackageZIPWindow(r.holder)
-		r.holder = nil
-	}
-	r.buf = nil
-	r.valid = 0
-}
-
-// resetBound 切换窗口读取边界并重置已缓存区间，复用既有池化缓冲避免重复借还
-// 入参: end 新的绝对偏移上界
-func (r *packageZIPWindowReader) resetBound(end int64) {
-	r.end = end
-	r.base = 0
-	r.valid = 0
-}
-
-// ensureBuf 确保窗口缓冲具备至少want字节容量，首次按需从128KB对象池借用
-// 入参: want 所需容量
-func (r *packageZIPWindowReader) ensureBuf(want int) {
-	if r.buf == nil && want <= packageZIPWindowBytes {
-		r.buf, r.holder = acquirePackageZIPWindow()
-	}
-	if cap(r.buf) < want {
-		if r.holder != nil {
-			releasePackageZIPWindow(r.holder)
-			r.holder = nil
-		}
-		r.buf = make([]byte, want)
-	}
-}
-
-// has 判断给定字节范围是否已命中当前缓存窗口或零拷贝原始切片
-// 入参: offset 绝对偏移, length 所需字节数
-// 返回: bool 是否可直接零IO切片命中
-func (r *packageZIPWindowReader) has(offset int64, length int64) bool {
-	if length <= 0 {
-		return true
-	}
-	if r.raw != nil && offset >= 0 && offset+length <= int64(len(r.raw)) {
-		return true
-	}
-	return r.valid > 0 && offset >= r.base && offset+length <= r.base+int64(r.valid)
-}
-
-// slice 返回中央目录指定位置与长度的只读视图，优先零拷贝原始切片，否则使用池化128KB窗口顺序批量预读
-// 入参: offset 绝对偏移, length 所需字节数
-// 返回: []byte 只读数据切片, error 边界、短读或输入错误
-func (r *packageZIPWindowReader) slice(offset int64, length int) ([]byte, error) {
-	if offset < 0 || offset > r.end || int64(length) > r.end-offset {
-		return nil, fmt.Errorf("%w: ZIP structural range", ErrInvalid)
-	}
-	if length == 0 {
-		return nil, nil
-	}
-	if r.raw != nil && offset+int64(length) <= int64(len(r.raw)) {
-		return r.raw[offset : offset+int64(length)], nil
-	}
-	if r.valid > 0 && offset >= r.base && offset+int64(length) <= r.base+int64(r.valid) {
-		rel := int(offset - r.base)
-		return r.buf[rel : rel+length], nil
-	}
-	want := int(min(r.end-offset, int64(max(packageZIPWindowBytes, length))))
-	r.ensureBuf(want)
-	r.buf = r.buf[:want]
-	if err := readPackageZIPAt(r.input, r.end, offset, r.buf); err != nil {
-		return nil, err
-	}
-	r.base = offset
-	r.valid = want
-	return r.buf[:length], nil
-}
-
-// peekCoalesced 在边界内按合并顺序窗口批量预读指定偏移数据，跨条目预读遇底层错误时自动回退至最小需求精确读取
-// 入参: offset 绝对偏移, minNeed 最低必需字节数, spanEnd 合并顺序预读建议终点
-// 返回: []byte 至少包含minNeed字节的只读数据视图, error 边界、短读或输入错误
-func (r *packageZIPWindowReader) peekCoalesced(offset int64, minNeed int, spanEnd int64) ([]byte, error) {
-	if offset < 0 || offset > r.end || int64(minNeed) > r.end-offset {
-		return nil, fmt.Errorf("%w: ZIP structural range", ErrInvalid)
-	}
-	if minNeed == 0 {
-		return nil, nil
-	}
-	if r.raw != nil && offset+int64(minNeed) <= int64(len(r.raw)) {
-		rawEnd := min(r.end, int64(len(r.raw)))
-		return r.raw[offset:rawEnd], nil
-	}
-	if r.valid > 0 && offset >= r.base && offset+int64(minNeed) <= r.base+int64(r.valid) {
-		rel := int(offset - r.base)
-		return r.buf[rel:r.valid], nil
-	}
-	targetEnd := min(r.end, max(offset+int64(minNeed), spanEnd))
-	want := int(min(targetEnd-offset, int64(max(packageZIPWindowBytes, minNeed))))
-	r.ensureBuf(want)
-	r.valid = 0
-	dst := r.buf[:want]
-	n, readErr := r.input.ReadAt(dst, offset)
-	if n >= minNeed && (readErr == nil || readErr == io.EOF) {
-		r.base = offset
-		r.valid = n
-		return dst[:n], nil
-	}
-	if want > minNeed {
-		exact := r.buf[:minNeed]
-		n2, err2 := r.input.ReadAt(exact, offset)
-		if n2 < minNeed {
-			if err2 == nil {
-				err2 = io.ErrUnexpectedEOF
-			}
-			return nil, fmt.Errorf("%w: ZIP structural read: %w", ErrInvalid, err2)
-		}
-		if err2 != nil && err2 != io.EOF {
-			return nil, err2
-		}
-		r.base = offset
-		r.valid = n2
-		return exact[:n2], nil
-	}
-	if n < minNeed {
-		if readErr == nil {
-			readErr = io.ErrUnexpectedEOF
-		}
-		return nil, fmt.Errorf("%w: ZIP structural read: %w", ErrInvalid, readErr)
-	}
-	return nil, readErr
 }
 
 // validatePackageZIP 校验中央目录、本地头与数据描述符的一致性，拒绝别名偏移及载荷重叠
@@ -3311,7 +2119,7 @@ func packageZIP64Extra(extra []byte) ([]byte, bool, error) {
 }
 
 // packageZIPLocal64Values 按APPNOTE 4.5.3解析本地头ZIP64扩展，要求包含大小时成对提供原始与压缩尺寸
-// 入参: extra 本地头扩展字段, uncompressed, compressed 本地头32位尺寸字段, descriptor 是否启用数据描述符
+// 入参: extra 本地头扩展字段, uncompressed/compressed 本地头32位尺寸字段, descriptor 是否启用数据描述符
 // 返回: uint64 实际未压缩尺寸, uint64 实际压缩尺寸, bool 是否启用ZIP64扩展, error 扩展格式、长度或值冲突错误
 func packageZIPLocal64Values(extra []byte, uncompressed, compressed uint64, descriptor bool) (uint64, uint64, bool, error) {
 	extended, present, err := packageZIP64Extra(extra)
@@ -3347,7 +2155,7 @@ func packageZIPLocal64Values(extra []byte, uncompressed, compressed uint64, desc
 }
 
 // packageZIP64Values 按占位字段顺序读取中央目录ZIP64扩展，校验哨兵字段完整存在
-// 入参: extra 扩展字段, uncompressed, compressed, offset, disk 传统字段
+// 入参: extra 扩展字段, uncompressed/compressed/offset/disk 传统字段
 // 返回: uint64 实际未压缩尺寸, uint64 实际压缩尺寸, uint64 实际本地头偏移, uint64 实际起始磁盘号, bool 是否存在ZIP64字段, error 扩展或缺失字段错误
 func packageZIP64Values(extra []byte, uncompressed, compressed, offset, disk uint64) (uint64, uint64, uint64, uint64, bool, error) {
 	extended, present, err := packageZIP64Extra(extra)
@@ -4174,7 +2982,7 @@ func opcUnreserved(c byte) bool {
 
 // opcHex 将十六进制字符转换为数值
 // 入参: c 待转换字节
-// 返回: int 数值，非法字符返回 -1
+// 返回: int 数值，非法字符返回-1
 func opcHex(c byte) int {
 	switch {
 	case c >= '0' && c <= '9':
@@ -4220,120 +3028,6 @@ func opcMetadataPart(name, media string) bool {
 func opcMediaTypeBase(media string) string {
 	base, _, _ := strings.Cut(media, ";")
 	return strings.TrimSpace(base)
-}
-
-// openPartStream 校验声明尺寸及读取预算后建立惰性流，调用方须保证包索引不可变
-// 入参: ctx 取消Context, key 规范化部件键, options 字节上限参数
-// 返回: *partStream 独立流, error 部件、预算或取消错误
-func (p *packageReader) openPartStream(ctx context.Context, key string, options PartReadOptions) (*partStream, error) {
-	if options.MaxBytes < 1 {
-		return nil, fmt.Errorf("%w: part stream byte limit", ErrInvalid)
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	size, err := p.partSize(key)
-	if err != nil {
-		return nil, err
-	}
-	limit := min(options.MaxBytes, p.limits.MaxPartBytes, p.limits.MaxPackageBytes)
-	if opcRelationshipName(p.names[key]) || key == opcTypesKey {
-		limit = min(limit, p.limits.MaxMetadataBytes)
-	}
-	if p.beforeRead != nil {
-		allowed, err := p.beforeRead(key, size, limit)
-		if err != nil {
-			return nil, err
-		}
-		if allowed < 0 {
-			return nil, fmt.Errorf("%w: part stream read allowance", ErrLimit)
-		}
-		limit = min(limit, allowed)
-	}
-	if size > uint64(limit) {
-		return nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
-	}
-	stream := &partStream{pkg: p, key: key, context: ctx, partBytes: size}
-	if data, present := p.data[key]; present {
-		stream.memory = bytes.NewReader(data)
-	} else if p.cache != nil {
-		if data, present := p.cache.get(key); present {
-			stream.memory = bytes.NewReader(data)
-		}
-	}
-	if stream.memory == nil && p.open != nil {
-		stream.input, err = p.open(key)
-		if err != nil {
-			return nil, &packageReadError{err: err}
-		}
-		stream.logical = true
-	}
-	return stream, nil
-}
-
-// finish 保留终止状态并释放当前解压器，调用方须持有流锁
-// 入参: err EOF、读取或取消错误
-// 返回: error 原终止状态
-func (s *partStream) finish(err error) error {
-	if s.input != nil {
-		_ = s.input.Close()
-		s.input = nil
-	}
-	s.terminal = err
-	return err
-}
-
-// readLogical 校验前向存储后端返回的逻辑部件尺寸，保持与ZIP分片读取相同的预算及终止语义
-// 入参: output 读取缓冲
-// 返回: int 已读字节数, error 后端、尺寸或结束信息
-func (s *partStream) readLogical(output []byte) (int, error) {
-	var probe [1]byte
-	target := output
-	if s.partBytes == 0 {
-		target = probe[:]
-	} else if uint64(len(target)) > s.partBytes {
-		target = target[:int(s.partBytes)]
-	}
-	n, err := s.input.Read(target)
-	if uint64(n) > s.partBytes {
-		return 0, s.finish(s.streamError(errors.New("logical stream declared size")))
-	}
-	s.partBytes -= uint64(n)
-	if err != nil {
-		if err != io.EOF {
-			return n, s.finish(s.logicalError(err))
-		}
-		if s.partBytes != 0 {
-			return n, s.finish(s.streamError(errors.New("logical stream truncated")))
-		}
-		closeErr := s.input.Close()
-		s.input = nil
-		if closeErr != nil {
-			return n, s.finish(s.logicalError(closeErr))
-		}
-		return n, s.finish(io.EOF)
-	}
-	if n == 0 {
-		return 0, s.finish(s.streamError(&packageReadError{err: io.ErrNoProgress}))
-	}
-	return n, nil
-}
-
-// logicalError 透传取消、限额及关闭错误，其余底层读取或关闭故障归类为部件流错误
-// 入参: err 底层读取或关闭错误
-// 返回: error 保留原分类或带部件信息的错误
-func (s *partStream) logicalError(err error) error {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) {
-		return err
-	}
-	return s.streamError(&packageReadError{err: err})
-}
-
-// streamError 保留逻辑部件来源及原始ZIP错误分类
-// 入参: err 原始错误
-// 返回: error 带部件信息的错误
-func (s *partStream) streamError(err error) error {
-	return &PartError{Part: s.pkg.names[s.key], Err: fmt.Errorf("%w: part stream: %w", ErrInvalid, err)}
 }
 
 // uriReference 校验RFC3986通用引用语法，不规范化字符或执行协议专属校验和网络访问
@@ -4462,121 +3156,21 @@ func uriCharacters(value, extra string, escapes bool) bool {
 	return true
 }
 
-// validateRequiredResources 校验单页直接与间接资源的关系覆盖、存在性及媒体类型，调用方须持有阅读器读锁
-// 入参: ctx 取消Context, part 页面部件URI, graph 已完成MCE和资源绑定的完整单页资源图
-// 返回: []requiredResource 按首次出现顺序去重的资源依赖, error 依赖、取消或关系错误
-func (r *Reader) validateRequiredResources(ctx context.Context, part string, graph *resourceGraph) ([]requiredResource, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	canonical, err := opcPartName(part)
-	if err != nil {
-		return nil, err
-	}
-	if graph == nil || !strings.EqualFold(canonical, graph.PagePart) || formatNamespace(r.format) == "" {
-		return nil, fmt.Errorf("%w: required resources need the matching page resource graph", ErrInvalid)
-	}
-	resources, err := collectRequiredResources(graph, r.format)
-	if err != nil {
-		return nil, err
-	}
-	return r.validateRequiredResourcesList(ctx, canonical, resources)
-}
-
-// validateRequiredResourcesList 核对单页已收集的必需资源依赖与页面关系、媒体类型及资源部件无反向关系约束，复用并发只读校验缓存
-// 入参: ctx 取消Context, canonical 已规范化页面部件URI, resources 已去重的必需资源依赖切片
-// 返回: []requiredResource 已通过校验的资源依赖切片, error 关系、类型或取消错误
-func (r *Reader) validateRequiredResourcesList(ctx context.Context, canonical string, resources []requiredResource) ([]requiredResource, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	relations, err := r.pkg.relationshipsReadOnlyContext(ctx, canonical)
-	if err != nil {
-		return nil, &PartError{Part: canonical, Err: err}
-	}
-	typeURI := formatNamespace(r.format) + "/required-resource"
-	var targets map[string]string
-	for _, relation := range relations {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
-		}
-		if relation.Type != typeURI {
-			continue
-		}
-		if relation.TargetMode != TargetModeInternal {
-			return nil, &PartError{Part: canonical, Err: fmt.Errorf("%w: external Required Resource relationship %q", ErrInvalid, relation.ID)}
-		}
-		target, err := resolvePart(canonical, relation.Target)
-		if err != nil {
-			return nil, &PartError{Part: canonical, Err: err}
-		}
-		media, err := r.pkg.contentType(target)
-		if err != nil {
-			return nil, &PartError{Part: canonical, Err: fmt.Errorf("Required Resource relationship %q target %s: %w", relation.ID, target, err)}
-		}
-		if targets == nil {
-			targets = make(map[string]string, len(relations))
-		}
-		targets[strings.ToLower(target)] = media
-	}
-	for _, dependency := range resources {
-		media, ok := targets[strings.ToLower(dependency.Part)]
-		if !ok {
-			return nil, requiredResourceError(dependency, fmt.Errorf("%w: missing Required Resource relationship from page %s to %s", ErrInvalid, canonical, dependency.Part))
-		}
-		if !requiredResourceMedia(dependency.Kind, media) {
-			return nil, requiredResourceError(dependency, fmt.Errorf("%w: unexpected resource content type %q for %s", ErrInvalid, media, dependency.Part))
-		}
-	}
-	if len(resources) == 0 {
-		return resources, checkContext(ctx)
-	}
-	useCache := r.pkg.canUseMetaCache()
-	checked := make(map[string]struct{}, len(resources))
-	for _, dependency := range resources {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
-		}
-		key := strings.ToLower(dependency.Part)
-		if _, done := checked[key]; done {
-			continue
-		}
-		checked[key] = struct{}{}
-		valKey := reqResValidatedKey{format: r.format, part: key}
-		if useCache {
-			r.pkg.metaCache.resNoReqMu.RLock()
-			ok := r.pkg.metaCache.resNoReq[valKey]
-			r.pkg.metaCache.resNoReqMu.RUnlock()
-			if ok {
-				continue
-			}
-		}
-		resRels, err := r.pkg.relationshipsReadOnlyContext(ctx, dependency.Part)
-		if err != nil {
-			return nil, &PartError{Part: dependency.Part, Err: err}
-		}
-		for _, relation := range resRels {
-			if relation.Type == typeURI {
-				return nil, &PartError{Part: dependency.Part, Err: fmt.Errorf("%w: Required Resource relationship %q must originate from FixedPage, not a resource part", ErrInvalid, relation.ID)}
-			}
-		}
-		if useCache {
-			r.pkg.metaCache.resNoReqMu.Lock()
-			if r.pkg.metaCache.resNoReq == nil {
-				r.pkg.metaCache.resNoReq = make(map[reqResValidatedKey]bool, 16)
-			}
-			r.pkg.metaCache.resNoReq[valKey] = true
-			r.pkg.metaCache.resNoReqMu.Unlock()
-		}
-	}
-	return resources, checkContext(ctx)
-}
-
 // collectRequiredResources 枚举预处理后页面及远程字典的全部包内部件引用，含字典中未使用的定义
 // 入参: graph 完整资源图, format 文档格式
 // 返回: []requiredResource 按类型及OPC等价部件名去重的依赖, error URI或引用语法错误
 func collectRequiredResources(graph *resourceGraph, format Format) ([]requiredResource, error) {
 	if graph == nil || len(graph.Nodes) == 0 || formatNamespace(format) == "" {
+		return nil, fmt.Errorf("%w: incomplete required resource graph", ErrInvalid)
+	}
+	return collectRequiredResourcesNodes(graph.Nodes, graph, format)
+}
+
+// collectRequiredResourcesNodes 枚举指定XML节点切片的全部包内部件引用并按类型及OPC等价部件名去重
+// 入参: nodes 待扫描XML节点切片, graph 节点所属资源图, format 文档格式
+// 返回: []requiredResource 去重后的依赖列表, error URI或引用语法错误
+func collectRequiredResourcesNodes(nodes []*xmlElement, graph *resourceGraph, format Format) ([]requiredResource, error) {
+	if graph == nil || formatNamespace(format) == "" {
 		return nil, fmt.Errorf("%w: incomplete required resource graph", ErrInvalid)
 	}
 	type resolvedRef struct {
@@ -4586,7 +3180,7 @@ func collectRequiredResources(graph *resourceGraph, format Format) ([]requiredRe
 	var result []requiredResource
 	seen := make(map[reqResKey]struct{}, 8)
 	var uriCache map[scenePartURIKey]resolvedRef
-	for _, node := range graph.Nodes {
+	for _, node := range nodes {
 		nodePart := graph.partOf(node)
 		if node == nil || node.Name.Space != formatNamespace(format) || nodePart == "" {
 			return nil, fmt.Errorf("%w: missing resource definition provenance", ErrInvalid)
@@ -4603,12 +3197,8 @@ func collectRequiredResources(graph *resourceGraph, format Format) ([]requiredRe
 				return nil, resourceError(nodePart, node, "missing "+mandatory)
 			}
 		}
-		var bindings map[string]*resourceDefinition
-		if graph.Bindings != nil {
-			bindings = graph.Bindings[node]
-		}
 		for _, attr := range node.Attr {
-			if bindings != nil && bindings[attr.Name.Local] != nil {
+			if graph.bindingOf(node, attr.Name.Local) != nil {
 				continue
 			}
 			references, err := resourceAttributeReferences(node, attr)
@@ -4739,4 +3329,1534 @@ func graphicResourceMedia(media string) bool {
 // 返回: error 含部件与属性来源的错误
 func requiredResourceError(resource requiredResource, err error) error {
 	return &PartError{Part: resource.SourcePart, Element: resource.Element, Err: fmt.Errorf("%s: %w", resource.Attribute, err)}
+}
+
+// Read 从底层池化高速FlateReader读取解压后的字节
+// 入参: dst 目标字节切片
+// 返回: int 实际读取字节数, error 读取或EOF错误
+func (p *pooledFlateReadCloser) Read(dst []byte) (int, error) {
+	if p.closed || p.fr == nil {
+		return 0, io.EOF
+	}
+	return p.fr.Read(dst)
+}
+
+// Close 关闭底层高速FlateReader并安全归还gfxgo热池
+// 返回: error 关闭错误
+func (p *pooledFlateReadCloser) Close() error {
+	if p.closed || p.fr == nil {
+		return nil
+	}
+	p.closed = true
+	fr := p.fr
+	p.fr = nil
+	err := fr.Close()
+	gfxgo.ReleaseFlateReader(fr)
+	return err
+}
+
+// Read 从底层精确不超读池化flate解压流读取解压后的字节
+// 入参: dst 目标字节切片
+// 返回: int 实际读取字节数, error 读取或EOF错误
+func (p *exactPooledFlateReadCloser) Read(dst []byte) (int, error) {
+	if p.closed || p.rc == nil {
+		return 0, io.EOF
+	}
+	return p.rc.Read(dst)
+}
+
+// Close 关闭底层精确不超读flate解压流、清空源引用并安全归还对象池
+// 返回: error 关闭错误
+func (p *exactPooledFlateReadCloser) Close() error {
+	if p.closed || p.rc == nil {
+		return nil
+	}
+	p.closed = true
+	rc := p.rc
+	p.rc = nil
+	err := rc.Close()
+	if resetter, ok := rc.(flate.Resetter); ok {
+		_ = resetter.Reset(emptyFlateSource, nil)
+		xpsgoExactFlateReaderPool.Put(rc)
+	}
+	return err
+}
+
+// Error 返回原读取错误的说明
+// 返回: string 错误说明
+func (e *packageReadError) Error() string { return e.err.Error() }
+
+// Unwrap 保留底层错误及已有错误分类
+// 返回: error 原读取错误
+func (e *packageReadError) Unwrap() error { return e.err }
+
+// Parts 返回按部件URI排列的独立索引，包含关系及未知部件，不包含目录、物理分片或内容类型流
+// 大小写按包中首次出现的部件名称保留，百分号编码统一为大写
+// 返回: []PartInfo 部件索引, error 阅读器关闭或索引错误
+func (r *Reader) Parts() ([]PartInfo, error) {
+	pkg, release, err := r.readAcquire()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	keys := make([]string, 0, len(pkg.parts))
+	for key := range pkg.parts {
+		if key != strings.ToLower(opcTypesName) {
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	result := make([]PartInfo, 0, len(keys))
+	for _, key := range keys {
+		name := pkg.names[key]
+		if pkg.isSkippedUntypedPart(name, pkg.warning != nil) {
+			continue
+		}
+		media, err := pkg.contentType(name)
+		if err != nil {
+			return nil, err
+		}
+		size, err := pkg.partSize(key)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, PartInfo{Name: name, ContentType: media, Size: int64(size)})
+	}
+	return result, nil
+}
+
+// OpenPart 打开独立逻辑部件读取流并按序拼接分片，使用后须关闭流，读取至EOF后完成全部CRC与尺寸校验
+// 关闭流不影响阅读器，阅读器关闭后流不可读；同一流的Read和Close可并发调用
+// 入参: ctx 取消Context，nil采用Background, name 部件URI, options 读取参数，nil采用默认值
+// 返回: io.ReadCloser 部件流，失败为nil, error 部件、预算、关闭或取消错误
+func (r *Reader) OpenPart(ctx context.Context, name string, options *PartReadOptions) (io.ReadCloser, error) {
+	ctx = normalizeContext(ctx)
+	pkg, release, err := r.readAcquire()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	part, err := opcPartName(name)
+	if err != nil {
+		return nil, err
+	}
+	if pkg.warning != nil {
+		if _, err := pkg.contentType(part); err != nil {
+			return nil, err
+		}
+	}
+	configuration := PartReadOptions{MaxBytes: r.limits.MaxPartBytes}
+	if options != nil && options.MaxBytes != 0 {
+		configuration.MaxBytes = options.MaxBytes
+	}
+	stream, err := pkg.openPartStream(ctx, strings.ToLower(part), configuration)
+	if err != nil {
+		return nil, err
+	}
+	stream.owner = r
+	return stream, nil
+}
+
+// validateRequiredResources 校验单页直接与间接资源的关系覆盖、存在性及媒体类型，调用方须持有阅读器读锁
+// 入参: ctx 取消Context, part 页面部件URI, graph 已完成MCE和资源绑定的完整单页资源图
+// 返回: []requiredResource 按首次出现顺序去重的资源依赖, error 依赖、取消或关系错误
+func (r *Reader) validateRequiredResources(ctx context.Context, part string, graph *resourceGraph) ([]requiredResource, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	canonical, err := opcPartName(part)
+	if err != nil {
+		return nil, err
+	}
+	if graph == nil || !strings.EqualFold(canonical, graph.PagePart) || formatNamespace(r.format) == "" {
+		return nil, fmt.Errorf("%w: required resources need the matching page resource graph", ErrInvalid)
+	}
+	resources, err := collectRequiredResources(graph, r.format)
+	if err != nil {
+		return nil, err
+	}
+	return r.validateRequiredResourcesList(ctx, canonical, resources)
+}
+
+// validateRequiredResourcesList 核对单页已收集的必需资源依赖与页面关系、媒体类型及资源部件无反向关系约束，复用并发只读校验缓存
+// 入参: ctx 取消Context, canonical 已规范化页面部件URI, resources 已去重的必需资源依赖切片
+// 返回: []requiredResource 已通过校验的资源依赖切片, error 关系、类型或取消错误
+func (r *Reader) validateRequiredResourcesList(ctx context.Context, canonical string, resources []requiredResource) ([]requiredResource, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	relations, err := r.pkg.relationshipsReadOnlyContext(ctx, canonical)
+	if err != nil {
+		return nil, &PartError{Part: canonical, Err: err}
+	}
+	typeURI := formatNamespace(r.format) + "/required-resource"
+	var targets map[string]string
+	for _, relation := range relations {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		if relation.Type != typeURI {
+			continue
+		}
+		if relation.TargetMode != TargetModeInternal {
+			return nil, &PartError{Part: canonical, Err: fmt.Errorf("%w: external Required Resource relationship %q", ErrInvalid, relation.ID)}
+		}
+		target, err := resolvePart(canonical, relation.Target)
+		if err != nil {
+			return nil, &PartError{Part: canonical, Err: err}
+		}
+		media, err := r.pkg.contentType(target)
+		if err != nil {
+			return nil, &PartError{Part: canonical, Err: fmt.Errorf("Required Resource relationship %q target %s: %w", relation.ID, target, err)}
+		}
+		if targets == nil {
+			targets = make(map[string]string, len(relations))
+		}
+		targets[strings.ToLower(target)] = media
+	}
+	for _, dependency := range resources {
+		media, ok := targets[strings.ToLower(dependency.Part)]
+		if !ok {
+			return nil, requiredResourceError(dependency, fmt.Errorf("%w: missing Required Resource relationship from page %s to %s", ErrInvalid, canonical, dependency.Part))
+		}
+		if !requiredResourceMedia(dependency.Kind, media) {
+			return nil, requiredResourceError(dependency, fmt.Errorf("%w: unexpected resource content type %q for %s", ErrInvalid, media, dependency.Part))
+		}
+	}
+	if len(resources) == 0 {
+		return resources, checkContext(ctx)
+	}
+	useCache := r.pkg.canUseMetaCache()
+	checked := make(map[string]struct{}, len(resources))
+	for _, dependency := range resources {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		key := strings.ToLower(dependency.Part)
+		if _, done := checked[key]; done {
+			continue
+		}
+		checked[key] = struct{}{}
+		valKey := reqResValidatedKey{format: r.format, part: key}
+		if useCache {
+			r.pkg.metaCache.resNoReqMu.RLock()
+			ok := r.pkg.metaCache.resNoReq[valKey]
+			r.pkg.metaCache.resNoReqMu.RUnlock()
+			if ok {
+				continue
+			}
+		}
+		resRels, err := r.pkg.relationshipsReadOnlyContext(ctx, dependency.Part)
+		if err != nil {
+			return nil, &PartError{Part: dependency.Part, Err: err}
+		}
+		for _, relation := range resRels {
+			if relation.Type == typeURI {
+				return nil, &PartError{Part: dependency.Part, Err: fmt.Errorf("%w: Required Resource relationship %q must originate from FixedPage, not a resource part", ErrInvalid, relation.ID)}
+			}
+		}
+		if useCache {
+			r.pkg.metaCache.resNoReqMu.Lock()
+			if r.pkg.metaCache.resNoReq == nil {
+				r.pkg.metaCache.resNoReq = make(map[reqResValidatedKey]bool, 16)
+			}
+			r.pkg.metaCache.resNoReq[valKey] = true
+			r.pkg.metaCache.resNoReqMu.Unlock()
+		}
+	}
+	return resources, checkContext(ctx)
+}
+
+// Read 顺序读取当前分片，空分片不产生无进展读取，错误及EOF在后续读取中保持不变
+// 入参: output 读取缓冲
+// 返回: int 已读字节数, error 封装、尺寸、CRC、关闭或取消错误
+func (s *partStream) Read(output []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, ErrClosed
+	}
+	if s.owner != nil {
+		_, mem, err := s.owner.readAcquireFast()
+		if err != nil {
+			return 0, s.finish(err)
+		}
+		defer s.owner.readReleaseFast(mem)
+	}
+	if s.terminal != nil {
+		return 0, s.terminal
+	}
+	if err := checkContext(s.context); err != nil {
+		return 0, s.finish(err)
+	}
+	if len(output) == 0 {
+		return 0, nil
+	}
+	if s.memory != nil {
+		n, err := s.memory.Read(output)
+		if err != nil {
+			s.terminal = err
+		}
+		return n, err
+	}
+	if s.logical {
+		return s.readLogical(output)
+	}
+	for {
+		if err := checkContext(s.context); err != nil {
+			return 0, s.finish(err)
+		}
+		if s.input == nil {
+			if s.index == len(s.pkg.parts[s.key]) {
+				if s.partBytes != 0 {
+					return 0, s.finish(s.streamError(errors.New("part stream size")))
+				}
+				return 0, s.finish(io.EOF)
+			}
+			var err error
+			s.input, err = s.pkg.openZIPPieceReader(s.pkg.parts[s.key][s.index])
+			if err != nil {
+				return 0, s.finish(s.streamError(&packageReadError{err: err}))
+			}
+			s.pieceRead = 0
+		}
+		file := s.pkg.parts[s.key][s.index]
+		remaining := min(s.partBytes, file.UncompressedSize64-s.pieceRead)
+		target := output
+		var probe [1]byte
+		if remaining == 0 {
+			target = probe[:]
+		} else if uint64(len(target)) > remaining {
+			target = target[:int(remaining)]
+		}
+		n, err := s.input.Read(target)
+		if uint64(n) > s.partBytes || uint64(n) > file.UncompressedSize64-s.pieceRead {
+			return 0, s.finish(s.streamError(errors.New("part stream declared size")))
+		}
+		s.partBytes -= uint64(n)
+		s.pieceRead += uint64(n)
+		if err != nil {
+			if err != io.EOF {
+				return n, s.finish(s.streamError(&packageReadError{err: err}))
+			}
+			closeErr := s.input.Close()
+			s.input = nil
+			if closeErr != nil {
+				return n, s.finish(s.streamError(&packageReadError{err: closeErr}))
+			}
+			if s.pieceRead != file.UncompressedSize64 {
+				return n, s.finish(s.streamError(errors.New("part stream piece size or close")))
+			}
+			s.index++
+			if n != 0 {
+				return n, nil
+			}
+			continue
+		}
+		if n == 0 {
+			return 0, s.finish(s.streamError(&packageReadError{err: io.ErrNoProgress}))
+		}
+		return n, nil
+	}
+}
+
+// Close 释放当前解压器，不接管包输入或阅读器的关闭责任，重复关闭无副作用
+// 返回: error 当前分片关闭错误
+func (s *partStream) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	s.memory, s.pkg, s.owner, s.context = nil, nil, nil, nil
+	if s.input != nil {
+		err := s.input.Close()
+		s.input = nil
+		return err
+	}
+	return nil
+}
+
+// finish 保留终止状态并释放当前解压器，调用方须持有流锁
+// 入参: err EOF、读取或取消错误
+// 返回: error 原终止状态
+func (s *partStream) finish(err error) error {
+	if s.input != nil {
+		_ = s.input.Close()
+		s.input = nil
+	}
+	s.terminal = err
+	return err
+}
+
+// readLogical 校验前向存储后端返回的逻辑部件尺寸，保持与ZIP分片读取相同的预算及终止语义
+// 入参: output 读取缓冲
+// 返回: int 已读字节数, error 后端、尺寸或结束信息
+func (s *partStream) readLogical(output []byte) (int, error) {
+	var probe [1]byte
+	target := output
+	if s.partBytes == 0 {
+		target = probe[:]
+	} else if uint64(len(target)) > s.partBytes {
+		target = target[:int(s.partBytes)]
+	}
+	n, err := s.input.Read(target)
+	if uint64(n) > s.partBytes {
+		return 0, s.finish(s.streamError(errors.New("logical stream declared size")))
+	}
+	s.partBytes -= uint64(n)
+	if err != nil {
+		if err != io.EOF {
+			return n, s.finish(s.logicalError(err))
+		}
+		if s.partBytes != 0 {
+			return n, s.finish(s.streamError(errors.New("logical stream truncated")))
+		}
+		closeErr := s.input.Close()
+		s.input = nil
+		if closeErr != nil {
+			return n, s.finish(s.logicalError(closeErr))
+		}
+		return n, s.finish(io.EOF)
+	}
+	if n == 0 {
+		return 0, s.finish(s.streamError(&packageReadError{err: io.ErrNoProgress}))
+	}
+	return n, nil
+}
+
+// logicalError 透传取消、限额及关闭错误，其余底层读取或关闭故障归类为部件流错误
+// 入参: err 底层读取或关闭错误
+// 返回: error 保留原分类或带部件信息的错误
+func (s *partStream) logicalError(err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) {
+		return err
+	}
+	return s.streamError(&packageReadError{err: err})
+}
+
+// streamError 保留逻辑部件来源及原始ZIP错误分类
+// 入参: err 原始错误
+// 返回: error 带部件信息的错误
+func (s *partStream) streamError(err error) error {
+	return &PartError{Part: s.pkg.names[s.key], Err: fmt.Errorf("%w: part stream: %w", ErrInvalid, err)}
+}
+
+// emitDiagnostics 按序将打开阶段暂存的非标准恢复诊断转发至警告回调并清空缓存
+func (p *packageReader) emitDiagnostics() {
+	if p == nil || p.warning == nil || len(p.diagnostics) == 0 {
+		return
+	}
+	for _, diag := range p.diagnostics {
+		emitWarning(p.warning, diag)
+	}
+	p.diagnostics = nil
+}
+
+// readPart 读取完整逻辑部件，逐片校验ZIP校验和并限制实际解压量
+// 入参: name 部件的包根URI
+// 返回: []byte 独立的部件数据, error 错误信息
+func (p *packageReader) readPart(name string) ([]byte, error) {
+	return p.readPartContext(nil, name)
+}
+
+// resolveCanonicalKey 优先命中包内只读规范键表免除规范化与小写分配，未命中时回退完整OPC校验
+// 入参: name 部件URI
+// 返回: string 规范包根URI, string 小写部件键, error 部件名称错误
+func (p *packageReader) resolveCanonicalKey(name string) (string, string, error) {
+	if key, ok := p.exactKeys[name]; ok {
+		return name, key, nil
+	}
+	canonical, err := opcPartName(name)
+	if err != nil {
+		return "", "", err
+	}
+	return canonical, strings.ToLower(canonical), nil
+}
+
+// readPartContext 在取消检查下读取完整逻辑部件，逐片校验ZIP校验和并限制实际解压量
+// 入参: ctx 取消Context, name 部件的包根URI
+// 返回: []byte 独立的部件数据, error 错误信息
+func (p *packageReader) readPartContext(ctx context.Context, name string) ([]byte, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	canonical, key, err := p.resolveCanonicalKey(name)
+	if err != nil {
+		return nil, err
+	}
+	if p.warning != nil {
+		if _, err := p.contentType(canonical); err != nil {
+			return nil, err
+		}
+	}
+	limit := p.limits.MaxPartBytes
+	if opcRelationshipName(canonical) {
+		limit = min(limit, p.limits.MaxMetadataBytes)
+	}
+	return p.readItemsContext(ctx, key, limit)
+}
+
+// readItems 按顺序读取底层条目，不信任中央目录中的解压尺寸
+// 入参: key 已规范化的小写索引键, limit 本次读取的字节上限
+// 返回: []byte 拼接数据, error 错误信息
+func (p *packageReader) readItems(key string, limit int64) ([]byte, error) {
+	return p.readItemsContext(nil, key, limit)
+}
+
+// readItemsContext 在取消检查下按顺序读取底层条目，不信任中央目录中的解压尺寸
+// 入参: ctx 取消Context, key 已规范化的小写索引键, limit 本次读取的字节上限
+// 返回: []byte 拼接数据, error 错误信息
+func (p *packageReader) readItemsContext(ctx context.Context, key string, limit int64) ([]byte, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if p.open != nil || p.cache != nil {
+		if p.open == nil && p.cache != nil {
+			effLimit := min(limit, p.limits.MaxPartBytes, p.limits.MaxPackageBytes)
+			if opcRelationshipName(p.names[key]) || key == opcTypesKey {
+				effLimit = min(effLimit, p.limits.MaxMetadataBytes)
+			}
+			if cached, present := p.cache.get(key); present {
+				if p.beforeRead != nil {
+					allowed, err := p.beforeRead(key, uint64(len(cached)), effLimit)
+					if err != nil {
+						return nil, err
+					}
+					if allowed < 0 {
+						return nil, fmt.Errorf("%w: part stream read allowance", ErrLimit)
+					}
+					effLimit = min(effLimit, allowed)
+				}
+				if int64(len(cached)) > effLimit {
+					return nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
+				}
+				return append([]byte(nil), cached...), nil
+			}
+			if file := p.singleParts[key]; file != nil {
+				if p.beforeRead != nil {
+					allowed, err := p.beforeRead(key, file.UncompressedSize64, effLimit)
+					if err != nil {
+						return nil, err
+					}
+					if allowed < 0 {
+						return nil, fmt.Errorf("%w: part stream read allowance", ErrLimit)
+					}
+					effLimit = min(effLimit, allowed)
+				}
+				if file.UncompressedSize64 > uint64(effLimit) {
+					return nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
+				}
+				data, err := p.readPackageZIPFileBounded(ctx, key, file, effLimit)
+				if err != nil {
+					return nil, err
+				}
+				media, _ := p.contentType(p.names[key])
+				p.cache.put(key, data, graphicResourceMedia(media))
+				return data, nil
+			}
+		}
+		stream, err := p.openPartStream(ctx, key, PartReadOptions{MaxBytes: limit})
+		if err != nil {
+			return nil, err
+		}
+		data, err := io.ReadAll(stream)
+		closeErr := stream.Close()
+		if err != nil {
+			return nil, err
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		if p.cache != nil {
+			media, _ := p.contentType(p.names[key])
+			p.cache.put(key, data, graphicResourceMedia(media))
+		}
+		return data, nil
+	}
+	if file := p.singleParts[key]; file != nil && p.data[key] == nil {
+		limit = min(limit, p.limits.MaxPackageBytes)
+		if p.beforeRead != nil {
+			allowed, err := p.beforeRead(key, file.UncompressedSize64, limit)
+			if err != nil {
+				return nil, err
+			}
+			if allowed < 0 {
+				return nil, fmt.Errorf("%w: part read allowance", ErrLimit)
+			}
+			limit = min(limit, allowed)
+		}
+		if file.UncompressedSize64 > uint64(limit) {
+			return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
+		}
+		return p.readPackageZIPFileBounded(ctx, key, file, limit)
+	}
+	files, ok := p.parts[key]
+	if !ok {
+		return nil, fmt.Errorf("%w: part %q: %w", ErrNotFound, key, fs.ErrNotExist)
+	}
+	limit = min(limit, p.limits.MaxPackageBytes)
+	if data, exists := p.data[key]; exists {
+		if p.beforeRead != nil {
+			allowed, err := p.beforeRead(key, uint64(len(data)), limit)
+			if err != nil {
+				return nil, err
+			}
+			if allowed < 0 {
+				return nil, fmt.Errorf("%w: part read allowance", ErrLimit)
+			}
+			limit = min(limit, allowed)
+		}
+		if int64(len(data)) > limit {
+			return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
+		}
+		return append([]byte(nil), data...), nil
+	}
+	if p.beforeRead != nil {
+		size, err := p.partSize(key)
+		if err != nil {
+			return nil, err
+		}
+		allowed, err := p.beforeRead(key, size, limit)
+		if err != nil {
+			return nil, err
+		}
+		if allowed < 0 {
+			return nil, fmt.Errorf("%w: part read allowance", ErrLimit)
+		}
+		limit = min(limit, allowed)
+	}
+	if len(files) == 1 {
+		file := files[0]
+		if file.UncompressedSize64 > uint64(limit) {
+			return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
+		}
+		return p.readPackageZIPFileBounded(ctx, key, file, limit)
+	}
+	var totalDeclared uint64
+	for _, file := range files {
+		if file.UncompressedSize64 > uint64(limit)-totalDeclared {
+			return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
+		}
+		totalDeclared += file.UncompressedSize64
+	}
+	result := make([]byte, 0, int(min(totalDeclared, packageZIPMaxPrealloc)))
+	for i, file := range files {
+		if i > 0 {
+			if err := checkContext(ctx); err != nil {
+				return nil, err
+			}
+		}
+		remaining := limit - int64(len(result))
+		if file.UncompressedSize64 > uint64(remaining) {
+			return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
+		}
+		var err error
+		result, err = p.appendPackageZIPFileBounded(key, file, remaining, result)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// loadZIPCompressedPayload 利用已校验物理偏移获取条目压缩字节，优先零拷贝内存视图，否则单次ReadAt读入池化缓冲
+// 入参: file ZIP条目
+// 返回: []byte 压缩载荷视图, *[]byte 池句柄（零拷贝或回退时为nil）, bool 是否已直读载荷, error 读取错误
+func (p *packageReader) loadZIPCompressedPayload(file *zip.File) ([]byte, *[]byte, bool, error) {
+	if p == nil || p.fileLocals == nil {
+		return nil, nil, false, nil
+	}
+	loc, ok := p.fileLocals[file]
+	if !ok || loc.data < 0 || loc.end < loc.data || uint64(loc.end-loc.data) != file.CompressedSize64 {
+		return nil, nil, false, nil
+	}
+	if p.rawData != nil && loc.end <= int64(len(p.rawData)) {
+		return p.rawData[loc.data:loc.end], nil, true, nil
+	}
+	if p.input == nil || file.CompressedSize64 > packageZIPMaxPrealloc {
+		return nil, nil, false, nil
+	}
+	compLen := int(file.CompressedSize64)
+	if compLen == 0 {
+		return nil, nil, true, nil
+	}
+	buf, holder := acquireZIPCompBuf(compLen)
+	n, err := p.input.ReadAt(buf, loc.data)
+	if n != compLen || (err != nil && err != io.EOF) {
+		releaseZIPCompBuf(holder)
+		if err == nil || err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, nil, true, &packageReadError{err: fmt.Errorf("%w: read %q: %w", ErrInvalid, file.Name, err)}
+	}
+	return buf, holder, true, nil
+}
+
+// openZIPPieceReader 为流式分片读取构造优先基于内存或单次ReadAt的解压校验流，超大条目回退标准file.Open
+// 入参: file ZIP条目
+// 返回: io.ReadCloser 分片解压流, error 打开或读取错误
+func (p *packageReader) openZIPPieceReader(file *zip.File) (io.ReadCloser, error) {
+	if file.Method != zip.Store && file.Method != zip.Deflate {
+		return nil, zip.ErrAlgorithm
+	}
+	comp, holder, ok, err := p.loadZIPCompressedPayload(file)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return file.Open()
+	}
+	reader := &memoryPieceReader{file: file, compHolder: holder}
+	reader.raw.Reset(comp)
+	if file.Method == zip.Deflate {
+		reader.flate = gfxgo.AcquireFlateReader(&reader.raw)
+	}
+	return reader, nil
+}
+
+// readPackageZIPFileBounded 有界预分配并读取单个ZIP条目载荷，优先零拷贝内存视图或单次ReadAt
+// 入参: ctx 取消Context, key 部件小写键, file ZIP条目, limit 最大允许字节数
+// 返回: []byte 完整条目载荷, error 限额、读取或关闭错误
+func (p *packageReader) readPackageZIPFileBounded(ctx context.Context, key string, file *zip.File, limit int64) ([]byte, error) {
+	if limit < 0 {
+		return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
+	}
+	hint := int(min(file.UncompressedSize64, uint64(limit), packageZIPMaxPrealloc))
+	if file.Method == zip.Deflate && file.CompressedSize64 > 0 && file.CompressedSize64 <= packageZIPFlateDirectMaxComp && file.CompressedSize64*packageZIPFlateMaxRatio <= uint64(limit) {
+		hint = max(hint, int(file.CompressedSize64)*2) + packageZIPFlateDirectSlack
+	}
+	buf := make([]byte, 0, hint)
+	data, err := p.appendPackageZIPFileBounded(key, file, limit, buf)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// readPackageZIPFilePooled 借用可回收字节缓冲读取单个ZIP条目供短生命周期XML解析，调用方须在解析后归还缓冲句柄
+// 入参: ctx 取消Context, key 部件小写键, file ZIP条目, limit 最大允许字节数
+// 返回: []byte 条目载荷视图, *[]byte 归还池句柄, error 限额、读取或关闭错误
+func (p *packageReader) readPackageZIPFilePooled(ctx context.Context, key string, file *zip.File, limit int64) ([]byte, *[]byte, error) {
+	if limit < 0 {
+		return nil, nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
+	}
+	hint := int(min(file.UncompressedSize64, uint64(limit), packageZIPMaxPrealloc))
+	if file.Method == zip.Deflate && file.CompressedSize64 > 0 && file.CompressedSize64 <= packageZIPFlateDirectMaxComp && file.CompressedSize64*packageZIPFlateMaxRatio <= uint64(limit) {
+		hint = max(hint, int(file.CompressedSize64)*2) + packageZIPFlateDirectSlack
+	}
+	var holder *[]byte
+	if pooled := zipReadBufPool.Get(); pooled != nil {
+		holder = pooled.(*[]byte)
+	} else {
+		holder = new([]byte)
+	}
+	buf := (*holder)[:0]
+	if cap(buf) < hint {
+		buf = make([]byte, 0, hint)
+	}
+	data, err := p.appendPackageZIPFileBounded(key, file, limit, buf)
+	if err != nil {
+		if cap(buf) <= packageZIPMaxPrealloc {
+			*holder = buf[:0]
+			zipReadBufPool.Put(holder)
+		}
+		return nil, nil, err
+	}
+	if err := checkContext(ctx); err != nil {
+		if cap(data) <= packageZIPMaxPrealloc {
+			*holder = data[:0]
+			zipReadBufPool.Put(holder)
+		}
+		return nil, nil, err
+	}
+	if cap(data) <= packageZIPMaxPrealloc {
+		*holder = data[:0]
+		return data, holder, nil
+	}
+	return data, nil, nil
+}
+
+// appendPackageZIPFileBounded 读取单个ZIP条目并追加到目标切片，优先走单次ReadAt内存解压并严格校验尺寸、预算与CRC32
+// 入参: key 部件小写键, file ZIP条目, remaining 当前剩余允许字节数, dst 目标切片
+// 返回: []byte 追加后的切片, error 限额、读取、校验或关闭错误
+func (p *packageReader) appendPackageZIPFileBounded(key string, file *zip.File, remaining int64, dst []byte) ([]byte, error) {
+	comp, holder, direct, err := p.loadZIPCompressedPayload(file)
+	if err != nil {
+		return nil, err
+	}
+	if direct {
+		if holder != nil {
+			defer releaseZIPCompBuf(holder)
+		}
+		return appendZIPPayloadMemoryBounded(key, file, comp, remaining, dst)
+	}
+	return appendPackageZIPFileStreamBounded(key, file, remaining, dst)
+}
+
+// partSize 返回内存部件或交错ZIP部件的解压尺寸，供读取前预算检查使用
+// 入参: key 已规范化的小写索引键
+// 返回: uint64 声明或实际数据长度, error 缺失或尺寸溢出错误
+func (p *packageReader) partSize(key string) (uint64, error) {
+	if data, exists := p.data[key]; exists {
+		return uint64(len(data)), nil
+	}
+	if file := p.singleParts[key]; file != nil {
+		return file.UncompressedSize64, nil
+	}
+	files, exists := p.parts[key]
+	if !exists {
+		if p.missing != nil {
+			p.missing(key)
+		}
+		return 0, fmt.Errorf("%w: part %q: %w", ErrNotFound, key, fs.ErrNotExist)
+	}
+	var size uint64
+	for _, file := range files {
+		if file.UncompressedSize64 > ^uint64(0)-size {
+			return 0, fmt.Errorf("%w: part size overflow", ErrLimit)
+		}
+		size += file.UncompressedSize64
+	}
+	return size, nil
+}
+
+// contentType 获取已存在部件的内容类型，Override优先于Default，名称按ASCII不区分大小写
+// 入参: name 部件的包根URI
+// 返回: string 内容类型, error 错误信息
+func (p *packageReader) contentType(name string) (string, error) {
+	_, key, err := p.resolveCanonicalKey(name)
+	if err != nil {
+		return "", err
+	}
+	if _, ok := p.parts[key]; !ok {
+		if p.missing != nil {
+			p.missing(key)
+		}
+		return "", fmt.Errorf("%w: part %q: %w", ErrNotFound, key, fs.ErrNotExist)
+	}
+	value := p.declaredContentTypeKey(key)
+	if value == "" {
+		return "", fmt.Errorf("%w: no content type for %q", ErrInvalid, name)
+	}
+	if opcRelationshipName(key) {
+		if !strings.EqualFold(value, opcRelsType) {
+			return "", fmt.Errorf("%w: incorrect relationship content type for %q", ErrInvalid, name)
+		}
+		return opcRelsType, nil
+	}
+	return value, nil
+}
+
+// declaredContentType 查询规范部件名的类型声明，未命中Override或Default时返回空字符串
+// 入参: name 规范部件URI
+// 返回: string 声明媒体类型，无声明时为空
+func (p *packageReader) declaredContentType(name string) string {
+	key, ok := p.exactKeys[name]
+	if !ok {
+		key = strings.ToLower(name)
+	}
+	return p.declaredContentTypeKey(key)
+}
+
+// declaredContentTypeKey 按已规范化小写部件键查询Override或Default媒体类型声明
+// 入参: key 小写部件键
+// 返回: string 声明媒体类型，无声明时为空
+func (p *packageReader) declaredContentTypeKey(key string) string {
+	value := p.overrides[key]
+	if value == "" {
+		base := key[strings.LastIndexByte(key, '/')+1:]
+		if dot := strings.LastIndexByte(base, '.'); dot >= 0 {
+			value = p.defaults[base[dot+1:]]
+		}
+	}
+	return value
+}
+
+// isSkippedUntypedPart 判断在非标准恢复模式下是否应跳过无声明ContentType的孤立部件或其附属关系部件
+// 入参: name 规范部件URI, warning 是否启用非标准恢复
+// 返回: bool 是否应作为未引用无类型孤立部件跳过
+func (p *packageReader) isSkippedUntypedPart(name string, warning bool) bool {
+	if !warning || strings.EqualFold(name, opcTypesName) {
+		return false
+	}
+	if p.declaredContentType(name) == "" {
+		return true
+	}
+	if opcRelationshipName(name) {
+		source := relationshipSource(name)
+		if source != "/" {
+			if srcName, exists := p.names[strings.ToLower(source)]; exists && p.declaredContentType(srcName) == "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// parseContentTypes 解析OPC内容类型索引，检查命名空间、属性及重复定义
+// 入参: data 内容类型XML
+// 返回: error 错误信息
+func (p *packageReader) parseContentTypes(data []byte) error {
+	return p.parseContentTypesContext(nil, data)
+}
+
+// parseContentTypesContext 在取消检查下解析OPC内容类型索引，检查命名空间、属性及重复定义
+// 入参: ctx 取消Context, data 内容类型XML
+// 返回: error 错误信息
+func (p *packageReader) parseContentTypesContext(ctx context.Context, data []byte) error {
+	count := 0
+	err := opcMetadataContext(ctx, data, p.limits, opcTypesNS, "Types", func(element xml.StartElement, attrs map[string]string) error {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		if _, _, err := p.registerContentTypeElement(element, attrs); err != nil {
+			return err
+		}
+		count++
+		return nil
+	})
+	if err == nil && count == 0 {
+		return fmt.Errorf("%w: empty content types stream", ErrInvalid)
+	}
+	return err
+}
+
+// registerContentTypeElement 校验并登记单条Default或Override内容类型声明，供全量及交错流式解析共用
+// 入参: element 已过滤元素, attrs 无命名空间属性映射
+// 返回: string 命中的规范部件键（仅Override非空）, string 声明媒体类型, error 属性、MIME、扩展名或重复定义错误
+func (p *packageReader) registerContentTypeElement(element xml.StartElement, attrs map[string]string) (string, string, error) {
+	if err := opcAttributes(attrs, "ContentType", "Extension", "PartName"); err != nil {
+		return "", "", err
+	}
+	value := attrs["ContentType"]
+	mediaType, parameters, err := mime.ParseMediaType(value)
+	baseMedia, _, hasParams := strings.Cut(value, ";")
+	if err != nil || !strings.Contains(mediaType, "/") || strings.ContainsAny(value, "\r\n\t") || strings.TrimSpace(value) != value || strings.ContainsAny(strings.TrimRight(baseMedia, " "), " ") || hasParams && strings.Count(value, ";") != len(parameters) {
+		return "", "", fmt.Errorf("%w: invalid content type %q", ErrInvalid, value)
+	}
+	if len(parameters) != 0 && opcSpecificContentType(mediaType) {
+		return "", "", fmt.Errorf("%w: parameters on package-specific content type %q", ErrInvalid, value)
+	}
+	switch element.Name.Local {
+	case "Default":
+		ext := attrs["Extension"]
+		if len(attrs) != 2 || ext == "" {
+			return "", "", fmt.Errorf("%w: invalid Default attributes", ErrInvalid)
+		}
+		normalized, ok := opcNormalizeExtension(ext)
+		if !ok {
+			return "", "", fmt.Errorf("%w: invalid extension %q", ErrInvalid, ext)
+		}
+		key := strings.ToLower(normalized)
+		if _, exists := p.defaults[key]; exists {
+			return "", "", fmt.Errorf("%w: duplicate content type default %q", ErrInvalid, ext)
+		}
+		p.defaults[key] = value
+		return "", value, nil
+	case "Override":
+		name, err := opcPartName(attrs["PartName"])
+		if err != nil || len(attrs) != 2 {
+			return "", "", fmt.Errorf("%w: invalid Override part name or attributes", ErrInvalid)
+		}
+		key := strings.ToLower(name)
+		if _, exists := p.overrides[key]; exists {
+			return "", "", fmt.Errorf("%w: duplicate content type override %q", ErrInvalid, name)
+		}
+		p.overrides[key] = value
+		return key, value, nil
+	default:
+		return "", "", fmt.Errorf("%w: unexpected content type element %q", ErrInvalid, element.Name.Local)
+	}
+}
+
+// relationships 获取指定源的OPC关系，外部目标仅保留元数据，不访问网络或文件系统
+// 入参: source 源部件的包根URI，包级关系使用/
+// 返回: []Relationship 关系列表，无关系部件时为空, error 错误信息
+func (p *packageReader) relationships(source string) ([]Relationship, error) {
+	return p.relationshipsContext(nil, source)
+}
+
+// canUseMetaCache 判断当前包视图是否处于无钩子、无覆写且全部相关限额与基线严格一致的纯不可变只读状态
+// 返回: bool 是否允许读写共享并发元数据缓存
+func (p *packageReader) canUseMetaCache() bool {
+	return p != nil && p.metaCache != nil && p.relation == nil && p.beforeRead == nil && p.open == nil && p.missing == nil && p.warning == nil && len(p.data) == 0 && p.limits.MaxMetadataBytes == p.baseLimits.MaxMetadataBytes && p.limits.MaxPartBytes == p.baseLimits.MaxPartBytes && p.limits.MaxPackageBytes == p.baseLimits.MaxPackageBytes && p.limits.MaxXMLNodes == p.baseLimits.MaxXMLNodes && p.limits.MaxXMLDepth == p.baseLimits.MaxXMLDepth && p.limits.MaxXMLBindings == p.baseLimits.MaxXMLBindings
+}
+
+// relationshipsContext 在取消检查下获取指定源的OPC关系副本，优先命中并发只读缓存
+// 入参: ctx 取消Context, source 源部件的包根URI，包级关系使用/
+// 返回: []Relationship 独立关系列表，无关系部件时为空, error 错误信息
+func (p *packageReader) relationshipsContext(ctx context.Context, source string) ([]Relationship, error) {
+	items, err := p.relationshipsReadOnlyContext(ctx, source)
+	if err != nil || len(items) == 0 {
+		return items, err
+	}
+	return slices.Clone(items), nil
+}
+
+// relationshipsReadOnlyContext 在取消检查下获取指定源的只读OPC关系视图，优先命中并发只读缓存，调用方不得修改返回切片
+// 入参: ctx 取消Context, source 源部件的包根URI，包级关系使用/
+// 返回: []Relationship 只读关系列表，无关系部件时为空, error 错误信息
+func (p *packageReader) relationshipsReadOnlyContext(ctx context.Context, source string) ([]Relationship, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	name := "/_rels/.rels"
+	sourceKey := "/"
+	if source != "/" {
+		canonical, key, err := p.resolveCanonicalKey(source)
+		if err != nil {
+			return nil, err
+		}
+		if opcRelationshipName(canonical) {
+			return nil, fmt.Errorf("%w: relationships cannot originate from a relationships part", ErrInvalid)
+		}
+		source = canonical
+		sourceKey = key
+	}
+	if p.relation != nil {
+		if items, handled, err := p.relation(source); handled || err != nil {
+			return items, err
+		}
+	}
+	if source != "/" {
+		if _, ok := p.parts[sourceKey]; !ok {
+			return nil, fmt.Errorf("%w: part %q: %w", ErrNotFound, sourceKey, fs.ErrNotExist)
+		}
+	}
+	useCache := p.canUseMetaCache()
+	if useCache {
+		p.metaCache.relsMu.RLock()
+		cached, hit := p.metaCache.rels[sourceKey]
+		p.metaCache.relsMu.RUnlock()
+		if hit {
+			if cached.none {
+				return nil, nil
+			}
+			return cached.items, nil
+		}
+	}
+	if source != "/" {
+		if p.warning != nil {
+			if _, err := p.contentType(source); err != nil {
+				return nil, err
+			}
+		}
+		slash := strings.LastIndexByte(source, '/')
+		name = source[:slash+1] + "_rels/" + source[slash+1:] + ".rels"
+	}
+	key := strings.ToLower(name)
+	if _, ok := p.parts[key]; !ok {
+		if p.missing != nil {
+			p.missing(key)
+		}
+		if useCache {
+			p.metaCache.relsMu.Lock()
+			if p.metaCache.rels == nil {
+				p.metaCache.rels = make(map[string]cachedRelationships, 16)
+			}
+			p.metaCache.rels[sourceKey] = cachedRelationships{none: true}
+			p.metaCache.relsMu.Unlock()
+		}
+		return nil, nil
+	}
+	items, err := p.readRelationshipsContext(ctx, source, name)
+	if err != nil {
+		return nil, err
+	}
+	if useCache {
+		p.metaCache.relsMu.Lock()
+		if p.metaCache.rels == nil {
+			p.metaCache.rels = make(map[string]cachedRelationships, 16)
+		}
+		p.metaCache.rels[sourceKey] = cachedRelationships{items: items}
+		p.metaCache.relsMu.Unlock()
+	}
+	return items, nil
+}
+
+// readRelationships 共用完整关系部件解析，源存在性由普通读取器或临时关系后端验证
+// 入参: source 已校验源URI, name 完整关系部件URI
+// 返回: []Relationship 完整关系, error 读取、XML、结构或关系错误
+func (p *packageReader) readRelationships(source, name string) ([]Relationship, error) {
+	return p.readRelationshipsContext(nil, source, name)
+}
+
+// readRelationshipsContext 在取消检查下共用完整关系部件解析，优先走零反射快速关系解析器
+// 入参: ctx 取消Context, source 已校验源URI, name 完整关系部件URI
+// 返回: []Relationship 完整关系, error 读取、XML、结构或关系错误
+func (p *packageReader) readRelationshipsContext(ctx context.Context, source, name string) ([]Relationship, error) {
+	if p.warning != nil {
+		if _, err := p.contentType(name); err != nil {
+			return nil, err
+		}
+	}
+	key := strings.ToLower(name)
+	limit := min(p.limits.MaxPartBytes, p.limits.MaxMetadataBytes)
+	var data []byte
+	var holder *[]byte
+	var err error
+	if p.open == nil && p.cache == nil && p.beforeRead == nil && len(p.data) == 0 {
+		if files := p.parts[key]; len(files) == 1 && files[0] != nil && files[0].UncompressedSize64 <= uint64(min(limit, p.limits.MaxPackageBytes)) && files[0].UncompressedSize64 <= packageZIPMaxPrealloc {
+			data, holder, err = p.readPackageZIPFilePooled(ctx, key, files[0], min(limit, p.limits.MaxPackageBytes))
+			if err != nil {
+				return nil, err
+			}
+			defer releasePackageZIPReadBuf(holder)
+		}
+	}
+	if data == nil {
+		data, err = p.readItemsContext(ctx, key, limit)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if fastRels, handled, fastErr := parseFastRelationshipsContext(ctx, data, p.limits, source); handled {
+		if fastErr != nil {
+			return nil, fmt.Errorf("relationship part %q: %w", name, fastErr)
+		}
+		return fastRels, nil
+	}
+	var result []Relationship
+	ids := make(map[string]bool)
+	err = opcMetadataContext(ctx, data, p.limits, opcRelsNS, "Relationships", func(element xml.StartElement, attrs map[string]string) error {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		rel, err := parseRelationship(source, element, attrs, ids)
+		if err != nil {
+			return err
+		}
+		result = append(result, rel)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("relationship part %q: %w", name, err)
+	}
+	return result, nil
+}
+
+// readXMLPart 从逻辑部件流解析XML树，远程字典复用有界缓存，调用方须保证包索引稳定
+// 入参: name 部件URI, ctx 取消Context
+// 返回: *xmlElement 完整根元素，失败为nil, error 部件、XML、CRC、预算或取消错误
+func (p *packageReader) readXMLPart(name string, ctx context.Context) (*xmlElement, error) {
+	canonical, key, err := p.resolveCanonicalKey(name)
+	if err != nil {
+		return nil, err
+	}
+	if p.cache != nil {
+		media, err := p.contentType(canonical)
+		if err != nil {
+			return nil, err
+		}
+		if strings.EqualFold(opcMediaTypeBase(media), resourceDictionaryContentType) {
+			data, err := p.readItemsContext(ctx, key, p.limits.MaxPartBytes)
+			if err != nil {
+				return nil, err
+			}
+			return decodeXMLContext(data, p.limits, ctx)
+		}
+	}
+	root, err := p.readXMLPartLimits(canonical, ctx, p.limits, nil)
+	if err == nil && p.cache != nil {
+		p.cache.mark(key)
+	}
+	return root, err
+}
+
+// readXMLPartFlat 优先解析逻辑部件为全标量无指针扁平XML文档并移交池化ZIP读缓冲所有权，遇非快速路径自动回退xmlElement
+// 入参: name 部件URI, ctx 取消Context, limits 本次解析上限
+// 返回: *flatXMLDoc 无指针扁平文档（调用方须Defer归还）, *xmlElement 回退路径根元素（二选一非nil）, error 部件、XML、CRC、预算或取消错误
+func (p *packageReader) readXMLPartFlat(name string, ctx context.Context, limits Limits) (*flatXMLDoc, *xmlElement, error) {
+	_, key, err := p.resolveCanonicalKey(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	if p.beforeRead == nil && limits.MaxPartBytes > 0 && limits.MaxPackageBytes > 0 && limits.MaxXMLDepth > 0 && limits.MaxXMLNodes > 0 {
+		limit := min(limits.MaxPartBytes, p.limits.MaxPartBytes, limits.MaxPackageBytes, p.limits.MaxPackageBytes)
+		if opcRelationshipName(p.names[key]) || key == opcTypesKey {
+			limit = min(limit, p.limits.MaxMetadataBytes)
+		}
+		if data, present := p.data[key]; present {
+			if int64(len(data)) > limit {
+				return nil, nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
+			}
+			if doc, handled, derr := decodeXMLFlatContext(data, limits, ctx); handled {
+				return doc, nil, derr
+			}
+			root, derr := decodeXMLContext(data, limits, ctx)
+			return nil, root, derr
+		}
+		if p.cache != nil {
+			if data, present := p.cache.get(key); present {
+				if int64(len(data)) > limit {
+					return nil, nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
+				}
+				if doc, handled, derr := decodeXMLFlatContext(data, limits, ctx); handled {
+					return doc, nil, derr
+				}
+				root, derr := decodeXMLContext(data, limits, ctx)
+				return nil, root, derr
+			}
+		} else if p.open == nil {
+			if file := p.singleParts[key]; file != nil && file.UncompressedSize64 <= packageZIPMaxPrealloc && file.UncompressedSize64 <= uint64(limit) {
+				if raw, ok := p.rawStoreSlice(file); ok {
+					if crc32.ChecksumIEEE(raw) != file.CRC32 {
+						return nil, nil, &packageReadError{err: fmt.Errorf("%w: close %q: %w", ErrInvalid, file.Name, zip.ErrChecksum)}
+					}
+					if doc, handled, derr := decodeXMLFlatContext(raw, limits, ctx); handled {
+						return doc, nil, derr
+					}
+					root, derr := decodeXMLContext(raw, limits, ctx)
+					return nil, root, derr
+				}
+				data, holder, readErr := p.readPackageZIPFilePooled(ctx, key, file, limit)
+				if readErr != nil {
+					return nil, nil, readErr
+				}
+				if doc, handled, derr := decodeXMLFlatContext(data, limits, ctx); handled {
+					if derr != nil {
+						releasePackageZIPReadBuf(holder)
+						return nil, nil, derr
+					}
+					doc.zipBufHolder = holder
+					return doc, nil, nil
+				}
+				root, derr := decodeXMLContext(data, limits, ctx)
+				releasePackageZIPReadBuf(holder)
+				return nil, root, derr
+			}
+			if size, sizeErr := p.partSize(key); sizeErr == nil && size <= packageZIPMaxPrealloc && size <= uint64(limit) {
+				items := p.parts[key]
+				if len(items) == 1 && items[0] != nil {
+					data, holder, readErr := p.readPackageZIPFilePooled(ctx, key, items[0], limit)
+					if readErr != nil {
+						return nil, nil, readErr
+					}
+					if doc, handled, derr := decodeXMLFlatContext(data, limits, ctx); handled {
+						if derr != nil {
+							releasePackageZIPReadBuf(holder)
+							return nil, nil, derr
+						}
+						doc.zipBufHolder = holder
+						return doc, nil, nil
+					}
+					root, derr := decodeXMLContext(data, limits, ctx)
+					releasePackageZIPReadBuf(holder)
+					return nil, root, derr
+				}
+			}
+		}
+	}
+	root, err := p.readXMLPartLimits(name, ctx, limits, nil)
+	return nil, root, err
+}
+
+// readXMLPartLimits 通过独立流按调用方的只读上限解析XML，不填充共享字节缓存
+// 入参: name 部件URI, ctx 取消Context, limits 本次解析上限, visit 可选词元访问器
+// 返回: *xmlElement 完整根元素，失败为nil, error 部件、XML、CRC、预算或取消错误
+func (p *packageReader) readXMLPartLimits(name string, ctx context.Context, limits Limits, visit xmlTokenSpanVisitor) (*xmlElement, error) {
+	_, key, err := p.resolveCanonicalKey(name)
+	if err != nil {
+		return nil, err
+	}
+	if visit == nil && p.beforeRead == nil && limits.MaxPartBytes > 0 && limits.MaxPackageBytes > 0 && limits.MaxXMLDepth > 0 && limits.MaxXMLNodes > 0 {
+		limit := min(limits.MaxPartBytes, p.limits.MaxPartBytes, limits.MaxPackageBytes, p.limits.MaxPackageBytes)
+		if opcRelationshipName(p.names[key]) || key == opcTypesKey {
+			limit = min(limit, p.limits.MaxMetadataBytes)
+		}
+		if data, present := p.data[key]; present {
+			if int64(len(data)) > limit {
+				return nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
+			}
+			return decodeXMLContext(data, limits, ctx)
+		}
+		if p.cache != nil {
+			if data, present := p.cache.get(key); present {
+				if int64(len(data)) > limit {
+					return nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
+				}
+				return decodeXMLContext(data, limits, ctx)
+			}
+		} else if p.open == nil {
+			if size, sizeErr := p.partSize(key); sizeErr == nil && size <= packageZIPMaxPrealloc && size <= uint64(limit) {
+				items := p.parts[key]
+				if len(items) == 1 && items[0] != nil {
+					data, holder, readErr := p.readPackageZIPFilePooled(ctx, key, items[0], limit)
+					if readErr != nil {
+						return nil, readErr
+					}
+					defer releasePackageZIPReadBuf(holder)
+					return decodeXMLContext(data, limits, ctx)
+				}
+			}
+		}
+	}
+	input, err := p.openPartStream(ctx, key, PartReadOptions{MaxBytes: limits.MaxPartBytes})
+	if err != nil {
+		return nil, err
+	}
+	root, err := decodeXMLReader(input, limits, ctx, visit)
+	closeErr := input.Close()
+	if err != nil {
+		return nil, err
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	return root, nil
+}
+
+// openPartStream 校验声明尺寸及读取预算后建立惰性流，调用方须保证包索引不可变
+// 入参: ctx 取消Context, key 规范化部件键, options 字节上限参数
+// 返回: *partStream 独立流, error 部件、预算或取消错误
+func (p *packageReader) openPartStream(ctx context.Context, key string, options PartReadOptions) (*partStream, error) {
+	if options.MaxBytes < 1 {
+		return nil, fmt.Errorf("%w: part stream byte limit", ErrInvalid)
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	size, err := p.partSize(key)
+	if err != nil {
+		return nil, err
+	}
+	limit := min(options.MaxBytes, p.limits.MaxPartBytes, p.limits.MaxPackageBytes)
+	if opcRelationshipName(p.names[key]) || key == opcTypesKey {
+		limit = min(limit, p.limits.MaxMetadataBytes)
+	}
+	if p.beforeRead != nil {
+		allowed, err := p.beforeRead(key, size, limit)
+		if err != nil {
+			return nil, err
+		}
+		if allowed < 0 {
+			return nil, fmt.Errorf("%w: part stream read allowance", ErrLimit)
+		}
+		limit = min(limit, allowed)
+	}
+	if size > uint64(limit) {
+		return nil, &PartError{Part: p.names[key], Err: fmt.Errorf("%w: part stream bytes", ErrLimit)}
+	}
+	stream := &partStream{pkg: p, key: key, context: ctx, partBytes: size}
+	if data, present := p.data[key]; present {
+		stream.memory = bytes.NewReader(data)
+	} else if p.cache != nil {
+		if data, present := p.cache.get(key); present {
+			stream.memory = bytes.NewReader(data)
+		}
+	}
+	if stream.memory == nil && p.open != nil {
+		stream.input, err = p.open(key)
+		if err != nil {
+			return nil, &packageReadError{err: err}
+		}
+		stream.logical = true
+	} else if stream.memory == nil {
+		if file := p.singleParts[key]; file != nil {
+			if raw, ok := p.rawStoreSlice(file); ok && crc32.ChecksumIEEE(raw) == file.CRC32 {
+				stream.memory = bytes.NewReader(raw)
+			}
+		}
+	}
+	return stream, nil
+}
+
+// rawStoreSlice 校验内存中无压缩ZIP条目的原始字节边界并返回零拷贝切片
+// 入参: file 单部件ZIP条目
+// 返回: []byte 原始字节切片, bool 是否满足无压缩边界条件
+func (p *packageReader) rawStoreSlice(file *zip.File) ([]byte, bool) {
+	if p.rawData == nil || file == nil || file.Method != zip.Store {
+		return nil, false
+	}
+	loc, ok := p.fileLocals[file]
+	if !ok || loc.data < 0 || loc.end < loc.data || loc.end > int64(len(p.rawData)) || uint64(loc.end-loc.data) != file.CompressedSize64 || file.CompressedSize64 != file.UncompressedSize64 {
+		return nil, false
+	}
+	return p.rawData[loc.data:loc.end], true
+}
+
+// Read 从内存压缩载荷中读取解压数据并增量累加CRC32，读至EOF时严格核对尺寸与校验和
+// 入参: dst 目标输出缓冲
+// 返回: int 实际读取字节数, error 解压、尺寸、校验和或EOF错误
+func (m *memoryPieceReader) Read(dst []byte) (int, error) {
+	if m.closed {
+		return 0, io.EOF
+	}
+	var n int
+	var err error
+	if m.flate != nil {
+		n, err = m.flate.Read(dst)
+	} else {
+		n, err = m.raw.Read(dst)
+	}
+	if n > 0 {
+		m.crc = crc32.Update(m.crc, crc32.IEEETable, dst[:n])
+		m.readBytes += uint64(n)
+	}
+	if err == io.EOF {
+		if m.readBytes != m.file.UncompressedSize64 {
+			return n, io.ErrUnexpectedEOF
+		}
+		if m.crc != m.file.CRC32 {
+			return n, zip.ErrChecksum
+		}
+	}
+	return n, err
+}
+
+// Close 归还池化解压器与压缩载荷缓冲，重复关闭无副作用
+// 返回: error 关闭错误
+func (m *memoryPieceReader) Close() error {
+	if m.closed {
+		return nil
+	}
+	m.closed = true
+	var err error
+	if m.flate != nil {
+		err = m.flate.Close()
+		gfxgo.ReleaseFlateReader(m.flate)
+		m.flate = nil
+	}
+	if m.compHolder != nil {
+		releaseZIPCompBuf(m.compHolder)
+		m.compHolder = nil
+	}
+	m.raw.Reset(nil)
+	return err
+}
+
+// close 归还顺序窗口借用的池化缓冲并解除底层切片引用
+func (r *packageZIPWindowReader) close() {
+	if r.holder != nil {
+		releasePackageZIPWindow(r.holder)
+		r.holder = nil
+	}
+	r.buf = nil
+	r.valid = 0
+}
+
+// resetBound 切换窗口读取边界并重置已缓存区间，复用既有池化缓冲避免重复借还
+// 入参: end 新的绝对偏移上界
+func (r *packageZIPWindowReader) resetBound(end int64) {
+	r.end = end
+	r.base = 0
+	r.valid = 0
+}
+
+// ensureBuf 确保窗口缓冲具备至少want字节容量，首次按需从128KB对象池借用
+// 入参: want 所需容量
+func (r *packageZIPWindowReader) ensureBuf(want int) {
+	if r.buf == nil && want <= packageZIPWindowBytes {
+		r.buf, r.holder = acquirePackageZIPWindow()
+	}
+	if cap(r.buf) < want {
+		if r.holder != nil {
+			releasePackageZIPWindow(r.holder)
+			r.holder = nil
+		}
+		r.buf = make([]byte, want)
+	}
+}
+
+// has 判断给定字节范围是否已命中当前缓存窗口或零拷贝原始切片
+// 入参: offset 绝对偏移, length 所需字节数
+// 返回: bool 是否可直接零IO切片命中
+func (r *packageZIPWindowReader) has(offset int64, length int64) bool {
+	if length <= 0 {
+		return true
+	}
+	if r.raw != nil && offset >= 0 && offset+length <= int64(len(r.raw)) {
+		return true
+	}
+	return r.valid > 0 && offset >= r.base && offset+length <= r.base+int64(r.valid)
+}
+
+// slice 返回中央目录指定位置与长度的只读视图，优先零拷贝原始切片，否则使用池化128KB窗口顺序批量预读
+// 入参: offset 绝对偏移, length 所需字节数
+// 返回: []byte 只读数据切片, error 边界、短读或输入错误
+func (r *packageZIPWindowReader) slice(offset int64, length int) ([]byte, error) {
+	if offset < 0 || offset > r.end || int64(length) > r.end-offset {
+		return nil, fmt.Errorf("%w: ZIP structural range", ErrInvalid)
+	}
+	if length == 0 {
+		return nil, nil
+	}
+	if r.raw != nil && offset+int64(length) <= int64(len(r.raw)) {
+		return r.raw[offset : offset+int64(length)], nil
+	}
+	if r.valid > 0 && offset >= r.base && offset+int64(length) <= r.base+int64(r.valid) {
+		rel := int(offset - r.base)
+		return r.buf[rel : rel+length], nil
+	}
+	want := int(min(r.end-offset, int64(max(packageZIPWindowBytes, length))))
+	r.ensureBuf(want)
+	r.buf = r.buf[:want]
+	if err := readPackageZIPAt(r.input, r.end, offset, r.buf); err != nil {
+		return nil, err
+	}
+	r.base = offset
+	r.valid = want
+	return r.buf[:length], nil
+}
+
+// peekCoalesced 在边界内按合并顺序窗口批量预读指定偏移数据，跨条目预读遇底层错误时自动回退至最小需求精确读取
+// 入参: offset 绝对偏移, minNeed 最低必需字节数, spanEnd 合并顺序预读建议终点
+// 返回: []byte 至少包含minNeed字节的只读数据视图, error 边界、短读或输入错误
+func (r *packageZIPWindowReader) peekCoalesced(offset int64, minNeed int, spanEnd int64) ([]byte, error) {
+	if offset < 0 || offset > r.end || int64(minNeed) > r.end-offset {
+		return nil, fmt.Errorf("%w: ZIP structural range", ErrInvalid)
+	}
+	if minNeed == 0 {
+		return nil, nil
+	}
+	if r.raw != nil && offset+int64(minNeed) <= int64(len(r.raw)) {
+		rawEnd := min(r.end, int64(len(r.raw)))
+		return r.raw[offset:rawEnd], nil
+	}
+	if r.valid > 0 && offset >= r.base && offset+int64(minNeed) <= r.base+int64(r.valid) {
+		rel := int(offset - r.base)
+		return r.buf[rel:r.valid], nil
+	}
+	targetEnd := min(r.end, max(offset+int64(minNeed), spanEnd))
+	want := int(min(targetEnd-offset, int64(max(packageZIPWindowBytes, minNeed))))
+	r.ensureBuf(want)
+	r.valid = 0
+	dst := r.buf[:want]
+	n, readErr := r.input.ReadAt(dst, offset)
+	if n >= minNeed && (readErr == nil || readErr == io.EOF) {
+		r.base = offset
+		r.valid = n
+		return dst[:n], nil
+	}
+	if want > minNeed {
+		exact := r.buf[:minNeed]
+		n2, err2 := r.input.ReadAt(exact, offset)
+		if n2 < minNeed {
+			if err2 == nil {
+				err2 = io.ErrUnexpectedEOF
+			}
+			return nil, fmt.Errorf("%w: ZIP structural read: %w", ErrInvalid, err2)
+		}
+		if err2 != nil && err2 != io.EOF {
+			return nil, err2
+		}
+		r.base = offset
+		r.valid = n2
+		return exact[:n2], nil
+	}
+	if n < minNeed {
+		if readErr == nil {
+			readErr = io.ErrUnexpectedEOF
+		}
+		return nil, fmt.Errorf("%w: ZIP structural read: %w", ErrInvalid, readErr)
+	}
+	return nil, readErr
 }

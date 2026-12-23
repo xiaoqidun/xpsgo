@@ -442,19 +442,6 @@ type geometryFillBuilder struct {
 	splits    int
 }
 
-// String 返回阅读顺序的可读名称
-// 返回: string 阅读顺序名称
-func (o ReadingOrder) String() string {
-	switch o {
-	case ReadingPage:
-		return "page"
-	case ReadingStory:
-		return "story"
-	default:
-		return "unknown"
-	}
-}
-
 // DefaultContentLimits 返回默认内容读取预算
 // 返回: ContentLimits 资源上限
 func DefaultContentLimits() ContentLimits {
@@ -466,23 +453,6 @@ func DefaultContentLimits() ContentLimits {
 // 返回: ContentOptions 内容参数
 func DefaultContentOptions() ContentOptions {
 	return ContentOptions{Order: ReadingPage, Limits: DefaultContentLimits()}
-}
-
-// Content 读取固定文档的绑定内容和阅读顺序，出错或取消时不返回部分结果
-// 调用期间保持阅读器读锁，Context在各处理步骤间检查取消状态
-// 入参: ctx 取消Context，nil采用Background, docIndex 零基固定文档序号, options 内容参数，nil采用默认值
-// 返回: *DocumentContent 独立内容结果, error 读取、关联、预算或取消错误
-func (r *Reader) Content(ctx context.Context, docIndex int, options *ContentOptions) (*DocumentContent, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	configuration, err := contentConfiguration(options)
-	if err != nil {
-		return nil, err
-	}
-	return r.readContent(ctx, docIndex, configuration)
 }
 
 // EscapeUnicodeString 为纯文本补齐XPS/OpenXPS规定的前导{}转义以生成UnicodeString原始属性值
@@ -578,49 +548,6 @@ func validateCaretStopsCount(text, unicodeString string) (int, string, error) {
 		}
 	}
 	return count, text, nil
-}
-
-// Text 按指定阅读顺序连接Glyphs声明的Unicode文字，跳过合法省略UnicodeString的字形元素
-// 入参: ctx 取消Context，nil采用Background, docIndex 零基固定文档序号, options 内容参数，nil采用默认值
-// 返回: string 完整声明文字，失败时为空字符串, error 读取、预算或取消错误
-func (r *Reader) Text(ctx context.Context, docIndex int, options *ContentOptions) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return "", err
-	}
-	defer r.mu.RUnlock()
-	configuration, err := contentConfiguration(options)
-	if err != nil {
-		return "", err
-	}
-	configuration.ResolveGlyphs = false
-	view, flush := r.bufferedWarningView()
-	content, err := view.readContent(ctx, docIndex, configuration)
-	if err != nil {
-		return "", err
-	}
-	var text strings.Builder
-	remaining := configuration.Limits.MaxBytes
-	for _, item := range content.Items {
-		if err := checkContext(ctx); err != nil {
-			return "", err
-		}
-		if glyphs, ok := item.Element.(*Glyphs); ok {
-			if _, present := glyphs.source.attribute("UnicodeString"); !present {
-				continue
-			}
-			if int64(len(glyphs.Text)) > remaining || len(glyphs.Text) > int(^uint(0)>>1)-text.Len() {
-				return "", fmt.Errorf("%w: content text byte budget", ErrLimit)
-			}
-			remaining -= int64(len(glyphs.Text))
-			text.WriteString(glyphs.Text)
-		}
-	}
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	flush()
-	return text.String(), nil
 }
 
 // ParseGlyphIndices 解析Indices字形索引与度量属性，返回连续紧凑分配的字形簇与字形切片
@@ -812,88 +739,10 @@ func validateGlyphIndicesUnescaped(clusters []GlyphCluster, unicodeString string
 	return count, nil
 }
 
-// String 返回几何填充规则的名称
-// 返回: string 填充规则名称
-func (r GeometryFillRule) String() string {
-	switch r {
-	case GeometryEvenOdd:
-		return "EvenOdd"
-	case GeometryNonZero:
-		return "NonZero"
-	default:
-		return fmt.Sprintf("GeometryFillRule(%d)", r)
-	}
-}
-
-// String 返回几何线段类别的名称
-// 返回: string 线段类别名称
-func (k GeometrySegmentKind) String() string {
-	switch k {
-	case GeometryLine:
-		return "Line"
-	case GeometryCubic:
-		return "Cubic"
-	case GeometryQuadratic:
-		return "Quadratic"
-	case GeometryArc:
-		return "Arc"
-	default:
-		return fmt.Sprintf("GeometrySegmentKind(%d)", k)
-	}
-}
-
 // IdentityMatrix 创建单位矩阵
 // 返回: Matrix 不改变坐标的仿射矩阵
 func IdentityMatrix() Matrix {
 	return Matrix{A: 1, D: 1}
-}
-
-// Transform 变换坐标
-// 入参: p 待变换的点
-// 返回: Point 变换后的坐标
-func (m Matrix) Transform(p Point) Point {
-	return Point{m.A*p.X + m.C*p.Y + m.E, m.B*p.X + m.D*p.Y + m.F}
-}
-
-// Mul 组合仿射矩阵，先应用n再应用m
-// 入参: n 右乘矩阵
-// 返回: Matrix 乘积m*n
-func (m Matrix) Mul(n Matrix) Matrix {
-	return Matrix{
-		A: m.A*n.A + m.C*n.B,
-		B: m.B*n.A + m.D*n.B,
-		C: m.A*n.C + m.C*n.D,
-		D: m.B*n.C + m.D*n.D,
-		E: m.A*n.E + m.C*n.F + m.E,
-		F: m.B*n.E + m.D*n.F + m.F,
-	}
-}
-
-// Inverse 求逆矩阵，拒绝非有限、奇异及逆矩阵超出浮点范围的输入
-// 返回: Matrix 逆矩阵, error 错误信息
-func (m Matrix) Inverse() (Matrix, error) {
-	if !geometryFillMatrixFinite(m) {
-		return Matrix{}, fmt.Errorf("%w: matrix contains non-finite coefficients", ErrInvalid)
-	}
-	sx, sy := math.Max(math.Abs(m.A), math.Abs(m.B)), math.Max(math.Abs(m.C), math.Abs(m.D))
-	if sx == 0 || sy == 0 {
-		return Matrix{}, fmt.Errorf("%w: singular matrix", ErrInvalid)
-	}
-	a, b, c, d := m.A/sx, m.B/sx, m.C/sy, m.D/sy
-	if (a == 0 && m.A != 0) || (b == 0 && m.B != 0) || (c == 0 && m.C != 0) || (d == 0 && m.D != 0) {
-		return geometryExactInverse(m)
-	}
-	p, q := a*d, b*c
-	det := (p - q) + (math.FMA(a, d, -p) - math.FMA(b, c, -q))
-	if det == 0 {
-		return geometryExactInverse(m)
-	}
-	n := Matrix{A: (d / det) / sx, B: (-b / det) / sy, C: (-c / det) / sx, D: (a / det) / sy}
-	n.E, n.F = -(n.A*m.E + n.C*m.F), -(n.B*m.E + n.D*m.F)
-	if !finite6(n.A, n.B, n.C, n.D, n.E, n.F) {
-		return geometryExactInverse(m)
-	}
-	return n, nil
 }
 
 // ParseMatrix 解析六个逗号分隔的仿射矩阵系数
@@ -919,124 +768,12 @@ func ParseMatrix(s string) (Matrix, error) {
 	return Matrix{v[0], v[1], v[2], v[3], v[4], v[5]}, nil
 }
 
-// Error 格式化语法错误
-// 返回: string 包含字节偏移和原因的错误文本
-func (e *GeometrySyntaxError) Error() string {
-	if e == nil {
-		return "<nil>"
-	}
-	return fmt.Sprintf("geometry syntax at byte %d: %s", e.Offset, e.Message)
-}
-
-// Unwrap 返回语法错误分类
-// 返回: error 文档无效错误
-func (e *GeometrySyntaxError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return ErrInvalid
-}
-
 // ParseGeometry 解析固定布局路径缩写语法并展开为绝对坐标几何，支持F0/F1及M/L/H/V/C/S/Q/A/Z命令
 // 结果Transform为nil，子路径IsFilled与线段IsStroked均为true，Z仅置IsClosed而不追加闭合段
 // 入参: s 可含首部F0/F1的Data或Clip文本
 // 返回: *Geometry 绝对坐标几何, error 带位置的语法错误
 func ParseGeometry(s string) (*Geometry, error) {
 	return parseGeometryLimited(s, nil)
-}
-
-// Bounds 计算直线、贝塞尔曲线、椭圆弧及孤立起点的局部轴对齐边界，空几何返回零矩形
-// 不应用Transform也不计描边宽度，超出浮点表示范围返回ErrLimit
-// 返回: Rect 几何边界, error 错误信息
-func (g *Geometry) Bounds() (Rect, error) {
-	var minX, minY, maxX, maxY float64
-	have := false
-	if g == nil {
-		return Rect{}, fmt.Errorf("%w: nil geometry", ErrInvalid)
-	}
-	update := func(p Point) error {
-		if !finite2(p.X, p.Y) {
-			return fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrLimit)
-		}
-		if !have {
-			minX, minY, maxX, maxY, have = p.X, p.Y, p.X, p.Y, true
-			return nil
-		}
-		minX, minY = math.Min(minX, p.X), math.Min(minY, p.Y)
-		maxX, maxY = math.Max(maxX, p.X), math.Max(maxY, p.Y)
-		return nil
-	}
-	var ctrlBuf [4]Point
-	var arcBuf [8]Point
-	for _, f := range g.Figures {
-		current := f.StartPoint
-		if !finite2(current.X, current.Y) {
-			return Rect{}, fmt.Errorf("%w: non-finite figure coordinate", ErrInvalid)
-		}
-		if err := update(current); err != nil {
-			return Rect{}, err
-		}
-		for _, s := range f.Segments {
-			if !finite2(s.Point.X, s.Point.Y) {
-				return Rect{}, fmt.Errorf("%w: non-finite segment coordinate", ErrInvalid)
-			}
-			if err := update(s.Point); err != nil {
-				return Rect{}, err
-			}
-			switch s.Kind {
-			case GeometryLine:
-			case GeometryQuadratic, GeometryCubic:
-				var controls []Point
-				if s.Kind == GeometryCubic {
-					ctrlBuf[0], ctrlBuf[1], ctrlBuf[2], ctrlBuf[3] = current, s.Control1, s.Control2, s.Point
-					controls = ctrlBuf[:4]
-				} else {
-					ctrlBuf[0], ctrlBuf[1], ctrlBuf[2] = current, s.Control1, s.Point
-					controls = ctrlBuf[:3]
-				}
-				for _, p := range controls {
-					if !finite2(p.X, p.Y) {
-						return Rect{}, fmt.Errorf("%w: non-finite curve coordinate", ErrInvalid)
-					}
-				}
-				for axis := range 2 {
-					roots, count := geometryExtremaArray(controls, axis == 1)
-					for i := range count {
-						t := roots[i]
-						if t > 0 && t < 1 {
-							if err := update(geometryBezier(controls, t)); err != nil {
-								return Rect{}, err
-							}
-						}
-					}
-				}
-			case GeometryArc:
-				extrema, err := geometryArcExtremaInto(arcBuf[:0], current, s)
-				if err != nil {
-					return Rect{}, err
-				}
-				for _, p := range extrema {
-					if err := update(p); err != nil {
-						return Rect{}, err
-					}
-				}
-			default:
-				return Rect{}, fmt.Errorf("%w: unknown geometry segment kind %d", ErrInvalid, s.Kind)
-			}
-			current = s.Point
-		}
-	}
-	r := Rect{minX, minY, maxX - minX, maxY - minY}
-	if r.X+r.Width < maxX {
-		r.Width = math.Nextafter(r.Width, math.Inf(1))
-	}
-	if r.Y+r.Height < maxY {
-		r.Height = math.Nextafter(r.Height, math.Inf(1))
-	}
-	if !finite2(r.Width, r.Height) {
-		return Rect{}, fmt.Errorf("%w: bounds exceed finite float64 range", ErrLimit)
-	}
-	return r, nil
 }
 
 // ParseGeometryXML 解析独立的PathGeometry XML元素并执行标记兼容性预处理，零值或nil上限采用默认值
@@ -1073,54 +810,6 @@ func ParseGeometryXML(ctx context.Context, data []byte, limits *Limits) (*Geomet
 	return parseGeometryElementLimited(root, nil, false, func(int, int) error { return checkContext(ctx) }, nil)
 }
 
-// readContent 在调用方持有阅读器读锁时构建绑定内容和阅读顺序
-// 入参: ctx 取消Context, index 零基固定文档序号, configuration 已校验的内容参数
-// 返回: *DocumentContent 独立内容结果, error 读取、关联、预算或取消错误
-func (r *Reader) readContent(ctx context.Context, index int, configuration ContentOptions) (*DocumentContent, error) {
-	if index < 0 || index >= len(r.documents) {
-		return nil, fmt.Errorf("%w: document index out of range: %d", ErrInvalid, index)
-	}
-	g := contentGraph{document: r.documents[index], options: configuration, context: ctx, bytes: configuration.Limits.MaxBytes, nodes: configuration.Limits.MaxNodes, work: configuration.Limits.MaxWork, glyphs: configuration.Limits.MaxGlyphs}
-	collect, flush := newWarningBuffer(r.warning)
-	pkg := *r.pkg
-	pkg.beforeRead = g.readAllowance
-	pkg.warning = collect
-	g.reader = &Reader{pkg: &pkg, format: r.format, limits: r.limits, warning: collect, sequence: r.sequence, documents: r.documents, pages: r.pages, fixedXML: r.fixedXML}
-	if err := g.charge(0); err != nil {
-		return nil, err
-	}
-	structure, err := g.reader.readDocumentStructureContext(g.context, index)
-	if err != nil {
-		return nil, err
-	}
-	g.structure, g.result.Part = structure, g.document.Part
-	first := 0
-	for _, document := range r.documents[:index] {
-		first += len(document.Pages)
-	}
-	for local := range len(g.document.Pages) {
-		if err := g.loadPage(first + local); err != nil {
-			return nil, err
-		}
-	}
-	if err := g.bindStories(); err != nil {
-		return nil, err
-	}
-	if err := g.readingOrder(); err != nil {
-		return nil, err
-	}
-	if configuration.ResolveGlyphs {
-		if err := g.positionGlyphs(); err != nil {
-			return nil, err
-		}
-	}
-	if err := g.charge(0); err != nil {
-		return nil, err
-	}
-	flush()
-	return &g.result, nil
-}
-
 // contentConfiguration 补齐零值预算并校验内容参数，不修改调用方参数
 // 入参: options 内容参数，nil采用默认值
 // 返回: ContentOptions 独立参数, error 非法参数错误
@@ -1149,197 +838,6 @@ func contentConfiguration(options *ContentOptions) (ContentOptions, error) {
 		return ContentOptions{}, fmt.Errorf("%w: content options", ErrInvalid)
 	}
 	return configuration, nil
-}
-
-// charge 检查取消并扣除整次处理的关联及遍历工作预算
-// 入参: count 待处理的操作数量
-// 返回: error 取消或预算不足错误
-func (g *contentGraph) charge(count uint64) error {
-	if err := checkContext(g.context); err != nil {
-		return err
-	}
-	if count > g.work {
-		return fmt.Errorf("%w: content work budget", ErrLimit)
-	}
-	g.work -= count
-	return nil
-}
-
-// node 扣除索引、绑定或输出节点预算，不把多次引用展开视为免费操作
-// 返回: error 取消或节点预算不足错误
-func (g *contentGraph) node() error {
-	if err := g.charge(1); err != nil {
-		return err
-	}
-	if g.nodes == 0 {
-		return fmt.Errorf("%w: content node budget", ErrLimit)
-	}
-	g.nodes--
-	return nil
-}
-
-// readAllowance 在解压前计入每次逻辑部件读取，并将实际解压上限收紧到已计费的声明尺寸
-// 入参: key 逻辑部件键, size 声明解压量, limit 原读取上限
-// 返回: int64 实际读取上限, error 取消或字节预算错误
-func (g *contentGraph) readAllowance(key string, size uint64, limit int64) (int64, error) {
-	if err := g.charge(1); err != nil {
-		return 0, err
-	}
-	if size > uint64(g.bytes) {
-		return 0, fmt.Errorf("%w: content part %s exceeds byte budget", ErrLimit, key)
-	}
-	g.bytes -= int64(size)
-	return min(limit, int64(size)), nil
-}
-
-// positionGlyphs 为实际阅读条目解析字形位置，共用渲染字体后端但不绘制或导出字体程序
-// 返回: error 字体、定位、资源或取消错误
-func (g *contentGraph) positionGlyphs() error {
-	fonts := fontCache{pkg: g.reader.pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: g.options.Limits.MaxBytes, maxFaces: g.options.Limits.MaxFonts}
-	for index := range g.result.Items {
-		if err := g.charge(1); err != nil {
-			return err
-		}
-		item := &g.result.Items[index]
-		glyphs, ok := item.Element.(*Glyphs)
-		if !ok {
-			continue
-		}
-		count, err := glyphRunCount(glyphs, min(g.glyphs, g.nodes))
-		if err != nil {
-			return &PartError{Part: item.Part, Element: "Glyphs", Err: err}
-		}
-		font, err := fonts.load(glyphs)
-		if err != nil {
-			return err
-		}
-		yMax := font.glyphYMax
-		if fontIsBitmapOnly(font.face) {
-			yMax = g.bitmapGlyphYMax(font, glyphs, item.Transform)
-		}
-		run, err := resolveGlyphRunWithStep(glyphs, font.metrics, font.glyphIndex, yMax, count, func() error { return g.charge(1) })
-		if err != nil {
-			return &PartError{Part: item.Part, Element: "Glyphs", Err: err}
-		}
-		g.glyphs -= count
-		positions := make([]GlyphPosition, 0, count)
-		for _, glyph := range run.glyphs {
-			if err := g.node(); err != nil {
-				return err
-			}
-			position, err := contentGlyphPosition(glyph, item.Transform, run.rtl, run.sideways)
-			if err != nil {
-				return &PartError{Part: item.Part, Element: "Glyphs", Err: err}
-			}
-			positions = append(positions, position)
-		}
-		item.Glyphs = positions
-	}
-	return nil
-}
-
-// bitmapGlyphYMax 为纯位图字体按方向选择strike并提取设计单位字形顶部坐标，缺失度量时安全回退
-// 入参: font 字体访问器, glyphs 字形元素, transform 元素有效页面变换
-// 返回: func(uint16) (float64, error) 字形顶部查询回调
-func (g *contentGraph) bitmapGlyphYMax(font *fontSource, glyphs *Glyphs, transform Matrix) func(uint16) (float64, error) {
-	ready := false
-	hasSelection := false
-	var selection fontBitmapSelection
-	fallback := float64(font.metrics.hhea.ascender)
-	return func(gid uint16) (float64, error) {
-		if gid >= font.metrics.numGlyphs {
-			return 0, fmt.Errorf("%w: font glyph index %d", ErrInvalid, gid)
-		}
-		if err := g.charge(0); err != nil {
-			return 0, err
-		}
-		if !ready {
-			ready = true
-			x, y := fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D)
-			if glyphs.IsSideways {
-				x, y = y, x
-			}
-			x, y = x*glyphs.FontRenderingEmSize, y*glyphs.FontRenderingEmSize
-			if finite2(x, y) && x > 0 && y > 0 {
-				px, py := math.Round(x), math.Round(y)
-				if px >= 1 && py >= 1 && px <= 255 && py <= 255 && math.Abs(x-px) <= 1e-9 && math.Abs(y-py) <= 1e-9 {
-					selected, present, err := font.selectBitmapStrikeWithWork(uint16(px), uint16(py), glyphs.IsSideways, g.charge)
-					if err != nil {
-						if fontBitmapRetry(err) {
-							return 0, err
-						}
-					} else if present {
-						selection, hasSelection = selected, true
-					}
-				}
-			}
-			if !hasSelection {
-				if err := font.loadBitmaps(g.charge); err != nil {
-					if fontBitmapRetry(err) {
-						return 0, err
-					}
-				} else if font.bitmaps != nil && len(font.bitmaps.strikes) != 0 {
-					if err := g.charge(uint64(len(font.bitmaps.strikes))); err != nil {
-						return 0, err
-					}
-					wantFlag := uint8(fontBitmapFlagHorizontal)
-					if glyphs.IsSideways {
-						wantFlag = fontBitmapFlagVertical
-					}
-					best, bestDist := -1, math.Inf(1)
-					hasTarget := finite2(x, y) && x > 0 && y > 0
-					for _, matchDirection := range []bool{true, false} {
-						for i, candidate := range font.bitmaps.strikes {
-							if candidate.ppemX == 0 || candidate.ppemY == 0 {
-								continue
-							}
-							if matchDirection && candidate.flags&wantFlag == 0 {
-								continue
-							}
-							dist := 0.0
-							if hasTarget {
-								dist = fastHypot(float64(candidate.ppemX)-x, float64(candidate.ppemY)-y)
-							}
-							if best < 0 || dist < bestDist {
-								best, bestDist = i, dist
-							}
-						}
-						if best >= 0 {
-							break
-						}
-					}
-					if best >= 0 {
-						strike := font.bitmaps.strikes[best]
-						selection = fontBitmapSelection{strike: best, ppemX: strike.ppemX, ppemY: strike.ppemY, scaleX: 1, scaleY: 1}
-						hasSelection = true
-					}
-				}
-			}
-		}
-		if !hasSelection || font.bitmaps == nil {
-			return fallback, nil
-		}
-		strike := &font.bitmaps.strikes[selection.strike]
-		index := sort.Search(len(strike.entries), func(i int) bool { return strike.entries[i].gid >= gid })
-		if index == len(strike.entries) || strike.entries[index].gid != gid {
-			return fallback, nil
-		}
-		entry := strike.entries[index]
-		if !entry.fixed && entry.start == entry.end {
-			return 0, nil
-		}
-		metrics, _, err := strike.imageMetrics(entry, font.bitmaps.data[entry.start:entry.end])
-		if err != nil {
-			return fallback, nil
-		}
-		if metrics.hasHorizontal && selection.ppemY != 0 {
-			return math.Round(float64(metrics.horizontal.bearingY)*selection.scaleY) * float64(font.metrics.unitsPerEm) / float64(selection.ppemY), nil
-		}
-		if metrics.hasVertical && selection.ppemY != 0 {
-			return fallback - math.Round(float64(metrics.vertical.bearingY)*selection.scaleY)*float64(font.metrics.unitsPerEm)/float64(selection.ppemY), nil
-		}
-		return fallback, nil
-	}
 }
 
 // contentGlyphPosition 按书写方向将局部定位结果映射到有效页面坐标，并保留局部原点与竖排垂直基线偏移
@@ -1380,244 +878,6 @@ func caretHexDigit(c byte) (byte, bool) {
 	return byte(n), true
 }
 
-// element 标记画布为绘制元素
-func (*Canvas) element() {}
-
-// element 标记路径为绘制元素
-func (*Path) element() {}
-
-// element 标记字形序列为绘制元素
-func (*Glyphs) element() {}
-
-// readingOrder 采用明确选择的页面或故事顺序，并按标记顺序追加所有尚未引用的页面内容
-// 返回: error 名称索引或资源错误
-func (g *contentGraph) readingOrder() error {
-	if g.options.Order == ReadingStory {
-		for _, story := range g.result.Stories {
-			for _, fragment := range story.Fragments {
-				if err := g.emitContent(fragment.Content, fragment, 0); err != nil {
-					return err
-				}
-			}
-		}
-	} else {
-		for _, page := range g.pages {
-			for _, fragment := range page.fragments {
-				if err := g.emitContent(fragment.Content, fragment, 0); err != nil {
-					return err
-				}
-			}
-			if err := g.emitUnreferenced(page); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	for _, page := range g.pages {
-		if err := g.emitUnreferenced(page); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// emitContent 按语义树声明顺序输出列表标记和命名元素，重复的作者引用保留为重复内容
-// 入参: nodes 绑定节点, fragment 来源片段, depth 当前深度
-// 返回: error 引用、深度或资源错误
-func (g *contentGraph) emitContent(nodes []ContentNode, fragment ContentFragment, depth int) error {
-	if depth >= g.reader.limits.MaxXMLDepth {
-		return fmt.Errorf("%w: reading order depth", ErrLimit)
-	}
-	for _, node := range nodes {
-		if err := g.charge(1); err != nil {
-			return err
-		}
-		for _, references := range [][]ContentReference{node.Markers, node.References} {
-			for _, reference := range references {
-				if err := g.emitReference(reference, fragment); err != nil {
-					return err
-				}
-			}
-		}
-		if len(node.Children) != 0 {
-			if err := g.emitContent(node.Children, fragment, depth+1); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// emitReference 展开命名画布的标记顺序子内容，已输出标记只用于未引用内容的追加，不消除显式重复引用
-// 入参: reference 已绑定引用, fragment 来源片段
-// 返回: error 预算或取消错误
-func (g *contentGraph) emitReference(reference ContentReference, fragment ContentFragment) error {
-	page := g.pages[reference.Page-g.pages[0].number]
-	span := page.names[reference.Name]
-	for index := span.first; index < span.last; index++ {
-		if err := g.node(); err != nil {
-			return err
-		}
-		item := page.items[index]
-		item.StoryName, item.FragmentName, item.FragmentType = fragment.StoryName, fragment.FragmentName, fragment.Type
-		g.result.Items = append(g.result.Items, item)
-		page.seen[index] = true
-	}
-	return nil
-}
-
-// emitUnreferenced 按页内标记顺序追加未被作者引用覆盖的元素，不因缺少结构标记丢弃内容
-// 入参: page 页面索引
-// 返回: error 资源或取消错误
-func (g *contentGraph) emitUnreferenced(page *contentPage) error {
-	for index, item := range page.items {
-		if err := g.charge(1); err != nil {
-			return err
-		}
-		if !page.seen[index] {
-			if err := g.node(); err != nil {
-				return err
-			}
-			g.result.Items = append(g.result.Items, item)
-			page.seen[index] = true
-		}
-	}
-	return nil
-}
-
-// loadPage 读取完整页面和片段并建立独立内容索引，不用几何位置重排文字
-// 入参: number 全局零基页号
-// 返回: error 页面、索引或片段绑定错误
-func (g *contentGraph) loadPage(number int) error {
-	if err := g.node(); err != nil {
-		return err
-	}
-	page, err := g.reader.readPageHeader(number, nil, g.context)
-	if err != nil {
-		return err
-	}
-	page, err = g.reader.readPageSceneContentMode(page, true, true, nil, g.context)
-	if err != nil {
-		return err
-	}
-	index := &contentPage{page: page, number: number, names: make(map[string]contentRange), extras: make(map[string]contentSource)}
-	for _, element := range page.Elements {
-		if err := g.indexElement(index, element, IdentityMatrix(), page.Language, nil, false, 0); err != nil {
-			return err
-		}
-	}
-	if page.Name != "" {
-		index.names[page.Name] = contentRange{0, len(index.items)}
-	}
-	if err := g.indexSources(index, page.root, IdentityMatrix(), page.Language, nil, false, 0); err != nil {
-		return err
-	}
-	fragments, err := g.reader.readStoryFragmentsContext(g.context, number)
-	if err != nil {
-		return err
-	}
-	if fragments != nil {
-		for _, fragment := range fragments.Fragments {
-			content, err := g.bindContent(index, fragment.Content, 0)
-			if err != nil {
-				return &PartError{Part: fragments.Part, Element: "StoryFragment", Err: err}
-			}
-			index.fragments = append(index.fragments, ContentFragment{Page: number, Part: fragments.Part, StoryName: fragment.StoryName, FragmentName: fragment.FragmentName, Type: fragment.Type, BreakBefore: fragment.BreakBefore, BreakAfter: fragment.BreakAfter, Content: content})
-		}
-	}
-	index.seen = make([]bool, len(index.items))
-	g.pages = append(g.pages, index)
-	g.result.Pages = append(g.result.Pages, ContentPage{Page: number, Part: page.Part, Fragments: index.fragments})
-	g.result.Diagnostics = append(g.result.Diagnostics, page.Diagnostics...)
-	return nil
-}
-
-// indexElement 保存绘制元素的有效语言、链接和变换，画布及其子元素保持声明顺序
-// 入参: page 页面索引, element 绘制元素, transform 祖先变换, language 有效语言, link 祖先链接, visual 是否为视觉源, depth 当前深度
-// 返回: error 上限、变换或元素错误
-func (g *contentGraph) indexElement(page *contentPage, element Element, transform Matrix, language string, link *string, visual bool, depth int) error {
-	if depth >= g.reader.limits.MaxXMLDepth {
-		return fmt.Errorf("%w: content visual depth", ErrLimit)
-	}
-	if err := g.node(); err != nil {
-		return err
-	}
-	properties := contentProperties(element)
-	if properties == nil {
-		return fmt.Errorf("%w: content visual element", ErrInvalid)
-	}
-	if properties.RenderTransform != nil {
-		transform = strokePathCompose(transform, *properties.RenderTransform)
-		if !geometryFillMatrixFinite(transform) {
-			return fmt.Errorf("%w: content transform range", ErrLimit)
-		}
-	}
-	if properties.Language != nil {
-		language = *properties.Language
-	}
-	if properties.NavigateURI != nil {
-		link = properties.NavigateURI
-	}
-	start := len(page.items)
-	page.items = append(page.items, ContentItem{Page: page.number, Part: page.page.Part, Element: element, Transform: transform, Language: language, NavigateURI: link, VisualSource: visual})
-	if canvas, ok := element.(*Canvas); ok {
-		for _, child := range canvas.Elements {
-			if err := g.indexElement(page, child, transform, language, link, visual, depth+1); err != nil {
-				return err
-			}
-		}
-	}
-	rangeValue := contentRange{start, len(page.items)}
-	if properties.Name != "" && strings.EqualFold(properties.Part, page.page.Part) {
-		page.names[properties.Name] = rangeValue
-	}
-	return nil
-}
-
-// indexSources 为作者可能引用的页内视觉源建立一次性名称索引，避免每个引用重新扫描整个视觉图
-// 入参: page 页面索引, node 原始页内节点, transform 祖先变换, language 有效语言, link 祖先链接, visual 是否为定义源, depth 当前深度
-// 返回: error 取消、深度、变换或预算错误
-func (g *contentGraph) indexSources(page *contentPage, node *xmlElement, transform Matrix, language string, link *string, visual bool, depth int) error {
-	if err := g.charge(1); err != nil {
-		return err
-	}
-	if depth >= g.reader.limits.MaxXMLDepth {
-		return fmt.Errorf("%w: content source depth", ErrLimit)
-	}
-	if node.Name.Local == "ResourceDictionary" || node.Name.Local == "VisualBrush.Visual" {
-		transform, link, visual = IdentityMatrix(), nil, true
-	}
-	if element := page.page.visuals[node]; element != nil {
-		properties := contentProperties(element)
-		if properties != nil {
-			if visual && properties.Name != "" && strings.EqualFold(properties.Part, page.page.Part) {
-				if err := g.node(); err != nil {
-					return err
-				}
-				page.extras[properties.Name] = contentSource{element, transform, language, link}
-			}
-			if properties.RenderTransform != nil {
-				transform = strokePathCompose(transform, *properties.RenderTransform)
-				if !geometryFillMatrixFinite(transform) {
-					return fmt.Errorf("%w: content source transform range", ErrLimit)
-				}
-			}
-			if properties.Language != nil {
-				language = *properties.Language
-			}
-			if properties.NavigateURI != nil {
-				link = properties.NavigateURI
-			}
-		}
-	}
-	for _, child := range node.Children {
-		if err := g.indexSources(page, child, transform, language, link, visual, depth+1); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // contentProperties 返回绘制元素的局部属性指针
 // 入参: element 绘制元素
 // 返回: *ElementProperties 局部属性，未知或空元素返回nil
@@ -1635,240 +895,6 @@ func contentProperties(element Element) *ElementProperties {
 		if element != nil {
 			return &element.ElementProperties
 		}
-	}
-	return nil
-}
-
-// reference 绑定本页名称，显式引用视觉画刷子内容时保留该合法但不推荐的来源
-// 入参: page 页面索引, name 规范化名称
-// 返回: ContentReference 绑定目标, error 缺少目标或索引错误
-func (g *contentGraph) reference(page *contentPage, name string) (ContentReference, error) {
-	if err := g.charge(1); err != nil {
-		return ContentReference{}, err
-	}
-	if _, exists := page.names[name]; !exists {
-		source, exists := page.extras[name]
-		if !exists {
-			return ContentReference{}, fmt.Errorf("%w: named element %q is absent from page %s", ErrInvalid, name, page.page.Part)
-		}
-		if err := g.indexElement(page, source.element, source.transform, source.language, source.link, true, 0); err != nil {
-			return ContentReference{}, err
-		}
-		g.result.Diagnostics = append(g.result.Diagnostics, Diagnostic{Part: page.page.Part, Element: "NamedElement", Attribute: "NameReference", Message: "document structure explicitly references visual-brush content"})
-	}
-	return ContentReference{Page: page.number, Part: page.page.Part, Name: name}, nil
-}
-
-// bindContent 将语义树中的命名元素和标记绑定到真实页面，保留空单元格及原始节点顺序
-// 入参: page 页面索引, source 原始语义节点, depth 当前深度
-// 返回: []ContentNode 独立绑定节点, error 名称、深度或预算错误
-func (g *contentGraph) bindContent(page *contentPage, source []ContentStructure, depth int) ([]ContentNode, error) {
-	if depth >= g.reader.limits.MaxXMLDepth {
-		return nil, fmt.Errorf("%w: bound content depth", ErrLimit)
-	}
-	var result []ContentNode
-	for _, node := range source {
-		if err := g.node(); err != nil {
-			return nil, err
-		}
-		value := ContentNode{Kind: node.Kind, RowSpan: node.RowSpan, ColumnSpan: node.ColumnSpan, Segments: []ContentSegment{{Page: page.number, RowSpan: node.RowSpan, ColumnSpan: node.ColumnSpan}}}
-		if node.Kind == StructureNamedElement {
-			reference, err := g.reference(page, node.NameReference)
-			if err != nil {
-				return nil, err
-			}
-			value.References = []ContentReference{reference}
-		}
-		if node.Marker != nil {
-			reference, err := g.reference(page, *node.Marker)
-			if err != nil {
-				return nil, err
-			}
-			value.Markers = []ContentReference{reference}
-		}
-		if len(node.Children) != 0 {
-			children, err := g.bindContent(page, node.Children, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			value.Children = children
-		}
-		result = append(result, value)
-	}
-	return result, nil
-}
-
-// bindStories 按作者的片段引用顺序绑定故事，允许从后页返回前页的另一片段
-// 返回: error 缺少、歧义或预算错误
-func (g *contentGraph) bindStories() error {
-	known := make(map[string]map[string]bool)
-	if g.structure != nil {
-		for _, story := range g.structure.Stories {
-			if err := g.node(); err != nil {
-				return err
-			}
-			known[story.Name] = nil
-		}
-	}
-	locations := make(map[contentFragmentKey]*ContentFragment)
-	for local, page := range g.pages {
-		for index := range page.fragments {
-			if err := g.node(); err != nil {
-				return err
-			}
-			fragment := &page.fragments[index]
-			if fragment.StoryName == nil {
-				continue
-			}
-			fragmentNames, defined := known[*fragment.StoryName]
-			if !defined {
-				return &PartError{Part: fragment.Part, Element: "StoryFragment", Err: fmt.Errorf("%w: story %q is not defined in its fixed document", ErrInvalid, *fragment.StoryName)}
-			}
-			key := contentFragmentKey{page: local, story: *fragment.StoryName}
-			if _, exists := locations[key]; exists {
-				locations[key] = nil
-			} else {
-				locations[key] = fragment
-			}
-			if fragment.FragmentName != nil {
-				key.named, key.name = true, *fragment.FragmentName
-				if fragmentNames[key.name] {
-					return &PartError{Part: fragment.Part, Element: "StoryFragment", Err: fmt.Errorf("%w: duplicate fragment name %q in story %q", ErrInvalid, key.name, key.story)}
-				}
-				if err := g.node(); err != nil {
-					return err
-				}
-				if fragmentNames == nil {
-					fragmentNames = make(map[string]bool)
-					known[key.story] = fragmentNames
-				}
-				fragmentNames[key.name] = true
-				locations[key] = fragment
-			}
-		}
-	}
-	if g.structure == nil {
-		return nil
-	}
-	for _, story := range g.structure.Stories {
-		if err := g.node(); err != nil {
-			return err
-		}
-		result := ContentStory{Name: story.Name}
-		previousBreak := true
-		for _, reference := range story.Fragments {
-			if err := g.node(); err != nil {
-				return err
-			}
-			key := contentFragmentKey{page: reference.PageNumber - 1, story: story.Name}
-			if reference.FragmentName != nil {
-				key.named, key.name = true, *reference.FragmentName
-			}
-			candidate := locations[key]
-			if candidate == nil {
-				return &PartError{Part: g.structure.Part, Element: "StoryFragmentReference", Err: fmt.Errorf("%w: story %q page %d does not identify exactly one fragment", ErrInvalid, story.Name, reference.PageNumber)}
-			}
-			fragment := *candidate
-			result.Fragments = append(result.Fragments, fragment)
-			content, err := g.cloneContent(fragment.Content, 0)
-			if err != nil {
-				return err
-			}
-			if previousBreak || fragment.BreakBefore {
-				result.Content = append(result.Content, content...)
-			} else if err := g.mergeContent(&result.Content, content, 0); err != nil {
-				return err
-			}
-			previousBreak = fragment.BreakAfter
-		}
-		g.result.Stories = append(g.result.Stories, result)
-	}
-	return nil
-}
-
-// cloneContent 为合并建立独占语义树，不修改页面片段或重用缓存中的子切片
-// 入参: source 绑定节点, depth 当前深度
-// 返回: []ContentNode 独立节点, error 深度或资源错误
-func (g *contentGraph) cloneContent(source []ContentNode, depth int) ([]ContentNode, error) {
-	if depth >= g.reader.limits.MaxXMLDepth {
-		return nil, fmt.Errorf("%w: content copy depth", ErrLimit)
-	}
-	var result []ContentNode
-	for _, node := range source {
-		if err := g.node(); err != nil {
-			return nil, err
-		}
-		value := node
-		value.References = append([]ContentReference(nil), node.References...)
-		value.Markers = append([]ContentReference(nil), node.Markers...)
-		value.Segments = append([]ContentSegment(nil), node.Segments...)
-		if len(node.Children) != 0 {
-			children, err := g.cloneContent(node.Children, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			value.Children = children
-		}
-		result = append(result, value)
-	}
-	return result, nil
-}
-
-// mergeContent 按首尾同名结构逐层续接，命名元素保持独立引用，不按页位置猜测边界
-// 入参: previous 已独占的前段, next 已独占的后段, depth 当前深度
-// 返回: error 续接深度或资源错误
-func (g *contentGraph) mergeContent(previous *[]ContentNode, next []ContentNode, depth int) error {
-	if err := g.charge(1); err != nil {
-		return err
-	}
-	if depth >= g.reader.limits.MaxXMLDepth {
-		return fmt.Errorf("%w: content continuation depth", ErrLimit)
-	}
-	if len(*previous) == 0 || len(next) == 0 {
-		*previous = append(*previous, next...)
-		return nil
-	}
-	left := &(*previous)[len(*previous)-1]
-	right := next[0]
-	if left.Kind != right.Kind || left.Kind == StructureNamedElement {
-		*previous = append(*previous, next...)
-		return nil
-	}
-	if err := g.mergeNode(left, right, depth); err != nil {
-		return err
-	}
-	*previous = append(*previous, next[1:]...)
-	return nil
-}
-
-// mergeNode 续接匹配的语义节点并保留各段原始属性，表格行按单元格位置对应合并
-// 入参: left 独占的前节点, right 独占的后节点, depth 当前深度
-// 返回: error 深度或资源错误
-func (g *contentGraph) mergeNode(left *ContentNode, right ContentNode, depth int) error {
-	if err := g.charge(1); err != nil {
-		return err
-	}
-	if depth >= g.reader.limits.MaxXMLDepth {
-		return fmt.Errorf("%w: content node continuation depth", ErrLimit)
-	}
-	left.Segments = append(left.Segments, right.Segments...)
-	left.Markers = append(left.Markers, right.Markers...)
-	if left.Kind == StructureCell && (left.RowSpan != right.RowSpan || left.ColumnSpan != right.ColumnSpan) {
-		g.result.Diagnostics = append(g.result.Diagnostics, Diagnostic{Element: "TableCellStructure", Message: "continuing cell spans differ; per-fragment attributes retained"})
-	}
-	if left.Kind != StructureRow {
-		return g.mergeContent(&left.Children, right.Children, depth+1)
-	}
-	if len(left.Children) != len(right.Children) {
-		g.result.Diagnostics = append(g.result.Diagnostics, Diagnostic{Element: "TableRowStructure", Message: "continuing row cell counts differ; unmatched cells retained"})
-	}
-	for index := 0; index < min(len(left.Children), len(right.Children)); index++ {
-		if err := g.mergeNode(&left.Children[index], right.Children[index], depth+1); err != nil {
-			return err
-		}
-	}
-	if len(right.Children) > len(left.Children) {
-		left.Children = append(left.Children, right.Children[len(left.Children):]...)
 	}
 	return nil
 }
@@ -2638,247 +1664,31 @@ func finite1(a float64) bool {
 }
 
 // finite2 判断两个浮点数是否均为有限实数
-// 入参: a, b 浮点数
+// 入参: a/b 浮点数
 // 返回: bool 均为有限实数时为真
 func finite2(a, b float64) bool {
 	return (a-a)+(b-b) == 0
 }
 
 // finite3 判断三个浮点数是否均为有限实数
-// 入参: a, b, c 浮点数
+// 入参: a/b/c 浮点数
 // 返回: bool 均为有限实数时为真
 func finite3(a, b, c float64) bool {
 	return (a-a)+(b-b)+(c-c) == 0
 }
 
 // finite4 判断四个浮点数是否均为有限实数
-// 入参: a, b, c, d 浮点数
+// 入参: a/b/c/d 浮点数
 // 返回: bool 均为有限实数时为真
 func finite4(a, b, c, d float64) bool {
 	return (a-a)+(b-b)+(c-c)+(d-d) == 0
 }
 
 // finite6 判断六个浮点数是否均为有限实数
-// 入参: a, b, c, d, e, f 浮点数
+// 入参: a/b/c/d/e/f 浮点数
 // 返回: bool 均为有限实数时为真
 func finite6(a, b, c, d, e, f float64) bool {
 	return (a-a)+(b-b)+(c-c)+(d-d)+(e-e)+(f-f) == 0
-}
-
-// peek 查看当前字节
-// 返回: byte 当前字节，结束时返回零
-func (p *geometryScanner) peek() byte {
-	if p.pos == len(p.text) {
-		return 0
-	}
-	return p.text[p.pos]
-}
-
-// fail 记录首个错误
-// 入参: message 错误原因
-func (p *geometryScanner) fail(message string) {
-	if p.err == nil {
-		p.err = &GeometrySyntaxError{p.pos, message}
-	}
-}
-
-// space 跳过XML空白
-// 返回: bool 是否消费至少一个空格、制表符或换行符
-func (p *geometryScanner) space() bool {
-	start := p.pos
-	for p.pos < len(p.text) {
-		switch p.text[p.pos] {
-		case ' ', '\t', '\r', '\n':
-			p.pos++
-		default:
-			return p.pos != start
-		}
-	}
-	return p.pos != start
-}
-
-// separator 消费指定分隔符，缺失时记录错误
-// 入参: kind 逗号或必需空白
-func (p *geometryScanner) separator(kind byte) {
-	if p.err != nil {
-		return
-	}
-	space := p.space()
-	if kind == ' ' {
-		if !space {
-			p.fail("expected whitespace between parameters")
-		}
-		return
-	}
-	if p.peek() != ',' {
-		p.fail("expected comma between coordinates")
-		return
-	}
-	p.pos++
-	p.space()
-}
-
-// flag 消费单字符布尔标志，其他字符记录错误
-// 返回: byte 标志值0或1
-func (p *geometryScanner) flag() byte {
-	if p.err != nil {
-		return 0
-	}
-	b := p.peek()
-	if b != '0' && b != '1' {
-		p.fail("expected flag 0 or 1")
-		return 0
-	}
-	p.pos++
-	return b - '0'
-}
-
-// number 消费规范实数，禁止尾随小数点、十六进制及非数值字面量，单遍执行Clinger 0-ULP精确解析
-// 返回: float64 有限实数，失败时记录错误
-func (p *geometryScanner) number() float64 {
-	if p.err != nil {
-		return 0
-	}
-	text := p.text
-	n := len(text)
-	start := p.pos
-	i := start
-	neg := false
-	if i < n && (text[i] == '+' || text[i] == '-') {
-		neg = text[i] == '-'
-		i++
-	}
-	var mant uint64
-	sigDigits := 0
-	exp10 := 0
-	fastOK := true
-	intStart := i
-	for i < n && text[i] >= '0' && text[i] <= '9' {
-		d := uint64(text[i] - '0')
-		if fastOK {
-			if sigDigits == 0 {
-				if d != 0 {
-					mant = d
-					sigDigits = 1
-				}
-			} else if sigDigits < 15 {
-				mant = mant*10 + d
-				sigDigits++
-			} else if d == 0 {
-				exp10++
-			} else {
-				fastOK = false
-			}
-		}
-		i++
-	}
-	digits := i > intStart
-	if i < n && text[i] == '.' {
-		i++
-		fracStart := i
-		for i < n && text[i] >= '0' && text[i] <= '9' {
-			d := uint64(text[i] - '0')
-			if fastOK {
-				if sigDigits == 0 {
-					if d != 0 {
-						mant = d
-						sigDigits = 1
-					}
-					exp10--
-				} else if sigDigits < 15 {
-					mant = mant*10 + d
-					sigDigits++
-					exp10--
-				} else if d != 0 {
-					fastOK = false
-				}
-			}
-			i++
-		}
-		if i == fracStart {
-			p.pos = i
-			p.fail("decimal point must be followed by digits")
-			return 0
-		}
-	} else if !digits {
-		p.pos = i
-		p.fail("expected decimal number")
-		return 0
-	}
-	if i < n && (text[i] == 'e' || text[i] == 'E') {
-		i++
-		expNeg := false
-		if i < n && (text[i] == '+' || text[i] == '-') {
-			expNeg = text[i] == '-'
-			i++
-		}
-		expStart := i
-		expVal := 0
-		for i < n && text[i] >= '0' && text[i] <= '9' {
-			if expVal < 10000 {
-				expVal = expVal*10 + int(text[i]-'0')
-			}
-			if expVal >= 10000 {
-				fastOK = false
-			}
-			i++
-		}
-		if i == expStart {
-			p.pos = i
-			p.fail("exponent must contain digits")
-			return 0
-		}
-		if expNeg {
-			exp10 -= expVal
-		} else {
-			exp10 += expVal
-		}
-	}
-	p.pos = i
-	if fastOK {
-		if mant == 0 {
-			if neg {
-				return math.Copysign(0, -1)
-			}
-			return 0
-		}
-		if exp10 == 0 {
-			v := float64(mant)
-			if neg {
-				return -v
-			}
-			return v
-		}
-		if exp10 > 0 && exp10 <= 22 {
-			v := float64(mant) * pow10Exact[exp10]
-			if neg {
-				return -v
-			}
-			return v
-		}
-		if exp10 < 0 && exp10 >= -22 {
-			v := float64(mant) / pow10Exact[-exp10]
-			if neg {
-				return -v
-			}
-			return v
-		}
-	}
-	v, err := parseDecimalFloat64Slow(text[start:i])
-	if err != nil || !finite1(v) {
-		p.fail("number exceeds finite float64 range")
-	}
-	return v
-}
-
-// digits 消费十进制数字
-// 返回: bool 是否至少消费一位数字
-func (p *geometryScanner) digits() bool {
-	start := p.pos
-	for p.peek() >= '0' && p.peek() <= '9' {
-		p.pos++
-	}
-	return p.pos != start
 }
 
 // geometryFillEdges 按几何与设备变换将填充子路径细分展开为有向设备边，隐式闭合各填充轮廓
@@ -2994,168 +1804,6 @@ func geometryFillPoint(m Matrix, p Point) (Point, error) {
 		return Point{}, fmt.Errorf("%w: fill coordinate overflow", ErrLimit)
 	}
 	return q, nil
-}
-
-// edge 添加非退化有向边，分配前检查调用者给定的边数预算
-// 入参: start 设备空间起点, end 设备空间终点
-// 返回: error 边数预算错误
-func (b *geometryFillBuilder) edge(start, end Point) error {
-	if start == end {
-		return nil
-	}
-	if len(b.edges) >= b.maxEdges {
-		return fmt.Errorf("%w: fill edge budget exceeded", ErrLimit)
-	}
-	b.edges = append(b.edges, geometryEdge{start, end})
-	return nil
-}
-
-// bezier 以控制多边形与同参数弦的偏差上界细分，保留闭环及共线回折
-// 入参: points 设备空间控制点, n 控制点数量, depth 当前细分深度
-// 返回: error 边数、细分或精度预算错误
-func (b *geometryFillBuilder) bezier(points [4]Point, n, depth int) error {
-	flat := true
-	for i := 1; i < n-1; i++ {
-		t := float64(i) / float64(n-1)
-		chord := points[0]
-		if points[0] != points[n-1] {
-			chord = Point{geometryLinearCombination(0, 1-t, points[0].X, t, points[n-1].X), geometryLinearCombination(0, 1-t, points[0].Y, t, points[n-1].Y)}
-		}
-		if fastHypot(points[i].X-chord.X, points[i].Y-chord.Y) > b.tolerance {
-			flat = false
-			break
-		}
-	}
-	if flat {
-		return b.edge(points[0], points[n-1])
-	}
-	if depth >= 64 || b.splits >= b.maxEdges {
-		return fmt.Errorf("%w: fill curve subdivision budget exceeded", ErrLimit)
-	}
-	b.splits++
-	work, left, right := points, [4]Point{}, [4]Point{}
-	left[0], right[n-1] = points[0], points[n-1]
-	for level := 1; level < n; level++ {
-		for i := 0; i < n-level; i++ {
-			work[i] = Point{geometryHalfDifference(work[i].X, -work[i+1].X), geometryHalfDifference(work[i].Y, -work[i+1].Y)}
-		}
-		left[level], right[n-level-1] = work[0], work[n-level-1]
-	}
-	if err := b.bezier(left, n, depth+1); err != nil {
-		return err
-	}
-	return b.bezier(right, n, depth+1)
-}
-
-// arc 按端点参数方程与设备空间误差界将椭圆弧细分为有向线段
-// 入参: start 局部起点, s 弧参数, m 设备变换, first 设备起点, last 设备终点
-// 返回: error 数值表示或边数预算错误
-func (b *geometryFillBuilder) arc(start Point, s GeometrySegment, m Matrix, first, last Point) error {
-	if start == s.Point {
-		return nil
-	}
-	if s.RadiusX == 0 || s.RadiusY == 0 {
-		return b.edge(first, last)
-	}
-	if m.A == 0 && m.B == 0 && m.C == 0 && m.D == 0 {
-		return nil
-	}
-	if max(math.Abs(start.X), math.Abs(start.Y), math.Abs(s.Point.X), math.Abs(s.Point.Y), s.RadiusX, s.RadiusY) < 0x1p-500 {
-		start = Point{math.Ldexp(start.X, 512), math.Ldexp(start.Y, 512)}
-		s.Point = Point{math.Ldexp(s.Point.X, 512), math.Ldexp(s.Point.Y, 512)}
-		s.RadiusX, s.RadiusY = math.Ldexp(s.RadiusX, 512), math.Ldexp(s.RadiusY, 512)
-		m.A, m.B, m.C, m.D = math.Ldexp(m.A, -512), math.Ldexp(m.B, -512), math.Ldexp(m.C, -512), math.Ldexp(m.D, -512)
-		return b.arc(start, s, m, first, last)
-	}
-	rx, ry := s.RadiusX, s.RadiusY
-	sin, cos := geometryArcRotation(s.RotationAngle)
-	dx, dy := geometryHalfDifference(start.X, s.Point.X), geometryHalfDifference(start.Y, s.Point.Y)
-	chordExponent := 0
-	if dx == 0 && dy == 0 {
-		dx, dy = math.Ldexp(start.X-s.Point.X, 512)/2, math.Ldexp(start.Y-s.Point.Y, 512)/2
-		chordExponent = -512
-	}
-	x, y := geometryLinearCombination(0, cos, dx, sin, dy), geometryLinearCombination(0, -sin, dx, cos, dy)
-	if !finite2(x, y) {
-		return fmt.Errorf("%w: fill arc chord overflow", ErrLimit)
-	}
-	u, v, norm, exponent := geometryArcRatios(x, rx, y, ry)
-	if !finite3(u, v, norm) || norm <= 0 {
-		return fmt.Errorf("%w: fill arc chord precision exhausted", ErrLimit)
-	}
-	exponent += chordExponent
-	h := math.Ldexp(norm, exponent)
-	if h > 1 {
-		mx, ex := math.Frexp(rx)
-		my, ey := math.Frexp(ry)
-		rx, ry = math.Ldexp(mx*norm, ex+exponent), math.Ldexp(my*norm, ey+exponent)
-		h = 1
-	}
-	if !finite2(rx, ry) {
-		return fmt.Errorf("%w: fill arc normalization overflow", ErrLimit)
-	}
-	k := math.Sqrt((1 - h) * (1 + h))
-	if s.IsLargeArc == s.SweepClockwise {
-		k = -k
-	}
-	nx, ny := math.FMA(h, u, -k*v), math.FMA(h, v, k*u)
-	linear := m
-	linear.E, linear.F = 0, 0
-	a, err := geometryFillPoint(linear, Point{rx * cos, rx * sin})
-	if err != nil {
-		return err
-	}
-	d, err := geometryFillPoint(linear, Point{-ry * sin, ry * cos})
-	if err != nil {
-		return err
-	}
-	p, err := geometryFillPoint(Matrix{A: a.X, B: a.Y, C: d.X, D: d.Y}, Point{nx, ny})
-	if err != nil {
-		return err
-	}
-	q, err := geometryFillPoint(Matrix{A: a.X, B: a.Y, C: d.X, D: d.Y}, Point{-ny, nx})
-	if err != nil {
-		return err
-	}
-	span := 2 * math.Asin(h)
-	if s.IsLargeArc {
-		span = 2*math.Pi - span
-	}
-	if !s.SweepClockwise {
-		span = -span
-	}
-	scale := max(math.Abs(p.X), math.Abs(p.Y), math.Abs(q.X), math.Abs(q.Y))
-	count, step := 1, span
-	for math.Sqrt2*geometryProductSquare(scale, step/2) > b.tolerance/2 {
-		if count > (b.maxEdges-len(b.edges))/2 {
-			return fmt.Errorf("%w: fill arc subdivision budget exceeded", ErrLimit)
-		}
-		count *= 2
-		step /= 2
-	}
-	computed, err := geometryFillArcPoint(first, p, q, span)
-	if err != nil {
-		return err
-	}
-	maxCoord := max(math.Abs(first.X), math.Abs(first.Y), math.Abs(last.X), math.Abs(last.Y), scale)
-	if fastHypot(computed.X-last.X, computed.Y-last.Y) > max(b.tolerance/2, 1e-9*max(1, maxCoord)) {
-		return fmt.Errorf("%w: fill arc endpoint precision exceeds tolerance", ErrLimit)
-	}
-	previous := first
-	for i := 1; i <= count; i++ {
-		next := last
-		if i != count {
-			next, err = geometryFillArcPoint(first, p, q, step*float64(i))
-			if err != nil {
-				return err
-			}
-		}
-		if err := b.edge(previous, next); err != nil {
-			return err
-		}
-		previous = next
-	}
-	return nil
 }
 
 // geometryFillArcPoint 以相对角求设备空间弧点，避免直接计算cos(angle)-1的消减误差
@@ -3545,4 +2193,1357 @@ func geometryXMLTransform(text string, resolve func(string) (Matrix, error)) (Ma
 		return Matrix{}, fmt.Errorf("%w: non-finite matrix resource %q", ErrInvalid, key)
 	}
 	return m, nil
+}
+
+// String 返回阅读顺序的可读名称
+// 返回: string 阅读顺序名称
+func (o ReadingOrder) String() string {
+	switch o {
+	case ReadingPage:
+		return "page"
+	case ReadingStory:
+		return "story"
+	default:
+		return "unknown"
+	}
+}
+
+// Content 读取固定文档的绑定内容和阅读顺序，出错或取消时不返回部分结果
+// 调用期间保持阅读器读锁，Context在各处理步骤间检查取消状态
+// 入参: ctx 取消Context，nil采用Background, docIndex 零基固定文档序号, options 内容参数，nil采用默认值
+// 返回: *DocumentContent 独立内容结果, error 读取、关联、预算或取消错误
+func (r *Reader) Content(ctx context.Context, docIndex int, options *ContentOptions) (*DocumentContent, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	configuration, err := contentConfiguration(options)
+	if err != nil {
+		return nil, err
+	}
+	return r.readContent(ctx, docIndex, configuration)
+}
+
+// Text 按指定阅读顺序连接Glyphs声明的Unicode文字，跳过合法省略UnicodeString的字形元素
+// 入参: ctx 取消Context，nil采用Background, docIndex 零基固定文档序号, options 内容参数，nil采用默认值
+// 返回: string 完整声明文字，失败时为空字符串, error 读取、预算或取消错误
+func (r *Reader) Text(ctx context.Context, docIndex int, options *ContentOptions) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return "", err
+	}
+	defer r.mu.RUnlock()
+	configuration, err := contentConfiguration(options)
+	if err != nil {
+		return "", err
+	}
+	configuration.ResolveGlyphs = false
+	view, flush := r.bufferedWarningView()
+	content, err := view.readContent(ctx, docIndex, configuration)
+	if err != nil {
+		return "", err
+	}
+	var text strings.Builder
+	remaining := configuration.Limits.MaxBytes
+	for _, item := range content.Items {
+		if err := checkContext(ctx); err != nil {
+			return "", err
+		}
+		if glyphs, ok := item.Element.(*Glyphs); ok {
+			if _, present := glyphs.source.attribute("UnicodeString"); !present {
+				continue
+			}
+			if int64(len(glyphs.Text)) > remaining || len(glyphs.Text) > int(^uint(0)>>1)-text.Len() {
+				return "", fmt.Errorf("%w: content text byte budget", ErrLimit)
+			}
+			remaining -= int64(len(glyphs.Text))
+			text.WriteString(glyphs.Text)
+		}
+	}
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	flush()
+	return text.String(), nil
+}
+
+// readContent 在调用方持有阅读器读锁时构建绑定内容和阅读顺序
+// 入参: ctx 取消Context, index 零基固定文档序号, configuration 已校验的内容参数
+// 返回: *DocumentContent 独立内容结果, error 读取、关联、预算或取消错误
+func (r *Reader) readContent(ctx context.Context, index int, configuration ContentOptions) (*DocumentContent, error) {
+	if index < 0 || index >= len(r.documents) {
+		return nil, fmt.Errorf("%w: document index out of range: %d", ErrInvalid, index)
+	}
+	g := contentGraph{document: r.documents[index], options: configuration, context: ctx, bytes: configuration.Limits.MaxBytes, nodes: configuration.Limits.MaxNodes, work: configuration.Limits.MaxWork, glyphs: configuration.Limits.MaxGlyphs}
+	collect, flush := newWarningBuffer(r.warning)
+	pkg := *r.pkg
+	pkg.beforeRead = g.readAllowance
+	pkg.warning = collect
+	g.reader = &Reader{pkg: &pkg, format: r.format, limits: r.limits, warning: collect, sequence: r.sequence, documents: r.documents, pages: r.pages, fixedXML: r.fixedXML}
+	if err := g.charge(0); err != nil {
+		return nil, err
+	}
+	structure, err := g.reader.readDocumentStructureContext(g.context, index)
+	if err != nil {
+		return nil, err
+	}
+	g.structure, g.result.Part = structure, g.document.Part
+	first := 0
+	for _, document := range r.documents[:index] {
+		first += len(document.Pages)
+	}
+	for local := range len(g.document.Pages) {
+		if err := g.loadPage(first + local); err != nil {
+			return nil, err
+		}
+	}
+	if err := g.bindStories(); err != nil {
+		return nil, err
+	}
+	if err := g.readingOrder(); err != nil {
+		return nil, err
+	}
+	if configuration.ResolveGlyphs {
+		if err := g.positionGlyphs(); err != nil {
+			return nil, err
+		}
+	}
+	if err := g.charge(0); err != nil {
+		return nil, err
+	}
+	flush()
+	return &g.result, nil
+}
+
+// String 返回几何填充规则的名称
+// 返回: string 填充规则名称
+func (r GeometryFillRule) String() string {
+	switch r {
+	case GeometryEvenOdd:
+		return "EvenOdd"
+	case GeometryNonZero:
+		return "NonZero"
+	default:
+		return fmt.Sprintf("GeometryFillRule(%d)", r)
+	}
+}
+
+// String 返回几何线段类别的名称
+// 返回: string 线段类别名称
+func (k GeometrySegmentKind) String() string {
+	switch k {
+	case GeometryLine:
+		return "Line"
+	case GeometryCubic:
+		return "Cubic"
+	case GeometryQuadratic:
+		return "Quadratic"
+	case GeometryArc:
+		return "Arc"
+	default:
+		return fmt.Sprintf("GeometrySegmentKind(%d)", k)
+	}
+}
+
+// Transform 变换坐标
+// 入参: p 待变换的点
+// 返回: Point 变换后的坐标
+func (m Matrix) Transform(p Point) Point {
+	return Point{m.A*p.X + m.C*p.Y + m.E, m.B*p.X + m.D*p.Y + m.F}
+}
+
+// Mul 组合仿射矩阵，先应用n再应用m
+// 入参: n 右乘矩阵
+// 返回: Matrix 乘积m*n
+func (m Matrix) Mul(n Matrix) Matrix {
+	return Matrix{
+		A: m.A*n.A + m.C*n.B,
+		B: m.B*n.A + m.D*n.B,
+		C: m.A*n.C + m.C*n.D,
+		D: m.B*n.C + m.D*n.D,
+		E: m.A*n.E + m.C*n.F + m.E,
+		F: m.B*n.E + m.D*n.F + m.F,
+	}
+}
+
+// Inverse 求逆矩阵，拒绝非有限、奇异及逆矩阵超出浮点范围的输入
+// 返回: Matrix 逆矩阵, error 错误信息
+func (m Matrix) Inverse() (Matrix, error) {
+	if !geometryFillMatrixFinite(m) {
+		return Matrix{}, fmt.Errorf("%w: matrix contains non-finite coefficients", ErrInvalid)
+	}
+	sx, sy := math.Max(math.Abs(m.A), math.Abs(m.B)), math.Max(math.Abs(m.C), math.Abs(m.D))
+	if sx == 0 || sy == 0 {
+		return Matrix{}, fmt.Errorf("%w: singular matrix", ErrInvalid)
+	}
+	a, b, c, d := m.A/sx, m.B/sx, m.C/sy, m.D/sy
+	if (a == 0 && m.A != 0) || (b == 0 && m.B != 0) || (c == 0 && m.C != 0) || (d == 0 && m.D != 0) {
+		return geometryExactInverse(m)
+	}
+	p, q := a*d, b*c
+	det := (p - q) + (math.FMA(a, d, -p) - math.FMA(b, c, -q))
+	if det == 0 {
+		return geometryExactInverse(m)
+	}
+	n := Matrix{A: (d / det) / sx, B: (-b / det) / sy, C: (-c / det) / sx, D: (a / det) / sy}
+	n.E, n.F = -(n.A*m.E + n.C*m.F), -(n.B*m.E + n.D*m.F)
+	if !finite6(n.A, n.B, n.C, n.D, n.E, n.F) {
+		return geometryExactInverse(m)
+	}
+	return n, nil
+}
+
+// Error 格式化语法错误
+// 返回: string 包含字节偏移和原因的错误文本
+func (e *GeometrySyntaxError) Error() string {
+	if e == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("geometry syntax at byte %d: %s", e.Offset, e.Message)
+}
+
+// Unwrap 返回语法错误分类
+// 返回: error 文档无效错误
+func (e *GeometrySyntaxError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return ErrInvalid
+}
+
+// Bounds 计算直线、贝塞尔曲线、椭圆弧及孤立起点的局部轴对齐边界，空几何返回零矩形
+// 不应用Transform也不计描边宽度，超出浮点表示范围返回ErrLimit
+// 返回: Rect 几何边界, error 错误信息
+func (g *Geometry) Bounds() (Rect, error) {
+	var minX, minY, maxX, maxY float64
+	have := false
+	if g == nil {
+		return Rect{}, fmt.Errorf("%w: nil geometry", ErrInvalid)
+	}
+	update := func(p Point) error {
+		if !finite2(p.X, p.Y) {
+			return fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrLimit)
+		}
+		if !have {
+			minX, minY, maxX, maxY, have = p.X, p.Y, p.X, p.Y, true
+			return nil
+		}
+		minX, minY = math.Min(minX, p.X), math.Min(minY, p.Y)
+		maxX, maxY = math.Max(maxX, p.X), math.Max(maxY, p.Y)
+		return nil
+	}
+	var ctrlBuf [4]Point
+	var arcBuf [8]Point
+	for _, f := range g.Figures {
+		current := f.StartPoint
+		if !finite2(current.X, current.Y) {
+			return Rect{}, fmt.Errorf("%w: non-finite figure coordinate", ErrInvalid)
+		}
+		if err := update(current); err != nil {
+			return Rect{}, err
+		}
+		for _, s := range f.Segments {
+			if !finite2(s.Point.X, s.Point.Y) {
+				return Rect{}, fmt.Errorf("%w: non-finite segment coordinate", ErrInvalid)
+			}
+			if err := update(s.Point); err != nil {
+				return Rect{}, err
+			}
+			switch s.Kind {
+			case GeometryLine:
+			case GeometryQuadratic, GeometryCubic:
+				var controls []Point
+				if s.Kind == GeometryCubic {
+					ctrlBuf[0], ctrlBuf[1], ctrlBuf[2], ctrlBuf[3] = current, s.Control1, s.Control2, s.Point
+					controls = ctrlBuf[:4]
+				} else {
+					ctrlBuf[0], ctrlBuf[1], ctrlBuf[2] = current, s.Control1, s.Point
+					controls = ctrlBuf[:3]
+				}
+				for _, p := range controls {
+					if !finite2(p.X, p.Y) {
+						return Rect{}, fmt.Errorf("%w: non-finite curve coordinate", ErrInvalid)
+					}
+				}
+				for axis := range 2 {
+					roots, count := geometryExtremaArray(controls, axis == 1)
+					for i := range count {
+						t := roots[i]
+						if t > 0 && t < 1 {
+							if err := update(geometryBezier(controls, t)); err != nil {
+								return Rect{}, err
+							}
+						}
+					}
+				}
+			case GeometryArc:
+				extrema, err := geometryArcExtremaInto(arcBuf[:0], current, s)
+				if err != nil {
+					return Rect{}, err
+				}
+				for _, p := range extrema {
+					if err := update(p); err != nil {
+						return Rect{}, err
+					}
+				}
+			default:
+				return Rect{}, fmt.Errorf("%w: unknown geometry segment kind %d", ErrInvalid, s.Kind)
+			}
+			current = s.Point
+		}
+	}
+	r := Rect{minX, minY, maxX - minX, maxY - minY}
+	if r.X+r.Width < maxX {
+		r.Width = math.Nextafter(r.Width, math.Inf(1))
+	}
+	if r.Y+r.Height < maxY {
+		r.Height = math.Nextafter(r.Height, math.Inf(1))
+	}
+	if !finite2(r.Width, r.Height) {
+		return Rect{}, fmt.Errorf("%w: bounds exceed finite float64 range", ErrLimit)
+	}
+	return r, nil
+}
+
+// charge 检查取消并扣除整次处理的关联及遍历工作预算
+// 入参: count 待处理的操作数量
+// 返回: error 取消或预算不足错误
+func (g *contentGraph) charge(count uint64) error {
+	if err := checkContext(g.context); err != nil {
+		return err
+	}
+	if count > g.work {
+		return fmt.Errorf("%w: content work budget", ErrLimit)
+	}
+	g.work -= count
+	return nil
+}
+
+// node 扣除索引、绑定或输出节点预算，不把多次引用展开视为免费操作
+// 返回: error 取消或节点预算不足错误
+func (g *contentGraph) node() error {
+	if err := g.charge(1); err != nil {
+		return err
+	}
+	if g.nodes == 0 {
+		return fmt.Errorf("%w: content node budget", ErrLimit)
+	}
+	g.nodes--
+	return nil
+}
+
+// readAllowance 在解压前计入每次逻辑部件读取，并将实际解压上限收紧到已计费的声明尺寸
+// 入参: key 逻辑部件键, size 声明解压量, limit 原读取上限
+// 返回: int64 实际读取上限, error 取消或字节预算错误
+func (g *contentGraph) readAllowance(key string, size uint64, limit int64) (int64, error) {
+	if err := g.charge(1); err != nil {
+		return 0, err
+	}
+	if size > uint64(g.bytes) {
+		return 0, fmt.Errorf("%w: content part %s exceeds byte budget", ErrLimit, key)
+	}
+	g.bytes -= int64(size)
+	return min(limit, int64(size)), nil
+}
+
+// positionGlyphs 为实际阅读条目解析字形位置，共用渲染字体后端但不绘制或导出字体程序
+// 返回: error 字体、定位、资源或取消错误
+func (g *contentGraph) positionGlyphs() error {
+	fonts := fontCache{pkg: g.reader.pkg, reader: g.reader, ctx: g.context, locked: true, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: g.options.Limits.MaxBytes, maxFaces: g.options.Limits.MaxFonts}
+	for index := range g.result.Items {
+		if err := g.charge(1); err != nil {
+			return err
+		}
+		item := &g.result.Items[index]
+		glyphs, ok := item.Element.(*Glyphs)
+		if !ok {
+			continue
+		}
+		count, err := glyphRunCount(glyphs, min(g.glyphs, g.nodes))
+		if err != nil {
+			return &PartError{Part: item.Part, Element: "Glyphs", Err: err}
+		}
+		font, err := fonts.load(glyphs)
+		if err != nil {
+			return err
+		}
+		yMax := font.glyphYMax
+		if fontIsBitmapOnly(font.face) {
+			yMax = g.bitmapGlyphYMax(font, glyphs, item.Transform)
+		}
+		run, err := resolveGlyphRunWithStep(glyphs, font.metrics, font.glyphIndex, yMax, count, func() error { return g.charge(1) })
+		if err != nil {
+			return &PartError{Part: item.Part, Element: "Glyphs", Err: err}
+		}
+		g.glyphs -= count
+		positions := make([]GlyphPosition, 0, count)
+		for _, glyph := range run.glyphs {
+			if err := g.node(); err != nil {
+				return err
+			}
+			position, err := contentGlyphPosition(glyph, item.Transform, run.rtl, run.sideways)
+			if err != nil {
+				return &PartError{Part: item.Part, Element: "Glyphs", Err: err}
+			}
+			positions = append(positions, position)
+		}
+		item.Glyphs = positions
+	}
+	fonts.replayWarnings()
+	return nil
+}
+
+// bitmapGlyphYMax 为纯位图字体按方向选择strike并提取设计单位字形顶部坐标，缺失度量时安全回退
+// 入参: font 字体访问器, glyphs 字形元素, transform 元素有效页面变换
+// 返回: func(uint16) (float64, error) 字形顶部查询回调
+func (g *contentGraph) bitmapGlyphYMax(font *fontSource, glyphs *Glyphs, transform Matrix) func(uint16) (float64, error) {
+	ready := false
+	hasSelection := false
+	var selection fontBitmapSelection
+	fallback := float64(font.metrics.hhea.ascender)
+	return func(gid uint16) (float64, error) {
+		if gid >= font.metrics.numGlyphs {
+			return 0, fmt.Errorf("%w: font glyph index %d", ErrInvalid, gid)
+		}
+		if err := g.charge(0); err != nil {
+			return 0, err
+		}
+		if !ready {
+			ready = true
+			x, y := fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D)
+			if glyphs.IsSideways {
+				x, y = y, x
+			}
+			x, y = x*glyphs.FontRenderingEmSize, y*glyphs.FontRenderingEmSize
+			if finite2(x, y) && x > 0 && y > 0 {
+				px, py := math.Round(x), math.Round(y)
+				if px >= 1 && py >= 1 && px <= 255 && py <= 255 && math.Abs(x-px) <= 1e-9 && math.Abs(y-py) <= 1e-9 {
+					selected, present, err := font.selectBitmapStrikeWithWork(uint16(px), uint16(py), glyphs.IsSideways, g.charge)
+					if err != nil {
+						if fontBitmapRetry(err) {
+							return 0, err
+						}
+					} else if present {
+						selection, hasSelection = selected, true
+					}
+				}
+			}
+			if !hasSelection {
+				if err := font.loadBitmaps(g.charge); err != nil {
+					if fontBitmapRetry(err) {
+						return 0, err
+					}
+				} else if font.bitmaps != nil && len(font.bitmaps.strikes) != 0 {
+					if err := g.charge(uint64(len(font.bitmaps.strikes))); err != nil {
+						return 0, err
+					}
+					wantFlag := uint8(fontBitmapFlagHorizontal)
+					if glyphs.IsSideways {
+						wantFlag = fontBitmapFlagVertical
+					}
+					best, bestDist := -1, math.Inf(1)
+					hasTarget := finite2(x, y) && x > 0 && y > 0
+					for _, matchDirection := range []bool{true, false} {
+						for i, candidate := range font.bitmaps.strikes {
+							if candidate.ppemX == 0 || candidate.ppemY == 0 {
+								continue
+							}
+							if matchDirection && candidate.flags&wantFlag == 0 {
+								continue
+							}
+							dist := 0.0
+							if hasTarget {
+								dist = fastHypot(float64(candidate.ppemX)-x, float64(candidate.ppemY)-y)
+							}
+							if best < 0 || dist < bestDist {
+								best, bestDist = i, dist
+							}
+						}
+						if best >= 0 {
+							break
+						}
+					}
+					if best >= 0 {
+						strike := font.bitmaps.strikes[best]
+						selection = fontBitmapSelection{strike: best, ppemX: strike.ppemX, ppemY: strike.ppemY, scaleX: 1, scaleY: 1}
+						hasSelection = true
+					}
+				}
+			}
+		}
+		if !hasSelection || font.bitmaps == nil {
+			return fallback, nil
+		}
+		strike := &font.bitmaps.strikes[selection.strike]
+		index := sort.Search(len(strike.entries), func(i int) bool { return strike.entries[i].gid >= gid })
+		if index == len(strike.entries) || strike.entries[index].gid != gid {
+			return fallback, nil
+		}
+		entry := strike.entries[index]
+		if !entry.fixed && entry.start == entry.end {
+			return 0, nil
+		}
+		metrics, _, err := strike.imageMetrics(entry, font.bitmaps.data[entry.start:entry.end])
+		if err != nil {
+			return fallback, nil
+		}
+		if metrics.hasHorizontal && selection.ppemY != 0 {
+			return math.Round(float64(metrics.horizontal.bearingY)*selection.scaleY) * float64(font.metrics.unitsPerEm) / float64(selection.ppemY), nil
+		}
+		if metrics.hasVertical && selection.ppemY != 0 {
+			return fallback - math.Round(float64(metrics.vertical.bearingY)*selection.scaleY)*float64(font.metrics.unitsPerEm)/float64(selection.ppemY), nil
+		}
+		return fallback, nil
+	}
+}
+
+// readingOrder 采用明确选择的页面或故事顺序，并按标记顺序追加所有尚未引用的页面内容
+// 返回: error 名称索引或资源错误
+func (g *contentGraph) readingOrder() error {
+	if g.options.Order == ReadingStory {
+		for _, story := range g.result.Stories {
+			for _, fragment := range story.Fragments {
+				if err := g.emitContent(fragment.Content, fragment, 0); err != nil {
+					return err
+				}
+			}
+		}
+	} else {
+		for _, page := range g.pages {
+			for _, fragment := range page.fragments {
+				if err := g.emitContent(fragment.Content, fragment, 0); err != nil {
+					return err
+				}
+			}
+			if err := g.emitUnreferenced(page); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, page := range g.pages {
+		if err := g.emitUnreferenced(page); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// emitContent 按语义树声明顺序输出列表标记和命名元素，重复的作者引用保留为重复内容
+// 入参: nodes 绑定节点, fragment 来源片段, depth 当前深度
+// 返回: error 引用、深度或资源错误
+func (g *contentGraph) emitContent(nodes []ContentNode, fragment ContentFragment, depth int) error {
+	if depth >= g.reader.limits.MaxXMLDepth {
+		return fmt.Errorf("%w: reading order depth", ErrLimit)
+	}
+	for _, node := range nodes {
+		if err := g.charge(1); err != nil {
+			return err
+		}
+		for _, references := range [][]ContentReference{node.Markers, node.References} {
+			for _, reference := range references {
+				if err := g.emitReference(reference, fragment); err != nil {
+					return err
+				}
+			}
+		}
+		if len(node.Children) != 0 {
+			if err := g.emitContent(node.Children, fragment, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// emitReference 展开命名画布的标记顺序子内容，已输出标记只用于未引用内容的追加，不消除显式重复引用
+// 入参: reference 已绑定引用, fragment 来源片段
+// 返回: error 预算或取消错误
+func (g *contentGraph) emitReference(reference ContentReference, fragment ContentFragment) error {
+	page := g.pages[reference.Page-g.pages[0].number]
+	span := page.names[reference.Name]
+	for index := span.first; index < span.last; index++ {
+		if err := g.node(); err != nil {
+			return err
+		}
+		item := page.items[index]
+		item.StoryName, item.FragmentName, item.FragmentType = fragment.StoryName, fragment.FragmentName, fragment.Type
+		g.result.Items = append(g.result.Items, item)
+		page.seen[index] = true
+	}
+	return nil
+}
+
+// emitUnreferenced 按页内标记顺序追加未被作者引用覆盖的元素，不因缺少结构标记丢弃内容
+// 入参: page 页面索引
+// 返回: error 资源或取消错误
+func (g *contentGraph) emitUnreferenced(page *contentPage) error {
+	for index, item := range page.items {
+		if err := g.charge(1); err != nil {
+			return err
+		}
+		if !page.seen[index] {
+			if err := g.node(); err != nil {
+				return err
+			}
+			g.result.Items = append(g.result.Items, item)
+			page.seen[index] = true
+		}
+	}
+	return nil
+}
+
+// loadPage 读取完整页面和片段并建立独立内容索引，不用几何位置重排文字
+// 入参: number 全局零基页号
+// 返回: error 页面、索引或片段绑定错误
+func (g *contentGraph) loadPage(number int) error {
+	if err := g.node(); err != nil {
+		return err
+	}
+	page, err := g.reader.readPageHeader(number, nil, g.context)
+	if err != nil {
+		return err
+	}
+	page, err = g.reader.readPageSceneContentMode(page, true, true, nil, g.context)
+	if err != nil {
+		return err
+	}
+	index := &contentPage{page: page, number: number, names: make(map[string]contentRange), extras: make(map[string]contentSource)}
+	for _, element := range page.Elements {
+		if err := g.indexElement(index, element, IdentityMatrix(), page.Language, nil, false, 0); err != nil {
+			return err
+		}
+	}
+	if page.Name != "" {
+		index.names[page.Name] = contentRange{0, len(index.items)}
+	}
+	if err := g.indexSources(index, page.root, IdentityMatrix(), page.Language, nil, false, 0); err != nil {
+		return err
+	}
+	fragments, err := g.reader.readStoryFragmentsContext(g.context, number)
+	if err != nil {
+		return err
+	}
+	if fragments != nil {
+		for _, fragment := range fragments.Fragments {
+			content, err := g.bindContent(index, fragment.Content, 0)
+			if err != nil {
+				return &PartError{Part: fragments.Part, Element: "StoryFragment", Err: err}
+			}
+			index.fragments = append(index.fragments, ContentFragment{Page: number, Part: fragments.Part, StoryName: fragment.StoryName, FragmentName: fragment.FragmentName, Type: fragment.Type, BreakBefore: fragment.BreakBefore, BreakAfter: fragment.BreakAfter, Content: content})
+		}
+	}
+	index.seen = make([]bool, len(index.items))
+	g.pages = append(g.pages, index)
+	g.result.Pages = append(g.result.Pages, ContentPage{Page: number, Part: page.Part, Fragments: index.fragments})
+	g.result.Diagnostics = append(g.result.Diagnostics, page.Diagnostics...)
+	return nil
+}
+
+// indexElement 保存绘制元素的有效语言、链接和变换，画布及其子元素保持声明顺序
+// 入参: page 页面索引, element 绘制元素, transform 祖先变换, language 有效语言, link 祖先链接, visual 是否为视觉源, depth 当前深度
+// 返回: error 上限、变换或元素错误
+func (g *contentGraph) indexElement(page *contentPage, element Element, transform Matrix, language string, link *string, visual bool, depth int) error {
+	if depth >= g.reader.limits.MaxXMLDepth {
+		return fmt.Errorf("%w: content visual depth", ErrLimit)
+	}
+	if err := g.node(); err != nil {
+		return err
+	}
+	properties := contentProperties(element)
+	if properties == nil {
+		return fmt.Errorf("%w: content visual element", ErrInvalid)
+	}
+	if properties.RenderTransform != nil {
+		transform = strokePathCompose(transform, *properties.RenderTransform)
+		if !geometryFillMatrixFinite(transform) {
+			return fmt.Errorf("%w: content transform range", ErrLimit)
+		}
+	}
+	if properties.Language != nil {
+		language = *properties.Language
+	}
+	if properties.NavigateURI != nil {
+		link = properties.NavigateURI
+	}
+	start := len(page.items)
+	page.items = append(page.items, ContentItem{Page: page.number, Part: page.page.Part, Element: element, Transform: transform, Language: language, NavigateURI: link, VisualSource: visual})
+	if canvas, ok := element.(*Canvas); ok {
+		for _, child := range canvas.Elements {
+			if err := g.indexElement(page, child, transform, language, link, visual, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	rangeValue := contentRange{start, len(page.items)}
+	if properties.Name != "" && strings.EqualFold(properties.Part, page.page.Part) {
+		page.names[properties.Name] = rangeValue
+	}
+	return nil
+}
+
+// indexSources 为作者可能引用的页内视觉源建立一次性名称索引，避免每个引用重新扫描整个视觉图
+// 入参: page 页面索引, node 原始页内节点, transform 祖先变换, language 有效语言, link 祖先链接, visual 是否为定义源, depth 当前深度
+// 返回: error 取消、深度、变换或预算错误
+func (g *contentGraph) indexSources(page *contentPage, node *xmlElement, transform Matrix, language string, link *string, visual bool, depth int) error {
+	if err := g.charge(1); err != nil {
+		return err
+	}
+	if depth >= g.reader.limits.MaxXMLDepth {
+		return fmt.Errorf("%w: content source depth", ErrLimit)
+	}
+	if node.Name.Local == "ResourceDictionary" || node.Name.Local == "VisualBrush.Visual" {
+		transform, link, visual = IdentityMatrix(), nil, true
+	}
+	if element := page.page.visuals[node]; element != nil {
+		properties := contentProperties(element)
+		if properties != nil {
+			if visual && properties.Name != "" && strings.EqualFold(properties.Part, page.page.Part) {
+				if err := g.node(); err != nil {
+					return err
+				}
+				page.extras[properties.Name] = contentSource{element, transform, language, link}
+			}
+			if properties.RenderTransform != nil {
+				transform = strokePathCompose(transform, *properties.RenderTransform)
+				if !geometryFillMatrixFinite(transform) {
+					return fmt.Errorf("%w: content source transform range", ErrLimit)
+				}
+			}
+			if properties.Language != nil {
+				language = *properties.Language
+			}
+			if properties.NavigateURI != nil {
+				link = properties.NavigateURI
+			}
+		}
+	}
+	for _, child := range node.Children {
+		if err := g.indexSources(page, child, transform, language, link, visual, depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// reference 绑定本页名称，显式引用视觉画刷子内容时保留该合法但不推荐的来源
+// 入参: page 页面索引, name 规范化名称
+// 返回: ContentReference 绑定目标, error 缺少目标或索引错误
+func (g *contentGraph) reference(page *contentPage, name string) (ContentReference, error) {
+	if err := g.charge(1); err != nil {
+		return ContentReference{}, err
+	}
+	if _, exists := page.names[name]; !exists {
+		source, exists := page.extras[name]
+		if !exists {
+			return ContentReference{}, fmt.Errorf("%w: named element %q is absent from page %s", ErrInvalid, name, page.page.Part)
+		}
+		if err := g.indexElement(page, source.element, source.transform, source.language, source.link, true, 0); err != nil {
+			return ContentReference{}, err
+		}
+		g.result.Diagnostics = append(g.result.Diagnostics, Diagnostic{Part: page.page.Part, Element: "NamedElement", Attribute: "NameReference", Message: "document structure explicitly references visual-brush content"})
+	}
+	return ContentReference{Page: page.number, Part: page.page.Part, Name: name}, nil
+}
+
+// bindContent 将语义树中的命名元素和标记绑定到真实页面，保留空单元格及原始节点顺序
+// 入参: page 页面索引, source 原始语义节点, depth 当前深度
+// 返回: []ContentNode 独立绑定节点, error 名称、深度或预算错误
+func (g *contentGraph) bindContent(page *contentPage, source []ContentStructure, depth int) ([]ContentNode, error) {
+	if depth >= g.reader.limits.MaxXMLDepth {
+		return nil, fmt.Errorf("%w: bound content depth", ErrLimit)
+	}
+	var result []ContentNode
+	for _, node := range source {
+		if err := g.node(); err != nil {
+			return nil, err
+		}
+		value := ContentNode{Kind: node.Kind, RowSpan: node.RowSpan, ColumnSpan: node.ColumnSpan, Segments: []ContentSegment{{Page: page.number, RowSpan: node.RowSpan, ColumnSpan: node.ColumnSpan}}}
+		if node.Kind == StructureNamedElement {
+			reference, err := g.reference(page, node.NameReference)
+			if err != nil {
+				return nil, err
+			}
+			value.References = []ContentReference{reference}
+		}
+		if node.Marker != nil {
+			reference, err := g.reference(page, *node.Marker)
+			if err != nil {
+				return nil, err
+			}
+			value.Markers = []ContentReference{reference}
+		}
+		if len(node.Children) != 0 {
+			children, err := g.bindContent(page, node.Children, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			value.Children = children
+		}
+		result = append(result, value)
+	}
+	return result, nil
+}
+
+// bindStories 按作者的片段引用顺序绑定故事，允许从后页返回前页的另一片段
+// 返回: error 缺少、歧义或预算错误
+func (g *contentGraph) bindStories() error {
+	known := make(map[string]map[string]bool)
+	if g.structure != nil {
+		for _, story := range g.structure.Stories {
+			if err := g.node(); err != nil {
+				return err
+			}
+			known[story.Name] = nil
+		}
+	}
+	locations := make(map[contentFragmentKey]*ContentFragment)
+	for local, page := range g.pages {
+		for index := range page.fragments {
+			if err := g.node(); err != nil {
+				return err
+			}
+			fragment := &page.fragments[index]
+			if fragment.StoryName == nil {
+				continue
+			}
+			fragmentNames, defined := known[*fragment.StoryName]
+			if !defined {
+				return &PartError{Part: fragment.Part, Element: "StoryFragment", Err: fmt.Errorf("%w: story %q is not defined in its fixed document", ErrInvalid, *fragment.StoryName)}
+			}
+			key := contentFragmentKey{page: local, story: *fragment.StoryName}
+			if _, exists := locations[key]; exists {
+				locations[key] = nil
+			} else {
+				locations[key] = fragment
+			}
+			if fragment.FragmentName != nil {
+				key.named, key.name = true, *fragment.FragmentName
+				if fragmentNames[key.name] {
+					return &PartError{Part: fragment.Part, Element: "StoryFragment", Err: fmt.Errorf("%w: duplicate fragment name %q in story %q", ErrInvalid, key.name, key.story)}
+				}
+				if err := g.node(); err != nil {
+					return err
+				}
+				if fragmentNames == nil {
+					fragmentNames = make(map[string]bool)
+					known[key.story] = fragmentNames
+				}
+				fragmentNames[key.name] = true
+				locations[key] = fragment
+			}
+		}
+	}
+	if g.structure == nil {
+		return nil
+	}
+	for _, story := range g.structure.Stories {
+		if err := g.node(); err != nil {
+			return err
+		}
+		result := ContentStory{Name: story.Name}
+		previousBreak := true
+		for _, reference := range story.Fragments {
+			if err := g.node(); err != nil {
+				return err
+			}
+			key := contentFragmentKey{page: reference.PageNumber - 1, story: story.Name}
+			if reference.FragmentName != nil {
+				key.named, key.name = true, *reference.FragmentName
+			}
+			candidate := locations[key]
+			if candidate == nil {
+				return &PartError{Part: g.structure.Part, Element: "StoryFragmentReference", Err: fmt.Errorf("%w: story %q page %d does not identify exactly one fragment", ErrInvalid, story.Name, reference.PageNumber)}
+			}
+			fragment := *candidate
+			result.Fragments = append(result.Fragments, fragment)
+			content, err := g.cloneContent(fragment.Content, 0)
+			if err != nil {
+				return err
+			}
+			if previousBreak || fragment.BreakBefore {
+				result.Content = append(result.Content, content...)
+			} else if err := g.mergeContent(&result.Content, content, 0); err != nil {
+				return err
+			}
+			previousBreak = fragment.BreakAfter
+		}
+		g.result.Stories = append(g.result.Stories, result)
+	}
+	return nil
+}
+
+// cloneContent 为合并建立独占语义树，不修改页面片段或重用缓存中的子切片
+// 入参: source 绑定节点, depth 当前深度
+// 返回: []ContentNode 独立节点, error 深度或资源错误
+func (g *contentGraph) cloneContent(source []ContentNode, depth int) ([]ContentNode, error) {
+	if depth >= g.reader.limits.MaxXMLDepth {
+		return nil, fmt.Errorf("%w: content copy depth", ErrLimit)
+	}
+	var result []ContentNode
+	for _, node := range source {
+		if err := g.node(); err != nil {
+			return nil, err
+		}
+		value := node
+		value.References = append([]ContentReference(nil), node.References...)
+		value.Markers = append([]ContentReference(nil), node.Markers...)
+		value.Segments = append([]ContentSegment(nil), node.Segments...)
+		if len(node.Children) != 0 {
+			children, err := g.cloneContent(node.Children, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			value.Children = children
+		}
+		result = append(result, value)
+	}
+	return result, nil
+}
+
+// mergeContent 按首尾同名结构逐层续接，命名元素保持独立引用，不按页位置猜测边界
+// 入参: previous 已独占的前段, next 已独占的后段, depth 当前深度
+// 返回: error 续接深度或资源错误
+func (g *contentGraph) mergeContent(previous *[]ContentNode, next []ContentNode, depth int) error {
+	if err := g.charge(1); err != nil {
+		return err
+	}
+	if depth >= g.reader.limits.MaxXMLDepth {
+		return fmt.Errorf("%w: content continuation depth", ErrLimit)
+	}
+	if len(*previous) == 0 || len(next) == 0 {
+		*previous = append(*previous, next...)
+		return nil
+	}
+	left := &(*previous)[len(*previous)-1]
+	right := next[0]
+	if left.Kind != right.Kind || left.Kind == StructureNamedElement {
+		*previous = append(*previous, next...)
+		return nil
+	}
+	if err := g.mergeNode(left, right, depth); err != nil {
+		return err
+	}
+	*previous = append(*previous, next[1:]...)
+	return nil
+}
+
+// mergeNode 续接匹配的语义节点并保留各段原始属性，表格行按单元格位置对应合并
+// 入参: left 独占的前节点, right 独占的后节点, depth 当前深度
+// 返回: error 深度或资源错误
+func (g *contentGraph) mergeNode(left *ContentNode, right ContentNode, depth int) error {
+	if err := g.charge(1); err != nil {
+		return err
+	}
+	if depth >= g.reader.limits.MaxXMLDepth {
+		return fmt.Errorf("%w: content node continuation depth", ErrLimit)
+	}
+	left.Segments = append(left.Segments, right.Segments...)
+	left.Markers = append(left.Markers, right.Markers...)
+	if left.Kind == StructureCell && (left.RowSpan != right.RowSpan || left.ColumnSpan != right.ColumnSpan) {
+		g.result.Diagnostics = append(g.result.Diagnostics, Diagnostic{Element: "TableCellStructure", Message: "continuing cell spans differ; per-fragment attributes retained"})
+	}
+	if left.Kind != StructureRow {
+		return g.mergeContent(&left.Children, right.Children, depth+1)
+	}
+	if len(left.Children) != len(right.Children) {
+		g.result.Diagnostics = append(g.result.Diagnostics, Diagnostic{Element: "TableRowStructure", Message: "continuing row cell counts differ; unmatched cells retained"})
+	}
+	for index := 0; index < min(len(left.Children), len(right.Children)); index++ {
+		if err := g.mergeNode(&left.Children[index], right.Children[index], depth+1); err != nil {
+			return err
+		}
+	}
+	if len(right.Children) > len(left.Children) {
+		left.Children = append(left.Children, right.Children[len(left.Children):]...)
+	}
+	return nil
+}
+
+// element 标记画布为绘制元素
+func (*Canvas) element() {}
+
+// element 标记路径为绘制元素
+func (*Path) element() {}
+
+// element 标记字形序列为绘制元素
+func (*Glyphs) element() {}
+
+// peek 查看当前字节
+// 返回: byte 当前字节，结束时返回零
+func (p *geometryScanner) peek() byte {
+	if p.pos == len(p.text) {
+		return 0
+	}
+	return p.text[p.pos]
+}
+
+// fail 记录首个错误
+// 入参: message 错误原因
+func (p *geometryScanner) fail(message string) {
+	if p.err == nil {
+		p.err = &GeometrySyntaxError{p.pos, message}
+	}
+}
+
+// space 跳过XML空白
+// 返回: bool 是否消费至少一个空格、制表符或换行符
+func (p *geometryScanner) space() bool {
+	start := p.pos
+	for p.pos < len(p.text) {
+		switch p.text[p.pos] {
+		case ' ', '\t', '\r', '\n':
+			p.pos++
+		default:
+			return p.pos != start
+		}
+	}
+	return p.pos != start
+}
+
+// separator 消费指定分隔符，缺失时记录错误
+// 入参: kind 逗号或必需空白
+func (p *geometryScanner) separator(kind byte) {
+	if p.err != nil {
+		return
+	}
+	space := p.space()
+	if kind == ' ' {
+		if !space {
+			p.fail("expected whitespace between parameters")
+		}
+		return
+	}
+	if p.peek() != ',' {
+		p.fail("expected comma between coordinates")
+		return
+	}
+	p.pos++
+	p.space()
+}
+
+// flag 消费单字符布尔标志，其他字符记录错误
+// 返回: byte 标志值0或1
+func (p *geometryScanner) flag() byte {
+	if p.err != nil {
+		return 0
+	}
+	b := p.peek()
+	if b != '0' && b != '1' {
+		p.fail("expected flag 0 or 1")
+		return 0
+	}
+	p.pos++
+	return b - '0'
+}
+
+// number 消费规范实数，禁止尾随小数点、十六进制及非数值字面量，单遍执行Clinger 0-ULP精确解析
+// 返回: float64 有限实数，失败时记录错误
+func (p *geometryScanner) number() float64 {
+	if p.err != nil {
+		return 0
+	}
+	text := p.text
+	n := len(text)
+	start := p.pos
+	i := start
+	neg := false
+	if i < n && (text[i] == '+' || text[i] == '-') {
+		neg = text[i] == '-'
+		i++
+	}
+	var mant uint64
+	sigDigits := 0
+	exp10 := 0
+	fastOK := true
+	intStart := i
+	for i < n && text[i] >= '0' && text[i] <= '9' {
+		d := uint64(text[i] - '0')
+		if fastOK {
+			if sigDigits == 0 {
+				if d != 0 {
+					mant = d
+					sigDigits = 1
+				}
+			} else if sigDigits < 15 {
+				mant = mant*10 + d
+				sigDigits++
+			} else if d == 0 {
+				exp10++
+			} else {
+				fastOK = false
+			}
+		}
+		i++
+	}
+	digits := i > intStart
+	if i < n && text[i] == '.' {
+		i++
+		fracStart := i
+		for i < n && text[i] >= '0' && text[i] <= '9' {
+			d := uint64(text[i] - '0')
+			if fastOK {
+				if sigDigits == 0 {
+					if d != 0 {
+						mant = d
+						sigDigits = 1
+					}
+					exp10--
+				} else if sigDigits < 15 {
+					mant = mant*10 + d
+					sigDigits++
+					exp10--
+				} else if d != 0 {
+					fastOK = false
+				}
+			}
+			i++
+		}
+		if i == fracStart {
+			p.pos = i
+			p.fail("decimal point must be followed by digits")
+			return 0
+		}
+	} else if !digits {
+		p.pos = i
+		p.fail("expected decimal number")
+		return 0
+	}
+	if i < n && (text[i] == 'e' || text[i] == 'E') {
+		i++
+		expNeg := false
+		if i < n && (text[i] == '+' || text[i] == '-') {
+			expNeg = text[i] == '-'
+			i++
+		}
+		expStart := i
+		expVal := 0
+		for i < n && text[i] >= '0' && text[i] <= '9' {
+			if expVal < 10000 {
+				expVal = expVal*10 + int(text[i]-'0')
+			}
+			if expVal >= 10000 {
+				fastOK = false
+			}
+			i++
+		}
+		if i == expStart {
+			p.pos = i
+			p.fail("exponent must contain digits")
+			return 0
+		}
+		if expNeg {
+			exp10 -= expVal
+		} else {
+			exp10 += expVal
+		}
+	}
+	p.pos = i
+	if fastOK {
+		if mant == 0 {
+			if neg {
+				return math.Copysign(0, -1)
+			}
+			return 0
+		}
+		if exp10 == 0 {
+			v := float64(mant)
+			if neg {
+				return -v
+			}
+			return v
+		}
+		if exp10 > 0 && exp10 <= 22 {
+			v := float64(mant) * pow10Exact[exp10]
+			if neg {
+				return -v
+			}
+			return v
+		}
+		if exp10 < 0 && exp10 >= -22 {
+			v := float64(mant) / pow10Exact[-exp10]
+			if neg {
+				return -v
+			}
+			return v
+		}
+	}
+	v, err := parseDecimalFloat64Slow(text[start:i])
+	if err != nil || !finite1(v) {
+		p.fail("number exceeds finite float64 range")
+	}
+	return v
+}
+
+// digits 消费十进制数字
+// 返回: bool 是否至少消费一位数字
+func (p *geometryScanner) digits() bool {
+	start := p.pos
+	for p.peek() >= '0' && p.peek() <= '9' {
+		p.pos++
+	}
+	return p.pos != start
+}
+
+// edge 添加非退化有向边，分配前检查调用者给定的边数预算
+// 入参: start 设备空间起点, end 设备空间终点
+// 返回: error 边数预算错误
+func (b *geometryFillBuilder) edge(start, end Point) error {
+	if start == end {
+		return nil
+	}
+	if len(b.edges) >= b.maxEdges {
+		return fmt.Errorf("%w: fill edge budget exceeded", ErrLimit)
+	}
+	b.edges = append(b.edges, geometryEdge{start, end})
+	return nil
+}
+
+// bezier 以控制多边形与同参数弦的偏差上界细分，保留闭环及共线回折
+// 入参: points 设备空间控制点, n 控制点数量, depth 当前细分深度
+// 返回: error 边数、细分或精度预算错误
+func (b *geometryFillBuilder) bezier(points [4]Point, n, depth int) error {
+	flat := true
+	for i := 1; i < n-1; i++ {
+		t := float64(i) / float64(n-1)
+		chord := points[0]
+		if points[0] != points[n-1] {
+			chord = Point{geometryLinearCombination(0, 1-t, points[0].X, t, points[n-1].X), geometryLinearCombination(0, 1-t, points[0].Y, t, points[n-1].Y)}
+		}
+		if fastHypot(points[i].X-chord.X, points[i].Y-chord.Y) > b.tolerance {
+			flat = false
+			break
+		}
+	}
+	if flat {
+		return b.edge(points[0], points[n-1])
+	}
+	if depth >= 64 || b.splits >= b.maxEdges {
+		return fmt.Errorf("%w: fill curve subdivision budget exceeded", ErrLimit)
+	}
+	b.splits++
+	work, left, right := points, [4]Point{}, [4]Point{}
+	left[0], right[n-1] = points[0], points[n-1]
+	for level := 1; level < n; level++ {
+		for i := 0; i < n-level; i++ {
+			work[i] = Point{geometryHalfDifference(work[i].X, -work[i+1].X), geometryHalfDifference(work[i].Y, -work[i+1].Y)}
+		}
+		left[level], right[n-level-1] = work[0], work[n-level-1]
+	}
+	if err := b.bezier(left, n, depth+1); err != nil {
+		return err
+	}
+	return b.bezier(right, n, depth+1)
+}
+
+// arc 按端点参数方程与设备空间误差界将椭圆弧细分为有向线段
+// 入参: start 局部起点, s 弧参数, m 设备变换, first 设备起点, last 设备终点
+// 返回: error 数值表示或边数预算错误
+func (b *geometryFillBuilder) arc(start Point, s GeometrySegment, m Matrix, first, last Point) error {
+	if start == s.Point {
+		return nil
+	}
+	if s.RadiusX == 0 || s.RadiusY == 0 {
+		return b.edge(first, last)
+	}
+	if m.A == 0 && m.B == 0 && m.C == 0 && m.D == 0 {
+		return nil
+	}
+	if max(math.Abs(start.X), math.Abs(start.Y), math.Abs(s.Point.X), math.Abs(s.Point.Y), s.RadiusX, s.RadiusY) < 0x1p-500 {
+		start = Point{math.Ldexp(start.X, 512), math.Ldexp(start.Y, 512)}
+		s.Point = Point{math.Ldexp(s.Point.X, 512), math.Ldexp(s.Point.Y, 512)}
+		s.RadiusX, s.RadiusY = math.Ldexp(s.RadiusX, 512), math.Ldexp(s.RadiusY, 512)
+		m.A, m.B, m.C, m.D = math.Ldexp(m.A, -512), math.Ldexp(m.B, -512), math.Ldexp(m.C, -512), math.Ldexp(m.D, -512)
+		return b.arc(start, s, m, first, last)
+	}
+	rx, ry := s.RadiusX, s.RadiusY
+	sin, cos := geometryArcRotation(s.RotationAngle)
+	dx, dy := geometryHalfDifference(start.X, s.Point.X), geometryHalfDifference(start.Y, s.Point.Y)
+	chordExponent := 0
+	if dx == 0 && dy == 0 {
+		dx, dy = math.Ldexp(start.X-s.Point.X, 512)/2, math.Ldexp(start.Y-s.Point.Y, 512)/2
+		chordExponent = -512
+	}
+	x, y := geometryLinearCombination(0, cos, dx, sin, dy), geometryLinearCombination(0, -sin, dx, cos, dy)
+	if !finite2(x, y) {
+		return fmt.Errorf("%w: fill arc chord overflow", ErrLimit)
+	}
+	u, v, norm, exponent := geometryArcRatios(x, rx, y, ry)
+	if !finite3(u, v, norm) || norm <= 0 {
+		return fmt.Errorf("%w: fill arc chord precision exhausted", ErrLimit)
+	}
+	exponent += chordExponent
+	h := math.Ldexp(norm, exponent)
+	if h > 1 {
+		mx, ex := math.Frexp(rx)
+		my, ey := math.Frexp(ry)
+		rx, ry = math.Ldexp(mx*norm, ex+exponent), math.Ldexp(my*norm, ey+exponent)
+		h = 1
+	}
+	if !finite2(rx, ry) {
+		return fmt.Errorf("%w: fill arc normalization overflow", ErrLimit)
+	}
+	k := math.Sqrt((1 - h) * (1 + h))
+	if s.IsLargeArc == s.SweepClockwise {
+		k = -k
+	}
+	nx, ny := math.FMA(h, u, -k*v), math.FMA(h, v, k*u)
+	linear := m
+	linear.E, linear.F = 0, 0
+	a, err := geometryFillPoint(linear, Point{rx * cos, rx * sin})
+	if err != nil {
+		return err
+	}
+	d, err := geometryFillPoint(linear, Point{-ry * sin, ry * cos})
+	if err != nil {
+		return err
+	}
+	p, err := geometryFillPoint(Matrix{A: a.X, B: a.Y, C: d.X, D: d.Y}, Point{nx, ny})
+	if err != nil {
+		return err
+	}
+	q, err := geometryFillPoint(Matrix{A: a.X, B: a.Y, C: d.X, D: d.Y}, Point{-ny, nx})
+	if err != nil {
+		return err
+	}
+	span := 2 * math.Asin(h)
+	if s.IsLargeArc {
+		span = 2*math.Pi - span
+	}
+	if !s.SweepClockwise {
+		span = -span
+	}
+	scale := max(math.Abs(p.X), math.Abs(p.Y), math.Abs(q.X), math.Abs(q.Y))
+	count, step := 1, span
+	for math.Sqrt2*geometryProductSquare(scale, step/2) > b.tolerance/2 {
+		if count > (b.maxEdges-len(b.edges))/2 {
+			return fmt.Errorf("%w: fill arc subdivision budget exceeded", ErrLimit)
+		}
+		count *= 2
+		step /= 2
+	}
+	computed, err := geometryFillArcPoint(first, p, q, span)
+	if err != nil {
+		return err
+	}
+	maxCoord := max(math.Abs(first.X), math.Abs(first.Y), math.Abs(last.X), math.Abs(last.Y), scale)
+	if fastHypot(computed.X-last.X, computed.Y-last.Y) > max(b.tolerance/2, 1e-9*max(1, maxCoord)) {
+		return fmt.Errorf("%w: fill arc endpoint precision exceeds tolerance", ErrLimit)
+	}
+	previous := first
+	for i := 1; i <= count; i++ {
+		next := last
+		if i != count {
+			next, err = geometryFillArcPoint(first, p, q, step*float64(i))
+			if err != nil {
+				return err
+			}
+		}
+		if err := b.edge(previous, next); err != nil {
+			return err
+		}
+		previous = next
+	}
+	return nil
 }

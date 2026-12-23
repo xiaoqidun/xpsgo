@@ -27,7 +27,6 @@ import (
 	"math"
 	"math/bits"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -180,6 +179,11 @@ type sceneParser struct {
 	depSeen              map[reqResKey]struct{}
 	depURICache          map[scenePartURIKey]sceneResolvedPart
 	inDefinition         bool
+	flatScope            *resourceScope
+	flatLimits           Limits
+	flatNodes            int
+	flatRemoteScopes     map[string]*resourceScope
+	flatLoadDict         func(part string) (*readerDictEntry, error)
 }
 
 // sceneRenderOptions 保存内部场景绘制器的采样精度、合成空间与资源预算
@@ -232,7 +236,6 @@ type sceneBrushMeta struct {
 	gradient     *gradientSampler
 	image        *imageSampler
 	visualTile   *visualTileSampler
-	visual       bool
 	sampleCached sceneSampleCached
 }
 
@@ -262,7 +265,6 @@ type scenePaint struct {
 	gradient      *gradientSampler
 	image         *imageSampler
 	visualTile    *visualTileSampler
-	visual        bool
 }
 
 // sceneNode 保存已解析局部绘制状态的隔离合成节点，不引用可变的源几何
@@ -274,7 +276,6 @@ type sceneNode struct {
 	aliased      bool
 	mask         sceneSample
 	maskCached   sceneSampleCached
-	maskVisual   bool
 	maskGradient *gradientSampler
 	maskImage    *imageSampler
 	clip         *rasterRegion
@@ -292,6 +293,7 @@ type sceneWorkerState struct {
 	raster        rasterScratch
 	regions       []rasterRegion
 	regionIndices []*rasterRegionYIndex
+	regionSpans   []rasterRegionYSpan
 	mask          image.Alpha
 	coarse        image.Alpha
 	part          image.Alpha
@@ -330,7 +332,6 @@ type sceneRenderer struct {
 	cancelled        atomic.Bool
 	sceneHDRPeakNits atomic.Uint64
 	budgetMu         sync.Mutex
-	visualMu         sync.Mutex
 	cleanups         []func()
 	boldContours     map[boldContourKey]boldContourEntry
 	boldScratch      *boldScratch
@@ -359,27 +360,6 @@ type SceneSource interface {
 // streamPageSceneSource 将单页流式视图适配为统一的SceneSource Interface
 type streamPageSceneSource struct {
 	*StreamPage
-}
-
-// RenderElement 仅隔离光栅化单个元素到透明背景的最小外包整数像素画布，不混入页面其他背景元素
-// state指定顶层元素在页面或纸面坐标系下的完整图形状态（Matrix、Clip、Opacity、OpacityMask、EdgeMode、Negative、PrintColor与PrintColorPlan）
-// 顶层element自身的RenderTransform、Clip、Opacity与OpacityMask由state接管而不重复叠加，子元素局部属性正常生效
-// 入参: ctx 取消Context，nil采用Background, part 相对资源解析基准部件URI，空值回退state.PagePart, element 单个Canvas/Path/Glyphs元素, state 有效图形状态, options 绘制参数，nil采用96DPI透明默认配置
-// 返回: *image.NRGBA 原点归零的透明背景隔离图像, Rect 图像在页面或纸面坐标系中的精确包围盒, error 参数、资源、预算或取消错误
-func (r *Reader) RenderElement(ctx context.Context, part string, element Element, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error) {
-	mapped, err := r.renderElementMapped(ctx, part, element, state, options)
-	if err != nil {
-		return nil, Rect{}, err
-	}
-	return mapped.Image, mapped.PageRect, nil
-}
-
-// RenderElementMapped 隔离光栅化单个元素到透明背景画布，并同步返回像素坐标到页面96DPI坐标的精确仿射矩阵
-// 支持透传state中的PrintColor、PrintColorPlan、Negative以及每层祖先Clip独立的锯齿边缘模式
-// 入参: ctx 取消Context，nil采用Background, elem 单个Canvas/Path/Glyphs元素, state 有效图形与打印色彩状态, options 绘制参数，nil采用96DPI透明默认配置
-// 返回: *RenderedElement 含图像、页面包围盒、PixelToPage矩阵与设备像素范围的结果, error 参数、资源、预算或取消错误
-func (r *Reader) RenderElementMapped(ctx context.Context, elem Element, state WalkState, options *RenderOptions) (*RenderedElement, error) {
-	return r.renderElementMapped(ctx, "", elem, state, options)
 }
 
 // DetectFormat 仅通过OPC包目录、内容类型表与包根关系轻量识别XPS 1.0或OpenXPS方言，不解压文档内容部件
@@ -441,122 +421,6 @@ func DetectFormat(ctx context.Context, input io.ReaderAt, size int64) (Format, e
 	return selected, nil
 }
 
-// ColorProfile 以包根为基准解析URI并读取ICC颜色配置部件原始字节
-// 入参: ctx 取消Context，nil采用Background, uri 包根或相对包根ICC配置URI
-// 返回: []byte 独立ICC配置字节, error URI、类型、不存在、预算、取消或关闭错误
-func (r *Reader) ColorProfile(ctx context.Context, uri string) ([]byte, error) {
-	return r.ColorProfileFrom(ctx, "/", uri)
-}
-
-// ColorProfileFrom 以指定基准部件解析URI并读取ICC颜色配置部件原始字节
-// 入参: ctx 取消Context，nil沿用Background, basePart 基准部件URI，空值回退为包根, profileURI 相对或包根ICC配置URI
-// 返回: []byte 独立ICC配置字节, error URI、类型、不存在、预算、取消或关闭错误
-func (r *Reader) ColorProfileFrom(ctx context.Context, basePart, profileURI string) ([]byte, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if basePart == "" {
-		basePart = "/"
-	}
-	part, err := resolvePart(basePart, profileURI)
-	if err != nil {
-		return nil, err
-	}
-	media, err := r.pkg.contentType(part)
-	if err != nil {
-		return nil, &PartError{Part: part, Err: err}
-	}
-	if !requiredResourceMedia(requiredProfile, media) {
-		return nil, &PartError{Part: part, Err: fmt.Errorf("%w: unexpected color profile content type %q", ErrInvalid, media)}
-	}
-	data, err := r.pkg.readPartContext(ctx, part)
-	if err != nil {
-		return nil, &PartError{Part: part, Err: err}
-	}
-	return data, nil
-}
-
-// ResolveGradientStops 以指定基准部件规范化解算渐变停靠点与椭圆分解几何
-// 入参: ctx 取消Context，nil采用Background, brush 线性或径向渐变画刷, basePart 相对资源解析基准部件URI, state 当前图形状态, options 可选解算参数
-// 返回: *ResolvedGradient 规范化渐变模型, error 参数、色彩、几何、数值、关闭或取消错误
-func (r *Reader) ResolveGradientStops(ctx context.Context, brush *Brush, basePart string, state WalkState, options *GradientResolveOptions) (*ResolvedGradient, error) {
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	r.mu.RUnlock()
-	return ResolveGradientStops(ctx, r, brush, basePart, state, options)
-}
-
-// SceneSource 返回当前流式页面视图的统一SceneSource适配器，仅在OnPage回调期间可用
-// 返回: SceneSource 统一场景资源访问Interface
-func (p *StreamPage) SceneSource() SceneSource {
-	return &streamPageSceneSource{StreamPage: p}
-}
-
-// ColorProfile 以包根为基准读取ICC配置字节
-// 入参: ctx 取消Context, uri ICC配置URI
-// 返回: []byte 配置字节, error 读取错误
-func (s *streamPageSceneSource) ColorProfile(ctx context.Context, uri string) ([]byte, error) {
-	return s.ColorProfileFrom(ctx, "/", uri)
-}
-
-// ResolveColor 以指定基准部件解析颜色
-// 入参: ctx 取消Context, basePart 基准部件URI, value 待解析颜色, options 色彩解析选项
-// 返回: ResolvedColor 解析结果, error 解析错误
-func (s *streamPageSceneSource) ResolveColor(ctx context.Context, basePart string, value Color, options *ColorResolveOptions) (ResolvedColor, error) {
-	return s.ResolveColorFrom(ctx, basePart, value, options)
-}
-
-// ResolveGradientStops 以指定基准部件解算渐变停靠点与几何
-// 入参: ctx 取消Context, brush 渐变画刷, basePart 基准部件URI, state 图形状态, options 解算选项
-// 返回: *ResolvedGradient 规范化渐变模型, error 解算错误
-func (s *streamPageSceneSource) ResolveGradientStops(ctx context.Context, brush *Brush, basePart string, state WalkState, options *GradientResolveOptions) (*ResolvedGradient, error) {
-	r, gradCtx, cleanup, err := s.prepareCall(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer cleanup()
-	if basePart == "" {
-		basePart = s.Reference.Part
-	}
-	return ResolveGradientStops(gradCtx, r, brush, basePart, state, options)
-}
-
-// RenderElement 按指定基准部件隔离光栅化单个元素
-// 入参: ctx 取消Context, basePart 基准部件URI, elem 视觉元素, state 图形状态, options 渲染选项
-// 返回: *image.NRGBA 隔离图像, Rect 包围盒, error 渲染错误
-func (s *streamPageSceneSource) RenderElement(ctx context.Context, basePart string, elem Element, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error) {
-	r, renderCtx, cleanup, err := s.prepareCall(ctx)
-	if err != nil {
-		return nil, Rect{}, err
-	}
-	defer cleanup()
-	if basePart == "" {
-		basePart = s.Reference.Part
-	}
-	return r.RenderElement(renderCtx, basePart, elem, state, options)
-}
-
-// RenderBrushTileWithState 按指定基准部件与状态光栅化单个画刷瓦片
-// 入参: ctx 取消Context, brush 画刷, basePart 基准部件URI, state 图形状态, options 渲染选项
-// 返回: *image.NRGBA 瓦片图像, Rect 瓦片矩形, error 渲染错误
-func (s *streamPageSceneSource) RenderBrushTileWithState(ctx context.Context, brush *Brush, basePart string, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error) {
-	r, renderCtx, cleanup, err := s.prepareCall(ctx)
-	if err != nil {
-		return nil, Rect{}, err
-	}
-	defer cleanup()
-	if basePart == "" {
-		basePart = s.Reference.Part
-	}
-	return r.RenderBrushTileWithState(renderCtx, brush, basePart, state, options)
-}
-
 // acquireSceneArena 从对象池借用已重置的页级只读场景解析Arena
 // 返回: *sceneArena 可复用场景Arena
 func acquireSceneArena() *sceneArena {
@@ -576,34 +440,6 @@ func clearSceneChunks[T any](chunks [][]T, usedChunk, usedOff int) {
 		}
 		clear(chunks[i][:limit])
 	}
-}
-
-// approxBytes 估算页级场景Arena当前持有的全部底池字节容量，避免超大页长期驻留对象池
-// 返回: int 估算总字节数
-func (a *sceneArena) approxBytes() int {
-	total := cap(a.segs)*80 + cap(a.glyphs)*32 + cap(a.dashes)*8 + cap(a.geoms)*64 + cap(a.figs)*48 + cap(a.clusters)*40 + cap(a.elems)*16 + cap(a.deps)*72
-	for _, c := range a.colorChunks {
-		total += len(c) * 24
-	}
-	for _, c := range a.matrixChunks {
-		total += len(c) * 48
-	}
-	for _, c := range a.boolChunks {
-		total += len(c)
-	}
-	for _, c := range a.glyphsChunks {
-		total += len(c) * 224
-	}
-	for _, c := range a.pathChunks {
-		total += len(c) * 208
-	}
-	for _, c := range a.brushChunks {
-		total += len(c) * 208
-	}
-	for _, c := range a.canvasChunks {
-		total += len(c) * 160
-	}
-	return total
 }
 
 // releaseSceneArena 清空含指针slab与缓存后将容量受控的sceneArena归还对象池，无指针slab仅[:0]零clear
@@ -691,6 +527,1673 @@ func allocSceneChunked[T any](chunks *[][]T, chunkIdx, off *int) *T {
 	return ptr
 }
 
+// newSceneParser 创建独立页面的绘制数据解析器
+// 入参: format 文档格式, resources 已完成引用绑定的资源图
+// 返回: *sceneParser 页面解析器
+func newSceneParser(format Format, resources *resourceGraph) *sceneParser {
+	return &sceneParser{
+		format:    format,
+		ns:        formatNamespace(format),
+		keySpace:  formatKeyNamespace(format),
+		resources: resources,
+	}
+}
+
+// parseFlatLineCap 将非逃逸线帽属性视图匹配为编译期常量枚举
+// 入参: v 线帽视图字符串
+// 返回: LineCap 常量枚举, bool 是否合法
+func parseFlatLineCap(v string) (LineCap, bool) {
+	switch v {
+	case "Flat":
+		return LineCapFlat, true
+	case "Round":
+		return LineCapRound, true
+	case "Square":
+		return LineCapSquare, true
+	case "Triangle":
+		return LineCapTriangle, true
+	default:
+		return "", false
+	}
+}
+
+// cloneSceneBrush 返回画刷的独立浅拷贝，隔离停靠点、颜色分量及变换指针
+// 入参: src 源画刷
+// 返回: *Brush 独立副本，src为nil时返回nil
+func cloneSceneBrush(src *Brush) *Brush {
+	if src == nil {
+		return nil
+	}
+	copied := *src
+	if src.Transform != nil {
+		m := *src.Transform
+		copied.Transform = &m
+	}
+	if len(src.Color.Components) != 0 {
+		copied.Color.Components = slices.Clone(src.Color.Components)
+	}
+	if len(src.Stops) != 0 {
+		copied.Stops = make([]GradientStop, len(src.Stops))
+		for i, stop := range src.Stops {
+			stop.Color.Components = slices.Clone(stop.Color.Components)
+			copied.Stops[i] = stop
+		}
+	}
+	return &copied
+}
+
+// cloneSceneGeometry 返回几何数据的独立副本，隔离变换指针及子路径切片
+// 入参: src 源几何
+// 返回: *Geometry 独立副本，src为nil时返回nil
+func cloneSceneGeometry(src *Geometry) *Geometry {
+	if src == nil {
+		return nil
+	}
+	copied := *src
+	if src.Transform != nil {
+		m := *src.Transform
+		copied.Transform = &m
+	}
+	if len(src.Figures) != 0 {
+		copied.Figures = make([]GeometryFigure, len(src.Figures))
+		for i, fig := range src.Figures {
+			fig.Segments = slices.Clone(fig.Segments)
+			copied.Figures[i] = fig
+		}
+	}
+	return &copied
+}
+
+// visualIgnoreAttr 判断属性是否为视觉元素通用可忽略的命名空间声明或资源字典键
+// 入参: attr XML属性, keySpace 当前方言资源字典键命名空间
+// 返回: bool 是否应跳过常规属性白名单校验
+func visualIgnoreAttr(attr xml.Attr, keySpace string) bool {
+	return attr.Name.Space == xmlnsNamespace || attr.Name.Space == "" && attr.Name.Local == "xmlns" || attr.Name.Space == keySpace && attr.Name.Local == "Key"
+}
+
+// parseVisualBool 解析视觉元素可选布尔属性值，空值使用缺省，非法字面量返回ErrInvalid
+// 入参: name 属性名称, text 原始属性值
+// 返回: bool 解析结果, error 非法布尔值错误
+func parseVisualBool(name, text string) (bool, error) {
+	switch strings.Trim(text, " \t\r\n") {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%w: invalid boolean %s %q", ErrInvalid, name, text)
+	}
+}
+
+// wrapPartError 为错误附加部件及元素位置，内层已含同部件PartError时保留最内层定位
+// 入参: part 部件URI, element 可选元素名, err 原始错误
+// 返回: error 包装后的错误，err为nil时返回nil
+func wrapPartError(part, element string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var existing *PartError
+	if errors.As(err, &existing) && strings.EqualFold(existing.Part, part) {
+		return err
+	}
+	return &PartError{Part: part, Element: element, Err: err}
+}
+
+// visualAttributes 校验绘制元素的属性集合和属性元素顺序
+// 入参: node 绘制元素, format 文档格式
+// 返回: map[string]string 无命名空间属性, error 错误信息
+func visualAttributes(node *xmlElement, format Format) (map[string]string, error) {
+	common := []string{"RenderTransform", "Clip", "Opacity", "OpacityMask", "Name", "FixedPage.NavigateUri"}
+	var properties []string
+	switch node.Name.Local {
+	case "Canvas":
+		common = append(common, "RenderOptions.EdgeMode", "AutomationProperties.Name", "AutomationProperties.HelpText")
+		properties = []string{"Resources", "RenderTransform", "Clip", "OpacityMask"}
+	case "Path":
+		common = append(common, "Data", "Fill", "Stroke", "StrokeDashArray", "StrokeDashCap", "StrokeDashOffset", "StrokeEndLineCap", "StrokeStartLineCap", "StrokeLineJoin", "StrokeMiterLimit", "StrokeThickness", "SnapsToDevicePixels", "AutomationProperties.Name", "AutomationProperties.HelpText")
+		properties = []string{"RenderTransform", "Clip", "OpacityMask", "Fill", "Stroke", "Data"}
+	case "Glyphs":
+		common = append(common, "FontUri", "FontRenderingEmSize", "OriginX", "OriginY", "Fill", "BidiLevel", "IsSideways", "Indices", "UnicodeString", "StyleSimulations", "CaretStops", "DeviceFontName")
+		properties = []string{"RenderTransform", "Clip", "OpacityMask", "Fill"}
+	default:
+		return nil, fmt.Errorf("%w: unknown visual element %s", ErrInvalid, node.Name.Local)
+	}
+	attrs := make(map[string]string)
+	for _, attr := range node.Attr {
+		if attr.Name.Space == xmlnsNamespace || attr.Name.Space == "" && attr.Name.Local == "xmlns" || attr.Name.Space == xmlNamespace && attr.Name.Local == "lang" || attr.Name.Space == formatNamespace(format)+"/resourcedictionary-key" && attr.Name.Local == "Key" {
+			continue
+		}
+		allowed := false
+		for _, name := range common {
+			if attr.Name.Space == "" && attr.Name.Local == name {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return nil, fmt.Errorf("%w: unexpected attribute {%s}%s on %s", ErrInvalid, attr.Name.Space, attr.Name.Local, node.Name.Local)
+		}
+		attrs[attr.Name.Local] = attr.Value
+	}
+	last := -1
+	for _, child := range node.Children {
+		if child.Name.Space != formatNamespace(format) {
+			return nil, fmt.Errorf("%w: visual child namespace %s", ErrInvalid, child.Name.Space)
+		}
+		if node.Name.Local == "Canvas" && (child.Name.Local == "Path" || child.Name.Local == "Glyphs" || child.Name.Local == "Canvas") {
+			last = len(properties)
+			continue
+		}
+		index := -1
+		for i, property := range properties {
+			if child.Name.Local == node.Name.Local+"."+property {
+				index = i
+				break
+			}
+		}
+		if index < 0 || index <= last {
+			return nil, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local)
+		}
+		if _, present := attrs[properties[index]]; present {
+			return nil, fmt.Errorf("%w: attribute and element both specify %s", ErrInvalid, properties[index])
+		}
+		last = index
+	}
+	return attrs, nil
+}
+
+// validateVisual 校验绘制元素的数值、枚举及文字属性
+// 入参: node 绘制元素, format 文档格式
+// 返回: error 错误信息
+func validateVisual(node *xmlElement, format Format) error {
+	attrs, err := visualAttributes(node, format)
+	if err != nil {
+		return err
+	}
+	if language, present := node.attributeNS(xmlNamespace, "lang"); present && language != "" && !fixedLanguageTag(language) {
+		return fmt.Errorf("%w: invalid xml:lang on %s", ErrInvalid, node.Name.Local)
+	}
+	if value, ok := attrs["Opacity"]; ok {
+		n, err := xmlNumber(value)
+		if err != nil || n < 0 || n > 1 {
+			return fmt.Errorf("%w: invalid Opacity %q", ErrInvalid, value)
+		}
+	}
+	switch node.Name.Local {
+	case "Canvas":
+		if value, ok := attrs["RenderOptions.EdgeMode"]; ok && EdgeMode(value) != EdgeModeAliased {
+			return fmt.Errorf("%w: invalid EdgeMode %q", ErrInvalid, value)
+		}
+	case "Path":
+		return validatePathAttributes(attrs)
+	case "Glyphs":
+		return validateGlyphAttributes(attrs, format)
+	}
+	return nil
+}
+
+// validatePathAttributes 校验描边参数和设备像素对齐提示
+// 入参: attrs 路径属性
+// 返回: error 错误信息
+func validatePathAttributes(attrs map[string]string) error {
+	for _, name := range []string{"StrokeDashOffset", "StrokeMiterLimit", "StrokeThickness"} {
+		if value, ok := attrs[name]; ok {
+			n, err := xmlNumber(value)
+			if err != nil || name == "StrokeMiterLimit" && n < 1 || name == "StrokeThickness" && n < 0 {
+				return fmt.Errorf("%w: invalid %s %q", ErrInvalid, name, value)
+			}
+		}
+	}
+	for _, name := range []string{"StrokeDashCap", "StrokeEndLineCap", "StrokeStartLineCap"} {
+		if value, ok := attrs[name]; ok && !strokeOutlineCapValid(LineCap(value)) {
+			return fmt.Errorf("%w: invalid %s %q", ErrInvalid, name, value)
+		}
+	}
+	if value, ok := attrs["StrokeLineJoin"]; ok && LineJoin(value) != LineJoinMiter && LineJoin(value) != LineJoinBevel && LineJoin(value) != LineJoinRound {
+		return fmt.Errorf("%w: invalid StrokeLineJoin %q", ErrInvalid, value)
+	}
+	if _, err := geometryXMLBool(attrs, "SnapsToDevicePixels", false); err != nil {
+		return err
+	}
+	if value, ok := attrs["StrokeDashArray"]; ok {
+		_, err := parseStrokeDashArray(value)
+		return err
+	}
+	return nil
+}
+
+// parseStrokeDashArray 解析由偶数个非负数构成的描边虚线数组
+// 入参: text XML属性值
+// 返回: []float64 虚线长度数组, error 错误信息
+func parseStrokeDashArray(text string) ([]float64, error) {
+	return parseStrokeDashArrayInto(text, nil)
+}
+
+// parseStrokeDashArrayInto 将描边虚线数组解析至调用方连续无指针浮点切片，nil时独立分配
+// 入参: text XML属性值, dst 目标连续浮点切片指针
+// 返回: []float64 虚线长度数组, error 错误信息
+func parseStrokeDashArrayInto(text string, dst *[]float64) ([]float64, error) {
+	n := len(text)
+	count := 0
+	for i := 0; i < n; {
+		for i < n && xmlSpace(text[i]) {
+			i++
+		}
+		if i == n {
+			break
+		}
+		count++
+		for i < n && !xmlSpace(text[i]) {
+			i++
+		}
+	}
+	if count < 2 || count%2 != 0 {
+		return nil, fmt.Errorf("%w: StrokeDashArray requires a nonempty even number of values", ErrInvalid)
+	}
+	var values []float64
+	startIdx := 0
+	if dst != nil {
+		startIdx = len(*dst)
+		if cap(*dst)-startIdx < count {
+			*dst = slices.Grow(*dst, count)
+		}
+		values = *dst
+	} else {
+		values = make([]float64, 0, count)
+	}
+	for i := 0; i < n; {
+		for i < n && xmlSpace(text[i]) {
+			i++
+		}
+		if i == n {
+			break
+		}
+		start := i
+		for i < n && !xmlSpace(text[i]) {
+			i++
+		}
+		item := text[start:i]
+		value, err := xmlNumber(item)
+		if err != nil || value < 0 || item[0] == '-' {
+			if dst != nil {
+				*dst = values[:startIdx]
+			}
+			return nil, fmt.Errorf("%w: invalid dash length %q", ErrInvalid, item)
+		}
+		values = append(values, value)
+	}
+	if dst != nil {
+		*dst = values
+		return values[startIdx:len(values):len(values)], nil
+	}
+	return values, nil
+}
+
+// validateGlyphAttributes 校验字形放置、方向、文本映射及光标停靠点
+// 入参: attrs 字形属性, format 文档格式
+// 返回: error 错误信息
+func validateGlyphAttributes(attrs map[string]string, format Format) error {
+	for _, name := range []string{"FontRenderingEmSize", "OriginX", "OriginY"} {
+		value, present := attrs[name]
+		n, err := xmlNumber(value)
+		if !present || err != nil || name == "FontRenderingEmSize" && n < 0 {
+			return fmt.Errorf("%w: missing or invalid %s", ErrInvalid, name)
+		}
+	}
+	uri, present := attrs["FontUri"]
+	if !present {
+		return fmt.Errorf("%w: missing FontUri", ErrInvalid)
+	}
+	if _, _, _, err := ParseFontURI(strings.Trim(uri, " \t\r\n")); err != nil {
+		return fmt.Errorf("FontUri: %w", err)
+	}
+	level := int64(0)
+	if value, ok := attrs["BidiLevel"]; ok {
+		var err error
+		level, err = strconv.ParseInt(strings.Trim(value, " \t\r\n"), 10, 8)
+		if err != nil || level < 0 || level > 61 {
+			return fmt.Errorf("%w: invalid BidiLevel %q", ErrInvalid, value)
+		}
+	}
+	sideways, err := geometryXMLBool(attrs, "IsSideways", false)
+	if err != nil {
+		return err
+	}
+	if sideways && level%2 != 0 {
+		return fmt.Errorf("%w: sideways Glyphs cannot use an odd BidiLevel", ErrInvalid)
+	}
+	if value, ok := attrs["StyleSimulations"]; ok {
+		switch StyleSimulation(value) {
+		case StyleSimulationNone, StyleSimulationItalic, StyleSimulationBold, StyleSimulationBoldItalic:
+		default:
+			return fmt.Errorf("%w: invalid StyleSimulations %q", ErrInvalid, value)
+		}
+	}
+	for _, name := range []string{"UnicodeString", "DeviceFontName"} {
+		if value, ok := attrs[name]; ok {
+			if err := validateUnicodeString(value, format); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+	}
+	indices, err := ParseGlyphIndices(attrs["Indices"])
+	if err != nil {
+		return fmt.Errorf("Indices: %w", err)
+	}
+	if err := ValidateGlyphIndices(indices, attrs["UnicodeString"]); err != nil {
+		return err
+	}
+	if value, ok := attrs["CaretStops"]; ok {
+		if _, err := ParseCaretStops(value, attrs["UnicodeString"]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateUnicodeString 校验双格式UnicodeString的转义及换行规则
+// 入参: value XML解码后的字符串, format 文档格式
+// 返回: error 错误信息
+func validateUnicodeString(value string, format Format) error {
+	if !utf8.ValidString(value) {
+		return fmt.Errorf("%w: invalid UnicodeString encoding", ErrInvalid)
+	}
+	if value == "" {
+		return nil
+	}
+	var tail string
+	if strings.HasPrefix(value, "{}") {
+		tail = value[2:]
+	} else {
+		if value[0] == '{' {
+			return fmt.Errorf("%w: leading brace requires {} escape", ErrInvalid)
+		}
+		_, size := utf8.DecodeRuneInString(value)
+		tail = value[size:]
+	}
+	if format == FormatXPS && strings.ContainsAny(tail, "\r\n") {
+		return fmt.Errorf("%w: XPS UnicodeString cannot contain line breaks after its initial character", ErrInvalid)
+	}
+	return nil
+}
+
+// acquireSceneWorker 从有界对象池获取工作Goroutine独占的复用缓冲状态
+// 返回: *sceneWorkerState 独立工作状态
+func acquireSceneWorker() *sceneWorkerState {
+	if pooled, ok := sceneWorkerPool.Get().(*sceneWorkerState); ok && pooled != nil {
+		return pooled
+	}
+	return &sceneWorkerState{}
+}
+
+// releaseSceneWorker 清理并归还工作状态，超大临时缓冲交由GC回收
+// 入参: state 工作状态
+func releaseSceneWorker(state *sceneWorkerState) {
+	state.workLocal = 0
+	state.ctxTick = 0
+	for i, surface := range state.isolated {
+		releaseRenderSurface(surface)
+		state.isolated[i] = nil
+	}
+	state.isolated = state.isolated[:0]
+	for i, surface := range state.printIsolated {
+		releasePrintSurfaceBuffer(surface)
+		state.printIsolated[i] = nil
+	}
+	state.printIsolated = state.printIsolated[:0]
+	if cap(state.mask.Pix) > sceneScratchPoolMax {
+		state.mask.Pix = nil
+	}
+	if cap(state.coarse.Pix) > sceneScratchPoolMax {
+		state.coarse.Pix = nil
+	}
+	if cap(state.part.Pix) > sceneScratchPoolMax {
+		state.part.Pix = nil
+	}
+	if cap(state.clip.Pix) > sceneScratchPoolMax {
+		state.clip.Pix = nil
+	}
+	for i := range state.clipStack {
+		if cap(state.clipStack[i].Pix) > sceneScratchPoolMax {
+			state.clipStack[i].Pix = nil
+		}
+	}
+	if len(state.clipStack) > 8 {
+		for i := 8; i < len(state.clipStack); i++ {
+			state.clipStack[i] = nil
+		}
+		state.clipStack = state.clipStack[:8]
+	}
+	if cap(state.raster.prepared) > 4096 || cap(state.raster.preparedBuf) > 4096 {
+		state.raster = rasterScratch{}
+	}
+	if cap(state.regions) > 4096 {
+		state.regions = nil
+	} else {
+		clear(state.regions)
+		state.regions = state.regions[:0]
+	}
+	if cap(state.regionIndices) > 4096 {
+		state.regionIndices = nil
+	} else {
+		clear(state.regionIndices)
+		state.regionIndices = state.regionIndices[:0]
+	}
+	state.imageCache.sampler = nil
+	state.imageCache.valid = false
+	state.imageCache.jxr.source = nil
+	state.imageCache.jxr.valid = [2]bool{}
+	sceneWorkerPool.Put(state)
+}
+
+// defaultSceneRenderOptions 返回有界图块绘制的默认参数
+// 返回: sceneRenderOptions 八倍线性采样及资源上限
+func defaultSceneRenderOptions() sceneRenderOptions {
+	return sceneRenderOptions{samples: 8, tolerance: 0.025, space: renderSRGB, pixels: 1 << 26, elements: 1 << 20, edges: 1 << 20, work: 1 << 30, glyphs: 1 << 20, fonts: 256, fontBytes: 64 << 20, format: FormatOpenXPS, images: 256, imagePixels: 1 << 24, imageBytes: 64 << 20, profiles: 256, profileBytes: 64 << 20, context: context.Background()}
+}
+
+// defaultScaledSceneWork 按输出像素面积与超采样率扩展默认工作量预算，不低于基准值且受安全上界约束
+// 入参: bounds 输出像素范围, samples 线性超采样倍率, base 基准工作量预算
+// 返回: uint64 扩展后的工作量预算
+func defaultScaledSceneWork(bounds image.Rectangle, samples int, base uint64) uint64 {
+	const maxDefaultWork = uint64(1) << 38
+	if bounds.Empty() || samples <= 0 {
+		return base
+	}
+	area := uint64(bounds.Dx()) * uint64(bounds.Dy())
+	subScale := uint64(samples) * uint64(samples) * 16
+	hi, scaled := bits.Mul64(area, subScale)
+	if hi != 0 || scaled > maxDefaultWork {
+		scaled = maxDefaultWork
+	}
+	if scaled > base {
+		return scaled
+	}
+	return base
+}
+
+// renderPageCoversBounds 判断页面矩形经轴对齐有效变换后是否完全覆盖输出像素范围
+// 入参: width 页面宽度, height 页面高度, transform 页面到设备的变换, bounds 输出像素范围
+// 返回: bool 页面矩形是否完全覆盖输出范围
+func renderPageCoversBounds(width, height float64, transform Matrix, bounds image.Rectangle) bool {
+	if bounds.Empty() {
+		return true
+	}
+	if !finite2(width, height) || width <= 0 || height <= 0 || !geometryFillMatrixFinite(transform) || geometryMatrixSingular(transform) {
+		return false
+	}
+	if !(transform.B == 0 && transform.C == 0 || transform.A == 0 && transform.D == 0) {
+		return false
+	}
+	p0, err0 := geometryFillPoint(transform, Point{})
+	p1, err1 := geometryFillPoint(transform, Point{width, height})
+	if err0 != nil || err1 != nil {
+		return false
+	}
+	minX, maxX := min(p0.X, p1.X), max(p0.X, p1.X)
+	minY, maxY := min(p0.Y, p1.Y), max(p0.Y, p1.Y)
+	return minX <= float64(bounds.Min.X) && minY <= float64(bounds.Min.Y) && maxX >= float64(bounds.Max.X) && maxY >= float64(bounds.Max.Y)
+}
+
+// renderSubClipBound 求与光栅化像素中心归属规则一致的半开子像素边界整数索引
+// 入参: v 子像素空间有限边界坐标
+// 返回: int 满足idx+0.5>=v的最小整数索引
+func renderSubClipBound(v float64) int {
+	idx := int(math.Ceil(v - 0.5))
+	for float64(idx-1)+0.5 >= v {
+		idx--
+	}
+	for float64(idx)+0.5 < v {
+		idx++
+	}
+	return idx
+}
+
+// renderSubClipInterval 将子像素实数区间裁剪至目标范围并换算为精确整数半开子像素区间
+// 入参: lo 实数下界, hi 实数上界, minBound 目标范围下界, maxBound 目标范围上界
+// 返回: int 整数下界, int 整数上界
+func renderSubClipInterval(lo, hi float64, minBound, maxBound int) (int, int) {
+	if hi <= float64(minBound)-0.5 || lo >= float64(maxBound)+0.5 {
+		return minBound, minBound
+	}
+	start := minBound
+	if lo > float64(minBound)-0.5 {
+		start = max(minBound, renderSubClipBound(lo))
+	}
+	end := maxBound
+	if hi < float64(maxBound)+0.5 {
+		end = min(maxBound, renderSubClipBound(hi))
+	}
+	if end < start {
+		return start, start
+	}
+	return start, end
+}
+
+// renderAxisAlignedPageClip 计算纯轴对齐变换页面矩形对应的精确子像素半开裁剪范围
+// 入参: width 页面宽度, height 页面高度, transform 页面到设备的变换, bounds 输出像素范围, samples 线性采样倍率
+// 返回: image.Rectangle 子像素半开裁剪范围, bool 变换是否为纯轴对齐且可无隔离裁剪
+func renderAxisAlignedPageClip(width, height float64, transform Matrix, bounds image.Rectangle, samples int) (image.Rectangle, bool) {
+	if !finite2(width, height) || width <= 0 || height <= 0 || !geometryFillMatrixFinite(transform) || geometryMatrixSingular(transform) || samples < 1 {
+		return image.Rectangle{}, false
+	}
+	if !(transform.B == 0 && transform.C == 0 || transform.A == 0 && transform.D == 0) {
+		return image.Rectangle{}, false
+	}
+	p0, err0 := geometryFillPoint(transform, Point{})
+	p1, err1 := geometryFillPoint(transform, Point{width, height})
+	if err0 != nil || err1 != nil {
+		return image.Rectangle{}, false
+	}
+	scale := float64(samples)
+	sx0, sx1 := min(p0.X, p1.X)*scale, max(p0.X, p1.X)*scale
+	sy0, sy1 := min(p0.Y, p1.Y)*scale, max(p0.Y, p1.Y)*scale
+	if !finite4(sx0, sx1, sy0, sy1) {
+		return image.Rectangle{}, false
+	}
+	x0, x1 := renderSubClipInterval(sx0, sx1, bounds.Min.X*samples, bounds.Max.X*samples)
+	y0, y1 := renderSubClipInterval(sy0, sy1, bounds.Min.Y*samples, bounds.Max.Y*samples)
+	return image.Rect(x0, y0, x1, y1), true
+}
+
+// renderFloorDiv 计算向下取整的整数商，确保负子像素坐标映射至正确的粗像素索引
+// 入参: a 被除数, b 正除数
+// 返回: int 向下取整商
+func renderFloorDiv(a, b int) int {
+	q := a / b
+	if a < 0 && a%b != 0 {
+		q--
+	}
+	return q
+}
+
+// renderCeilDiv 计算向上取整的整数商，确保非对齐子像素上界覆盖完整粗像素
+// 入参: a 被除数, b 正除数
+// 返回: int 向上取整商
+func renderCeilDiv(a, b int) int {
+	q := a / b
+	if a > 0 && a%b != 0 {
+		q++
+	}
+	return q
+}
+
+// renderBoxGeometry 创建用于页面及介质裁剪的矩形路径，不修改调用方区域
+// 入参: box 有限非负区域
+// 返回: *Geometry 独立裁剪几何
+func renderBoxGeometry(box Rect) *Geometry {
+	return &Geometry{FillRule: GeometryNonZero, Figures: []GeometryFigure{{StartPoint: Point{box.X, box.Y}, IsFilled: true, IsClosed: true, Segments: []GeometrySegment{
+		{Kind: GeometryLine, Point: Point{box.X + box.Width, box.Y}},
+		{Kind: GeometryLine, Point: Point{box.X + box.Width, box.Y + box.Height}},
+		{Kind: GeometryLine, Point: Point{box.X, box.Y + box.Height}},
+	}}}}
+}
+
+// printColorPreviewMaxBytes 在防止64位乘法溢出的前提下计算打印色彩预览设备缓冲的字节上限
+// 入参: pixels 场景允许的最大像素数
+// 返回: int64 不小于64MiB且不溢出的最大字节数
+func printColorPreviewMaxBytes(pixels int) int64 {
+	const minBytes int64 = 64 << 20
+	if pixels <= 0 {
+		return minBytes
+	}
+	if uint64(pixels) > uint64(math.MaxInt64/8) {
+		return math.MaxInt64
+	}
+	return max(minBytes, int64(pixels)*8)
+}
+
+// attachPrintColorPlanPreview 为NRGBA隔离渲染配置基于标准sRGB目标的打印色彩管理执行环境
+// 入参: ctx 取消Context, settings 待配置的内部场景参数, config 渲染配置, root 承载颜色计划的根画布, plan 打印色彩管理计划
+// 返回: error 目标初始化或参数错误
+func attachPrintColorPlanPreview(ctx context.Context, settings *sceneRenderOptions, config RenderOptions, root *Canvas, plan *PrintColorPlan) error {
+	deviceConfig := config
+	deviceConfig.ColorSpace = ColorScRGB
+	maxBytes := printColorPreviewMaxBytes(settings.pixels)
+	devState, err := newDeviceRenderStateMode(ctx, &DeviceColorTarget{Profile: renderStandardSRGBProfile, MaxBytes: maxBytes}, deviceConfig, true)
+	if err != nil {
+		return err
+	}
+	printOpts := &PrintColorOptions{
+		Profile:  renderStandardSRGBProfile,
+		Override: true,
+	}
+	if plan.Management == PrintColorManagementNone {
+		printOpts.Conditions = "srgb-preview"
+		printOpts.Colorants = []string{"R", "G", "B"}
+		printOpts.NativeProfiles = [][]byte{renderStandardSRGBProfile}
+	}
+	settings.device = devState
+	settings.printPlan = map[*Canvas]*PrintColorPlan{root: clonePrintColorPlan(plan)}
+	settings.printOptions = printOpts
+	return nil
+}
+
+// runPreparedTiles 按像素预算与工作Goroutine数调度已准备节点树的单线程或并发图块光栅化
+// 入参: r 场景渲染器, nodes 已准备场景节点树, bounds 目标设备整数像素范围, pixelScale 单像素工作缓冲放大系数, acquire 申请单图块表面回调, release 释放单图块表面回调, render 执行单图块渲染回调
+// 返回: error 表面申请、预算、渲染或取消错误
+func runPreparedTiles[S any](r *sceneRenderer, nodes []*sceneNode, bounds image.Rectangle, pixelScale uint64, acquire func(image.Rectangle) (S, error), release func(S), render func(S, image.Rectangle, *sceneWorkerState) error) error {
+	samples := r.options.samples
+	tileEdge := sceneTileSize
+	if samples >= 8 && bounds.Dx()*bounds.Dy() >= 4096 {
+		tileEdge = 16
+	}
+	cols := (bounds.Dx() + tileEdge - 1) / tileEdge
+	rows := (bounds.Dy() + tileEdge - 1) / tileEdge
+	tileCount := cols * rows
+	tileW := min(tileEdge, bounds.Dx()) * samples
+	tileH := min(tileEdge, bounds.Dy()) * samples
+	first := image.Rect(bounds.Min.X*samples, bounds.Min.Y*samples, bounds.Min.X*samples+tileW, bounds.Min.Y*samples+tileH)
+	workers := resolveXPSWorkers(r.options.workers, tileCount)
+	if r.options.workers == 0 && (tileCount < 4 || bounds.Dx()*bounds.Dy() < 4096) {
+		workers = 1
+	}
+	if workers > 1 {
+		available := uint64(max(0, r.options.pixels-r.live))
+		perWorker := uint64(tileW) * uint64(tileH) * pixelScale * uint64(1+sceneMaxIsolatedDepthMode(nodes, pixelScale > 1))
+		if r.hasFiltered {
+			if available <= perWorker*2 {
+				workers = 1
+			} else {
+				workers = budgetXPSWorkers(workers, available/2, perWorker)
+			}
+		} else {
+			workers = budgetXPSWorkers(workers, available, perWorker)
+		}
+	}
+	if workers <= 1 {
+		surface, err := acquire(first)
+		if err != nil {
+			return err
+		}
+		defer release(surface)
+		worker := acquireSceneWorker()
+		defer releaseSceneWorker(worker)
+		for y := bounds.Min.Y; y < bounds.Max.Y; y += tileEdge {
+			for x := bounds.Min.X; x < bounds.Max.X; x += tileEdge {
+				tile := image.Rect(x, y, min(x+tileEdge, bounds.Max.X), min(y+tileEdge, bounds.Max.Y))
+				if err := render(surface, tile, worker); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	surfaces := make([]S, workers)
+	states := make([]*sceneWorkerState, workers)
+	acquired := 0
+	defer func() {
+		for i := range acquired {
+			releaseSceneWorker(states[i])
+			release(surfaces[i])
+		}
+	}()
+	for i := range workers {
+		surface, err := acquire(first)
+		if err != nil {
+			return err
+		}
+		surfaces[i] = surface
+		states[i] = acquireSceneWorker()
+		acquired++
+	}
+	r.concurrent = true
+	r.workAtomic.Store(r.work)
+	r.exactAtomic.Store(int64(r.exact))
+	r.exactAtomicMode = true
+	r.workerCount = uint64(workers)
+	r.workAtomicMode = true
+	defer func() {
+		var returned uint64
+		for i := range acquired {
+			returned += states[i].workLocal + states[i].imageCache.workLocal
+			states[i].workLocal = 0
+			states[i].imageCache.workLocal = 0
+		}
+		r.work = r.workAtomic.Load() + returned
+		r.exact = int(max(0, r.exactAtomic.Load()))
+		r.exactAtomicMode = false
+		r.workAtomicMode = false
+		r.concurrent = false
+	}()
+	return runXPSWorkerSlots(r.options.context, workers, tileCount, func(runCtx context.Context, slot, task int) error {
+		if err := runCtx.Err(); err != nil {
+			r.cancelled.Store(true)
+			return err
+		}
+		tx := task % cols
+		ty := task / cols
+		x := bounds.Min.X + tx*tileEdge
+		y := bounds.Min.Y + ty*tileEdge
+		tile := image.Rect(x, y, min(x+tileEdge, bounds.Max.X), min(y+tileEdge, bounds.Max.Y))
+		if err := render(surfaces[slot], tile, states[slot]); err != nil {
+			r.cancelled.Store(true)
+			return err
+		}
+		if states[slot].workLocal > 0 && r.workAtomic.Load() < 65536 {
+			r.workAtomic.Add(states[slot].workLocal)
+			states[slot].workLocal = 0
+		}
+		return nil
+	})
+}
+
+// deviceImageToNRGBA 将三通道十六位sRGB设备图像精确量化转换为八位非预乘NRGBA图像
+// 入参: dev 三通道十六位sRGB设备图像
+// 返回: *image.NRGBA 八位非预乘sRGB图像
+func deviceImageToNRGBA(dev *DeviceImage) *image.NRGBA {
+	if dev == nil || dev.Rect.Empty() {
+		return image.NewNRGBA(image.Rectangle{})
+	}
+	w, h := dev.Rect.Dx(), dev.Rect.Dy()
+	out := image.NewNRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		srcRow := dev.Pix[y*dev.Stride : y*dev.Stride+w*4]
+		dstRow := out.Pix[y*out.Stride : y*out.Stride+w*4]
+		for x := range w {
+			off := x * 4
+			dstRow[off] = uint8((uint32(srcRow[off])*255 + 32767) / 65535)
+			dstRow[off+1] = uint8((uint32(srcRow[off+1])*255 + 32767) / 65535)
+			dstRow[off+2] = uint8((uint32(srcRow[off+2])*255 + 32767) / 65535)
+			dstRow[off+3] = uint8((uint32(srcRow[off+3])*255 + 32767) / 65535)
+		}
+	}
+	return out
+}
+
+// buildRenderStandardSRGBICCProfile 构造符合ICC.1 v4.2规范且与IEC 61966-2-1一致的标准D50适配sRGB矩阵-TRC ICC配置文件
+// 返回: []byte 完整只读sRGB ICC配置字节
+func buildRenderStandardSRGBICCProfile() []byte {
+	encodeXYZ := func(x, y, z float64) []byte {
+		buf := make([]byte, 20)
+		copy(buf[0:4], "XYZ ")
+		binary.BigEndian.PutUint32(buf[8:12], uint32(int32(math.Round(x*65536))))
+		binary.BigEndian.PutUint32(buf[12:16], uint32(int32(math.Round(y*65536))))
+		binary.BigEndian.PutUint32(buf[16:20], uint32(int32(math.Round(z*65536))))
+		return buf
+	}
+	encodeMLUC := func(text string) []byte {
+		buf := make([]byte, 28+len(text)*2)
+		copy(buf[0:4], "mluc")
+		binary.BigEndian.PutUint32(buf[8:12], 1)
+		binary.BigEndian.PutUint32(buf[12:16], 12)
+		copy(buf[16:20], "enUS")
+		binary.BigEndian.PutUint32(buf[20:24], uint32(len(text)*2))
+		binary.BigEndian.PutUint32(buf[24:28], 28)
+		for i := range len(text) {
+			binary.BigEndian.PutUint16(buf[28+i*2:], uint16(text[i]))
+		}
+		return buf
+	}
+	d65 := [3]float64{0.3127 / 0.3290, 1, (1 - 0.3127 - 0.3290) / 0.3290}
+	coneSrc, coneDst := iccMatrixColor(cicpBradford, d65), iccMatrixColor(cicpBradford, iccPCSWhite)
+	adapt := cicpBradford
+	for row := range 3 {
+		scale := coneDst[row] / coneSrc[row]
+		for col := range 3 {
+			adapt[row*3+col] *= scale
+		}
+	}
+	chadMatrix := cicpMulMatrix3(cicpBradfordInverse, adapt)
+	chad := make([]byte, 44)
+	copy(chad[0:4], "sf32")
+	for i, v := range chadMatrix {
+		binary.BigEndian.PutUint32(chad[8+i*4:], uint32(int32(math.Round(v*65536))))
+	}
+	trc := make([]byte, 32)
+	copy(trc[0:4], "para")
+	binary.BigEndian.PutUint16(trc[8:10], 3)
+	for i, v := range [5]float64{2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045} {
+		binary.BigEndian.PutUint32(trc[12+i*4:], uint32(int32(math.Round(v*65536))))
+	}
+	m := iccPCSFromLinearRGB
+	entries := []struct {
+		name string
+		data []byte
+	}{
+		{"bTRC", trc},
+		{"bXYZ", encodeXYZ(m[2], m[5], m[8])},
+		{"chad", chad},
+		{"cprt", encodeMLUC("Public Domain")},
+		{"desc", encodeMLUC("sRGB IEC61966-2.1")},
+		{"gTRC", trc},
+		{"gXYZ", encodeXYZ(m[1], m[4], m[7])},
+		{"rTRC", trc},
+		{"rXYZ", encodeXYZ(m[0], m[3], m[6])},
+		{"wtpt", encodeXYZ(iccPCSWhite[0], iccPCSWhite[1], iccPCSWhite[2])},
+	}
+	data := make([]byte, 132+12*len(entries))
+	data[8] = 4
+	data[9] = 0x20
+	copy(data[12:16], "mntr")
+	copy(data[16:20], "RGB ")
+	copy(data[20:24], "XYZ ")
+	binary.BigEndian.PutUint16(data[24:26], 2026)
+	binary.BigEndian.PutUint16(data[26:28], 1)
+	binary.BigEndian.PutUint16(data[28:30], 1)
+	copy(data[36:40], "acsp")
+	binary.BigEndian.PutUint32(data[64:68], 1)
+	binary.BigEndian.PutUint32(data[68:72], uint32(int32(math.Round(iccPCSWhite[0]*65536))))
+	binary.BigEndian.PutUint32(data[72:76], uint32(int32(math.Round(iccPCSWhite[1]*65536))))
+	binary.BigEndian.PutUint32(data[76:80], uint32(int32(math.Round(iccPCSWhite[2]*65536))))
+	binary.BigEndian.PutUint32(data[128:132], uint32(len(entries)))
+	shared := make(map[string]uint32)
+	for i, entry := range entries {
+		key := string(entry.data)
+		offset, ok := shared[key]
+		if !ok {
+			for len(data)%4 != 0 {
+				data = append(data, 0)
+			}
+			offset = uint32(len(data))
+			data = append(data, entry.data...)
+			shared[key] = offset
+		}
+		dir := data[132+i*12:]
+		copy(dir[0:4], entry.name)
+		binary.BigEndian.PutUint32(dir[4:8], offset)
+		binary.BigEndian.PutUint32(dir[8:12], uint32(len(entry.data)))
+	}
+	for len(data)%4 != 0 {
+		data = append(data, 0)
+	}
+	binary.BigEndian.PutUint32(data[0:4], uint32(len(data)))
+	return data
+}
+
+// isolateElementNode 浅拷贝单个顶层元素并用WalkState接管其变换、透明度与蒙版，同时补齐相对资源解析所需的基准部件
+// 入参: element 单个绘制元素, basePart 规范化基准部件URI, state 顶层图形状态
+// 返回: Element 独立顶层元素副本, error 空元素、未知元素或字体URI错误
+func isolateElementNode(element Element, basePart string, state WalkState) (Element, error) {
+	matrix := state.Matrix
+	mask := cloneBrushWithPart(state.OpacityMask, basePart)
+	applyProps := func(props *ElementProperties) {
+		if props.Part == "" {
+			props.Part = basePart
+		}
+		props.RenderTransform = &matrix
+		props.Clip = nil
+		props.Opacity = state.Opacity
+		props.OpacityMask = mask
+	}
+	switch node := element.(type) {
+	case *Canvas:
+		if node == nil {
+			return nil, fmt.Errorf("%w: nil canvas element", ErrInvalid)
+		}
+		copied := *node
+		applyProps(&copied.ElementProperties)
+		if copied.EdgeMode == "" && state.EdgeMode == EdgeModeAliased {
+			copied.EdgeMode = EdgeModeAliased
+		}
+		return &copied, nil
+	case *Path:
+		if node == nil {
+			return nil, fmt.Errorf("%w: nil path element", ErrInvalid)
+		}
+		copied := *node
+		applyProps(&copied.ElementProperties)
+		copied.Fill = cloneBrushWithPart(copied.Fill, copied.Part)
+		copied.Stroke = cloneBrushWithPart(copied.Stroke, copied.Part)
+		if copied.Stroke != nil {
+			normalizePathStrokeDefaults(&copied)
+		}
+		return &copied, nil
+	case *Glyphs:
+		if node == nil {
+			return nil, fmt.Errorf("%w: nil glyphs element", ErrInvalid)
+		}
+		copied := *node
+		applyProps(&copied.ElementProperties)
+		copied.Fill = cloneBrushWithPart(copied.Fill, copied.Part)
+		if copied.FontPart == "" && copied.FontURI != "" {
+			uri, index, hasIndex, err := ParseFontURI(strings.Trim(copied.FontURI, " \t\r\n"))
+			if err != nil {
+				return nil, err
+			}
+			resolveBase := copied.Part
+			if resolveBase == "" {
+				resolveBase = "/"
+			}
+			fontPart, err := resolvePart(resolveBase, uri)
+			if err != nil {
+				return nil, err
+			}
+			copied.FontPart = fontPart
+			if hasIndex {
+				copied.CollectionIndex = index
+				copied.HasCollectionIndex = true
+			}
+		}
+		return &copied, nil
+	default:
+		return nil, fmt.Errorf("%w: nil or unknown scene element", ErrInvalid)
+	}
+}
+
+// cloneBrushWithPart 在画刷缺失基准部件时浅拷贝并补齐Part，不修改调用方原始画刷
+// 入参: brush 源画刷, basePart 基准部件URI
+// 返回: *Brush 原画刷或补齐基准部件的浅副本
+func cloneBrushWithPart(brush *Brush, basePart string) *Brush {
+	if brush == nil || brush.Part != "" || basePart == "" {
+		return brush
+	}
+	copied := *brush
+	copied.Part = basePart
+	return &copied
+}
+
+// renderBoundsToPageRect 将设备像素矩形精确换算回页面或纸面坐标系包围盒
+// 入参: bounds 非空设备整数像素范围, options 渲染配置, devTransform 页面到设备有效变换
+// 返回: Rect 页面或纸面坐标系中的轴对齐矩形, error 逆变换或坐标溢出错误
+func renderBoundsToPageRect(bounds image.Rectangle, options RenderOptions, devTransform Matrix) (Rect, error) {
+	if options.Transform == nil {
+		dpi := options.DPI
+		if dpi == 0 {
+			dpi = 96
+		}
+		scale := dpi / 96
+		rect := Rect{
+			X:      float64(bounds.Min.X) / scale,
+			Y:      float64(bounds.Min.Y) / scale,
+			Width:  float64(bounds.Dx()) / scale,
+			Height: float64(bounds.Dy()) / scale,
+		}
+		if !finite6(rect.X, rect.Y, rect.Width, rect.Height, rect.X+rect.Width, rect.Y+rect.Height) {
+			return Rect{}, fmt.Errorf("%w: element page bounds overflow", ErrLimit)
+		}
+		return rect, nil
+	}
+	inverse, err := devTransform.Inverse()
+	if err != nil {
+		return Rect{}, err
+	}
+	corners := [4]Point{
+		{X: float64(bounds.Min.X), Y: float64(bounds.Min.Y)},
+		{X: float64(bounds.Max.X), Y: float64(bounds.Min.Y)},
+		{X: float64(bounds.Min.X), Y: float64(bounds.Max.Y)},
+		{X: float64(bounds.Max.X), Y: float64(bounds.Max.Y)},
+	}
+	first, err := geometryFillPoint(inverse, corners[0])
+	if err != nil {
+		return Rect{}, err
+	}
+	minX, minY, maxX, maxY := first.X, first.Y, first.X, first.Y
+	for _, corner := range corners[1:] {
+		pt, err := geometryFillPoint(inverse, corner)
+		if err != nil {
+			return Rect{}, err
+		}
+		minX, minY = min(minX, pt.X), min(minY, pt.Y)
+		maxX, maxY = max(maxX, pt.X), max(maxY, pt.Y)
+	}
+	width, height := maxX-minX, maxY-minY
+	if !finite2(width, height) {
+		return Rect{}, fmt.Errorf("%w: element page bounds overflow", ErrLimit)
+	}
+	return Rect{X: minX, Y: minY, Width: width, Height: height}, nil
+}
+
+// sceneMaxIsolatedDepthMode 计算场景树同时活跃的最大隔离表面嵌套深度，支持按路径选择是否将纯裁剪计入隔离
+// 入参: nodes 已准备场景节点列表, includeClip 是否将纯裁剪节点计入隔离深度
+// 返回: int 最大隔离深度
+func sceneMaxIsolatedDepthMode(nodes []*sceneNode, includeClip bool) int {
+	maximum := 0
+	for _, node := range nodes {
+		if node == nil || node.opacity == 0 {
+			continue
+		}
+		depth := sceneMaxIsolatedDepthMode(node.children, includeClip)
+		if node.opacity != 1 || node.mask != nil || node.negative || includeClip && node.clip != nil {
+			depth++
+		}
+		if depth > maximum {
+			maximum = depth
+		}
+	}
+	return maximum
+}
+
+// renderScene 在统一子像素空间合成并降采样绘制已解析元素，失败时不返回部分图像
+// 入参: elements 声明顺序的元素, transform 页面到设备的变换, bounds 输出范围, options 采样及资源参数
+// 返回: *image.NRGBA 非预乘sRGB图像，设备模式写入私有目标并返回nil, error 结构、能力或资源错误
+func renderScene(elements []Element, transform Matrix, bounds image.Rectangle, options sceneRenderOptions) (*image.NRGBA, error) {
+	pixels, err := validateSceneOutput(bounds, transform, options)
+	if err != nil {
+		return nil, err
+	}
+	r := sceneRenderer{options: options, active: make(map[Element]bool), elements: options.elements, edges: options.edges, work: options.work, live: pixels, glyphs: options.glyphs, exact: rasterMaxExact}
+	defer r.cleanup()
+	if len(options.printPlan) != 0 {
+		return r.renderPrintColorScene(elements, transform, bounds)
+	}
+	nodes, err := r.prepare(elements, transform, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	return r.renderPrepared(nodes, bounds)
+}
+
+// validateSceneOutput 在加载或组合场景前检查输出参数、坐标和像素容量
+// 入参: bounds 输出范围, transform 场景变换, options 绘制参数
+// 返回: int 输出像素数, error 参数、能力或容量错误
+func validateSceneOutput(bounds image.Rectangle, transform Matrix, options sceneRenderOptions) (int, error) {
+	if options.outputColor > PrintColorMonochrome {
+		return 0, fmt.Errorf("%w: print output color mode", ErrInvalid)
+	}
+	if options.workers < 0 || !finite1(options.hdrPeakNits) || options.hdrPeakNits < 0 || options.samples != 1 && options.samples != 2 && options.samples != 4 && options.samples != 8 || !finite1(options.tolerance) || options.tolerance <= 0 || options.pixels < 0 || options.elements < 0 || options.edges < 0 || options.glyphs < 0 || options.fonts < 0 || options.fontBytes < 0 || options.images < 0 || options.imageBytes < 0 || options.profiles < 0 || options.profileBytes < 0 || !geometryFillMatrixFinite(transform) {
+		return 0, fmt.Errorf("%w: scene render options", ErrInvalid)
+	}
+	if options.edges > int(^uint(0)>>1)/4 {
+		return 0, fmt.Errorf("%w: scene max edges", ErrLimit)
+	}
+	if options.space != renderSRGB && options.space != renderScRGB {
+		return 0, fmt.Errorf("%w: scene color space", ErrUnsupported)
+	}
+	if err := options.background.validate(); err != nil {
+		return 0, err
+	}
+	if bounds.Min.X > bounds.Max.X || bounds.Min.Y > bounds.Max.Y {
+		return 0, fmt.Errorf("%w: scene bounds", ErrInvalid)
+	}
+	limit := (1 << 30) / options.samples
+	width, height := int64(bounds.Max.X)-int64(bounds.Min.X), int64(bounds.Max.Y)-int64(bounds.Min.Y)
+	if bounds.Min.X < -limit || bounds.Min.Y < -limit || bounds.Max.X > limit || bounds.Max.Y > limit || width > rasterMaxDimension || height > rasterMaxDimension {
+		return 0, fmt.Errorf("%w: scene dimensions", ErrLimit)
+	}
+	pixels := uint64(width) * uint64(height)
+	if pixels > uint64(options.pixels) || pixels > uint64(^uint(0)>>1)/4 {
+		return 0, fmt.Errorf("%w: scene output pixels", ErrLimit)
+	}
+	if options.device != nil {
+		if err := options.device.validateBounds(bounds); err != nil {
+			return 0, err
+		}
+	}
+	return int(pixels), nil
+}
+
+// contextHasCancel 判断Context是否具备取消或自定义Err检查能力，排除标准空Background与TODO
+// 入参: ctx 待判断Context
+// 返回: bool 是否需要执行Err取消检查
+func contextHasCancel(ctx context.Context) bool {
+	return ctx != nil && ctx != context.Background() && ctx != context.TODO()
+}
+
+// sceneRegionEdgeCost 统计区域内落入当前图块纵范围的非水平边数，用于按实际扫描规模计费
+// 入参: region 采样空间区域, minY 图块纵范围下界, maxY 图块纵范围上界
+// 返回: uint64 落入当前图块纵范围的边数
+func sceneRegionEdgeCost(region rasterRegion, minY, maxY float64) uint64 {
+	var count uint64
+	for _, edge := range region.edges {
+		lo, hi := edge.start.Y, edge.end.Y
+		if lo == hi {
+			continue
+		}
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		if lo < maxY && hi > minY {
+			count++
+		}
+	}
+	return count
+}
+
+// sceneRegionEdgeCostIndexed 借助可选预建Y轴区间索引统计落入当前图块纵范围的非水平边数
+// 入参: region 采样空间区域, idx 可选Y轴区间索引, minY 图块纵范围下界, maxY 图块纵范围上界
+// 返回: uint64 落入当前图块纵范围的边数
+func sceneRegionEdgeCostIndexed(region rasterRegion, idx *rasterRegionYIndex, minY, maxY float64) uint64 {
+	cost, _ := sceneRegionEdgeCostAndSpan(region, idx, minY, maxY)
+	return cost
+}
+
+// sceneRegionEdgeCostAndSpan 单次内联二分同时统计落入图块纵范围的边数并返回可复用的Y索引切片边界
+// 入参: region 采样空间区域, idx 可选Y轴区间索引, minY 图块纵范围下界, maxY 图块纵范围上界
+// 返回: uint64 落入图块纵范围的边数, rasterRegionYSpan 可复用的索引切片边界
+func sceneRegionEdgeCostAndSpan(region rasterRegion, idx *rasterRegionYIndex, minY, maxY float64) (uint64, rasterRegionYSpan) {
+	if idx == nil {
+		return sceneRegionEdgeCost(region, minY, maxY), rasterRegionYSpan{}
+	}
+	start, end := rasterRegionIndexBounds(idx, minY, maxY)
+	span := rasterRegionYSpan{start: start, end: end, valid: true}
+	if start >= end {
+		return 0, span
+	}
+	edges := idx.edges
+	var count uint64
+	for i := start; i < end; i++ {
+		if edges[i].b.Y > minY {
+			count++
+		}
+	}
+	return count, span
+}
+
+// extractAxisAlignedRect 识别区域是否等价于单个闭合轴对齐矩形，供准备阶段预计算并复用
+// 入参: region 已准备的采样空间区域
+// 返回: sceneAxisRect 解析矩形元数据，valid为false表示非轴对齐矩形
+func extractAxisAlignedRect(region rasterRegion) sceneAxisRect {
+	if region.rule != GeometryEvenOdd && region.rule != GeometryNonZero {
+		return sceneAxisRect{}
+	}
+	var vEdges [2]geometryEdge
+	count := 0
+	for _, edge := range region.edges {
+		if !finite4(edge.start.X, edge.start.Y, edge.end.X, edge.end.Y) {
+			return sceneAxisRect{}
+		}
+		if edge.start.Y == edge.end.Y {
+			continue
+		}
+		if edge.start.X != edge.end.X || count >= 2 {
+			return sceneAxisRect{}
+		}
+		vEdges[count] = edge
+		count++
+	}
+	if count == 0 {
+		return sceneAxisRect{valid: true, empty: true}
+	}
+	if count != 2 {
+		return sceneAxisRect{}
+	}
+	e0, e1 := vEdges[0], vEdges[1]
+	if (e0.start.Y < e0.end.Y) == (e1.start.Y < e1.end.Y) {
+		return sceneAxisRect{}
+	}
+	y0Lo, y0Hi := min(e0.start.Y, e0.end.Y), max(e0.start.Y, e0.end.Y)
+	y1Lo, y1Hi := min(e1.start.Y, e1.end.Y), max(e1.start.Y, e1.end.Y)
+	if y0Lo != y1Lo || y0Hi != y1Hi {
+		return sceneAxisRect{}
+	}
+	xLo, xHi := min(e0.start.X, e1.start.X), max(e0.start.X, e1.start.X)
+	if xLo >= xHi {
+		return sceneAxisRect{valid: true, empty: true}
+	}
+	return sceneAxisRect{xLo: xLo, xHi: xHi, yLo: y0Lo, yHi: y0Hi, valid: true}
+}
+
+// axisAlignedRectSubClip 将已识别的轴对齐矩形解析换算并与subClip求交得到精确子像素半开范围
+// 入参: rect 已识别的轴对齐矩形, aliased 区域是否采用粗像素空间, samples 线性采样倍率, subClip 当前有效子像素半开裁剪范围
+// 返回: image.Rectangle 精确子像素半开覆盖范围
+func axisAlignedRectSubClip(rect sceneAxisRect, aliased bool, samples int, subClip image.Rectangle) image.Rectangle {
+	if rect.empty || subClip.Empty() {
+		return image.Rectangle{}
+	}
+	if !aliased || samples == 1 {
+		x0, x1 := renderSubClipInterval(rect.xLo, rect.xHi, subClip.Min.X, subClip.Max.X)
+		y0, y1 := renderSubClipInterval(rect.yLo, rect.yHi, subClip.Min.Y, subClip.Max.Y)
+		return image.Rect(x0, y0, x1, y1)
+	}
+	cx0, cx1 := renderSubClipInterval(rect.xLo, rect.xHi, renderFloorDiv(subClip.Min.X, samples), renderCeilDiv(subClip.Max.X, samples))
+	cy0, cy1 := renderSubClipInterval(rect.yLo, rect.yHi, renderFloorDiv(subClip.Min.Y, samples), renderCeilDiv(subClip.Max.Y, samples))
+	return image.Rect(cx0*samples, cy0*samples, cx1*samples, cy1*samples).Intersect(subClip)
+}
+
+// sceneIntersectAlphaMask 将目标二值覆盖掩模与父级裁剪掩模就地求交，交集范围外全部清零
+// 入参: dst 待裁剪的目标二值掩模, clip 父级二值裁剪掩模
+func sceneIntersectAlphaMask(dst, clip *image.Alpha) {
+	if dst == nil || clip == nil || dst.Rect.Empty() {
+		return
+	}
+	inter := dst.Rect.Intersect(clip.Rect)
+	if inter.Empty() {
+		clear(dst.Pix)
+		return
+	}
+	width := dst.Rect.Dx()
+	for y := dst.Rect.Min.Y; y < dst.Rect.Max.Y; y++ {
+		dstRow := dst.Pix[(y-dst.Rect.Min.Y)*dst.Stride : (y-dst.Rect.Min.Y)*dst.Stride+width]
+		if y < inter.Min.Y || y >= inter.Max.Y {
+			clear(dstRow)
+			continue
+		}
+		left := inter.Min.X - dst.Rect.Min.X
+		right := inter.Max.X - dst.Rect.Min.X
+		if left > 0 {
+			clear(dstRow[:left])
+		}
+		if right < width {
+			clear(dstRow[right:])
+		}
+		cOff := (y-clip.Rect.Min.Y)*clip.Stride + (inter.Min.X - clip.Rect.Min.X)
+		clipRow := clip.Pix[cOff : cOff+inter.Dx()]
+		for col, m := range clipRow {
+			dstRow[left+col] &= m
+		}
+	}
+}
+
+// RenderElement 仅隔离光栅化单个元素到透明背景的最小外包整数像素画布，不混入页面其他背景元素
+// state指定顶层元素在页面或纸面坐标系下的完整图形状态（Matrix、Clip、Opacity、OpacityMask、EdgeMode、Negative、PrintColor与PrintColorPlan）
+// 顶层element自身的RenderTransform、Clip、Opacity与OpacityMask由state接管而不重复叠加，子元素局部属性正常生效
+// 入参: ctx 取消Context，nil采用Background, part 相对资源解析基准部件URI，空值回退state.PagePart, element 单个Canvas/Path/Glyphs元素, state 有效图形状态, options 绘制参数，nil采用96DPI透明默认配置
+// 返回: *image.NRGBA 原点归零的透明背景隔离图像, Rect 图像在页面或纸面坐标系中的精确包围盒, error 参数、资源、预算或取消错误
+func (r *Reader) RenderElement(ctx context.Context, part string, element Element, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error) {
+	mapped, err := r.renderElementMapped(ctx, part, element, state, options)
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	return mapped.Image, mapped.PageRect, nil
+}
+
+// RenderElementMapped 隔离光栅化单个元素到透明背景画布，并同步返回像素坐标到页面96DPI坐标的精确仿射矩阵
+// 支持透传state中的PrintColor、PrintColorPlan、Negative以及每层祖先Clip独立的锯齿边缘模式
+// 入参: ctx 取消Context，nil采用Background, elem 单个Canvas/Path/Glyphs元素, state 有效图形与打印色彩状态, options 绘制参数，nil采用96DPI透明默认配置
+// 返回: *RenderedElement 含图像、页面包围盒、PixelToPage矩阵与设备像素范围的结果, error 参数、资源、预算或取消错误
+func (r *Reader) RenderElementMapped(ctx context.Context, elem Element, state WalkState, options *RenderOptions) (*RenderedElement, error) {
+	return r.renderElementMapped(ctx, "", elem, state, options)
+}
+
+// ColorProfile 以包根为基准解析URI并读取ICC颜色配置部件原始字节
+// 入参: ctx 取消Context，nil采用Background, uri 包根或相对包根ICC配置URI
+// 返回: []byte 独立ICC配置字节, error URI、类型、不存在、预算、取消或关闭错误
+func (r *Reader) ColorProfile(ctx context.Context, uri string) ([]byte, error) {
+	return r.ColorProfileFrom(ctx, "/", uri)
+}
+
+// ColorProfileFrom 以指定基准部件解析URI并读取ICC颜色配置部件原始字节
+// 入参: ctx 取消Context，nil沿用Background, basePart 基准部件URI，空值回退为包根, profileURI 相对或包根ICC配置URI
+// 返回: []byte 独立ICC配置字节, error URI、类型、不存在、预算、取消或关闭错误
+func (r *Reader) ColorProfileFrom(ctx context.Context, basePart, profileURI string) ([]byte, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if basePart == "" {
+		basePart = "/"
+	}
+	part, err := resolvePart(basePart, profileURI)
+	if err != nil {
+		return nil, err
+	}
+	media, err := r.pkg.contentType(part)
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	if !requiredResourceMedia(requiredProfile, media) {
+		return nil, &PartError{Part: part, Err: fmt.Errorf("%w: unexpected color profile content type %q", ErrInvalid, media)}
+	}
+	data, err := r.pkg.readPartContext(ctx, part)
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	return data, nil
+}
+
+// ResolveGradientStops 以指定基准部件规范化解算渐变停靠点与椭圆分解几何
+// 入参: ctx 取消Context，nil采用Background, brush 线性或径向渐变画刷, basePart 相对资源解析基准部件URI, state 当前图形状态, options 可选解算参数
+// 返回: *ResolvedGradient 规范化渐变模型, error 参数、色彩、几何、数值、关闭或取消错误
+func (r *Reader) ResolveGradientStops(ctx context.Context, brush *Brush, basePart string, state WalkState, options *GradientResolveOptions) (*ResolvedGradient, error) {
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	r.mu.RUnlock()
+	return ResolveGradientStops(ctx, r, brush, basePart, state, options)
+}
+
+// renderLoadedPage 在调用方持有读锁时绘制已经解析的页面，单次调用独占所有资源缓存
+// 入参: page 已解析页面, transform 页面到设备的变换, bounds 输出范围, options 绘制参数
+// 返回: *image.NRGBA 页面图像, error 资源、绘制或能力错误
+func (r *Reader) renderLoadedPage(page *Page, transform Matrix, bounds image.Rectangle, options sceneRenderOptions) (*image.NRGBA, error) {
+	var clip *Geometry
+	if !renderPageCoversBounds(page.Width, page.Height, transform, bounds) {
+		if len(options.printPlan) == 0 {
+			if subClip, ok := renderAxisAlignedPageClip(page.Width, page.Height, transform, bounds, options.samples); ok {
+				options.pageSubClip = &subClip
+			} else {
+				clip = renderBoxGeometry(Rect{Width: page.Width, Height: page.Height})
+			}
+		} else {
+			clip = renderBoxGeometry(Rect{Width: page.Width, Height: page.Height})
+		}
+	}
+	root := &Canvas{ElementProperties: ElementProperties{Part: page.Part, Opacity: 1, Clip: clip}, Elements: page.Elements}
+	return r.renderLoadedElements([]Element{root}, transform, bounds, options)
+}
+
+// renderLoadedElements 为已加载场景建立单次绘制预算视图并接入跨页共享只读资源缓存，供普通页面及物理介质输出共用
+// 入参: elements 已加载元素, transform 场景到设备的变换, bounds 输出范围, options 绘制参数
+// 返回: *image.NRGBA 图像, error 资源、绘制或取消错误
+func (r *Reader) renderLoadedElements(elements []Element, transform Matrix, bounds image.Rectangle, options sceneRenderOptions) (*image.NRGBA, error) {
+	fonts := fontCache{pkg: r.pkg, reader: r, ctx: options.context, locked: true, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: options.fontBytes, maxFaces: options.fonts}
+	return r.renderLoadedElementsFonts(elements, transform, bounds, options, &fonts)
+}
+
+// renderLoadedElementsFonts 复用本次调用的字体缓存，使生成内容与正文共享字体字节及字体面预算，并在成功后回放延迟警告
+// 入参: elements 已加载元素, transform 场景到设备的变换, bounds 输出范围, options 绘制参数, fonts 私有字体缓存
+// 返回: *image.NRGBA 图像, error 资源、绘制或取消错误
+func (r *Reader) renderLoadedElementsFonts(elements []Element, transform Matrix, bounds image.Rectangle, options sceneRenderOptions, fonts *fontCache) (*image.NRGBA, error) {
+	r.attachSceneCaches(&options, fonts)
+	img, err := renderScene(elements, transform, bounds, options)
+	if err != nil {
+		return nil, err
+	}
+	fonts.replayWarnings()
+	return img, nil
+}
+
+// attachSceneCaches 为单次场景绘制绑定独立的预算视图并接入Reader跨页共享只读色彩与图像缓存
+// 入参: options 待填充资源加载回调的绘制参数, fonts 私有字体缓存
+func (r *Reader) attachSceneCaches(options *sceneRenderOptions, fonts *fontCache) {
+	options.font, options.format = fonts.load, r.format
+	colors := sceneColorCache{pkg: r.pkg, shared: r.colorCache, profiles: make(map[string]*iccProfile), transforms: make(map[string][4]*iccTransform), bytes: options.profileBytes, maxProfiles: options.profiles}
+	if options.device != nil {
+		colors.sourceIntent = options.device.sourceIntent
+	}
+	options.color = colors.vector
+	images := sceneImageCache{pkg: r.pkg, shared: r.imageCache, images: make(map[string]*rasterImage), bytes: options.imageBytes, pixels: options.imagePixels, maxImages: options.images, colors: &colors, context: withJXRDecodeWorkers(options.context, options.workers), format: r.format}
+	images.deferColor = len(options.printPlan) != 0
+	options.image = images.load
+	options.printProfiles = &colors
+}
+
+// renderElementMapped 统一执行单元素隔离光栅化，精确隔离祖先Clip边缘模式、接入PrintColorPlan并计算PixelToPage矩阵
+// 入参: ctx 取消Context，nil采用Background, part 可选基准部件覆盖, element 目标绘制元素, state 顶层图形与色彩状态, options 绘制参数
+// 返回: *RenderedElement 完整映射渲染结果, error 参数、资源、预算或取消错误
+func (r *Reader) renderElementMapped(ctx context.Context, part string, element Element, state WalkState, options *RenderOptions) (*RenderedElement, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	basePart := part
+	if basePart == "" {
+		basePart = state.PagePart
+	}
+	if basePart != "" {
+		var err error
+		basePart, err = opcPartName(basePart)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !finite1(state.Opacity) || state.Opacity < 0 || state.Opacity > 1 || !geometryFillMatrixFinite(state.Matrix) {
+		return nil, fmt.Errorf("%w: render element state", ErrInvalid)
+	}
+	if state.EdgeMode != "" && state.EdgeMode != EdgeModeAliased {
+		return nil, fmt.Errorf("%w: render element edge mode", ErrInvalid)
+	}
+	if err := validatePrintColor(state.PrintColor); err != nil {
+		return nil, err
+	}
+	for _, clip := range state.Clip {
+		if clip.Geometry != nil && !geometryFillMatrixFinite(clip.Matrix) {
+			return nil, fmt.Errorf("%w: render element clip transform", ErrInvalid)
+		}
+	}
+	configuration := RenderOptions{}
+	if options != nil {
+		configuration = *options
+	}
+	configuration.Background = color.Transparent
+	settings, devTransform, err := configuration.settings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	settings.outputColor = state.PrintColor.Mode
+	if configuration.Region != nil && (configuration.Region.Min.X > configuration.Region.Max.X || configuration.Region.Min.Y > configuration.Region.Max.Y) {
+		return nil, fmt.Errorf("%w: render element region", ErrInvalid)
+	}
+	core, err := isolateElementNode(element, basePart, state)
+	if err != nil {
+		return nil, err
+	}
+	if state.Opacity == 0 || geometryMatrixSingular(state.Matrix) {
+		return &RenderedElement{Image: image.NewNRGBA(image.Rectangle{})}, nil
+	}
+	current := core
+	if state.EdgeMode == EdgeModeAliased {
+		if canvas, ok := current.(*Canvas); !ok || canvas.EdgeMode != EdgeModeAliased {
+			current = &Canvas{ElementProperties: ElementProperties{Part: basePart, Opacity: 1}, EdgeMode: EdgeModeAliased, Elements: []Element{current}}
+		}
+	}
+	if state.Negative {
+		negCanvas := &Canvas{ElementProperties: ElementProperties{Part: basePart, Opacity: 1}, Elements: []Element{current}}
+		settings.negative = map[*Canvas]bool{negCanvas: true}
+		current = negCanvas
+	}
+	for i := len(state.Clip) - 1; i >= 0; i-- {
+		clip := state.Clip[i]
+		if clip.Geometry == nil {
+			continue
+		}
+		if geometryMatrixSingular(clip.Matrix) {
+			return &RenderedElement{Image: image.NewNRGBA(image.Rectangle{})}, nil
+		}
+		clipGeom := *clip.Geometry
+		if clipGeom.Transform == nil {
+			m := clip.Matrix
+			clipGeom.Transform = &m
+		} else {
+			if !geometryFillMatrixFinite(*clipGeom.Transform) {
+				return nil, fmt.Errorf("%w: render element clip geometry transform", ErrInvalid)
+			}
+			composed := strokePathCompose(clip.Matrix, *clipGeom.Transform)
+			if !geometryFillMatrixFinite(composed) {
+				return nil, fmt.Errorf("%w: render element clip transform overflow", ErrLimit)
+			}
+			clipGeom.Transform = &composed
+		}
+		clipCanvas := &Canvas{ElementProperties: ElementProperties{Part: basePart, Opacity: 1, Clip: &clipGeom}, Elements: []Element{current}}
+		if settings.clipAliased == nil {
+			settings.clipAliased = make(map[*Canvas]bool)
+		}
+		settings.clipAliased[clipCanvas] = clip.Aliased
+		current = clipCanvas
+	}
+	if state.PrintColorPlan != nil {
+		planCanvas := &Canvas{ElementProperties: ElementProperties{Part: basePart, Opacity: 1}, Elements: []Element{current}}
+		if err := attachPrintColorPlanPreview(ctx, &settings, configuration, planCanvas, state.PrintColorPlan); err != nil {
+			return nil, err
+		}
+		current = planCanvas
+	}
+	view, flush := r.bufferedWarningView()
+	fonts := &fontCache{pkg: view.pkg, reader: view, ctx: settings.context, locked: true, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: settings.fontBytes, maxFaces: settings.fonts}
+	view.attachSceneCaches(&settings, fonts)
+	sr := sceneRenderer{options: settings, active: make(map[Element]bool), elements: settings.elements, edges: settings.edges, work: settings.work, glyphs: settings.glyphs, exact: rasterMaxExact}
+	defer sr.cleanup()
+	if len(settings.printPlan) != 0 {
+		sr.printContext = make(map[*Canvas]*printColorRuntime)
+		if err := sr.preparePrintColorContext([]Element{current}); err != nil {
+			return nil, err
+		}
+	}
+	nodes, err := sr.prepare([]Element{current}, devTransform, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	bounds := nodes[0].bounds
+	if configuration.Region != nil {
+		bounds = bounds.Intersect(*configuration.Region)
+	}
+	if bounds.Empty() {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		fonts.replayWarnings()
+		flush()
+		return &RenderedElement{Image: image.NewNRGBA(image.Rectangle{})}, nil
+	}
+	pixels, err := validateSceneOutput(bounds, devTransform, settings)
+	if err != nil {
+		return nil, err
+	}
+	if configuration.Limits.MaxWork == 0 {
+		if scaled := defaultScaledSceneWork(bounds, settings.samples, settings.work); scaled > settings.work {
+			sr.work += scaled - settings.work
+			settings.work = scaled
+			sr.options.work = scaled
+		}
+	}
+	if err := sr.reservePixels(pixels); err != nil {
+		return nil, err
+	}
+	var output *image.NRGBA
+	if len(settings.printPlan) != 0 {
+		output, err = sr.renderPreparedPrintColor(nodes, bounds)
+	} else {
+		output, err = sr.renderPrepared(nodes, bounds)
+	}
+	if err != nil {
+		return nil, err
+	}
+	invDev, err := devTransform.Inverse()
+	if err != nil {
+		return nil, err
+	}
+	pixelToPage := strokePathCompose(invDev, Matrix{A: 1, D: 1, E: float64(bounds.Min.X), F: float64(bounds.Min.Y)})
+	if !geometryFillMatrixFinite(pixelToPage) {
+		return nil, fmt.Errorf("%w: element pixel mapping overflow", ErrLimit)
+	}
+	pageRect, err := renderBoundsToPageRect(bounds, configuration, devTransform)
+	if err != nil {
+		return nil, err
+	}
+	output.Rect = image.Rect(0, 0, bounds.Dx(), bounds.Dy())
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	fonts.replayWarnings()
+	flush()
+	return &RenderedElement{
+		Image:       output,
+		PageRect:    pageRect,
+		PixelToPage: pixelToPage,
+		PixelBounds: bounds,
+	}, nil
+}
+
+// renderLoadedElementsPrintPreview 在已配置PrintColorPlan的预览场景中渲染并转换为sRGB八位图像
+// 入参: elements 待渲染元素, transform 场景到设备的变换, bounds 目标设备整数像素范围, options 含打印色彩计划的场景参数
+// 返回: *image.NRGBA 八位非预乘sRGB图像, error 准备、渲染、预算或取消错误
+func (r *Reader) renderLoadedElementsPrintPreview(elements []Element, transform Matrix, bounds image.Rectangle, options sceneRenderOptions) (*image.NRGBA, error) {
+	fonts := &fontCache{pkg: r.pkg, reader: r, ctx: options.context, locked: true, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: options.fontBytes, maxFaces: options.fonts}
+	r.attachSceneCaches(&options, fonts)
+	pixels, err := validateSceneOutput(bounds, transform, options)
+	if err != nil {
+		return nil, err
+	}
+	sr := sceneRenderer{options: options, active: make(map[Element]bool), elements: options.elements, edges: options.edges, work: options.work, live: pixels, glyphs: options.glyphs, exact: rasterMaxExact}
+	defer sr.cleanup()
+	sr.printContext = make(map[*Canvas]*printColorRuntime)
+	if err := sr.preparePrintColorContext(elements); err != nil {
+		return nil, err
+	}
+	nodes, err := sr.prepare(elements, transform, false, 0)
+	if err != nil {
+		return nil, err
+	}
+	img, err := sr.renderPreparedPrintColor(nodes, bounds)
+	if err != nil {
+		return nil, err
+	}
+	fonts.replayWarnings()
+	return img, nil
+}
+
+// SceneSource 返回当前流式页面视图的统一SceneSource适配器，仅在OnPage回调期间可用
+// 返回: SceneSource 统一场景资源访问Interface
+func (p *StreamPage) SceneSource() SceneSource {
+	return &streamPageSceneSource{StreamPage: p}
+}
+
+// ColorProfile 以包根为基准读取ICC配置字节
+// 入参: ctx 取消Context, uri ICC配置URI
+// 返回: []byte 配置字节, error 读取错误
+func (s *streamPageSceneSource) ColorProfile(ctx context.Context, uri string) ([]byte, error) {
+	return s.ColorProfileFrom(ctx, "/", uri)
+}
+
+// ResolveColor 以指定基准部件解析颜色
+// 入参: ctx 取消Context, basePart 基准部件URI, value 待解析颜色, options 色彩解析选项
+// 返回: ResolvedColor 解析结果, error 解析错误
+func (s *streamPageSceneSource) ResolveColor(ctx context.Context, basePart string, value Color, options *ColorResolveOptions) (ResolvedColor, error) {
+	return s.ResolveColorFrom(ctx, basePart, value, options)
+}
+
+// ResolveGradientStops 以指定基准部件解算渐变停靠点与几何
+// 入参: ctx 取消Context, brush 渐变画刷, basePart 基准部件URI, state 图形状态, options 解算选项
+// 返回: *ResolvedGradient 规范化渐变模型, error 解算错误
+func (s *streamPageSceneSource) ResolveGradientStops(ctx context.Context, brush *Brush, basePart string, state WalkState, options *GradientResolveOptions) (*ResolvedGradient, error) {
+	r, gradCtx, cleanup, err := s.prepareCall(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	if basePart == "" {
+		basePart = s.Reference.Part
+	}
+	return ResolveGradientStops(gradCtx, r, brush, basePart, state, options)
+}
+
+// RenderElement 按指定基准部件隔离光栅化单个元素
+// 入参: ctx 取消Context, basePart 基准部件URI, elem 视觉元素, state 图形状态, options 渲染选项
+// 返回: *image.NRGBA 隔离图像, Rect 包围盒, error 渲染错误
+func (s *streamPageSceneSource) RenderElement(ctx context.Context, basePart string, elem Element, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error) {
+	r, renderCtx, cleanup, err := s.prepareCall(ctx)
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	defer cleanup()
+	if basePart == "" {
+		basePart = s.Reference.Part
+	}
+	return r.RenderElement(renderCtx, basePart, elem, state, options)
+}
+
+// RenderBrushTileWithState 按指定基准部件与状态光栅化单个画刷瓦片
+// 入参: ctx 取消Context, brush 画刷, basePart 基准部件URI, state 图形状态, options 渲染选项
+// 返回: *image.NRGBA 瓦片图像, Rect 瓦片矩形, error 渲染错误
+func (s *streamPageSceneSource) RenderBrushTileWithState(ctx context.Context, brush *Brush, basePart string, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error) {
+	r, renderCtx, cleanup, err := s.prepareCall(ctx)
+	if err != nil {
+		return nil, Rect{}, err
+	}
+	defer cleanup()
+	if basePart == "" {
+		basePart = s.Reference.Part
+	}
+	return r.RenderBrushTileWithState(renderCtx, brush, basePart, state, options)
+}
+
+// approxBytes 估算页级场景Arena当前持有的全部底池字节容量，避免超大页长期驻留对象池
+// 返回: int 估算总字节数
+func (a *sceneArena) approxBytes() int {
+	total := cap(a.segs)*80 + cap(a.glyphs)*32 + cap(a.dashes)*8 + cap(a.geoms)*64 + cap(a.figs)*48 + cap(a.clusters)*40 + cap(a.elems)*16 + cap(a.deps)*72
+	for _, c := range a.colorChunks {
+		total += len(c) * 24
+	}
+	for _, c := range a.matrixChunks {
+		total += len(c) * 48
+	}
+	for _, c := range a.boolChunks {
+		total += len(c)
+	}
+	for _, c := range a.glyphsChunks {
+		total += len(c) * 224
+	}
+	for _, c := range a.pathChunks {
+		total += len(c) * 208
+	}
+	for _, c := range a.brushChunks {
+		total += len(c) * 208
+	}
+	for _, c := range a.canvasChunks {
+		total += len(c) * 160
+	}
+	return total
+}
+
 // allocElems 从页级场景Arena连续切片中一次性划出定长Element承载区间，避免嵌套Canvas交错覆盖
 // 入参: count 所需元素槽位数
 // 返回: []Element 长度与容量均为count的承载切片
@@ -704,18 +2207,6 @@ func (a *sceneArena) allocElems(count int) []Element {
 	}
 	a.elems = a.elems[:start+count]
 	return a.elems[start : start+count : start+count]
-}
-
-// newSceneParser 创建独立页面的绘制数据解析器
-// 入参: format 文档格式, resources 已完成引用绑定的资源图
-// 返回: *sceneParser 页面解析器
-func newSceneParser(format Format, resources *resourceGraph) *sceneParser {
-	return &sceneParser{
-		format:    format,
-		ns:        formatNamespace(format),
-		keySpace:  formatKeyNamespace(format),
-		resources: resources,
-	}
 }
 
 // attachArena 为只读页面解析绑定页级池化sceneArena并复用其中的页内缓存映射与依赖切片
@@ -1110,11 +2601,24 @@ func (p *sceneParser) parseFlatContext(ctx context.Context, doc *flatXMLDoc) ([]
 	}
 	nsID := formatFlatNSID(p.format)
 	keyNSID := formatFlatKeyNSID(p.format)
+	prevScope := p.flatScope
+	defer func() { p.flatScope = prevScope }()
+	first := true
 	for c := rn.firstChild; c >= 0; c = doc.nodes[c].nextSib {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		value, err := p.parseFlatElement(doc, c, nsID, keyNSID)
+		if first && doc.nodes[c].spaceID == nsID && doc.nodes[c].localID == flatNameFixedPageResources {
+			scope, err := p.parseFlatResourcesContainer(doc, c, "FixedPage", p.flatScope, 2, nsID)
+			if err != nil {
+				return nil, err
+			}
+			p.flatScope = scope
+			first = false
+			continue
+		}
+		first = false
+		value, err := p.parseFlatElement(doc, c, nsID, keyNSID, 2)
 		if err != nil {
 			return nil, err
 		}
@@ -1126,10 +2630,229 @@ func (p *sceneParser) parseFlatContext(ctx context.Context, doc *flatXMLDoc) ([]
 	return elements, checkContext(ctx)
 }
 
+// flatXMLDictLoader 返回供内联字典中嵌套引用外部字典复用的XML加载器
+// 返回: resourceLoader 外部字典加载函数
+func (p *sceneParser) flatXMLDictLoader() resourceLoader {
+	if p.flatLoadDict == nil {
+		return nil
+	}
+	return func(part string) (*xmlElement, error) {
+		entry, err := p.flatLoadDict(part)
+		if err != nil {
+			return nil, err
+		}
+		return entry.root, nil
+	}
+}
+
+// validateInlineNames 校验内联属性元素子树中嵌套ResourceDictionary禁止携带Name属性
+// 入参: node 内联XML子树根节点, inResource 是否已位于ResourceDictionary内
+// 返回: error 字典内非法Name错误
+func (p *sceneParser) validateInlineNames(node *xmlElement, inResource bool) error {
+	if node == nil || node.Name.Space != p.ns {
+		return nil
+	}
+	if inResource {
+		switch node.Name.Local {
+		case "FixedPage", "Canvas", "Path", "Glyphs":
+			for _, attr := range node.Attr {
+				if attr.Name.Space == "" && attr.Name.Local == "Name" {
+					return wrapPartError(p.resources.PagePart, node.Name.Local, fmt.Errorf("%w: invalid or duplicate Name %q on %s", ErrInvalid, attr.Value, node.Name.Local))
+				}
+			}
+		}
+	}
+	childInRes := inResource || node.Name.Local == "ResourceDictionary"
+	for _, child := range node.Children {
+		if err := p.validateInlineNames(child, childInRes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// newFlatResourceParser 为局部XML子树按剩余节点预算构造共享资源解析器并记录初始基线
+// 入参: elem 待解析局部XML元素
+// 返回: *resourceParser 构造好的资源解析器, int 局部子树节点数, int 解析前节点基线, int 解析前定义基线
+func (p *sceneParser) newFlatResourceParser(elem *xmlElement) (*resourceParser, int, int, int) {
+	localNodes, _, _ := estimateXMLElementTreeStats(elem)
+	prevNodes := len(p.resources.Nodes)
+	prevDefs := len(p.resources.Definitions)
+	rpLimits := p.flatLimits
+	if rpLimits.MaxXMLNodes > 0 {
+		remaining := rpLimits.MaxXMLNodes - p.flatNodes
+		if remaining < 0 {
+			remaining = 0
+		}
+		rpLimits.MaxXMLNodes = remaining + localNodes
+	}
+	rp := &resourceParser{
+		format:  p.format,
+		ns:      p.ns,
+		keyNS:   p.keySpace,
+		limits:  rpLimits,
+		context: p.context,
+		load:    p.flatXMLDictLoader(),
+		graph:   p.resources,
+		remote:  p.flatRemoteScopes,
+	}
+	return rp, localNodes, prevNodes, prevDefs
+}
+
+// finishFlatResourceParser 回写局部资源解析产生的远程作用域、节点计数、依赖记录与新增定义
+// 入参: rp 已完成局部解析的资源解析器, localNodes 局部子树节点数, prevNodes 解析前节点基线, prevDefs 解析前定义基线
+// 返回: error 依赖收集或定义解析错误
+func (p *sceneParser) finishFlatResourceParser(rp *resourceParser, localNodes, prevNodes, prevDefs int) error {
+	if rp.remote != nil {
+		p.flatRemoteScopes = rp.remote
+	}
+	if extra := rp.nodes - localNodes; extra > 0 {
+		p.flatNodes += extra
+	}
+	if p.fastCollectDeps && len(p.resources.Nodes) > prevNodes {
+		deps, err := collectRequiredResourcesNodes(p.resources.Nodes[prevNodes:], p.resources, p.format)
+		if err != nil {
+			return err
+		}
+		for _, dep := range deps {
+			p.recordDepResolved(dep.Part, dep.Kind, dep.SourcePart, dep.Element, dep.Attribute)
+		}
+	}
+	if len(p.resources.Definitions) > prevDefs {
+		if err := p.parseDefinitionsSlice(p.context, p.resources.Definitions[prevDefs:]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// parseFlatResourcesContainer 按扁平事件流解析FixedPage.Resources或Canvas.Resources，外部字典跨页零xmlElement直挂，内联字典局部解析
+// 入参: doc 扁平文档, containerIdx 资源容器节点索引, ownerName 宿主元素名, parentScope 外层作用域, depth 容器深度, nsID 当前方言命名空间编号
+// 返回: *resourceScope 新建或挂接的资源作用域, error 结构、引用、命名或预算错误
+func (p *sceneParser) parseFlatResourcesContainer(doc *flatXMLDoc, containerIdx int32, ownerName string, parentScope *resourceScope, depth int, nsID uint16) (*resourceScope, error) {
+	part := p.resources.PagePart
+	cn := &doc.nodes[containerIdx]
+	containerName := ownerName + ".Resources"
+	if p.flatLimits.MaxXMLDepth > 0 && depth+1 > p.flatLimits.MaxXMLDepth {
+		return nil, wrapPartError(part, containerName, fmt.Errorf("%w: resource graph complexity", ErrLimit))
+	}
+	for i := cn.firstAttr; i < cn.firstAttr+cn.attrCount; i++ {
+		if doc.attrs[i].flags&flatAttrIsXMLNS == 0 {
+			return nil, wrapPartError(part, containerName, fmt.Errorf("%w: unexpected attribute %s on %s", ErrInvalid, doc.nameString(doc.attrs[i].localID), containerName))
+		}
+	}
+	if cn.childCount != 1 {
+		return nil, wrapPartError(part, containerName, fmt.Errorf("%w: resource container requires exactly one dictionary", ErrInvalid))
+	}
+	dictIdx := cn.firstChild
+	dn := &doc.nodes[dictIdx]
+	if dn.spaceID != nsID || dn.localID != flatNameResourceDictionary {
+		return nil, wrapPartError(part, doc.nameString(dn.localID), fmt.Errorf("%w: expected ResourceDictionary", ErrInvalid))
+	}
+	var srcAttr flatXMLAttr
+	hasSource := false
+	for i := dn.firstAttr; i < dn.firstAttr+dn.attrCount; i++ {
+		a := doc.attrs[i]
+		if a.flags&flatAttrIsXMLNS != 0 {
+			continue
+		}
+		if a.spaceID == flatNSEmpty && a.localID == flatNameSource {
+			srcAttr, hasSource = a, true
+			continue
+		}
+		return nil, wrapPartError(part, "ResourceDictionary", fmt.Errorf("%w: unexpected attribute %s on ResourceDictionary", ErrInvalid, doc.nameString(a.localID)))
+	}
+	if hasSource {
+		if dn.childCount != 0 {
+			return nil, wrapPartError(part, "ResourceDictionary", fmt.Errorf("%w: Source forbids local definitions and remote resource dictionaries cannot specify Source", ErrInvalid))
+		}
+		target, err := resolvePart(part, strings.Trim(doc.attrString(srcAttr), " \t\r\n"))
+		if err != nil {
+			return nil, wrapPartError(part, "ResourceDictionary", err)
+		}
+		if p.fastCollectDeps {
+			p.recordDepResolved(target, requiredDictionary, part, "ResourceDictionary", "Source")
+		}
+		lower := strings.ToLower(target)
+		if cached := p.flatRemoteScopes[lower]; cached != nil {
+			return &resourceScope{Parent: parentScope, Entries: cached.Entries}, nil
+		}
+		if p.flatLimits.MaxPartCount > 0 && len(p.resources.RemoteParts) >= p.flatLimits.MaxPartCount || p.flatLimits.MaxXMLDepth > 0 && depth+2 > p.flatLimits.MaxXMLDepth {
+			return nil, &PartError{Part: target, Err: fmt.Errorf("%w: remote dictionary count or depth", ErrLimit)}
+		}
+		if p.flatLoadDict == nil {
+			return nil, &PartError{Part: target, Err: fmt.Errorf("%w: remote dictionary loader unavailable", ErrUnsupported)}
+		}
+		p.resources.RemoteParts = append(p.resources.RemoteParts, target)
+		entry, err := p.flatLoadDict(target)
+		if err != nil {
+			return nil, err
+		}
+		if p.flatLimits.MaxXMLNodes > 0 && p.flatNodes+entry.nodeCount > p.flatLimits.MaxXMLNodes {
+			return nil, &PartError{Part: target, Err: fmt.Errorf("%w: resource graph complexity", ErrLimit)}
+		}
+		if p.flatLimits.MaxXMLDepth > 0 && depth+1+entry.maxDepth > p.flatLimits.MaxXMLDepth {
+			return nil, &PartError{Part: target, Err: fmt.Errorf("%w: resource graph complexity", ErrLimit)}
+		}
+		p.flatNodes += entry.nodeCount
+		remoteScope, remoteGraph, remoteDeps, err := entry.parsedScope(p.context, p.format, p.flatLimits)
+		if err != nil {
+			return nil, err
+		}
+		p.resources.remoteGraphs = append(p.resources.remoteGraphs, remoteGraph)
+		if p.fastCollectDeps {
+			for _, dep := range remoteDeps {
+				p.recordDepResolved(dep.Part, dep.Kind, dep.SourcePart, dep.Element, dep.Attribute)
+			}
+		}
+		if p.flatRemoteScopes == nil {
+			p.flatRemoteScopes = make(map[string]*resourceScope, 4)
+		}
+		p.flatRemoteScopes[lower] = remoteScope
+		return &resourceScope{Parent: parentScope, Entries: remoteScope.Entries}, nil
+	}
+	dictElem := doc.nodeToXMLElement(dictIdx)
+	if err := validateFixedNames(dictElem, p.format); err != nil {
+		return nil, wrapPartError(part, "ResourceDictionary", err)
+	}
+	rp, localNodes, prevNodes, prevDefs := p.newFlatResourceParser(dictElem)
+	scope, err := rp.dictionary(dictElem, part, parentScope, false, depth+1)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.finishFlatResourceParser(rp, localNodes, prevNodes, prevDefs); err != nil {
+		return nil, err
+	}
+	return scope, nil
+}
+
+// bindFlatInlineNode 校验内联属性元素类型并按需在当前扁平作用域中绑定内部资源引用与收集依赖
+// 入参: doc 扁平文档, inline 已局部转换的属性子元素, expectedKind 预期资源种类, elemName 宿主元素名, depth 内联节点深度
+// 返回: error 类型、资源引用、命名或预算错误
+func (p *sceneParser) bindFlatInlineNode(doc *flatXMLDoc, inline *xmlElement, expectedKind, elemName string, depth int) error {
+	part := p.resources.PagePart
+	if inline == nil || resourceKind(inline.Name.Local) != expectedKind {
+		return wrapPartError(part, elemName, fmt.Errorf("%w: invalid or duplicate resource-valued property", ErrInvalid))
+	}
+	if doc.hasNames {
+		if err := p.validateInlineNames(inline, false); err != nil {
+			return err
+		}
+	}
+	if !doc.hasResources && p.flatScope == nil {
+		return nil
+	}
+	rp, localNodes, prevNodes, prevDefs := p.newFlatResourceParser(inline)
+	if err := rp.walk(inline, part, p.flatScope, false, false, depth); err != nil {
+		return err
+	}
+	return p.finishFlatResourceParser(rp, localNodes, prevNodes, prevDefs)
+}
+
 // parseFlatElement 从无指针扁平节点单遍校验并构造Canvas、Path或Glyphs元素
-// 入参: doc 无指针扁平文档, nodeIdx 当前节点索引, nsID 当前方言命名空间编号, keyNSID 资源键命名空间编号
+// 入参: doc 无指针扁平文档, nodeIdx 当前节点索引, nsID 当前方言命名空间编号, keyNSID 资源键命名空间编号, depth 当前节点深度
 // 返回: Element 绘制元素, error 校验或解析错误
-func (p *sceneParser) parseFlatElement(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSID uint16) (Element, error) {
+func (p *sceneParser) parseFlatElement(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSID uint16, depth int) (Element, error) {
 	if err := checkContext(p.context); err != nil {
 		return nil, err
 	}
@@ -1138,11 +2861,11 @@ func (p *sceneParser) parseFlatElement(doc *flatXMLDoc, nodeIdx int32, nsID, key
 	}
 	switch doc.nodes[nodeIdx].localID {
 	case flatNameCanvas:
-		return p.parseFlatCanvas(doc, nodeIdx, nsID, keyNSID)
+		return p.parseFlatCanvas(doc, nodeIdx, nsID, keyNSID, depth)
 	case flatNamePath:
-		return p.parseFlatPath(doc, nodeIdx, nsID, keyNSID)
+		return p.parseFlatPath(doc, nodeIdx, nsID, keyNSID, depth)
 	case flatNameGlyphs:
-		return p.parseFlatGlyphs(doc, nodeIdx, nsID, keyNSID)
+		return p.parseFlatGlyphs(doc, nodeIdx, nsID, keyNSID, depth)
 	default:
 		name := doc.nameString(doc.nodes[nodeIdx].localID)
 		return nil, wrapPartError(p.resources.PagePart, name, fmt.Errorf("%w: unknown visual element %s", ErrInvalid, name))
@@ -1167,14 +2890,17 @@ func (p *sceneParser) parseFlatPropChild(doc *flatXMLDoc, parentName string, chi
 	return doc.nodeToXMLElement(cn.firstChild), nil
 }
 
-// parseFlatBrushProp 从无指针扁平属性或内联子元素解析画刷，纯色十六进制走非逃逸视图缓存零分配路径
-// 入参: doc 扁平文档, elemName 宿主元素名, childIdx 内联属性子元素索引（无则为-1）, propName 属性名, attr 属性记录, hasAttr 是否存在属性
+// parseFlatBrushProp 从无指针扁平属性或内联子元素解析画刷，支持扁平作用域静态资源查找与纯色十六进制零分配快路径
+// 入参: doc 扁平文档, elemName 宿主元素名, childIdx 内联属性子元素索引（无则为-1）, propName 属性名, attr 属性记录, hasAttr 是否存在属性, scope 当前资源作用域, depth 宿主元素深度
 // 返回: *Brush 画刷，未指定时为nil, error 解析错误
-func (p *sceneParser) parseFlatBrushProp(doc *flatXMLDoc, elemName string, childIdx int32, propName string, attr flatXMLAttr, hasAttr bool) (*Brush, error) {
+func (p *sceneParser) parseFlatBrushProp(doc *flatXMLDoc, elemName string, childIdx int32, propName string, attr flatXMLAttr, hasAttr bool, scope *resourceScope, depth int) (*Brush, error) {
 	part := p.resources.PagePart
 	if childIdx >= 0 {
 		inline, err := p.parseFlatPropChild(doc, elemName, childIdx, propName)
 		if err != nil {
+			return nil, err
+		}
+		if err := p.bindFlatInlineNode(doc, inline, "brush", elemName, depth+2); err != nil {
 			return nil, err
 		}
 		return p.brush(inline, false)
@@ -1222,7 +2948,30 @@ func (p *sceneParser) parseFlatBrushProp(doc *flatXMLDoc, elemName string, child
 		return nil, wrapPartError(part, elemName, err)
 	}
 	if reference {
-		return nil, wrapPartError(part, elemName, fmt.Errorf("%w: unresolved brush %q", ErrInvalid, strings.Clone(key)))
+		keyCopy := strings.Clone(key)
+		definition := scope.lookup(keyCopy)
+		if definition == nil || definition.Key != keyCopy || resourceKind(definition.Kind) != "brush" {
+			return nil, wrapPartError(part, elemName, fmt.Errorf("%w: unresolved brush %q", ErrInvalid, keyCopy))
+		}
+		resolved, err := p.brush(definition.Element, true)
+		if err != nil {
+			return nil, err
+		}
+		if resolved.ResourceKey == "" || resolved.ResourceKey == keyCopy {
+			resolved.ResourceKey = keyCopy
+			return resolved, nil
+		}
+		refKey := sceneBrushRefKey{element: definition.Element, key: keyCopy}
+		if cached := p.brushRefs[refKey]; cached != nil {
+			return cached, nil
+		}
+		cloned := cloneSceneBrush(resolved)
+		cloned.ResourceKey = keyCopy
+		if p.brushRefs == nil {
+			p.brushRefs = make(map[sceneBrushRefKey]*Brush, 4)
+		}
+		p.brushRefs[refKey] = cloned
+		return cloned, nil
 	}
 	if propName == "OpacityMask" {
 		return nil, wrapPartError(part, elemName, fmt.Errorf("%w: OpacityMask requires a brush", ErrInvalid))
@@ -1254,14 +3003,17 @@ func (p *sceneParser) parseFlatBrushProp(doc *flatXMLDoc, elemName string, child
 	return brush, nil
 }
 
-// parseFlatGeometryProp 从无指针扁平属性或内联子元素解析路径几何，缩写路径走零拷贝视图直解
-// 入参: doc 扁平文档, elemName 宿主元素名, childIdx 内联属性子元素索引（无则为-1）, propName 属性名, attr 属性记录, hasAttr 是否存在属性
+// parseFlatGeometryProp 从无指针扁平属性或内联子元素解析路径几何，支持静态资源查找与缩写路径零拷贝视图直解
+// 入参: doc 扁平文档, elemName 宿主元素名, childIdx 内联属性子元素索引（无则为-1）, propName 属性名, attr 属性记录, hasAttr 是否存在属性, scope 当前资源作用域, depth 宿主元素深度
 // 返回: *Geometry 几何数据，未指定时为nil, error 解析错误
-func (p *sceneParser) parseFlatGeometryProp(doc *flatXMLDoc, elemName string, childIdx int32, propName string, attr flatXMLAttr, hasAttr bool) (*Geometry, error) {
+func (p *sceneParser) parseFlatGeometryProp(doc *flatXMLDoc, elemName string, childIdx int32, propName string, attr flatXMLAttr, hasAttr bool, scope *resourceScope, depth int) (*Geometry, error) {
 	part := p.resources.PagePart
 	if childIdx >= 0 {
 		inline, err := p.parseFlatPropChild(doc, elemName, childIdx, propName)
 		if err != nil {
+			return nil, err
+		}
+		if err := p.bindFlatInlineNode(doc, inline, "geometry", elemName, depth+2); err != nil {
 			return nil, err
 		}
 		return p.geometry(inline, false)
@@ -1275,7 +3027,12 @@ func (p *sceneParser) parseFlatGeometryProp(doc *flatXMLDoc, elemName string, ch
 		return nil, wrapPartError(part, elemName, err)
 	}
 	if reference {
-		return nil, wrapPartError(part, elemName, fmt.Errorf("%w: unresolved %s resource %q", ErrInvalid, propName, strings.Clone(key)))
+		keyCopy := strings.Clone(key)
+		definition := scope.lookup(keyCopy)
+		if definition == nil || definition.Key != keyCopy || definition.Kind != "PathGeometry" {
+			return nil, wrapPartError(part, elemName, fmt.Errorf("%w: unresolved %s resource %q", ErrInvalid, propName, keyCopy))
+		}
+		return p.geometry(definition.Element, true)
 	}
 	if err := p.budget.charge(1, 0); err != nil {
 		return nil, wrapPartError(part, elemName, err)
@@ -1287,14 +3044,17 @@ func (p *sceneParser) parseFlatGeometryProp(doc *flatXMLDoc, elemName string, ch
 	return value, nil
 }
 
-// parseFlatMatrixProp 从无指针扁平属性或内联子元素解析仿射变换矩阵，属性走零拷贝视图直解
-// 入参: doc 扁平文档, elemName 宿主元素名, childIdx 内联属性子元素索引（无则为-1）, propName 属性名, attr 属性记录, hasAttr 是否存在属性
+// parseFlatMatrixProp 从无指针扁平属性或内联子元素解析仿射变换矩阵，支持静态资源查找与零拷贝视图直解
+// 入参: doc 扁平文档, elemName 宿主元素名, childIdx 内联属性子元素索引（无则为-1）, propName 属性名, attr 属性记录, hasAttr 是否存在属性, scope 当前资源作用域, depth 宿主元素深度
 // 返回: *Matrix 矩阵指针，未指定时为nil, error 解析错误
-func (p *sceneParser) parseFlatMatrixProp(doc *flatXMLDoc, elemName string, childIdx int32, propName string, attr flatXMLAttr, hasAttr bool) (*Matrix, error) {
+func (p *sceneParser) parseFlatMatrixProp(doc *flatXMLDoc, elemName string, childIdx int32, propName string, attr flatXMLAttr, hasAttr bool, scope *resourceScope, depth int) (*Matrix, error) {
 	part := p.resources.PagePart
 	if childIdx >= 0 {
 		inline, err := p.parseFlatPropChild(doc, elemName, childIdx, propName)
 		if err != nil {
+			return nil, err
+		}
+		if err := p.bindFlatInlineNode(doc, inline, "matrix", elemName, depth+2); err != nil {
 			return nil, err
 		}
 		value, err := p.matrix(inline, false)
@@ -1312,7 +3072,16 @@ func (p *sceneParser) parseFlatMatrixProp(doc *flatXMLDoc, elemName string, chil
 		return nil, wrapPartError(part, elemName, err)
 	}
 	if reference {
-		return nil, wrapPartError(part, elemName, fmt.Errorf("%w: unresolved %s resource %q", ErrInvalid, propName, strings.Clone(key)))
+		keyCopy := strings.Clone(key)
+		definition := scope.lookup(keyCopy)
+		if definition == nil || definition.Key != keyCopy || definition.Kind != "MatrixTransform" {
+			return nil, wrapPartError(part, elemName, fmt.Errorf("%w: unresolved %s resource %q", ErrInvalid, propName, keyCopy))
+		}
+		value, err := p.matrix(definition.Element, true)
+		if err != nil {
+			return nil, wrapPartError(part, elemName, err)
+		}
+		return p.allocMatrix(value), nil
 	}
 	value, err := ParseMatrix(rawView)
 	if err != nil {
@@ -1321,10 +3090,10 @@ func (p *sceneParser) parseFlatMatrixProp(doc *flatXMLDoc, elemName string, chil
 	return p.allocMatrix(value), nil
 }
 
-// parseFlatCanvas 从无指针扁平节点单遍校验属性与子元素顺序并构建Canvas元素
-// 入参: doc 扁平文档, nodeIdx Canvas节点索引, nsID 页面命名空间编号, keyNSID 资源键命名空间编号
+// parseFlatCanvas 从无指针扁平节点单遍校验属性、Canvas.Resources与子元素顺序并构建Canvas元素
+// 入参: doc 扁平文档, nodeIdx Canvas节点索引, nsID 页面命名空间编号, keyNSID 资源键命名空间编号, depth 当前节点深度
 // 返回: *Canvas 画布元素, error 校验或解析错误
-func (p *sceneParser) parseFlatCanvas(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSID uint16) (*Canvas, error) {
+func (p *sceneParser) parseFlatCanvas(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSID uint16, depth int) (*Canvas, error) {
 	part := p.resources.PagePart
 	node := &doc.nodes[nodeIdx]
 	value := p.allocCanvas()
@@ -1334,8 +3103,11 @@ func (p *sceneParser) parseFlatCanvas(doc *flatXMLDoc, nodeIdx int32, nsID, keyN
 	attrEnd := node.firstAttr + node.attrCount
 	for i := node.firstAttr; i < attrEnd; i++ {
 		a := doc.attrs[i]
-		if a.flags&flatAttrIsXMLNS != 0 || a.spaceID == keyNSID && a.localID == flatNameKey {
+		if a.flags&flatAttrIsXMLNS != 0 {
 			continue
+		}
+		if a.spaceID == keyNSID && a.localID == flatNameKey {
+			return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: Key must occur exactly on a dictionary definition", ErrInvalid))
 		}
 		if a.spaceID == flatNSXML && a.localID == flatNameLang {
 			v := doc.attrView(a)
@@ -1374,6 +3146,9 @@ func (p *sceneParser) parseFlatCanvas(doc *flatXMLDoc, nodeIdx int32, nsID, keyN
 				value.Name = doc.attrString(a)
 			}
 		case flatNameFixedPageNavigateUri:
+			if strings.HasPrefix(strings.TrimLeft(doc.attrView(a), " \t\r\n"), "{StaticResource") {
+				return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: resource reference on unsupported property FixedPage.NavigateUri", ErrInvalid))
+			}
 			nav := doc.attrString(a)
 			value.NavigateURI = &nav
 		case flatNameRenderOptionsEdgeMode:
@@ -1389,7 +3164,7 @@ func (p *sceneParser) parseFlatCanvas(doc *flatXMLDoc, nodeIdx int32, nsID, keyN
 			return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: unexpected attribute {%s}%s on Canvas", ErrInvalid, doc.nsString(a.spaceID), doc.nameString(a.localID)))
 		}
 	}
-	rtChild, clipChild, maskChild := int32(-1), int32(-1), int32(-1)
+	resChild, rtChild, clipChild, maskChild := int32(-1), int32(-1), int32(-1), int32(-1)
 	last := -1
 	visualCount := 0
 	for c := node.firstChild; c >= 0; c = doc.nodes[c].nextSib {
@@ -1398,6 +3173,12 @@ func (p *sceneParser) parseFlatCanvas(doc *flatXMLDoc, nodeIdx int32, nsID, keyN
 			return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: visual child namespace %s", ErrInvalid, doc.nsString(cn.spaceID)))
 		}
 		switch cn.localID {
+		case flatNameCanvasResources:
+			if c != node.firstChild || 0 <= last {
+				return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: resource container must precede all other content on its owner", ErrInvalid))
+			}
+			last = 0
+			resChild = c
 		case flatNamePath, flatNameGlyphs, flatNameCanvas:
 			last = 4
 			visualCount++
@@ -1432,18 +3213,51 @@ func (p *sceneParser) parseFlatCanvas(doc *flatXMLDoc, nodeIdx int32, nsID, keyN
 			return nil, wrapPartError(part, "Canvas", fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, doc.nameString(cn.localID)))
 		}
 	}
+	parentScope := p.flatScope
 	var err error
-	value.RenderTransform, err = p.parseFlatMatrixProp(doc, "Canvas", rtChild, "RenderTransform", rtAttr, hasRT)
-	if err != nil {
-		return nil, err
+	if hasRT {
+		value.RenderTransform, err = p.parseFlatMatrixProp(doc, "Canvas", -1, "RenderTransform", rtAttr, true, parentScope, depth)
+		if err != nil {
+			return nil, err
+		}
 	}
-	value.Clip, err = p.parseFlatGeometryProp(doc, "Canvas", clipChild, "Clip", clipAttr, hasClip)
-	if err != nil {
-		return nil, err
+	if hasClip {
+		value.Clip, err = p.parseFlatGeometryProp(doc, "Canvas", -1, "Clip", clipAttr, true, parentScope, depth)
+		if err != nil {
+			return nil, err
+		}
 	}
-	value.OpacityMask, err = p.parseFlatBrushProp(doc, "Canvas", maskChild, "OpacityMask", maskAttr, hasMask)
-	if err != nil {
-		return nil, err
+	if hasMask {
+		value.OpacityMask, err = p.parseFlatBrushProp(doc, "Canvas", -1, "OpacityMask", maskAttr, true, parentScope, depth)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if resChild >= 0 {
+		childScope, err := p.parseFlatResourcesContainer(doc, resChild, "Canvas", parentScope, depth+1, nsID)
+		if err != nil {
+			return nil, err
+		}
+		p.flatScope = childScope
+		defer func() { p.flatScope = parentScope }()
+	}
+	if rtChild >= 0 {
+		value.RenderTransform, err = p.parseFlatMatrixProp(doc, "Canvas", rtChild, "RenderTransform", flatXMLAttr{}, false, p.flatScope, depth)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if clipChild >= 0 {
+		value.Clip, err = p.parseFlatGeometryProp(doc, "Canvas", clipChild, "Clip", flatXMLAttr{}, false, p.flatScope, depth)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if maskChild >= 0 {
+		value.OpacityMask, err = p.parseFlatBrushProp(doc, "Canvas", maskChild, "OpacityMask", flatXMLAttr{}, false, p.flatScope, depth)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if visualCount > 0 {
 		if p.arena != nil {
@@ -1454,7 +3268,7 @@ func (p *sceneParser) parseFlatCanvas(doc *flatXMLDoc, nodeIdx int32, nsID, keyN
 		for c := node.firstChild; c >= 0; c = doc.nodes[c].nextSib {
 			switch doc.nodes[c].localID {
 			case flatNamePath, flatNameGlyphs, flatNameCanvas:
-				element, err := p.parseFlatElement(doc, c, nsID, keyNSID)
+				element, err := p.parseFlatElement(doc, c, nsID, keyNSID, depth+1)
 				if err != nil {
 					return nil, err
 				}
@@ -1465,28 +3279,10 @@ func (p *sceneParser) parseFlatCanvas(doc *flatXMLDoc, nodeIdx int32, nsID, keyN
 	return value, nil
 }
 
-// parseFlatLineCap 将非逃逸线帽属性视图匹配为编译期常量枚举
-// 入参: v 线帽视图字符串
-// 返回: LineCap 常量枚举, bool 是否合法
-func parseFlatLineCap(v string) (LineCap, bool) {
-	switch v {
-	case "Flat":
-		return LineCapFlat, true
-	case "Round":
-		return LineCapRound, true
-	case "Square":
-		return LineCapSquare, true
-	case "Triangle":
-		return LineCapTriangle, true
-	default:
-		return "", false
-	}
-}
-
 // parseFlatPath 从无指针扁平节点单遍校验属性与子元素顺序并构建Path元素，全面零拷贝解析数值、枚举与几何
-// 入参: doc 扁平文档, nodeIdx Path节点索引, nsID 页面命名空间编号, keyNSID 资源键命名空间编号
+// 入参: doc 扁平文档, nodeIdx Path节点索引, nsID 页面命名空间编号, keyNSID 资源键命名空间编号, depth 当前节点深度
 // 返回: *Path 路径元素, error 校验或解析错误
-func (p *sceneParser) parseFlatPath(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSID uint16) (*Path, error) {
+func (p *sceneParser) parseFlatPath(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSID uint16, depth int) (*Path, error) {
 	part := p.resources.PagePart
 	node := &doc.nodes[nodeIdx]
 	value := p.allocPath()
@@ -1496,8 +3292,11 @@ func (p *sceneParser) parseFlatPath(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSI
 	attrEnd := node.firstAttr + node.attrCount
 	for i := node.firstAttr; i < attrEnd; i++ {
 		a := doc.attrs[i]
-		if a.flags&flatAttrIsXMLNS != 0 || a.spaceID == keyNSID && a.localID == flatNameKey {
+		if a.flags&flatAttrIsXMLNS != 0 {
 			continue
+		}
+		if a.spaceID == keyNSID && a.localID == flatNameKey {
+			return nil, wrapPartError(part, "Path", fmt.Errorf("%w: Key must occur exactly on a dictionary definition", ErrInvalid))
 		}
 		if a.spaceID == flatNSXML && a.localID == flatNameLang {
 			v := doc.attrView(a)
@@ -1535,6 +3334,9 @@ func (p *sceneParser) parseFlatPath(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSI
 				value.Name = doc.attrString(a)
 			}
 		case flatNameFixedPageNavigateUri:
+			if strings.HasPrefix(strings.TrimLeft(doc.attrView(a), " \t\r\n"), "{StaticResource") {
+				return nil, wrapPartError(part, "Path", fmt.Errorf("%w: resource reference on unsupported property FixedPage.NavigateUri", ErrInvalid))
+			}
 			nav := doc.attrString(a)
 			value.NavigateURI = &nav
 		case flatNameData:
@@ -1677,27 +3479,27 @@ func (p *sceneParser) parseFlatPath(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSI
 		}
 	}
 	var err error
-	value.RenderTransform, err = p.parseFlatMatrixProp(doc, "Path", rtChild, "RenderTransform", rtAttr, hasRT)
+	value.RenderTransform, err = p.parseFlatMatrixProp(doc, "Path", rtChild, "RenderTransform", rtAttr, hasRT, p.flatScope, depth)
 	if err != nil {
 		return nil, err
 	}
-	value.Clip, err = p.parseFlatGeometryProp(doc, "Path", clipChild, "Clip", clipAttr, hasClip)
+	value.Clip, err = p.parseFlatGeometryProp(doc, "Path", clipChild, "Clip", clipAttr, hasClip, p.flatScope, depth)
 	if err != nil {
 		return nil, err
 	}
-	value.OpacityMask, err = p.parseFlatBrushProp(doc, "Path", maskChild, "OpacityMask", maskAttr, hasMask)
+	value.OpacityMask, err = p.parseFlatBrushProp(doc, "Path", maskChild, "OpacityMask", maskAttr, hasMask, p.flatScope, depth)
 	if err != nil {
 		return nil, err
 	}
-	value.Data, err = p.parseFlatGeometryProp(doc, "Path", dataChild, "Data", dataAttr, hasData)
+	value.Data, err = p.parseFlatGeometryProp(doc, "Path", dataChild, "Data", dataAttr, hasData, p.flatScope, depth)
 	if err != nil {
 		return nil, err
 	}
-	value.Fill, err = p.parseFlatBrushProp(doc, "Path", fillChild, "Fill", fillAttr, hasFill)
+	value.Fill, err = p.parseFlatBrushProp(doc, "Path", fillChild, "Fill", fillAttr, hasFill, p.flatScope, depth)
 	if err != nil {
 		return nil, err
 	}
-	value.Stroke, err = p.parseFlatBrushProp(doc, "Path", strokeChild, "Stroke", strokeAttr, hasStroke)
+	value.Stroke, err = p.parseFlatBrushProp(doc, "Path", strokeChild, "Stroke", strokeAttr, hasStroke, p.flatScope, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -1705,9 +3507,9 @@ func (p *sceneParser) parseFlatPath(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSI
 }
 
 // parseFlatGlyphs 从无指针扁平节点单遍校验属性与子元素顺序并构建Glyphs元素，零拷贝解析字号、坐标与Indices
-// 入参: doc 扁平文档, nodeIdx Glyphs节点索引, nsID 页面命名空间编号, keyNSID 资源键命名空间编号
+// 入参: doc 扁平文档, nodeIdx Glyphs节点索引, nsID 页面命名空间编号, keyNSID 资源键命名空间编号, depth 当前节点深度
 // 返回: *Glyphs 字形序列元素, error 校验或解析错误
-func (p *sceneParser) parseFlatGlyphs(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSID uint16) (*Glyphs, error) {
+func (p *sceneParser) parseFlatGlyphs(doc *flatXMLDoc, nodeIdx int32, nsID, keyNSID uint16, depth int) (*Glyphs, error) {
 	part := p.resources.PagePart
 	node := &doc.nodes[nodeIdx]
 	value := p.allocGlyphs()
@@ -1718,8 +3520,11 @@ func (p *sceneParser) parseFlatGlyphs(doc *flatXMLDoc, nodeIdx int32, nsID, keyN
 	attrEnd := node.firstAttr + node.attrCount
 	for i := node.firstAttr; i < attrEnd; i++ {
 		a := doc.attrs[i]
-		if a.flags&flatAttrIsXMLNS != 0 || a.spaceID == keyNSID && a.localID == flatNameKey {
+		if a.flags&flatAttrIsXMLNS != 0 {
 			continue
+		}
+		if a.spaceID == keyNSID && a.localID == flatNameKey {
+			return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: Key must occur exactly on a dictionary definition", ErrInvalid))
 		}
 		if a.spaceID == flatNSXML && a.localID == flatNameLang {
 			v := doc.attrView(a)
@@ -1757,6 +3562,9 @@ func (p *sceneParser) parseFlatGlyphs(doc *flatXMLDoc, nodeIdx int32, nsID, keyN
 				value.Name = doc.attrString(a)
 			}
 		case flatNameFixedPageNavigateUri:
+			if strings.HasPrefix(strings.TrimLeft(doc.attrView(a), " \t\r\n"), "{StaticResource") {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: resource reference on unsupported property FixedPage.NavigateUri", ErrInvalid))
+			}
 			nav := doc.attrString(a)
 			value.NavigateURI = &nav
 		case flatNameFontUri:
@@ -1830,6 +3638,9 @@ func (p *sceneParser) parseFlatGlyphs(doc *flatXMLDoc, nodeIdx int32, nsID, keyN
 			value.Text = p.internFlatText(rawBytes)
 		case flatNameDeviceFontName:
 			rawBytes := doc.attrBytes(a)
+			if strings.HasPrefix(strings.TrimLeft(bytesViewString(rawBytes), " \t\r\n"), "{StaticResource") {
+				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("%w: resource reference on unsupported property DeviceFontName", ErrInvalid))
+			}
 			if err := validateUnicodeString(bytesViewString(rawBytes), p.format); err != nil {
 				return nil, wrapPartError(part, "Glyphs", fmt.Errorf("DeviceFontName: %w", err))
 			}
@@ -1926,19 +3737,19 @@ func (p *sceneParser) parseFlatGlyphs(doc *flatXMLDoc, nodeIdx int32, nsID, keyN
 		}
 		value.CaretStops = string(bytes.Trim(doc.attrBytes(caretAttr), " \t\r\n"))
 	}
-	value.RenderTransform, err = p.parseFlatMatrixProp(doc, "Glyphs", rtChild, "RenderTransform", rtAttr, hasRT)
+	value.RenderTransform, err = p.parseFlatMatrixProp(doc, "Glyphs", rtChild, "RenderTransform", rtAttr, hasRT, p.flatScope, depth)
 	if err != nil {
 		return nil, err
 	}
-	value.Clip, err = p.parseFlatGeometryProp(doc, "Glyphs", clipChild, "Clip", clipAttr, hasClip)
+	value.Clip, err = p.parseFlatGeometryProp(doc, "Glyphs", clipChild, "Clip", clipAttr, hasClip, p.flatScope, depth)
 	if err != nil {
 		return nil, err
 	}
-	value.OpacityMask, err = p.parseFlatBrushProp(doc, "Glyphs", maskChild, "OpacityMask", maskAttr, hasMask)
+	value.OpacityMask, err = p.parseFlatBrushProp(doc, "Glyphs", maskChild, "OpacityMask", maskAttr, hasMask, p.flatScope, depth)
 	if err != nil {
 		return nil, err
 	}
-	value.Fill, err = p.parseFlatBrushProp(doc, "Glyphs", fillChild, "Fill", fillAttr, hasFill)
+	value.Fill, err = p.parseFlatBrushProp(doc, "Glyphs", fillChild, "Fill", fillAttr, hasFill, p.flatScope, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -1950,6 +3761,13 @@ func (p *sceneParser) parseFlatGlyphs(doc *flatXMLDoc, nodeIdx int32, nsID, keyN
 // 入参: ctx 可选取消Context，nil跳过取消检查
 // 返回: error 取消或资源解析错误
 func (p *sceneParser) parseDefinitions(ctx context.Context) error {
+	return p.parseDefinitionsSlice(ctx, p.resources.Definitions)
+}
+
+// parseDefinitionsSlice 按依赖顺序解析指定定义切片中的几何、变换、画刷与视觉定义
+// 入参: ctx 可选取消Context，nil跳过取消检查, defs 待解析定义列表
+// 返回: error 取消或资源解析错误
+func (p *sceneParser) parseDefinitionsSlice(ctx context.Context, defs []*resourceDefinition) error {
 	prev := p.context
 	prevDef := p.inDefinition
 	p.context = ctx
@@ -1958,7 +3776,7 @@ func (p *sceneParser) parseDefinitions(ctx context.Context) error {
 		p.context = prev
 		p.inDefinition = prevDef
 	}()
-	for _, definition := range p.resources.Definitions {
+	for _, definition := range defs {
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
@@ -2032,53 +3850,6 @@ func (p *sceneParser) parseContext(ctx context.Context, root *xmlElement) ([]Ele
 		elements = nil
 	}
 	return elements, checkContext(ctx)
-}
-
-// cloneSceneBrush 返回画刷的独立浅拷贝，隔离停靠点、颜色分量及变换指针
-// 入参: src 源画刷
-// 返回: *Brush 独立副本，src为nil时返回nil
-func cloneSceneBrush(src *Brush) *Brush {
-	if src == nil {
-		return nil
-	}
-	copied := *src
-	if src.Transform != nil {
-		m := *src.Transform
-		copied.Transform = &m
-	}
-	if len(src.Color.Components) != 0 {
-		copied.Color.Components = slices.Clone(src.Color.Components)
-	}
-	if len(src.Stops) != 0 {
-		copied.Stops = make([]GradientStop, len(src.Stops))
-		for i, stop := range src.Stops {
-			stop.Color.Components = slices.Clone(stop.Color.Components)
-			copied.Stops[i] = stop
-		}
-	}
-	return &copied
-}
-
-// cloneSceneGeometry 返回几何数据的独立副本，隔离变换指针及子路径切片
-// 入参: src 源几何
-// 返回: *Geometry 独立副本，src为nil时返回nil
-func cloneSceneGeometry(src *Geometry) *Geometry {
-	if src == nil {
-		return nil
-	}
-	copied := *src
-	if src.Transform != nil {
-		m := *src.Transform
-		copied.Transform = &m
-	}
-	if len(src.Figures) != 0 {
-		copied.Figures = make([]GeometryFigure, len(src.Figures))
-		for i, fig := range src.Figures {
-			fig.Segments = slices.Clone(fig.Segments)
-			copied.Figures[i] = fig
-		}
-	}
-	return &copied
 }
 
 // parseDictionary 将FixedPage.Resources或Canvas.Resources容器转换为公开的ResourceDictionary副本
@@ -2183,27 +3954,6 @@ func (p *sceneParser) elementValue(node *xmlElement) (Element, error) {
 		p.elements[node] = result
 	}
 	return result, nil
-}
-
-// visualIgnoreAttr 判断属性是否为视觉元素通用可忽略的命名空间声明或资源字典键
-// 入参: attr XML属性, keySpace 当前方言资源字典键命名空间
-// 返回: bool 是否应跳过常规属性白名单校验
-func visualIgnoreAttr(attr xml.Attr, keySpace string) bool {
-	return attr.Name.Space == xmlnsNamespace || attr.Name.Space == "" && attr.Name.Local == "xmlns" || attr.Name.Space == keySpace && attr.Name.Local == "Key"
-}
-
-// parseVisualBool 解析视觉元素可选布尔属性值，空值使用缺省，非法字面量返回ErrInvalid
-// 入参: name 属性名称, text 原始属性值
-// 返回: bool 解析结果, error 非法布尔值错误
-func parseVisualBool(name, text string) (bool, error) {
-	switch strings.Trim(text, " \t\r\n") {
-	case "true":
-		return true, nil
-	case "false":
-		return false, nil
-	default:
-		return false, fmt.Errorf("%w: invalid boolean %s %q", ErrInvalid, name, text)
-	}
 }
 
 // parseCanvasElement 单遍校验属性与子元素顺序并构建Canvas元素
@@ -2928,7 +4678,7 @@ func (p *sceneParser) brushPropertyValue(node, child *xmlElement, name, text str
 		return nil, p.elementError(node, err)
 	}
 	if reference {
-		definition := p.resources.Bindings[node][name]
+		definition := p.resources.bindingOf(node, name)
 		if definition == nil {
 			if p.allowUnresolved {
 				return nil, nil
@@ -3125,7 +4875,7 @@ func (p *sceneParser) brush(node *xmlElement, resource bool) (*Brush, error) {
 		}
 	}
 	if value.VisualReference != "" {
-		definition := p.resources.Bindings[node]["Visual"]
+		definition := p.resources.bindingOf(node, "Visual")
 		if definition == nil {
 			if !p.allowUnresolved {
 				return nil, p.elementError(node, fmt.Errorf("%w: unresolved visual resource", ErrInvalid))
@@ -3260,7 +5010,7 @@ func (p *sceneParser) property(node *xmlElement, name string) (*xmlElement, erro
 // 入参: node 属性所属元素, property 属性名称, key 资源键, kind 预期资源类型
 // 返回: *resourceDefinition 已绑定定义, error 错误信息
 func (p *sceneParser) binding(node *xmlElement, property, key, kind string) (*resourceDefinition, error) {
-	definition := p.resources.Bindings[node][property]
+	definition := p.resources.bindingOf(node, property)
 	if definition == nil {
 		if p.allowUnresolved {
 			return nil, nil
@@ -3273,20 +5023,6 @@ func (p *sceneParser) binding(node *xmlElement, property, key, kind string) (*re
 	return definition, nil
 }
 
-// wrapPartError 为错误附加部件及元素位置，内层已含同部件PartError时保留最内层定位
-// 入参: part 部件URI, element 可选元素名, err 原始错误
-// 返回: error 包装后的错误，err为nil时返回nil
-func wrapPartError(part, element string, err error) error {
-	if err == nil {
-		return nil
-	}
-	var existing *PartError
-	if errors.As(err, &existing) && strings.EqualFold(existing.Part, part) {
-		return err
-	}
-	return &PartError{Part: part, Element: element, Err: err}
-}
-
 // elementError 为绘制数据错误补充元素所属部件
 // 入参: node 出错元素, err 原始错误
 // 返回: error 带部件位置的错误信息
@@ -3295,788 +5031,6 @@ func (p *sceneParser) elementError(node *xmlElement, err error) error {
 		return err
 	}
 	return wrapPartError(p.resources.partOf(node), node.Name.Local, err)
-}
-
-// visualAttributes 校验绘制元素的属性集合和属性元素顺序
-// 入参: node 绘制元素, format 文档格式
-// 返回: map[string]string 无命名空间属性, error 错误信息
-func visualAttributes(node *xmlElement, format Format) (map[string]string, error) {
-	common := []string{"RenderTransform", "Clip", "Opacity", "OpacityMask", "Name", "FixedPage.NavigateUri"}
-	var properties []string
-	switch node.Name.Local {
-	case "Canvas":
-		common = append(common, "RenderOptions.EdgeMode", "AutomationProperties.Name", "AutomationProperties.HelpText")
-		properties = []string{"Resources", "RenderTransform", "Clip", "OpacityMask"}
-	case "Path":
-		common = append(common, "Data", "Fill", "Stroke", "StrokeDashArray", "StrokeDashCap", "StrokeDashOffset", "StrokeEndLineCap", "StrokeStartLineCap", "StrokeLineJoin", "StrokeMiterLimit", "StrokeThickness", "SnapsToDevicePixels", "AutomationProperties.Name", "AutomationProperties.HelpText")
-		properties = []string{"RenderTransform", "Clip", "OpacityMask", "Fill", "Stroke", "Data"}
-	case "Glyphs":
-		common = append(common, "FontUri", "FontRenderingEmSize", "OriginX", "OriginY", "Fill", "BidiLevel", "IsSideways", "Indices", "UnicodeString", "StyleSimulations", "CaretStops", "DeviceFontName")
-		properties = []string{"RenderTransform", "Clip", "OpacityMask", "Fill"}
-	default:
-		return nil, fmt.Errorf("%w: unknown visual element %s", ErrInvalid, node.Name.Local)
-	}
-	attrs := make(map[string]string)
-	for _, attr := range node.Attr {
-		if attr.Name.Space == xmlnsNamespace || attr.Name.Space == "" && attr.Name.Local == "xmlns" || attr.Name.Space == xmlNamespace && attr.Name.Local == "lang" || attr.Name.Space == formatNamespace(format)+"/resourcedictionary-key" && attr.Name.Local == "Key" {
-			continue
-		}
-		allowed := false
-		for _, name := range common {
-			if attr.Name.Space == "" && attr.Name.Local == name {
-				allowed = true
-				break
-			}
-		}
-		if !allowed {
-			return nil, fmt.Errorf("%w: unexpected attribute {%s}%s on %s", ErrInvalid, attr.Name.Space, attr.Name.Local, node.Name.Local)
-		}
-		attrs[attr.Name.Local] = attr.Value
-	}
-	last := -1
-	for _, child := range node.Children {
-		if child.Name.Space != formatNamespace(format) {
-			return nil, fmt.Errorf("%w: visual child namespace %s", ErrInvalid, child.Name.Space)
-		}
-		if node.Name.Local == "Canvas" && (child.Name.Local == "Path" || child.Name.Local == "Glyphs" || child.Name.Local == "Canvas") {
-			last = len(properties)
-			continue
-		}
-		index := -1
-		for i, property := range properties {
-			if child.Name.Local == node.Name.Local+"."+property {
-				index = i
-				break
-			}
-		}
-		if index < 0 || index <= last {
-			return nil, fmt.Errorf("%w: unexpected or out-of-order child %s", ErrInvalid, child.Name.Local)
-		}
-		if _, present := attrs[properties[index]]; present {
-			return nil, fmt.Errorf("%w: attribute and element both specify %s", ErrInvalid, properties[index])
-		}
-		last = index
-	}
-	return attrs, nil
-}
-
-// validateVisual 校验绘制元素的数值、枚举及文字属性
-// 入参: node 绘制元素, format 文档格式
-// 返回: error 错误信息
-func validateVisual(node *xmlElement, format Format) error {
-	attrs, err := visualAttributes(node, format)
-	if err != nil {
-		return err
-	}
-	if language, present := node.attributeNS(xmlNamespace, "lang"); present && language != "" && !fixedLanguageTag(language) {
-		return fmt.Errorf("%w: invalid xml:lang on %s", ErrInvalid, node.Name.Local)
-	}
-	if value, ok := attrs["Opacity"]; ok {
-		n, err := xmlNumber(value)
-		if err != nil || n < 0 || n > 1 {
-			return fmt.Errorf("%w: invalid Opacity %q", ErrInvalid, value)
-		}
-	}
-	switch node.Name.Local {
-	case "Canvas":
-		if value, ok := attrs["RenderOptions.EdgeMode"]; ok && EdgeMode(value) != EdgeModeAliased {
-			return fmt.Errorf("%w: invalid EdgeMode %q", ErrInvalid, value)
-		}
-	case "Path":
-		return validatePathAttributes(attrs)
-	case "Glyphs":
-		return validateGlyphAttributes(attrs, format)
-	}
-	return nil
-}
-
-// validatePathAttributes 校验描边参数和设备像素对齐提示
-// 入参: attrs 路径属性
-// 返回: error 错误信息
-func validatePathAttributes(attrs map[string]string) error {
-	for _, name := range []string{"StrokeDashOffset", "StrokeMiterLimit", "StrokeThickness"} {
-		if value, ok := attrs[name]; ok {
-			n, err := xmlNumber(value)
-			if err != nil || name == "StrokeMiterLimit" && n < 1 || name == "StrokeThickness" && n < 0 {
-				return fmt.Errorf("%w: invalid %s %q", ErrInvalid, name, value)
-			}
-		}
-	}
-	for _, name := range []string{"StrokeDashCap", "StrokeEndLineCap", "StrokeStartLineCap"} {
-		if value, ok := attrs[name]; ok && !strokeOutlineCapValid(LineCap(value)) {
-			return fmt.Errorf("%w: invalid %s %q", ErrInvalid, name, value)
-		}
-	}
-	if value, ok := attrs["StrokeLineJoin"]; ok && LineJoin(value) != LineJoinMiter && LineJoin(value) != LineJoinBevel && LineJoin(value) != LineJoinRound {
-		return fmt.Errorf("%w: invalid StrokeLineJoin %q", ErrInvalid, value)
-	}
-	if _, err := geometryXMLBool(attrs, "SnapsToDevicePixels", false); err != nil {
-		return err
-	}
-	if value, ok := attrs["StrokeDashArray"]; ok {
-		_, err := parseStrokeDashArray(value)
-		return err
-	}
-	return nil
-}
-
-// parseStrokeDashArray 解析由偶数个非负数构成的描边虚线数组
-// 入参: text XML属性值
-// 返回: []float64 虚线长度数组, error 错误信息
-func parseStrokeDashArray(text string) ([]float64, error) {
-	return parseStrokeDashArrayInto(text, nil)
-}
-
-// parseStrokeDashArrayInto 将描边虚线数组解析至调用方连续无指针浮点切片，nil时独立分配
-// 入参: text XML属性值, dst 目标连续浮点切片指针
-// 返回: []float64 虚线长度数组, error 错误信息
-func parseStrokeDashArrayInto(text string, dst *[]float64) ([]float64, error) {
-	n := len(text)
-	count := 0
-	for i := 0; i < n; {
-		for i < n && xmlSpace(text[i]) {
-			i++
-		}
-		if i == n {
-			break
-		}
-		count++
-		for i < n && !xmlSpace(text[i]) {
-			i++
-		}
-	}
-	if count < 2 || count%2 != 0 {
-		return nil, fmt.Errorf("%w: StrokeDashArray requires a nonempty even number of values", ErrInvalid)
-	}
-	var values []float64
-	startIdx := 0
-	if dst != nil {
-		startIdx = len(*dst)
-		if cap(*dst)-startIdx < count {
-			*dst = slices.Grow(*dst, count)
-		}
-		values = *dst
-	} else {
-		values = make([]float64, 0, count)
-	}
-	for i := 0; i < n; {
-		for i < n && xmlSpace(text[i]) {
-			i++
-		}
-		if i == n {
-			break
-		}
-		start := i
-		for i < n && !xmlSpace(text[i]) {
-			i++
-		}
-		item := text[start:i]
-		value, err := xmlNumber(item)
-		if err != nil || value < 0 || item[0] == '-' {
-			if dst != nil {
-				*dst = values[:startIdx]
-			}
-			return nil, fmt.Errorf("%w: invalid dash length %q", ErrInvalid, item)
-		}
-		values = append(values, value)
-	}
-	if dst != nil {
-		*dst = values
-		return values[startIdx:len(values):len(values)], nil
-	}
-	return values, nil
-}
-
-// validateGlyphAttributes 校验字形放置、方向、文本映射及光标停靠点
-// 入参: attrs 字形属性, format 文档格式
-// 返回: error 错误信息
-func validateGlyphAttributes(attrs map[string]string, format Format) error {
-	for _, name := range []string{"FontRenderingEmSize", "OriginX", "OriginY"} {
-		value, present := attrs[name]
-		n, err := xmlNumber(value)
-		if !present || err != nil || name == "FontRenderingEmSize" && n < 0 {
-			return fmt.Errorf("%w: missing or invalid %s", ErrInvalid, name)
-		}
-	}
-	uri, present := attrs["FontUri"]
-	if !present {
-		return fmt.Errorf("%w: missing FontUri", ErrInvalid)
-	}
-	if _, _, _, err := ParseFontURI(strings.Trim(uri, " \t\r\n")); err != nil {
-		return fmt.Errorf("FontUri: %w", err)
-	}
-	level := int64(0)
-	if value, ok := attrs["BidiLevel"]; ok {
-		var err error
-		level, err = strconv.ParseInt(strings.Trim(value, " \t\r\n"), 10, 8)
-		if err != nil || level < 0 || level > 61 {
-			return fmt.Errorf("%w: invalid BidiLevel %q", ErrInvalid, value)
-		}
-	}
-	sideways, err := geometryXMLBool(attrs, "IsSideways", false)
-	if err != nil {
-		return err
-	}
-	if sideways && level%2 != 0 {
-		return fmt.Errorf("%w: sideways Glyphs cannot use an odd BidiLevel", ErrInvalid)
-	}
-	if value, ok := attrs["StyleSimulations"]; ok {
-		switch StyleSimulation(value) {
-		case StyleSimulationNone, StyleSimulationItalic, StyleSimulationBold, StyleSimulationBoldItalic:
-		default:
-			return fmt.Errorf("%w: invalid StyleSimulations %q", ErrInvalid, value)
-		}
-	}
-	for _, name := range []string{"UnicodeString", "DeviceFontName"} {
-		if value, ok := attrs[name]; ok {
-			if err := validateUnicodeString(value, format); err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-		}
-	}
-	indices, err := ParseGlyphIndices(attrs["Indices"])
-	if err != nil {
-		return fmt.Errorf("Indices: %w", err)
-	}
-	if err := ValidateGlyphIndices(indices, attrs["UnicodeString"]); err != nil {
-		return err
-	}
-	if value, ok := attrs["CaretStops"]; ok {
-		if _, err := ParseCaretStops(value, attrs["UnicodeString"]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// validateUnicodeString 校验双格式UnicodeString的转义及换行规则
-// 入参: value XML解码后的字符串, format 文档格式
-// 返回: error 错误信息
-func validateUnicodeString(value string, format Format) error {
-	if !utf8.ValidString(value) {
-		return fmt.Errorf("%w: invalid UnicodeString encoding", ErrInvalid)
-	}
-	if value == "" {
-		return nil
-	}
-	var tail string
-	if strings.HasPrefix(value, "{}") {
-		tail = value[2:]
-	} else {
-		if value[0] == '{' {
-			return fmt.Errorf("%w: leading brace requires {} escape", ErrInvalid)
-		}
-		_, size := utf8.DecodeRuneInString(value)
-		tail = value[size:]
-	}
-	if format == FormatXPS && strings.ContainsAny(tail, "\r\n") {
-		return fmt.Errorf("%w: XPS UnicodeString cannot contain line breaks after its initial character", ErrInvalid)
-	}
-	return nil
-}
-
-// acquireSceneWorker 从有界对象池获取工作Goroutine独占的复用缓冲状态
-// 返回: *sceneWorkerState 独立工作状态
-func acquireSceneWorker() *sceneWorkerState {
-	if pooled, ok := sceneWorkerPool.Get().(*sceneWorkerState); ok && pooled != nil {
-		return pooled
-	}
-	return &sceneWorkerState{}
-}
-
-// releaseSceneWorker 清理并归还工作状态，超大临时缓冲交由GC回收
-// 入参: state 工作状态
-func releaseSceneWorker(state *sceneWorkerState) {
-	state.workLocal = 0
-	state.ctxTick = 0
-	for i, surface := range state.isolated {
-		releaseRenderSurface(surface)
-		state.isolated[i] = nil
-	}
-	state.isolated = state.isolated[:0]
-	for i, surface := range state.printIsolated {
-		releasePrintSurfaceBuffer(surface)
-		state.printIsolated[i] = nil
-	}
-	state.printIsolated = state.printIsolated[:0]
-	if cap(state.mask.Pix) > sceneScratchPoolMax {
-		state.mask.Pix = nil
-	}
-	if cap(state.coarse.Pix) > sceneScratchPoolMax {
-		state.coarse.Pix = nil
-	}
-	if cap(state.part.Pix) > sceneScratchPoolMax {
-		state.part.Pix = nil
-	}
-	if cap(state.clip.Pix) > sceneScratchPoolMax {
-		state.clip.Pix = nil
-	}
-	for i := range state.clipStack {
-		if cap(state.clipStack[i].Pix) > sceneScratchPoolMax {
-			state.clipStack[i].Pix = nil
-		}
-	}
-	if len(state.clipStack) > 8 {
-		for i := 8; i < len(state.clipStack); i++ {
-			state.clipStack[i] = nil
-		}
-		state.clipStack = state.clipStack[:8]
-	}
-	if cap(state.raster.prepared) > 4096 || cap(state.raster.preparedBuf) > 4096 {
-		state.raster = rasterScratch{}
-	}
-	if cap(state.regions) > 4096 {
-		state.regions = nil
-	} else {
-		clear(state.regions)
-		state.regions = state.regions[:0]
-	}
-	if cap(state.regionIndices) > 4096 {
-		state.regionIndices = nil
-	} else {
-		clear(state.regionIndices)
-		state.regionIndices = state.regionIndices[:0]
-	}
-	state.imageCache.sampler = nil
-	state.imageCache.valid = false
-	state.imageCache.jxr.source = nil
-	state.imageCache.jxr.valid = [2]bool{}
-	sceneWorkerPool.Put(state)
-}
-
-// defaultSceneRenderOptions 返回有界图块绘制的默认参数
-// 返回: sceneRenderOptions 八倍线性采样及资源上限
-func defaultSceneRenderOptions() sceneRenderOptions {
-	return sceneRenderOptions{samples: 8, tolerance: 0.025, space: renderSRGB, pixels: 1 << 26, elements: 1 << 20, edges: 1 << 20, work: 1 << 30, glyphs: 1 << 20, fonts: 256, fontBytes: 64 << 20, format: FormatOpenXPS, images: 256, imagePixels: 1 << 24, imageBytes: 64 << 20, profiles: 256, profileBytes: 64 << 20, context: context.Background()}
-}
-
-// defaultScaledSceneWork 按输出像素面积与超采样率扩展默认工作量预算，不低于基准值且受安全上界约束
-// 入参: bounds 输出像素范围, samples 线性超采样倍率, base 基准工作量预算
-// 返回: uint64 扩展后的工作量预算
-func defaultScaledSceneWork(bounds image.Rectangle, samples int, base uint64) uint64 {
-	const maxDefaultWork = uint64(1) << 38
-	if bounds.Empty() || samples <= 0 {
-		return base
-	}
-	area := uint64(bounds.Dx()) * uint64(bounds.Dy())
-	subScale := uint64(samples) * uint64(samples) * 16
-	hi, scaled := bits.Mul64(area, subScale)
-	if hi != 0 || scaled > maxDefaultWork {
-		scaled = maxDefaultWork
-	}
-	if scaled > base {
-		return scaled
-	}
-	return base
-}
-
-// renderPageCoversBounds 判断页面矩形经轴对齐有效变换后是否完全覆盖输出像素范围
-// 入参: width 页面宽度, height 页面高度, transform 页面到设备的变换, bounds 输出像素范围
-// 返回: bool 页面矩形是否完全覆盖输出范围
-func renderPageCoversBounds(width, height float64, transform Matrix, bounds image.Rectangle) bool {
-	if bounds.Empty() {
-		return true
-	}
-	if !finite2(width, height) || width <= 0 || height <= 0 || !geometryFillMatrixFinite(transform) || geometryMatrixSingular(transform) {
-		return false
-	}
-	if !(transform.B == 0 && transform.C == 0 || transform.A == 0 && transform.D == 0) {
-		return false
-	}
-	p0, err0 := geometryFillPoint(transform, Point{})
-	p1, err1 := geometryFillPoint(transform, Point{width, height})
-	if err0 != nil || err1 != nil {
-		return false
-	}
-	minX, maxX := min(p0.X, p1.X), max(p0.X, p1.X)
-	minY, maxY := min(p0.Y, p1.Y), max(p0.Y, p1.Y)
-	return minX <= float64(bounds.Min.X) && minY <= float64(bounds.Min.Y) && maxX >= float64(bounds.Max.X) && maxY >= float64(bounds.Max.Y)
-}
-
-// renderSubClipBound 求与光栅化像素中心归属规则一致的半开子像素边界整数索引
-// 入参: v 子像素空间有限边界坐标
-// 返回: int 满足idx+0.5>=v的最小整数索引
-func renderSubClipBound(v float64) int {
-	idx := int(math.Ceil(v - 0.5))
-	for float64(idx-1)+0.5 >= v {
-		idx--
-	}
-	for float64(idx)+0.5 < v {
-		idx++
-	}
-	return idx
-}
-
-// renderSubClipInterval 将子像素实数区间裁剪至目标范围并换算为精确整数半开子像素区间
-// 入参: lo 实数下界, hi 实数上界, minBound 目标范围下界, maxBound 目标范围上界
-// 返回: int 整数下界, int 整数上界
-func renderSubClipInterval(lo, hi float64, minBound, maxBound int) (int, int) {
-	if hi <= float64(minBound)-0.5 || lo >= float64(maxBound)+0.5 {
-		return minBound, minBound
-	}
-	start := minBound
-	if lo > float64(minBound)-0.5 {
-		start = max(minBound, renderSubClipBound(lo))
-	}
-	end := maxBound
-	if hi < float64(maxBound)+0.5 {
-		end = min(maxBound, renderSubClipBound(hi))
-	}
-	if end < start {
-		return start, start
-	}
-	return start, end
-}
-
-// renderAxisAlignedPageClip 计算纯轴对齐变换页面矩形对应的精确子像素半开裁剪范围
-// 入参: width 页面宽度, height 页面高度, transform 页面到设备的变换, bounds 输出像素范围, samples 线性采样倍率
-// 返回: image.Rectangle 子像素半开裁剪范围, bool 变换是否为纯轴对齐且可无隔离裁剪
-func renderAxisAlignedPageClip(width, height float64, transform Matrix, bounds image.Rectangle, samples int) (image.Rectangle, bool) {
-	if !finite2(width, height) || width <= 0 || height <= 0 || !geometryFillMatrixFinite(transform) || geometryMatrixSingular(transform) || samples < 1 {
-		return image.Rectangle{}, false
-	}
-	if !(transform.B == 0 && transform.C == 0 || transform.A == 0 && transform.D == 0) {
-		return image.Rectangle{}, false
-	}
-	p0, err0 := geometryFillPoint(transform, Point{})
-	p1, err1 := geometryFillPoint(transform, Point{width, height})
-	if err0 != nil || err1 != nil {
-		return image.Rectangle{}, false
-	}
-	scale := float64(samples)
-	sx0, sx1 := min(p0.X, p1.X)*scale, max(p0.X, p1.X)*scale
-	sy0, sy1 := min(p0.Y, p1.Y)*scale, max(p0.Y, p1.Y)*scale
-	if !finite4(sx0, sx1, sy0, sy1) {
-		return image.Rectangle{}, false
-	}
-	x0, x1 := renderSubClipInterval(sx0, sx1, bounds.Min.X*samples, bounds.Max.X*samples)
-	y0, y1 := renderSubClipInterval(sy0, sy1, bounds.Min.Y*samples, bounds.Max.Y*samples)
-	return image.Rect(x0, y0, x1, y1), true
-}
-
-// renderFloorDiv 计算向下取整的整数商，确保负子像素坐标映射至正确的粗像素索引
-// 入参: a 被除数, b 正除数
-// 返回: int 向下取整商
-func renderFloorDiv(a, b int) int {
-	q := a / b
-	if a < 0 && a%b != 0 {
-		q--
-	}
-	return q
-}
-
-// renderCeilDiv 计算向上取整的整数商，确保非对齐子像素上界覆盖完整粗像素
-// 入参: a 被除数, b 正除数
-// 返回: int 向上取整商
-func renderCeilDiv(a, b int) int {
-	q := a / b
-	if a > 0 && a%b != 0 {
-		q++
-	}
-	return q
-}
-
-// renderLoadedPage 在调用方持有读锁时绘制已经解析的页面，单次调用独占所有资源缓存
-// 入参: page 已解析页面, transform 页面到设备的变换, bounds 输出范围, options 绘制参数
-// 返回: *image.NRGBA 页面图像, error 资源、绘制或能力错误
-func (r *Reader) renderLoadedPage(page *Page, transform Matrix, bounds image.Rectangle, options sceneRenderOptions) (*image.NRGBA, error) {
-	var clip *Geometry
-	if !renderPageCoversBounds(page.Width, page.Height, transform, bounds) {
-		if len(options.printPlan) == 0 {
-			if subClip, ok := renderAxisAlignedPageClip(page.Width, page.Height, transform, bounds, options.samples); ok {
-				options.pageSubClip = &subClip
-			} else {
-				clip = renderBoxGeometry(Rect{Width: page.Width, Height: page.Height})
-			}
-		} else {
-			clip = renderBoxGeometry(Rect{Width: page.Width, Height: page.Height})
-		}
-	}
-	root := &Canvas{ElementProperties: ElementProperties{Part: page.Part, Opacity: 1, Clip: clip}, Elements: page.Elements}
-	return r.renderLoadedElements([]Element{root}, transform, bounds, options)
-}
-
-// renderBoxGeometry 创建用于页面及介质裁剪的矩形路径，不修改调用方区域
-// 入参: box 有限非负区域
-// 返回: *Geometry 独立裁剪几何
-func renderBoxGeometry(box Rect) *Geometry {
-	return &Geometry{FillRule: GeometryNonZero, Figures: []GeometryFigure{{StartPoint: Point{box.X, box.Y}, IsFilled: true, IsClosed: true, Segments: []GeometrySegment{
-		{Kind: GeometryLine, Point: Point{box.X + box.Width, box.Y}},
-		{Kind: GeometryLine, Point: Point{box.X + box.Width, box.Y + box.Height}},
-		{Kind: GeometryLine, Point: Point{box.X, box.Y + box.Height}},
-	}}}}
-}
-
-// renderLoadedElements 为已加载场景建立单次绘制资源缓存，供普通页面及物理介质输出共用
-// 入参: elements 已加载元素, transform 场景到设备的变换, bounds 输出范围, options 绘制参数
-// 返回: *image.NRGBA 图像, error 资源、绘制或取消错误
-func (r *Reader) renderLoadedElements(elements []Element, transform Matrix, bounds image.Rectangle, options sceneRenderOptions) (*image.NRGBA, error) {
-	fonts := fontCache{pkg: r.pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: options.fontBytes, maxFaces: options.fonts}
-	return r.renderLoadedElementsFonts(elements, transform, bounds, options, &fonts)
-}
-
-// renderLoadedElementsFonts 复用本次调用的字体缓存，使生成内容与正文共享字体字节及字体面预算
-// 入参: elements 已加载元素, transform 场景到设备的变换, bounds 输出范围, options 绘制参数, fonts 私有字体缓存
-// 返回: *image.NRGBA 图像, error 资源、绘制或取消错误
-func (r *Reader) renderLoadedElementsFonts(elements []Element, transform Matrix, bounds image.Rectangle, options sceneRenderOptions, fonts *fontCache) (*image.NRGBA, error) {
-	r.attachSceneCaches(&options, fonts)
-	return renderScene(elements, transform, bounds, options)
-}
-
-// attachSceneCaches 为单次场景绘制绑定独立的字体、色彩与图像资源缓存，不跨调用共享可变状态
-// 入参: options 待填充资源加载回调的绘制参数, fonts 私有字体缓存
-func (r *Reader) attachSceneCaches(options *sceneRenderOptions, fonts *fontCache) {
-	options.font, options.format = fonts.load, r.format
-	colors := sceneColorCache{pkg: r.pkg, profiles: make(map[string]*iccProfile), transforms: make(map[string][4]*iccTransform), bytes: options.profileBytes, maxProfiles: options.profiles}
-	if options.device != nil {
-		colors.sourceIntent = options.device.sourceIntent
-	}
-	options.color = colors.vector
-	images := sceneImageCache{pkg: r.pkg, images: make(map[string]*rasterImage), bytes: options.imageBytes, pixels: options.imagePixels, maxImages: options.images, colors: &colors, context: withJXRDecodeWorkers(options.context, options.workers), format: r.format}
-	images.deferColor = len(options.printPlan) != 0
-	options.image = images.load
-	options.printProfiles = &colors
-}
-
-// renderElementMapped 统一执行单元素隔离光栅化，精确隔离祖先Clip边缘模式、接入PrintColorPlan并计算PixelToPage矩阵
-// 入参: ctx 取消Context，nil采用Background, part 可选基准部件覆盖, element 目标绘制元素, state 顶层图形与色彩状态, options 绘制参数
-// 返回: *RenderedElement 完整映射渲染结果, error 参数、资源、预算或取消错误
-func (r *Reader) renderElementMapped(ctx context.Context, part string, element Element, state WalkState, options *RenderOptions) (*RenderedElement, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	basePart := part
-	if basePart == "" {
-		basePart = state.PagePart
-	}
-	if basePart != "" {
-		var err error
-		basePart, err = opcPartName(basePart)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if !finite1(state.Opacity) || state.Opacity < 0 || state.Opacity > 1 || !geometryFillMatrixFinite(state.Matrix) {
-		return nil, fmt.Errorf("%w: render element state", ErrInvalid)
-	}
-	if state.EdgeMode != "" && state.EdgeMode != EdgeModeAliased {
-		return nil, fmt.Errorf("%w: render element edge mode", ErrInvalid)
-	}
-	if err := validatePrintColor(state.PrintColor); err != nil {
-		return nil, err
-	}
-	for _, clip := range state.Clip {
-		if clip.Geometry != nil && !geometryFillMatrixFinite(clip.Matrix) {
-			return nil, fmt.Errorf("%w: render element clip transform", ErrInvalid)
-		}
-	}
-	configuration := RenderOptions{}
-	if options != nil {
-		configuration = *options
-	}
-	configuration.Background = color.Transparent
-	settings, devTransform, err := configuration.settings(ctx)
-	if err != nil {
-		return nil, err
-	}
-	settings.outputColor = state.PrintColor.Mode
-	if configuration.Region != nil && (configuration.Region.Min.X > configuration.Region.Max.X || configuration.Region.Min.Y > configuration.Region.Max.Y) {
-		return nil, fmt.Errorf("%w: render element region", ErrInvalid)
-	}
-	core, err := isolateElementNode(element, basePart, state)
-	if err != nil {
-		return nil, err
-	}
-	if state.Opacity == 0 || geometryMatrixSingular(state.Matrix) {
-		return &RenderedElement{Image: image.NewNRGBA(image.Rectangle{})}, nil
-	}
-	current := core
-	if state.EdgeMode == EdgeModeAliased {
-		if canvas, ok := current.(*Canvas); !ok || canvas.EdgeMode != EdgeModeAliased {
-			current = &Canvas{ElementProperties: ElementProperties{Part: basePart, Opacity: 1}, EdgeMode: EdgeModeAliased, Elements: []Element{current}}
-		}
-	}
-	if state.Negative {
-		negCanvas := &Canvas{ElementProperties: ElementProperties{Part: basePart, Opacity: 1}, Elements: []Element{current}}
-		settings.negative = map[*Canvas]bool{negCanvas: true}
-		current = negCanvas
-	}
-	for i := len(state.Clip) - 1; i >= 0; i-- {
-		clip := state.Clip[i]
-		if clip.Geometry == nil {
-			continue
-		}
-		if geometryMatrixSingular(clip.Matrix) {
-			return &RenderedElement{Image: image.NewNRGBA(image.Rectangle{})}, nil
-		}
-		clipGeom := *clip.Geometry
-		if clipGeom.Transform == nil {
-			m := clip.Matrix
-			clipGeom.Transform = &m
-		} else {
-			if !geometryFillMatrixFinite(*clipGeom.Transform) {
-				return nil, fmt.Errorf("%w: render element clip geometry transform", ErrInvalid)
-			}
-			composed := strokePathCompose(clip.Matrix, *clipGeom.Transform)
-			if !geometryFillMatrixFinite(composed) {
-				return nil, fmt.Errorf("%w: render element clip transform overflow", ErrLimit)
-			}
-			clipGeom.Transform = &composed
-		}
-		clipCanvas := &Canvas{ElementProperties: ElementProperties{Part: basePart, Opacity: 1, Clip: &clipGeom}, Elements: []Element{current}}
-		if settings.clipAliased == nil {
-			settings.clipAliased = make(map[*Canvas]bool)
-		}
-		settings.clipAliased[clipCanvas] = clip.Aliased
-		current = clipCanvas
-	}
-	if state.PrintColorPlan != nil {
-		planCanvas := &Canvas{ElementProperties: ElementProperties{Part: basePart, Opacity: 1}, Elements: []Element{current}}
-		if err := attachPrintColorPlanPreview(ctx, &settings, configuration, planCanvas, state.PrintColorPlan); err != nil {
-			return nil, err
-		}
-		current = planCanvas
-	}
-	view, flush := r.bufferedWarningView()
-	fonts := &fontCache{pkg: view.pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: settings.fontBytes, maxFaces: settings.fonts}
-	view.attachSceneCaches(&settings, fonts)
-	sr := sceneRenderer{options: settings, active: make(map[Element]bool), elements: settings.elements, edges: settings.edges, work: settings.work, glyphs: settings.glyphs, exact: rasterMaxExact}
-	defer sr.cleanup()
-	if len(settings.printPlan) != 0 {
-		sr.printContext = make(map[*Canvas]*printColorRuntime)
-		if err := sr.preparePrintColorContext([]Element{current}); err != nil {
-			return nil, err
-		}
-	}
-	nodes, err := sr.prepare([]Element{current}, devTransform, false, 0)
-	if err != nil {
-		return nil, err
-	}
-	bounds := nodes[0].bounds
-	if configuration.Region != nil {
-		bounds = bounds.Intersect(*configuration.Region)
-	}
-	if bounds.Empty() {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
-		}
-		flush()
-		return &RenderedElement{Image: image.NewNRGBA(image.Rectangle{})}, nil
-	}
-	pixels, err := validateSceneOutput(bounds, devTransform, settings)
-	if err != nil {
-		return nil, err
-	}
-	if configuration.Limits.MaxWork == 0 {
-		if scaled := defaultScaledSceneWork(bounds, settings.samples, settings.work); scaled > settings.work {
-			sr.work += scaled - settings.work
-			settings.work = scaled
-			sr.options.work = scaled
-		}
-	}
-	if err := sr.reservePixels(pixels); err != nil {
-		return nil, err
-	}
-	var output *image.NRGBA
-	if len(settings.printPlan) != 0 {
-		output, err = sr.renderPreparedPrintColor(nodes, bounds)
-	} else {
-		output, err = sr.renderPrepared(nodes, bounds)
-	}
-	if err != nil {
-		return nil, err
-	}
-	invDev, err := devTransform.Inverse()
-	if err != nil {
-		return nil, err
-	}
-	pixelToPage := strokePathCompose(invDev, Matrix{A: 1, D: 1, E: float64(bounds.Min.X), F: float64(bounds.Min.Y)})
-	if !geometryFillMatrixFinite(pixelToPage) {
-		return nil, fmt.Errorf("%w: element pixel mapping overflow", ErrLimit)
-	}
-	pageRect, err := renderBoundsToPageRect(bounds, configuration, devTransform)
-	if err != nil {
-		return nil, err
-	}
-	output.Rect = image.Rect(0, 0, bounds.Dx(), bounds.Dy())
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	flush()
-	return &RenderedElement{
-		Image:       output,
-		PageRect:    pageRect,
-		PixelToPage: pixelToPage,
-		PixelBounds: bounds,
-	}, nil
-}
-
-// printColorPreviewMaxBytes 在防止64位乘法溢出的前提下计算打印色彩预览设备缓冲的字节上限
-// 入参: pixels 场景允许的最大像素数
-// 返回: int64 不小于64MiB且不溢出的最大字节数
-func printColorPreviewMaxBytes(pixels int) int64 {
-	const minBytes int64 = 64 << 20
-	if pixels <= 0 {
-		return minBytes
-	}
-	if uint64(pixels) > uint64(math.MaxInt64/8) {
-		return math.MaxInt64
-	}
-	return max(minBytes, int64(pixels)*8)
-}
-
-// attachPrintColorPlanPreview 为NRGBA隔离渲染配置基于标准sRGB目标的打印色彩管理执行环境
-// 入参: ctx 取消Context, settings 待配置的内部场景参数, config 渲染配置, root 承载颜色计划的根画布, plan 打印色彩管理计划
-// 返回: error 目标初始化或参数错误
-func attachPrintColorPlanPreview(ctx context.Context, settings *sceneRenderOptions, config RenderOptions, root *Canvas, plan *PrintColorPlan) error {
-	deviceConfig := config
-	deviceConfig.ColorSpace = ColorScRGB
-	maxBytes := printColorPreviewMaxBytes(settings.pixels)
-	devState, err := newDeviceRenderStateMode(ctx, &DeviceColorTarget{Profile: renderStandardSRGBProfile, MaxBytes: maxBytes}, deviceConfig, true)
-	if err != nil {
-		return err
-	}
-	printOpts := &PrintColorOptions{
-		Profile:  renderStandardSRGBProfile,
-		Override: true,
-	}
-	if plan.Management == PrintColorManagementNone {
-		printOpts.Conditions = "srgb-preview"
-		printOpts.Colorants = []string{"R", "G", "B"}
-		printOpts.NativeProfiles = [][]byte{renderStandardSRGBProfile}
-	}
-	settings.device = devState
-	settings.printPlan = map[*Canvas]*PrintColorPlan{root: clonePrintColorPlan(plan)}
-	settings.printOptions = printOpts
-	return nil
-}
-
-// renderLoadedElementsPrintPreview 在已配置PrintColorPlan的预览场景中渲染并转换为sRGB八位图像
-// 入参: elements 待渲染元素, transform 场景到设备的变换, bounds 目标设备整数像素范围, options 含打印色彩计划的场景参数
-// 返回: *image.NRGBA 八位非预乘sRGB图像, error 准备、渲染、预算或取消错误
-func (r *Reader) renderLoadedElementsPrintPreview(elements []Element, transform Matrix, bounds image.Rectangle, options sceneRenderOptions) (*image.NRGBA, error) {
-	fonts := &fontCache{pkg: r.pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: options.fontBytes, maxFaces: options.fonts}
-	r.attachSceneCaches(&options, fonts)
-	pixels, err := validateSceneOutput(bounds, transform, options)
-	if err != nil {
-		return nil, err
-	}
-	sr := sceneRenderer{options: options, active: make(map[Element]bool), elements: options.elements, edges: options.edges, work: options.work, live: pixels, glyphs: options.glyphs, exact: rasterMaxExact}
-	defer sr.cleanup()
-	sr.printContext = make(map[*Canvas]*printColorRuntime)
-	if err := sr.preparePrintColorContext(elements); err != nil {
-		return nil, err
-	}
-	nodes, err := sr.prepare(elements, transform, false, 0)
-	if err != nil {
-		return nil, err
-	}
-	return sr.renderPreparedPrintColor(nodes, bounds)
 }
 
 // renderPreparedPrintColor 将已完成准备的打印色彩节点树按图块合成到sRGB设备缓冲并转换为NRGBA图像
@@ -4112,411 +5066,6 @@ func (r *sceneRenderer) renderPreparedPrintColor(nodes []*sceneNode, bounds imag
 	return deviceImageToNRGBA(r.options.device.result), nil
 }
 
-// runPreparedTiles 按像素预算与工作Goroutine数调度已准备节点树的单线程或并发图块光栅化
-// 入参: r 场景渲染器, nodes 已准备场景节点树, bounds 目标设备整数像素范围, pixelScale 单像素工作缓冲放大系数, acquire 申请单图块表面回调, release 释放单图块表面回调, render 执行单图块渲染回调
-// 返回: error 表面申请、预算、渲染或取消错误
-func runPreparedTiles[S any](r *sceneRenderer, nodes []*sceneNode, bounds image.Rectangle, pixelScale uint64, acquire func(image.Rectangle) (S, error), release func(S), render func(S, image.Rectangle, *sceneWorkerState) error) error {
-	samples := r.options.samples
-	tileEdge := sceneTileSize
-	if samples >= 8 && bounds.Dx()*bounds.Dy() >= 4096 {
-		tileEdge = 16
-	}
-	cols := (bounds.Dx() + tileEdge - 1) / tileEdge
-	rows := (bounds.Dy() + tileEdge - 1) / tileEdge
-	tileCount := cols * rows
-	tileW := min(tileEdge, bounds.Dx()) * samples
-	tileH := min(tileEdge, bounds.Dy()) * samples
-	first := image.Rect(bounds.Min.X*samples, bounds.Min.Y*samples, bounds.Min.X*samples+tileW, bounds.Min.Y*samples+tileH)
-	workers := resolveXPSWorkers(r.options.workers, tileCount)
-	if r.options.workers == 0 && (tileCount < 4 || bounds.Dx()*bounds.Dy() < 4096) {
-		workers = 1
-	}
-	if workers > 1 {
-		available := uint64(max(0, r.options.pixels-r.live))
-		perWorker := uint64(tileW) * uint64(tileH) * pixelScale * uint64(1+sceneMaxIsolatedDepthMode(nodes, pixelScale > 1))
-		if r.hasFiltered {
-			if available <= perWorker*2 {
-				workers = 1
-			} else {
-				workers = budgetXPSWorkers(workers, available/2, perWorker)
-			}
-		} else {
-			workers = budgetXPSWorkers(workers, available, perWorker)
-		}
-	}
-	if workers <= 1 {
-		surface, err := acquire(first)
-		if err != nil {
-			return err
-		}
-		defer release(surface)
-		worker := acquireSceneWorker()
-		defer releaseSceneWorker(worker)
-		for y := bounds.Min.Y; y < bounds.Max.Y; y += tileEdge {
-			for x := bounds.Min.X; x < bounds.Max.X; x += tileEdge {
-				tile := image.Rect(x, y, min(x+tileEdge, bounds.Max.X), min(y+tileEdge, bounds.Max.Y))
-				if err := render(surface, tile, worker); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	surfaces := make([]S, workers)
-	states := make([]*sceneWorkerState, workers)
-	acquired := 0
-	defer func() {
-		for i := range acquired {
-			releaseSceneWorker(states[i])
-			release(surfaces[i])
-		}
-	}()
-	for i := range workers {
-		surface, err := acquire(first)
-		if err != nil {
-			return err
-		}
-		surfaces[i] = surface
-		states[i] = acquireSceneWorker()
-		acquired++
-	}
-	r.concurrent = true
-	r.workAtomic.Store(r.work)
-	r.exactAtomic.Store(int64(r.exact))
-	r.exactAtomicMode = true
-	r.workerCount = uint64(workers)
-	r.workAtomicMode = true
-	defer func() {
-		var returned uint64
-		for i := range acquired {
-			returned += states[i].workLocal + states[i].imageCache.workLocal
-			states[i].workLocal = 0
-			states[i].imageCache.workLocal = 0
-		}
-		r.work = r.workAtomic.Load() + returned
-		r.exact = int(max(0, r.exactAtomic.Load()))
-		r.exactAtomicMode = false
-		r.workAtomicMode = false
-		r.concurrent = false
-	}()
-	return runXPSWorkerSlots(r.options.context, workers, tileCount, func(runCtx context.Context, slot, task int) error {
-		if err := runCtx.Err(); err != nil {
-			r.cancelled.Store(true)
-			return err
-		}
-		tx := task % cols
-		ty := task / cols
-		x := bounds.Min.X + tx*tileEdge
-		y := bounds.Min.Y + ty*tileEdge
-		tile := image.Rect(x, y, min(x+tileEdge, bounds.Max.X), min(y+tileEdge, bounds.Max.Y))
-		if err := render(surfaces[slot], tile, states[slot]); err != nil {
-			r.cancelled.Store(true)
-			return err
-		}
-		if states[slot].workLocal > 0 && r.workAtomic.Load() < 65536 {
-			r.workAtomic.Add(states[slot].workLocal)
-			states[slot].workLocal = 0
-		}
-		return nil
-	})
-}
-
-// deviceImageToNRGBA 将三通道十六位sRGB设备图像精确量化转换为八位非预乘NRGBA图像
-// 入参: dev 三通道十六位sRGB设备图像
-// 返回: *image.NRGBA 八位非预乘sRGB图像
-func deviceImageToNRGBA(dev *DeviceImage) *image.NRGBA {
-	if dev == nil || dev.Rect.Empty() {
-		return image.NewNRGBA(image.Rectangle{})
-	}
-	w, h := dev.Rect.Dx(), dev.Rect.Dy()
-	out := image.NewNRGBA(image.Rect(0, 0, w, h))
-	for y := range h {
-		srcRow := dev.Pix[y*dev.Stride : y*dev.Stride+w*4]
-		dstRow := out.Pix[y*out.Stride : y*out.Stride+w*4]
-		for x := range w {
-			off := x * 4
-			dstRow[off] = uint8((uint32(srcRow[off])*255 + 32767) / 65535)
-			dstRow[off+1] = uint8((uint32(srcRow[off+1])*255 + 32767) / 65535)
-			dstRow[off+2] = uint8((uint32(srcRow[off+2])*255 + 32767) / 65535)
-			dstRow[off+3] = uint8((uint32(srcRow[off+3])*255 + 32767) / 65535)
-		}
-	}
-	return out
-}
-
-// buildRenderStandardSRGBICCProfile 构造符合ICC.1 v4.2规范且与IEC 61966-2-1一致的标准D50适配sRGB矩阵-TRC ICC配置文件
-// 返回: []byte 完整只读sRGB ICC配置字节
-func buildRenderStandardSRGBICCProfile() []byte {
-	encodeXYZ := func(x, y, z float64) []byte {
-		buf := make([]byte, 20)
-		copy(buf[0:4], "XYZ ")
-		binary.BigEndian.PutUint32(buf[8:12], uint32(int32(math.Round(x*65536))))
-		binary.BigEndian.PutUint32(buf[12:16], uint32(int32(math.Round(y*65536))))
-		binary.BigEndian.PutUint32(buf[16:20], uint32(int32(math.Round(z*65536))))
-		return buf
-	}
-	encodeMLUC := func(text string) []byte {
-		buf := make([]byte, 28+len(text)*2)
-		copy(buf[0:4], "mluc")
-		binary.BigEndian.PutUint32(buf[8:12], 1)
-		binary.BigEndian.PutUint32(buf[12:16], 12)
-		copy(buf[16:20], "enUS")
-		binary.BigEndian.PutUint32(buf[20:24], uint32(len(text)*2))
-		binary.BigEndian.PutUint32(buf[24:28], 28)
-		for i := range len(text) {
-			binary.BigEndian.PutUint16(buf[28+i*2:], uint16(text[i]))
-		}
-		return buf
-	}
-	d65 := [3]float64{0.3127 / 0.3290, 1, (1 - 0.3127 - 0.3290) / 0.3290}
-	coneSrc, coneDst := iccMatrixColor(cicpBradford, d65), iccMatrixColor(cicpBradford, iccPCSWhite)
-	adapt := cicpBradford
-	for row := range 3 {
-		scale := coneDst[row] / coneSrc[row]
-		for col := range 3 {
-			adapt[row*3+col] *= scale
-		}
-	}
-	chadMatrix := cicpMulMatrix3(cicpBradfordInverse, adapt)
-	chad := make([]byte, 44)
-	copy(chad[0:4], "sf32")
-	for i, v := range chadMatrix {
-		binary.BigEndian.PutUint32(chad[8+i*4:], uint32(int32(math.Round(v*65536))))
-	}
-	trc := make([]byte, 32)
-	copy(trc[0:4], "para")
-	binary.BigEndian.PutUint16(trc[8:10], 3)
-	for i, v := range [5]float64{2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045} {
-		binary.BigEndian.PutUint32(trc[12+i*4:], uint32(int32(math.Round(v*65536))))
-	}
-	m := iccPCSFromLinearRGB
-	entries := []struct {
-		name string
-		data []byte
-	}{
-		{"bTRC", trc},
-		{"bXYZ", encodeXYZ(m[2], m[5], m[8])},
-		{"chad", chad},
-		{"cprt", encodeMLUC("Public Domain")},
-		{"desc", encodeMLUC("sRGB IEC61966-2.1")},
-		{"gTRC", trc},
-		{"gXYZ", encodeXYZ(m[1], m[4], m[7])},
-		{"rTRC", trc},
-		{"rXYZ", encodeXYZ(m[0], m[3], m[6])},
-		{"wtpt", encodeXYZ(iccPCSWhite[0], iccPCSWhite[1], iccPCSWhite[2])},
-	}
-	data := make([]byte, 132+12*len(entries))
-	data[8] = 4
-	data[9] = 0x20
-	copy(data[12:16], "mntr")
-	copy(data[16:20], "RGB ")
-	copy(data[20:24], "XYZ ")
-	binary.BigEndian.PutUint16(data[24:26], 2026)
-	binary.BigEndian.PutUint16(data[26:28], 1)
-	binary.BigEndian.PutUint16(data[28:30], 1)
-	copy(data[36:40], "acsp")
-	binary.BigEndian.PutUint32(data[64:68], 1)
-	binary.BigEndian.PutUint32(data[68:72], uint32(int32(math.Round(iccPCSWhite[0]*65536))))
-	binary.BigEndian.PutUint32(data[72:76], uint32(int32(math.Round(iccPCSWhite[1]*65536))))
-	binary.BigEndian.PutUint32(data[76:80], uint32(int32(math.Round(iccPCSWhite[2]*65536))))
-	binary.BigEndian.PutUint32(data[128:132], uint32(len(entries)))
-	shared := make(map[string]uint32)
-	for i, entry := range entries {
-		key := string(entry.data)
-		offset, ok := shared[key]
-		if !ok {
-			for len(data)%4 != 0 {
-				data = append(data, 0)
-			}
-			offset = uint32(len(data))
-			data = append(data, entry.data...)
-			shared[key] = offset
-		}
-		dir := data[132+i*12:]
-		copy(dir[0:4], entry.name)
-		binary.BigEndian.PutUint32(dir[4:8], offset)
-		binary.BigEndian.PutUint32(dir[8:12], uint32(len(entry.data)))
-	}
-	for len(data)%4 != 0 {
-		data = append(data, 0)
-	}
-	binary.BigEndian.PutUint32(data[0:4], uint32(len(data)))
-	return data
-}
-
-// isolateElementNode 浅拷贝单个顶层元素并用WalkState接管其变换、透明度与蒙版，同时补齐相对资源解析所需的基准部件
-// 入参: element 单个绘制元素, basePart 规范化基准部件URI, state 顶层图形状态
-// 返回: Element 独立顶层元素副本, error 空元素、未知元素或字体URI错误
-func isolateElementNode(element Element, basePart string, state WalkState) (Element, error) {
-	matrix := state.Matrix
-	mask := cloneBrushWithPart(state.OpacityMask, basePart)
-	applyProps := func(props *ElementProperties) {
-		if props.Part == "" {
-			props.Part = basePart
-		}
-		props.RenderTransform = &matrix
-		props.Clip = nil
-		props.Opacity = state.Opacity
-		props.OpacityMask = mask
-	}
-	switch node := element.(type) {
-	case *Canvas:
-		if node == nil {
-			return nil, fmt.Errorf("%w: nil canvas element", ErrInvalid)
-		}
-		copied := *node
-		applyProps(&copied.ElementProperties)
-		if copied.EdgeMode == "" && state.EdgeMode == EdgeModeAliased {
-			copied.EdgeMode = EdgeModeAliased
-		}
-		return &copied, nil
-	case *Path:
-		if node == nil {
-			return nil, fmt.Errorf("%w: nil path element", ErrInvalid)
-		}
-		copied := *node
-		applyProps(&copied.ElementProperties)
-		copied.Fill = cloneBrushWithPart(copied.Fill, copied.Part)
-		copied.Stroke = cloneBrushWithPart(copied.Stroke, copied.Part)
-		if copied.Stroke != nil {
-			normalizePathStrokeDefaults(&copied)
-		}
-		return &copied, nil
-	case *Glyphs:
-		if node == nil {
-			return nil, fmt.Errorf("%w: nil glyphs element", ErrInvalid)
-		}
-		copied := *node
-		applyProps(&copied.ElementProperties)
-		copied.Fill = cloneBrushWithPart(copied.Fill, copied.Part)
-		if copied.FontPart == "" && copied.FontURI != "" {
-			uri, index, hasIndex, err := ParseFontURI(strings.Trim(copied.FontURI, " \t\r\n"))
-			if err != nil {
-				return nil, err
-			}
-			resolveBase := copied.Part
-			if resolveBase == "" {
-				resolveBase = "/"
-			}
-			fontPart, err := resolvePart(resolveBase, uri)
-			if err != nil {
-				return nil, err
-			}
-			copied.FontPart = fontPart
-			if hasIndex {
-				copied.CollectionIndex = index
-				copied.HasCollectionIndex = true
-			}
-		}
-		return &copied, nil
-	default:
-		return nil, fmt.Errorf("%w: nil or unknown scene element", ErrInvalid)
-	}
-}
-
-// cloneBrushWithPart 在画刷缺失基准部件时浅拷贝并补齐Part，不修改调用方原始画刷
-// 入参: brush 源画刷, basePart 基准部件URI
-// 返回: *Brush 原画刷或补齐基准部件的浅副本
-func cloneBrushWithPart(brush *Brush, basePart string) *Brush {
-	if brush == nil || brush.Part != "" || basePart == "" {
-		return brush
-	}
-	copied := *brush
-	copied.Part = basePart
-	return &copied
-}
-
-// renderBoundsToPageRect 将设备像素矩形精确换算回页面或纸面坐标系包围盒
-// 入参: bounds 非空设备整数像素范围, options 渲染配置, devTransform 页面到设备有效变换
-// 返回: Rect 页面或纸面坐标系中的轴对齐矩形, error 逆变换或坐标溢出错误
-func renderBoundsToPageRect(bounds image.Rectangle, options RenderOptions, devTransform Matrix) (Rect, error) {
-	if options.Transform == nil {
-		dpi := options.DPI
-		if dpi == 0 {
-			dpi = 96
-		}
-		scale := dpi / 96
-		rect := Rect{
-			X:      float64(bounds.Min.X) / scale,
-			Y:      float64(bounds.Min.Y) / scale,
-			Width:  float64(bounds.Dx()) / scale,
-			Height: float64(bounds.Dy()) / scale,
-		}
-		if !finite6(rect.X, rect.Y, rect.Width, rect.Height, rect.X+rect.Width, rect.Y+rect.Height) {
-			return Rect{}, fmt.Errorf("%w: element page bounds overflow", ErrLimit)
-		}
-		return rect, nil
-	}
-	inverse, err := devTransform.Inverse()
-	if err != nil {
-		return Rect{}, err
-	}
-	corners := [4]Point{
-		{X: float64(bounds.Min.X), Y: float64(bounds.Min.Y)},
-		{X: float64(bounds.Max.X), Y: float64(bounds.Min.Y)},
-		{X: float64(bounds.Min.X), Y: float64(bounds.Max.Y)},
-		{X: float64(bounds.Max.X), Y: float64(bounds.Max.Y)},
-	}
-	first, err := geometryFillPoint(inverse, corners[0])
-	if err != nil {
-		return Rect{}, err
-	}
-	minX, minY, maxX, maxY := first.X, first.Y, first.X, first.Y
-	for _, corner := range corners[1:] {
-		pt, err := geometryFillPoint(inverse, corner)
-		if err != nil {
-			return Rect{}, err
-		}
-		minX, minY = min(minX, pt.X), min(minY, pt.Y)
-		maxX, maxY = max(maxX, pt.X), max(maxY, pt.Y)
-	}
-	width, height := maxX-minX, maxY-minY
-	if !finite2(width, height) {
-		return Rect{}, fmt.Errorf("%w: element page bounds overflow", ErrLimit)
-	}
-	return Rect{X: minX, Y: minY, Width: width, Height: height}, nil
-}
-
-// sceneMaxIsolatedDepthMode 计算场景树同时活跃的最大隔离表面嵌套深度，支持按路径选择是否将纯裁剪计入隔离
-// 入参: nodes 已准备场景节点列表, includeClip 是否将纯裁剪节点计入隔离深度
-// 返回: int 最大隔离深度
-func sceneMaxIsolatedDepthMode(nodes []*sceneNode, includeClip bool) int {
-	maximum := 0
-	for _, node := range nodes {
-		if node == nil || node.opacity == 0 {
-			continue
-		}
-		depth := sceneMaxIsolatedDepthMode(node.children, includeClip)
-		if node.opacity != 1 || node.mask != nil || node.negative || includeClip && node.clip != nil {
-			depth++
-		}
-		if depth > maximum {
-			maximum = depth
-		}
-	}
-	return maximum
-}
-
-// renderScene 在统一子像素空间合成并降采样绘制已解析元素，失败时不返回部分图像
-// 入参: elements 声明顺序的元素, transform 页面到设备的变换, bounds 输出范围, options 采样及资源参数
-// 返回: *image.NRGBA 非预乘sRGB图像，设备模式写入私有目标并返回nil, error 结构、能力或资源错误
-func renderScene(elements []Element, transform Matrix, bounds image.Rectangle, options sceneRenderOptions) (*image.NRGBA, error) {
-	pixels, err := validateSceneOutput(bounds, transform, options)
-	if err != nil {
-		return nil, err
-	}
-	r := sceneRenderer{options: options, active: make(map[Element]bool), elements: options.elements, edges: options.edges, work: options.work, live: pixels, glyphs: options.glyphs, exact: rasterMaxExact}
-	defer r.cleanup()
-	if len(options.printPlan) != 0 {
-		return r.renderPrintColorScene(elements, transform, bounds)
-	}
-	nodes, err := r.prepare(elements, transform, false, 0)
-	if err != nil {
-		return nil, err
-	}
-	return r.renderPrepared(nodes, bounds)
-}
-
 // renderPrepared 将已完成准备的场景节点树按图块光栅化并降采样到目标范围，支持单核与多核并发执行
 // 入参: nodes 已准备场景节点树, bounds 目标设备整数像素范围
 // 返回: *image.NRGBA 渲染图像，设备模式下为nil, error 光栅化、颜色转换、预算或取消错误
@@ -4541,51 +5090,15 @@ func (r *sceneRenderer) renderPrepared(nodes []*sceneNode, bounds image.Rectangl
 	return output, nil
 }
 
-// validateSceneOutput 在加载或组合场景前检查输出参数、坐标和像素容量
-// 入参: bounds 输出范围, transform 场景变换, options 绘制参数
-// 返回: int 输出像素数, error 参数、能力或容量错误
-func validateSceneOutput(bounds image.Rectangle, transform Matrix, options sceneRenderOptions) (int, error) {
-	if options.outputColor > PrintColorMonochrome {
-		return 0, fmt.Errorf("%w: print output color mode", ErrInvalid)
-	}
-	if options.workers < 0 || !finite1(options.hdrPeakNits) || options.hdrPeakNits < 0 || options.samples != 1 && options.samples != 2 && options.samples != 4 && options.samples != 8 || !finite1(options.tolerance) || options.tolerance <= 0 || options.pixels < 0 || options.elements < 0 || options.edges < 0 || options.glyphs < 0 || options.fonts < 0 || options.fontBytes < 0 || options.images < 0 || options.imageBytes < 0 || options.profiles < 0 || options.profileBytes < 0 || !geometryFillMatrixFinite(transform) {
-		return 0, fmt.Errorf("%w: scene render options", ErrInvalid)
-	}
-	if options.edges > int(^uint(0)>>1)/4 {
-		return 0, fmt.Errorf("%w: scene max edges", ErrLimit)
-	}
-	if options.space != renderSRGB && options.space != renderScRGB {
-		return 0, fmt.Errorf("%w: scene color space", ErrUnsupported)
-	}
-	if err := options.background.validate(); err != nil {
-		return 0, err
-	}
-	if bounds.Min.X > bounds.Max.X || bounds.Min.Y > bounds.Max.Y {
-		return 0, fmt.Errorf("%w: scene bounds", ErrInvalid)
-	}
-	limit := (1 << 30) / options.samples
-	width, height := int64(bounds.Max.X)-int64(bounds.Min.X), int64(bounds.Max.Y)-int64(bounds.Min.Y)
-	if bounds.Min.X < -limit || bounds.Min.Y < -limit || bounds.Max.X > limit || bounds.Max.Y > limit || width > rasterMaxDimension || height > rasterMaxDimension {
-		return 0, fmt.Errorf("%w: scene dimensions", ErrLimit)
-	}
-	pixels := uint64(width) * uint64(height)
-	if pixels > uint64(options.pixels) || pixels > uint64(^uint(0)>>1)/4 {
-		return 0, fmt.Errorf("%w: scene output pixels", ErrLimit)
-	}
-	if options.device != nil {
-		if err := options.device.validateBounds(bounds); err != nil {
-			return 0, err
-		}
-	}
-	return int(pixels), nil
-}
-
-// charge 检查取消并从本次调用的共享工作预算中扣除操作数量
+// charge 检查取消并从本次调用的共享工作预算中扣除操作数量，标准空Context免除Err方法调用
 // 入参: count 待执行的操作数量
 // 返回: error 取消或预算不足错误
 func (r *sceneRenderer) charge(count uint64) error {
-	if r.options.context != nil {
+	if contextHasCancel(r.options.context) {
 		if err := r.options.context.Err(); err != nil {
+			if r.concurrent {
+				r.cancelled.Store(true)
+			}
 			return err
 		}
 	}
@@ -4630,29 +5143,29 @@ func (r *sceneRenderer) consumeWorkAtomic(count uint64) error {
 	}
 }
 
-// chargeWorker 使用工作Goroutine本地批量预支预算，消除并发图块渲染的锁竞争与高频取消检查
+// chargeWorker 使用工作Goroutine本地64K批量预支预算，消除高频原子加载、CAS争用与标准空Context检查
 // 入参: worker 工作Goroutine状态, count 待扣减工作量
 // 返回: error 取消或预算不足错误
 func (r *sceneRenderer) chargeWorker(worker *sceneWorkerState, count uint64) error {
 	if worker == nil || !r.concurrent || !r.workAtomicMode {
 		return r.charge(count)
 	}
-	if r.cancelled.Load() {
-		return context.Canceled
-	}
-	worker.ctxTick++
-	if worker.ctxTick&63 == 0 && r.options.context != nil {
+	if contextHasCancel(r.options.context) {
 		if err := r.options.context.Err(); err != nil {
 			r.cancelled.Store(true)
 			return err
 		}
 	}
-	if count == 0 {
-		return nil
+	worker.ctxTick++
+	if worker.ctxTick&63 == 0 && r.cancelled.Load() {
+		return context.Canceled
 	}
 	if worker.workLocal >= count {
 		worker.workLocal -= count
 		return nil
+	}
+	if r.cancelled.Load() {
+		return context.Canceled
 	}
 	need := count - worker.workLocal
 	for {
@@ -4660,7 +5173,7 @@ func (r *sceneRenderer) chargeWorker(worker *sceneWorkerState, count uint64) err
 		if need > cur {
 			return fmt.Errorf("%w: scene work budget", ErrLimit)
 		}
-		take := min(cur, max(need, uint64(4096)))
+		take := min(cur, max(need, uint64(65536)))
 		if capShare := cur / (r.workerCount * 2); capShare > need && capShare < take {
 			take = capShare
 		} else if capShare <= need {
@@ -4793,7 +5306,6 @@ func (r *sceneRenderer) node(element Element, transform Matrix, aliased bool, de
 		}
 		n.nativeMask = r.nativeSample
 		n.maskCached = r.brushMeta.sampleCached
-		n.maskVisual = r.brushMeta.visual
 		n.maskGradient = r.brushMeta.gradient
 		n.maskImage = r.brushMeta.image
 	}
@@ -4811,7 +5323,7 @@ func (r *sceneRenderer) node(element Element, transform Matrix, aliased bool, de
 				return nil, e
 			}
 			meta := r.brushMeta
-			n.paints = append(n.paints, scenePaint{regions: []rasterRegion{region}, sample: sample, sampleCached: meta.sampleCached, aliased: aliased, native: r.nativeSample, solid: meta.solid, solidColor: meta.solidColor, gradient: meta.gradient, image: meta.image, visualTile: meta.visualTile, visual: meta.visual})
+			n.paints = append(n.paints, scenePaint{regions: []rasterRegion{region}, sample: sample, sampleCached: meta.sampleCached, aliased: aliased, native: r.nativeSample, solid: meta.solid, solidColor: meta.solidColor, gradient: meta.gradient, image: meta.image, visualTile: meta.visualTile})
 		}
 		if value.Stroke != nil {
 			if err := r.geometryWork(value.Data); err != nil {
@@ -4831,7 +5343,7 @@ func (r *sceneRenderer) node(element Element, transform Matrix, aliased bool, de
 				return nil, e
 			}
 			meta := r.brushMeta
-			n.paints = append(n.paints, scenePaint{regions: []rasterRegion{region}, sample: sample, sampleCached: meta.sampleCached, aliased: aliased, native: r.nativeSample, solid: meta.solid, solidColor: meta.solidColor, gradient: meta.gradient, image: meta.image, visualTile: meta.visualTile, visual: meta.visual})
+			n.paints = append(n.paints, scenePaint{regions: []rasterRegion{region}, sample: sample, sampleCached: meta.sampleCached, aliased: aliased, native: r.nativeSample, solid: meta.solid, solidColor: meta.solidColor, gradient: meta.gradient, image: meta.image, visualTile: meta.visualTile})
 		}
 	case *Glyphs:
 		n.paints, err = r.glyphPaint(value, transform, aliased, depth)
@@ -4855,7 +5367,7 @@ func (r *sceneRenderer) node(element Element, transform Matrix, aliased bool, de
 				p.regionBounds[j] = rb
 			}
 			paintBounds = paintBounds.Union(rb)
-			if !p.axisRect.valid && len(region.edges) >= 6 {
+			if !p.axisRect.valid && len(region.edges) >= 64 {
 				if idx := buildRasterRegionYIndex(region); idx != nil {
 					if indices == nil {
 						indices = make([]*rasterRegionYIndex, len(p.regions))
@@ -4873,7 +5385,7 @@ func (r *sceneRenderer) node(element Element, transform Matrix, aliased bool, de
 	}
 	if n.clip != nil {
 		n.clipRect = extractAxisAlignedRect(*n.clip)
-		if !n.clipRect.valid && len(n.clip.edges) >= 6 {
+		if !n.clipRect.valid && len(n.clip.edges) >= 64 {
 			n.clipIndex = buildRasterRegionYIndex(*n.clip)
 		}
 		n.bounds = n.bounds.Intersect(r.regionBounds(*n.clip, n.aliased))
@@ -4974,7 +5486,6 @@ func (r *sceneRenderer) brushMode(brush *Brush, transform Matrix, aliased bool, 
 		}
 		r.nativeSample = native
 		if brush != nil && brush.Kind == BrushVisual {
-			r.brushMeta = sceneBrushMeta{visual: true}
 			r.hasFiltered = true
 		}
 		return r.printRuntime.previewSample(native), nil
@@ -5057,10 +5568,9 @@ func (r *sceneRenderer) brushMode(brush *Brush, transform Matrix, aliased bool, 
 			return nil, err
 		}
 		cached := r.brushMeta.sampleCached
-		needLock := r.brushMeta.visual
 		tiled := r.brushMeta.visualTile
 		r.hasFiltered = true
-		r.brushMeta = sceneBrushMeta{visual: needLock, visualTile: tiled, sampleCached: cached}
+		r.brushMeta = sceneBrushMeta{visualTile: tiled, sampleCached: cached}
 		return sample, nil
 	default:
 		return nil, fmt.Errorf("%w: scene brush kind %d", ErrUnsupported, brush.Kind)
@@ -5235,6 +5745,8 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 		surface.bounds = fullSubBounds
 		surface.pixels = surface.pixels[:surface.bounds.Dx()*surface.bounds.Dy()]
 		surface.lazy = false
+		surface.pixelMode = false
+		surface.compactU8 = false
 		if err := r.chargeWorker(worker, tilePixels); err != nil {
 			return err
 		}
@@ -5353,7 +5865,8 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 			return err
 		}
 		for y := renderBounds.Min.Y; y < renderBounds.Max.Y; y++ {
-			if surface.lazy && surface.dirtyRows&(uint32(1)<<uint(y-renderBounds.Min.Y)) == 0 {
+			cy := y - renderBounds.Min.Y
+			if surface.lazy && surface.dirtyRows&(uint32(1)<<uint(cy)) == 0 {
 				for col := range renderWidth {
 					if err := r.options.device.pixel(renderBounds.Min.X+col, y, surface.uniform, r.options.space, r.options.outputColor); err != nil {
 						return err
@@ -5361,7 +5874,41 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 				}
 				continue
 			}
-			rowBase := (y - renderBounds.Min.Y) * samples * surfStride
+			rowBase := cy * samples * surfStride
+			if surface.pixelMode {
+				coarseRow := surface.coarse[cy*surface.coarseW : cy*surface.coarseW+renderWidth]
+				sm := surface.subMask[cy]
+				if sm == 0 {
+					for col := range renderWidth {
+						if err := r.options.device.pixel(renderBounds.Min.X+col, y, coarseRow[col], r.options.space, r.options.outputColor); err != nil {
+							return err
+						}
+					}
+					continue
+				}
+				for col := range renderWidth {
+					var c renderColor
+					if sm&(uint32(1)<<uint(col)) == 0 {
+						c = coarseRow[col]
+					} else if surface.compactU8 {
+						c = downsampleCellU8ToRenderColor(surface.cellU8Slice(col, cy), samples)
+					} else {
+						switch samples {
+						case 2:
+							downsample2x2Row(rowColors[col:col+1], surface.pixels[rowBase+col*2:], surfStride, 1)
+						case 4:
+							downsample4x4Row(rowColors[col:col+1], surface.pixels[rowBase+col*4:], surfStride, 1)
+						default:
+							downsample8x8Row(rowColors[col:col+1], surface.pixels[rowBase+col*8:], surfStride, 1)
+						}
+						c = rowColors[col]
+					}
+					if err := r.options.device.pixel(renderBounds.Min.X+col, y, c, r.options.space, r.options.outputColor); err != nil {
+						return err
+					}
+				}
+				continue
+			}
 			switch samples {
 			case 1:
 				for col := range renderWidth {
@@ -5450,9 +5997,10 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 	cleanReady := false
 	cleanSkip := false
 	for y := renderBounds.Min.Y; y < renderBounds.Max.Y; y++ {
+		cy := y - renderBounds.Min.Y
 		outOff := (y-output.Rect.Min.Y)*output.Stride + (renderBounds.Min.X-output.Rect.Min.X)*4
 		outRow := output.Pix[outOff : outOff+renderWidth*4]
-		if surface.lazy && surface.dirtyRows&(uint32(1)<<uint(y-renderBounds.Min.Y)) == 0 {
+		if surface.lazy && surface.dirtyRows&(uint32(1)<<uint(cy)) == 0 {
 			if !cleanReady {
 				var err error
 				cleanOut, cleanSkip, err = r.resolveTileOutputColor(surface.uniform, fastSRGB, scRGBTonePeak)
@@ -5487,37 +6035,107 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 			}
 			continue
 		}
-		rowBase := (y - renderBounds.Min.Y) * samples * surfStride
+		rowBase := cy * samples * surfStride
 		var srcColors []renderColor
-		switch samples {
-		case 1:
-			srcColors = pixels[rowBase : rowBase+renderWidth]
-		case 2:
-			downsample2x2Row(rowColors[:renderWidth], pixels[rowBase:], surfStride, renderWidth)
-			srcColors = rowColors[:renderWidth]
-		case 4:
-			downsample4x4Row(rowColors[:renderWidth], pixels[rowBase:], surfStride, renderWidth)
-			srcColors = rowColors[:renderWidth]
-		case 8:
-			downsample8x8Row(rowColors[:renderWidth], pixels[rowBase:], surfStride, renderWidth)
-			srcColors = rowColors[:renderWidth]
-		default:
-			factor := 1 / float64(samples*samples)
-			for col := range renderWidth {
-				colBase := col * samples
-				var c renderColor
-				for j := range samples {
-					row := pixels[rowBase+j*surfStride+colBase : rowBase+j*surfStride+colBase+samples]
-					for _, p := range row {
-						c.r += p.r * factor
-						c.g += p.g * factor
-						c.b += p.b * factor
-						c.a += p.a * factor
+		if surface.pixelMode {
+			coarseRow := surface.coarse[cy*surface.coarseW : cy*surface.coarseW+renderWidth]
+			sm := surface.subMask[cy]
+			if sm == 0 {
+				srcColors = coarseRow
+			} else if surface.compactU8 && fastSRGB && samples == 8 {
+				for col := range renderWidth {
+					if sm&(uint32(1)<<uint(col)) != 0 {
+						outColor, skip := downsample8x8CellU8ToNRGBA(surface.cellU8Slice(col, cy))
+						if skip {
+							continue
+						}
+						dstOff := col * 4
+						outRow[dstOff] = outColor.R
+						outRow[dstOff+1] = outColor.G
+						outRow[dstOff+2] = outColor.B
+						outRow[dstOff+3] = outColor.A
+						continue
+					}
+					c := coarseRow[col]
+					if c == (renderColor{}) {
+						continue
+					}
+					var outColor color.NRGBA
+					if hasLast && c == lastC {
+						outColor = lastOut
+					} else {
+						var skip bool
+						var err error
+						outColor, skip, err = r.resolveTileOutputColor(c, true, scRGBTonePeak)
+						if err != nil {
+							return err
+						}
+						if skip {
+							continue
+						}
+						lastC = c
+						lastOut = outColor
+						hasLast = true
+					}
+					dstOff := col * 4
+					outRow[dstOff] = outColor.R
+					outRow[dstOff+1] = outColor.G
+					outRow[dstOff+2] = outColor.B
+					outRow[dstOff+3] = outColor.A
+				}
+				continue
+			} else {
+				for col := range renderWidth {
+					if sm&(uint32(1)<<uint(col)) == 0 {
+						rowColors[col] = coarseRow[col]
+						continue
+					}
+					if surface.compactU8 {
+						rowColors[col] = downsampleCellU8ToRenderColor(surface.cellU8Slice(col, cy), samples)
+						continue
+					}
+					switch samples {
+					case 2:
+						downsample2x2Row(rowColors[col:col+1], pixels[rowBase+col*2:], surfStride, 1)
+					case 4:
+						downsample4x4Row(rowColors[col:col+1], pixels[rowBase+col*4:], surfStride, 1)
+					default:
+						downsample8x8Row(rowColors[col:col+1], pixels[rowBase+col*8:], surfStride, 1)
 					}
 				}
-				rowColors[col] = c
+				srcColors = rowColors[:renderWidth]
 			}
-			srcColors = rowColors[:renderWidth]
+		} else {
+			switch samples {
+			case 1:
+				srcColors = pixels[rowBase : rowBase+renderWidth]
+			case 2:
+				downsample2x2Row(rowColors[:renderWidth], pixels[rowBase:], surfStride, renderWidth)
+				srcColors = rowColors[:renderWidth]
+			case 4:
+				downsample4x4Row(rowColors[:renderWidth], pixels[rowBase:], surfStride, renderWidth)
+				srcColors = rowColors[:renderWidth]
+			case 8:
+				downsample8x8Row(rowColors[:renderWidth], pixels[rowBase:], surfStride, renderWidth)
+				srcColors = rowColors[:renderWidth]
+			default:
+				factor := 1 / float64(samples*samples)
+				for col := range renderWidth {
+					colBase := col * samples
+					var c renderColor
+					for j := range samples {
+						row := pixels[rowBase+j*surfStride+colBase : rowBase+j*surfStride+colBase+samples]
+						for _, p := range row {
+							c.r += p.r * factor
+							c.g += p.g * factor
+							c.b += p.b * factor
+							c.a += p.a * factor
+						}
+					}
+					rowColors[col] = c
+				}
+				srcColors = rowColors[:renderWidth]
+			}
 		}
 		for col, c := range srcColors {
 			if c == (renderColor{}) {
@@ -5662,154 +6280,6 @@ func (r *sceneRenderer) resolveOutputColor(c renderColor, scRGBTonePeak float64)
 	return outColor, nil
 }
 
-// sceneRegionEdgeCost 统计区域内落入当前图块纵范围的非水平边数，用于按实际扫描规模计费
-// 入参: region 采样空间区域, minY 图块纵范围下界, maxY 图块纵范围上界
-// 返回: uint64 落入当前图块纵范围的边数
-func sceneRegionEdgeCost(region rasterRegion, minY, maxY float64) uint64 {
-	var count uint64
-	for _, edge := range region.edges {
-		lo, hi := edge.start.Y, edge.end.Y
-		if lo == hi {
-			continue
-		}
-		if lo > hi {
-			lo, hi = hi, lo
-		}
-		if lo < maxY && hi > minY {
-			count++
-		}
-	}
-	return count
-}
-
-// sceneRegionEdgeCostIndexed 借助可选预建Y轴区间索引统计落入当前图块纵范围的非水平边数
-// 入参: region 采样空间区域, idx 可选Y轴区间索引, minY 图块纵范围下界, maxY 图块纵范围上界
-// 返回: uint64 落入当前图块纵范围的边数
-func sceneRegionEdgeCostIndexed(region rasterRegion, idx *rasterRegionYIndex, minY, maxY float64) uint64 {
-	if idx == nil {
-		return sceneRegionEdgeCost(region, minY, maxY)
-	}
-	if idx.maxY <= minY || idx.minY >= maxY {
-		return 0
-	}
-	edges := idx.edges
-	start := sort.Search(len(edges), func(i int) bool { return idx.prefixMaxY[i] > minY })
-	end := sort.Search(len(edges), func(i int) bool { return edges[i].a.Y >= maxY })
-	var count uint64
-	for i := start; i < end; i++ {
-		if edges[i].b.Y > minY {
-			count++
-		}
-	}
-	return count
-}
-
-// extractAxisAlignedRect 识别区域是否等价于单个闭合轴对齐矩形，供准备阶段预计算并复用
-// 入参: region 已准备的采样空间区域
-// 返回: sceneAxisRect 解析矩形元数据，valid为false表示非轴对齐矩形
-func extractAxisAlignedRect(region rasterRegion) sceneAxisRect {
-	if region.rule != GeometryEvenOdd && region.rule != GeometryNonZero {
-		return sceneAxisRect{}
-	}
-	var vEdges [2]geometryEdge
-	count := 0
-	for _, edge := range region.edges {
-		if !finite4(edge.start.X, edge.start.Y, edge.end.X, edge.end.Y) {
-			return sceneAxisRect{}
-		}
-		if edge.start.Y == edge.end.Y {
-			continue
-		}
-		if edge.start.X != edge.end.X || count >= 2 {
-			return sceneAxisRect{}
-		}
-		vEdges[count] = edge
-		count++
-	}
-	if count == 0 {
-		return sceneAxisRect{valid: true, empty: true}
-	}
-	if count != 2 {
-		return sceneAxisRect{}
-	}
-	e0, e1 := vEdges[0], vEdges[1]
-	if (e0.start.Y < e0.end.Y) == (e1.start.Y < e1.end.Y) {
-		return sceneAxisRect{}
-	}
-	y0Lo, y0Hi := min(e0.start.Y, e0.end.Y), max(e0.start.Y, e0.end.Y)
-	y1Lo, y1Hi := min(e1.start.Y, e1.end.Y), max(e1.start.Y, e1.end.Y)
-	if y0Lo != y1Lo || y0Hi != y1Hi {
-		return sceneAxisRect{}
-	}
-	xLo, xHi := min(e0.start.X, e1.start.X), max(e0.start.X, e1.start.X)
-	if xLo >= xHi {
-		return sceneAxisRect{valid: true, empty: true}
-	}
-	return sceneAxisRect{xLo: xLo, xHi: xHi, yLo: y0Lo, yHi: y0Hi, valid: true}
-}
-
-// axisAlignedRectSubClip 将已识别的轴对齐矩形解析换算并与subClip求交得到精确子像素半开范围
-// 入参: rect 已识别的轴对齐矩形, aliased 区域是否采用粗像素空间, samples 线性采样倍率, subClip 当前有效子像素半开裁剪范围
-// 返回: image.Rectangle 精确子像素半开覆盖范围
-func axisAlignedRectSubClip(rect sceneAxisRect, aliased bool, samples int, subClip image.Rectangle) image.Rectangle {
-	if rect.empty || subClip.Empty() {
-		return image.Rectangle{}
-	}
-	if !aliased || samples == 1 {
-		x0, x1 := renderSubClipInterval(rect.xLo, rect.xHi, subClip.Min.X, subClip.Max.X)
-		y0, y1 := renderSubClipInterval(rect.yLo, rect.yHi, subClip.Min.Y, subClip.Max.Y)
-		return image.Rect(x0, y0, x1, y1)
-	}
-	cx0, cx1 := renderSubClipInterval(rect.xLo, rect.xHi, renderFloorDiv(subClip.Min.X, samples), renderCeilDiv(subClip.Max.X, samples))
-	cy0, cy1 := renderSubClipInterval(rect.yLo, rect.yHi, renderFloorDiv(subClip.Min.Y, samples), renderCeilDiv(subClip.Max.Y, samples))
-	return image.Rect(cx0*samples, cy0*samples, cx1*samples, cy1*samples).Intersect(subClip)
-}
-
-// renderAxisAlignedClipRect 判断裁剪区域是否等价于单个轴对齐矩形，并返回与subClip求交后的精确子像素矩形
-// 入参: region 已准备的裁剪区域, aliased 裁剪区域是否采用粗像素空间, samples 线性采样倍率, subClip 当前有效子像素半开裁剪范围
-// 返回: image.Rectangle 收缩后的精确子像素半开裁剪范围, bool 是否可直接以矩形边界替代掩模光栅化
-func renderAxisAlignedClipRect(region rasterRegion, aliased bool, samples int, subClip image.Rectangle) (image.Rectangle, bool) {
-	rect := extractAxisAlignedRect(region)
-	if !rect.valid {
-		return image.Rectangle{}, false
-	}
-	return axisAlignedRectSubClip(rect, aliased, samples, subClip), true
-}
-
-// sceneIntersectAlphaMask 将目标二值覆盖掩模与父级裁剪掩模就地求交，交集范围外全部清零
-// 入参: dst 待裁剪的目标二值掩模, clip 父级二值裁剪掩模
-func sceneIntersectAlphaMask(dst, clip *image.Alpha) {
-	if dst == nil || clip == nil || dst.Rect.Empty() {
-		return
-	}
-	inter := dst.Rect.Intersect(clip.Rect)
-	if inter.Empty() {
-		clear(dst.Pix)
-		return
-	}
-	width := dst.Rect.Dx()
-	for y := dst.Rect.Min.Y; y < dst.Rect.Max.Y; y++ {
-		dstRow := dst.Pix[(y-dst.Rect.Min.Y)*dst.Stride : (y-dst.Rect.Min.Y)*dst.Stride+width]
-		if y < inter.Min.Y || y >= inter.Max.Y {
-			clear(dstRow)
-			continue
-		}
-		left := inter.Min.X - dst.Rect.Min.X
-		right := inter.Max.X - dst.Rect.Min.X
-		if left > 0 {
-			clear(dstRow[:left])
-		}
-		if right < width {
-			clear(dstRow[right:])
-		}
-		cOff := (y-clip.Rect.Min.Y)*clip.Stride + (inter.Min.X - clip.Rect.Min.X)
-		clipRow := clip.Pix[cOff : cOff+inter.Dx()]
-		for col, m := range clipRow {
-			dstRow[left+col] &= m
-		}
-	}
-}
-
 // draw 先完成节点内部绘制，再施加节点裁剪、透明度掩模及整体透明度；纯裁剪节点就地裁剪求交而不分配离屏表面
 // 入参: node 绘制节点, target 背景表面, bounds 输出像素范围, subClip 有效子像素半开裁剪范围, clipMask 父级非矩形裁剪掩模, isoDepth 当前隔离嵌套深度, clipDepth 当前非矩形裁剪嵌套深度, worker 工作Goroutine独占状态
 // 返回: error 带部件位置的绘制错误
@@ -5850,17 +6320,20 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 			if node.aliased {
 				minY, maxY = float64(nodeTile.Min.Y), float64(nodeTile.Max.Y)
 			}
-			if err := r.chargeWorker(worker, uint64(clipSub.Dx())*uint64(clipSub.Dy())+sceneRegionEdgeCostIndexed(*node.clip, node.clipIndex, minY, maxY)); err != nil {
+			clipCost, clipSpan := sceneRegionEdgeCostAndSpan(*node.clip, node.clipIndex, minY, maxY)
+			if err := r.chargeWorker(worker, uint64(clipSub.Dx())*uint64(clipSub.Dy())+clipCost); err != nil {
 				return err
 			}
 			for len(worker.clipStack) <= clipDepth {
 				worker.clipStack = append(worker.clipStack, &image.Alpha{})
 			}
 			var clipIndices []*rasterRegionYIndex
+			var clipSpans []rasterRegionYSpan
 			if node.clipIndex != nil {
 				clipIndices = []*rasterRegionYIndex{node.clipIndex}
+				clipSpans = []rasterRegionYSpan{clipSpan}
 			}
-			localMask, err := r.coverageScratchIndexed([]rasterRegion{*node.clip}, clipIndices, node.aliased, clipSub, worker.clipStack[clipDepth], worker)
+			localMask, err := r.coverageScratchIndexed([]rasterRegion{*node.clip}, clipIndices, clipSpans, node.aliased, clipSub, worker.clipStack[clipDepth], worker)
 			if err != nil {
 				return err
 			}
@@ -5929,17 +6402,9 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 				case paint.visualTile != nil:
 					err = surface.fillRectVisualTile(fillRect, scale, paint.visualTile)
 				case paint.sampleCached != nil:
-					var lock *sync.Mutex
-					if paint.visual && r.concurrent {
-						lock = &r.visualMu
-					}
-					err = surface.fillRectSampleCached(fillRect, scale, paint.sampleCached, &worker.imageCache, lock)
+					err = surface.fillRectSampleCached(fillRect, scale, paint.sampleCached, &worker.imageCache)
 				default:
-					var lock *sync.Mutex
-					if paint.visual && r.concurrent {
-						lock = &r.visualMu
-					}
-					err = surface.fillRectSample(fillRect, scale, paint.sample, lock)
+					err = surface.fillRectSample(fillRect, scale, paint.sample)
 				}
 			} else {
 				maskedRect := fillRect.Intersect(childClipMask.Rect)
@@ -5958,17 +6423,9 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 				case paint.visualTile != nil:
 					err = surface.paintBinaryVisualTile(subMask, scale, paint.visualTile)
 				case paint.sampleCached != nil:
-					var lock *sync.Mutex
-					if paint.visual && r.concurrent {
-						lock = &r.visualMu
-					}
-					err = surface.paintBinarySampleCached(subMask, scale, paint.sampleCached, &worker.imageCache, lock)
+					err = surface.paintBinarySampleCached(subMask, scale, paint.sampleCached, &worker.imageCache)
 				default:
-					var lock *sync.Mutex
-					if paint.visual && r.concurrent {
-						lock = &r.visualMu
-					}
-					err = surface.paintBinarySample(subMask, scale, paint.sample, lock)
+					err = surface.paintBinarySample(subMask, scale, paint.sample)
 				}
 			}
 			if err != nil {
@@ -6007,18 +6464,31 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 		if paint.aliased {
 			minY, maxY = float64(paintTile.Min.Y), float64(paintTile.Max.Y)
 		}
+		var spans []rasterRegionYSpan
+		if len(indices) > 0 {
+			if cap(worker.regionSpans) < len(regions) {
+				worker.regionSpans = make([]rasterRegionYSpan, len(regions))
+			} else {
+				worker.regionSpans = worker.regionSpans[:len(regions)]
+			}
+			spans = worker.regionSpans
+		}
 		var edgeCost uint64
 		for j, region := range regions {
 			var idx *rasterRegionYIndex
 			if j < len(indices) {
 				idx = indices[j]
 			}
-			edgeCost += sceneRegionEdgeCostIndexed(region, idx, minY, maxY)
+			c, sp := sceneRegionEdgeCostAndSpan(region, idx, minY, maxY)
+			edgeCost += c
+			if spans != nil {
+				spans[j] = sp
+			}
 		}
 		if err := r.chargeWorker(worker, uint64(subBounds.Dx())*uint64(subBounds.Dy())+edgeCost); err != nil {
 			return err
 		}
-		mask, err := r.coverageScratchIndexed(regions, indices, paint.aliased, subBounds, &worker.mask, worker)
+		mask, err := r.coverageScratchIndexed(regions, indices, spans, paint.aliased, subBounds, &worker.mask, worker)
 		if err != nil {
 			return err
 		}
@@ -6035,17 +6505,9 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 		case paint.visualTile != nil:
 			err = surface.paintBinaryVisualTile(mask, scale, paint.visualTile)
 		case paint.sampleCached != nil:
-			var lock *sync.Mutex
-			if paint.visual && r.concurrent {
-				lock = &r.visualMu
-			}
-			err = surface.paintBinarySampleCached(mask, scale, paint.sampleCached, &worker.imageCache, lock)
+			err = surface.paintBinarySampleCached(mask, scale, paint.sampleCached, &worker.imageCache)
 		default:
-			var lock *sync.Mutex
-			if paint.visual && r.concurrent {
-				lock = &r.visualMu
-			}
-			err = surface.paintBinarySample(mask, scale, paint.sample, lock)
+			err = surface.paintBinarySample(mask, scale, paint.sample)
 		}
 		if err != nil {
 			return err
@@ -6067,17 +6529,10 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 	return r.composite(node, surface, target, drawBounds, clipMask, worker)
 }
 
-// coverageScratch 生成统一采样空间的二值掩模并复用工作Goroutine的扫描与字节缓冲，支持非对齐子像素裁剪范围
-// 入参: regions 取并集的绘制区域, aliased 是否使用输出像素中心, bounds 子像素裁剪范围, dst 输出掩模缓冲, worker 工作Goroutine独占状态
+// coverageScratchIndexed 使用可选预建Y轴区间索引与预查边界生成统一采样空间的二值掩模并复用工作Goroutine缓冲
+// 入参: regions 取并集的绘制区域, indices 与regions对齐的可选Y轴区间索引切片, spans 与regions对齐的可选预查区间切片, aliased 是否使用输出像素中心, bounds 子像素裁剪范围, dst 输出掩模缓冲, worker 工作Goroutine独占状态
 // 返回: *image.Alpha 仅含零和满覆盖的掩模, error 光栅化错误
-func (r *sceneRenderer) coverageScratch(regions []rasterRegion, aliased bool, bounds image.Rectangle, dst *image.Alpha, worker *sceneWorkerState) (*image.Alpha, error) {
-	return r.coverageScratchIndexed(regions, nil, aliased, bounds, dst, worker)
-}
-
-// coverageScratchIndexed 使用可选预建Y轴区间索引生成统一采样空间的二值掩模并复用工作Goroutine缓冲
-// 入参: regions 取并集的绘制区域, indices 与regions对齐的可选Y轴区间索引切片, aliased 是否使用输出像素中心, bounds 子像素裁剪范围, dst 输出掩模缓冲, worker 工作Goroutine独占状态
-// 返回: *image.Alpha 仅含零和满覆盖的掩模, error 光栅化错误
-func (r *sceneRenderer) coverageScratchIndexed(regions []rasterRegion, indices []*rasterRegionYIndex, aliased bool, bounds image.Rectangle, dst *image.Alpha, worker *sceneWorkerState) (*image.Alpha, error) {
+func (r *sceneRenderer) coverageScratchIndexed(regions []rasterRegion, indices []*rasterRegionYIndex, spans []rasterRegionYSpan, aliased bool, bounds image.Rectangle, dst *image.Alpha, worker *sceneWorkerState) (*image.Alpha, error) {
 	samples := r.options.samples
 	coarse := bounds
 	if aliased {
@@ -6103,7 +6558,11 @@ func (r *sceneRenderer) coverageScratchIndexed(regions []rasterRegion, indices [
 		if first < len(indices) {
 			subIdx = indices[first:min(last, len(indices))]
 		}
-		part, err := rasterRegionsCoverageBudgetIndexed(regions[first:last], subIdx, coarse, true, 1, maxPixels, maxEdges, maxWork, target, scratch)
+		var subSpans []rasterRegionYSpan
+		if first < len(spans) {
+			subSpans = spans[first:min(last, len(spans))]
+		}
+		part, err := rasterRegionsCoverageBudgetIndexed(regions[first:last], subIdx, subSpans, coarse, true, 1, maxPixels, maxEdges, maxWork, target, scratch)
 		if err != nil {
 			return nil, err
 		}
@@ -6172,6 +6631,7 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 		return nil
 	}
 	cost := uint64(subBounds.Dx()) * uint64(subBounds.Dy())
+	var clipSpan rasterRegionYSpan
 	if node.clip != nil {
 		minY, maxY := float64(subBounds.Min.Y), float64(subBounds.Max.Y)
 		if node.aliased {
@@ -6182,7 +6642,9 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 				cost += 2
 			}
 		} else {
-			cost += sceneRegionEdgeCostIndexed(*node.clip, node.clipIndex, minY, maxY)
+			var clipCost uint64
+			clipCost, clipSpan = sceneRegionEdgeCostAndSpan(*node.clip, node.clipIndex, minY, maxY)
+			cost += clipCost
 		}
 	}
 	if err := r.chargeWorker(worker, cost); err != nil {
@@ -6198,11 +6660,13 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 			clip = parentClip
 		} else {
 			var clipIndices []*rasterRegionYIndex
+			var clipSpans []rasterRegionYSpan
 			if node.clipIndex != nil {
 				clipIndices = []*rasterRegionYIndex{node.clipIndex}
+				clipSpans = []rasterRegionYSpan{clipSpan}
 			}
 			var err error
-			clip, err = r.coverageScratchIndexed([]rasterRegion{*node.clip}, clipIndices, node.aliased, subBounds, &worker.clip, worker)
+			clip, err = r.coverageScratchIndexed([]rasterRegion{*node.clip}, clipIndices, clipSpans, node.aliased, subBounds, &worker.clip, worker)
 			if err != nil {
 				return err
 			}
@@ -6214,24 +6678,32 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 		clip = parentClip
 	}
 	sourceLazyZero := false
-	if source.lazy {
-		if source.dirtyRows == 0 {
-			if source.uniform.a == 0 {
-				return nil
+	if source.lazy && source.dirtyRows == 0 {
+		if source.uniform.a == 0 {
+			return nil
+		}
+		if node.mask == nil && node.opacity == 1 && r.options.space == renderSRGB && clip == nil {
+			return target.fillRectSolid(subBounds, source.uniform)
+		}
+		source.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
+		target.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
+	} else {
+		if source.pixelMode {
+			source.leavePixelMode()
+		}
+		if target.pixelMode {
+			target.leavePixelMode()
+		}
+		if source.lazy {
+			if source.uniform == (renderColor{}) {
+				sourceLazyZero = true
+			} else {
+				source.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
+				target.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
 			}
-			if node.mask == nil && node.opacity == 1 && r.options.space == renderSRGB && clip == nil {
-				return target.fillRectSolid(subBounds, source.uniform)
-			}
-			source.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
-			target.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
-		} else if source.uniform == (renderColor{}) {
-			sourceLazyZero = true
-		} else {
-			source.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
+		} else if target.lazy {
 			target.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
 		}
-	} else if target.lazy {
-		target.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
 	}
 	width := subBounds.Dx()
 	srcStride := source.bounds.Dx()
@@ -6270,14 +6742,6 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 	if node.maskImage != nil {
 		worker.imageCache.valid = false
 	}
-	visualLocked := false
-	if node.mask != nil && node.maskVisual && r.concurrent {
-		defer func() {
-			if visualLocked {
-				r.visualMu.Unlock()
-			}
-		}()
-	}
 	for y := subBounds.Min.Y; y < subBounds.Max.Y; y++ {
 		if sourceLazyZero && source.dirtyRows&(uint32(1)<<(uint(y-source.bounds.Min.Y)>>source.rowShift)) == 0 {
 			continue
@@ -6315,16 +6779,6 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 					c, err = node.maskGradient.sampleRenderColor(point, r.options.space)
 				case node.maskImage != nil:
 					c, err = node.maskImage.sampleAtCached(point, Point{math.Floor(px) + 0.5, cy}, &worker.imageCache, r.concurrent)
-				case node.maskVisual && r.concurrent:
-					if !visualLocked {
-						r.visualMu.Lock()
-						visualLocked = true
-					}
-					if node.maskCached != nil {
-						c, err = node.maskCached(point, Point{math.Floor(px) + 0.5, cy}, &worker.imageCache)
-					} else {
-						c, err = node.mask(point, Point{math.Floor(px) + 0.5, cy})
-					}
 				case node.maskCached != nil:
 					c, err = node.maskCached(point, Point{math.Floor(px) + 0.5, cy}, &worker.imageCache)
 				default:
