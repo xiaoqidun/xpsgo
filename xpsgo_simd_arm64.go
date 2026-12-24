@@ -72,6 +72,32 @@ func downsample2x2RowNEON(out, pixels *renderColor, stride, width int)
 //go:noescape
 func downsample4x4RowNEON(out, pixels *renderColor, stride, width int)
 
+// blendSolidRowScRGBNEON 使用NEON内核执行ScRGB空间无掩模实色行源叠合成并检测有限性
+// 入参: dst 目标像素首地址, fg 预乘前景色指针, rem 背景保留系数(1-fg.a), count 像素数量
+// 返回: bool 是否全部通道保持有限
+//
+//go:noescape
+func blendSolidRowScRGBNEON(dst *renderColor, fg *renderColor, rem float64, count int) bool
+
+// paintBinarySolidRowBlendScRGBNEON 使用NEON内核执行ScRGB空间实色二值掩模行源叠合成并检测有限性
+// 入参: dst 目标像素首地址, mask 二值覆盖掩模首地址, fg 预乘前景色指针, rem 背景保留系数(1-fg.a), count 像素数量
+// 返回: bool 是否全部通道保持有限
+//
+//go:noescape
+func paintBinarySolidRowBlendScRGBNEON(dst *renderColor, mask *byte, fg *renderColor, rem float64, count int) bool
+
+// linearGradientSpanSRGBNEON 使用NEON内核执行sRGB空间无掩模线性渐变单调段插值与源叠合成
+// 入参: dst 目标像素首地址, lo 段起点非预乘RGBA指针, diff 段差值RGBA指针, u0 起始局部比例, du 每像素局部步进, opacity 画刷不透明度, count 像素数量
+//
+//go:noescape
+func linearGradientSpanSRGBNEON(dst *renderColor, lo, diff *[4]float64, u0, du, opacity float64, count int)
+
+// linearGradientSpanMaskSRGBNEON 使用NEON内核执行sRGB空间二值掩模线性渐变单调段插值与源叠合成
+// 入参: dst 目标像素首地址, mask 二值覆盖掩模首地址, lo 段起点非预乘RGBA指针, diff 段差值RGBA指针, u0 起始局部比例, du 每像素局部步进, opacity 画刷不透明度, count 像素数量
+//
+//go:noescape
+func linearGradientSpanMaskSRGBNEON(dst *renderColor, mask *byte, lo, diff *[4]float64, u0, du, opacity float64, count int)
+
 // downsample8x8RowNEON 使用NEON内核执行8x8超采样整行降采样
 // 入参: out 输出降采样行首地址, pixels 子像素行首地址, stride 子像素行跨距, width 输出像素宽度
 //
@@ -193,6 +219,62 @@ func downsample4x4Row(out []renderColor, pixels []renderColor, stride, width int
 		return
 	}
 	downsample4x4RowScalar(out, pixels, stride, width)
+}
+
+// blendSolidRowScRGB 执行ScRGB空间无掩模实色行源叠合成并检测算术溢出，优先分发至NEON内核
+// 入参: dst 目标像素行, fg 预乘前景色, rem 背景保留系数(1-fg.a)
+// 返回: bool 是否全部通道保持有限
+func blendSolidRowScRGB(dst []renderColor, fg renderColor, rem float64) bool {
+	if len(dst) == 0 {
+		return true
+	}
+	if simdHasNEON {
+		return blendSolidRowScRGBNEON(&dst[0], &fg, rem, len(dst))
+	}
+	return blendSolidRowScRGBScalar(dst, fg, rem)
+}
+
+// paintBinarySolidRowBlendScRGB 执行ScRGB空间实色二值掩模行源叠合成并检测算术溢出，优先分发至NEON内核
+// 入参: dst 目标像素行, mask 二值覆盖掩模行, fg 预乘前景色, rem 背景保留系数(1-fg.a)
+// 返回: bool 是否全部通道保持有限
+func paintBinarySolidRowBlendScRGB(dst []renderColor, mask []byte, fg renderColor, rem float64) bool {
+	n := len(dst)
+	if n == 0 {
+		return true
+	}
+	_ = mask[n-1]
+	if simdHasNEON {
+		return paintBinarySolidRowBlendScRGBNEON(&dst[0], &mask[0], &fg, rem, n)
+	}
+	return paintBinarySolidRowBlendScRGBScalar(dst, mask, fg, rem)
+}
+
+// linearGradientSpanSRGB 执行sRGB空间无掩模线性渐变单调段插值与源叠合成，优先分发至NEON内核
+// 入参: dst 目标像素行, lo 段起点非预乘RGBA, diff 段差值RGBA, u0 起始局部比例, du 每像素局部步进, opacity 画刷不透明度
+func linearGradientSpanSRGB(dst []renderColor, lo, diff [4]float64, u0, du, opacity float64) {
+	if len(dst) == 0 {
+		return
+	}
+	if simdHasNEON {
+		linearGradientSpanSRGBNEON(&dst[0], &lo, &diff, u0, du, opacity, len(dst))
+		return
+	}
+	linearGradientSpanSRGBScalar(dst, lo, diff, u0, du, opacity)
+}
+
+// linearGradientSpanMaskSRGB 执行sRGB空间二值掩模线性渐变单调段插值与源叠合成，优先分发至NEON内核
+// 入参: dst 目标像素行, mask 二值覆盖掩模行, lo 段起点非预乘RGBA, diff 段差值RGBA, u0 起始局部比例, du 每像素局部步进, opacity 画刷不透明度
+func linearGradientSpanMaskSRGB(dst []renderColor, mask []byte, lo, diff [4]float64, u0, du, opacity float64) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = mask[n-1]
+	if simdHasNEON {
+		linearGradientSpanMaskSRGBNEON(&dst[0], &mask[0], &lo, &diff, u0, du, opacity, n)
+		return
+	}
+	linearGradientSpanMaskSRGBScalar(dst, mask, lo, diff, u0, du, opacity)
 }
 
 // downsample8x8Row 执行8x8超采样整行降采样，优先分发至NEON内核

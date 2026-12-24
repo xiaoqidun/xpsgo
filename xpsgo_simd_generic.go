@@ -64,6 +64,32 @@ func downsample4x4Row(out []renderColor, pixels []renderColor, stride, width int
 	downsample4x4RowScalar(out, pixels, stride, width)
 }
 
+// blendSolidRowScRGB 执行ScRGB空间无掩模实色行源叠合成并检测算术溢出
+// 入参: dst 目标像素行, fg 预乘前景色, rem 背景保留系数(1-fg.a)
+// 返回: bool 是否全部通道保持有限
+func blendSolidRowScRGB(dst []renderColor, fg renderColor, rem float64) bool {
+	return blendSolidRowScRGBScalar(dst, fg, rem)
+}
+
+// paintBinarySolidRowBlendScRGB 执行ScRGB空间实色二值掩模行源叠合成并检测算术溢出
+// 入参: dst 目标像素行, mask 二值覆盖掩模行, fg 预乘前景色, rem 背景保留系数(1-fg.a)
+// 返回: bool 是否全部通道保持有限
+func paintBinarySolidRowBlendScRGB(dst []renderColor, mask []byte, fg renderColor, rem float64) bool {
+	return paintBinarySolidRowBlendScRGBScalar(dst, mask, fg, rem)
+}
+
+// linearGradientSpanSRGB 执行sRGB空间无掩模线性渐变单调段插值与源叠合成
+// 入参: dst 目标像素行, lo 段起点非预乘RGBA, diff 段差值RGBA, u0 起始局部比例, du 每像素局部步进, opacity 画刷不透明度
+func linearGradientSpanSRGB(dst []renderColor, lo, diff [4]float64, u0, du, opacity float64) {
+	linearGradientSpanSRGBScalar(dst, lo, diff, u0, du, opacity)
+}
+
+// linearGradientSpanMaskSRGB 执行sRGB空间二值掩模线性渐变单调段插值与源叠合成
+// 入参: dst 目标像素行, mask 二值覆盖掩模行, lo 段起点非预乘RGBA, diff 段差值RGBA, u0 起始局部比例, du 每像素局部步进, opacity 画刷不透明度
+func linearGradientSpanMaskSRGB(dst []renderColor, mask []byte, lo, diff [4]float64, u0, du, opacity float64) {
+	linearGradientSpanMaskSRGBScalar(dst, mask, lo, diff, u0, du, opacity)
+}
+
 // downsample8x8Row 执行8x8超采样整行降采样
 // 入参: out 输出降采样行, pixels 当前输出行起始子像素切片, stride 子像素行跨距, width 输出像素宽度
 func downsample8x8Row(out []renderColor, pixels []renderColor, stride, width int) {

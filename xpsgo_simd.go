@@ -28,7 +28,7 @@ func fillRenderColorScalar(dst []renderColor, c renderColor) {
 // 入参: dst 目标像素行, fg 预乘前景色, rem 背景保留系数(1-fg.a)
 func blendSolidRowSRGBScalar(dst []renderColor, fg renderColor, rem float64) {
 	for i, d := range dst {
-		dst[i] = renderColor{fg.r + d.r*rem, fg.g + d.g*rem, fg.b + d.b*rem, fg.a + d.a*rem}
+		dst[i] = renderColor{fg.r + float64(d.r*rem), fg.g + float64(d.g*rem), fg.b + float64(d.b*rem), fg.a + float64(d.a*rem)}
 	}
 }
 
@@ -87,21 +87,21 @@ func paintBinarySolidRowBlendSRGBScalar(dst []renderColor, mask []byte, fg rende
 		if word == 0xFFFFFFFFFFFFFFFF {
 			for k := range 8 {
 				d := dst[col+k]
-				dst[col+k] = renderColor{fg.r + d.r*rem, fg.g + d.g*rem, fg.b + d.b*rem, fg.a + d.a*rem}
+				dst[col+k] = renderColor{fg.r + float64(d.r*rem), fg.g + float64(d.g*rem), fg.b + float64(d.b*rem), fg.a + float64(d.a*rem)}
 			}
 			continue
 		}
 		for k := range 8 {
 			if mask[col+k] != 0 {
 				d := dst[col+k]
-				dst[col+k] = renderColor{fg.r + d.r*rem, fg.g + d.g*rem, fg.b + d.b*rem, fg.a + d.a*rem}
+				dst[col+k] = renderColor{fg.r + float64(d.r*rem), fg.g + float64(d.g*rem), fg.b + float64(d.b*rem), fg.a + float64(d.a*rem)}
 			}
 		}
 	}
 	for ; col < width; col++ {
 		if mask[col] != 0 {
 			d := dst[col]
-			dst[col] = renderColor{fg.r + d.r*rem, fg.g + d.g*rem, fg.b + d.b*rem, fg.a + d.a*rem}
+			dst[col] = renderColor{fg.r + float64(d.r*rem), fg.g + float64(d.g*rem), fg.b + float64(d.b*rem), fg.a + float64(d.a*rem)}
 		}
 	}
 }
@@ -124,7 +124,7 @@ func sourceOverRowSRGBScalar(dst, src []renderColor) {
 		}
 		rem := 1 - s.a
 		d := dst[i]
-		dst[i] = renderColor{s.r + d.r*rem, s.g + d.g*rem, s.b + d.b*rem, s.a + d.a*rem}
+		dst[i] = renderColor{s.r + float64(d.r*rem), s.g + float64(d.g*rem), s.b + float64(d.b*rem), s.a + float64(d.a*rem)}
 	}
 }
 
@@ -151,7 +151,7 @@ func sourceOverRowMaskSRGBScalar(dst, src []renderColor, mask []byte) {
 		}
 		rem := 1 - s.a
 		d := dst[i]
-		dst[i] = renderColor{s.r + d.r*rem, s.g + d.g*rem, s.b + d.b*rem, s.a + d.a*rem}
+		dst[i] = renderColor{s.r + float64(d.r*rem), s.g + float64(d.g*rem), s.b + float64(d.b*rem), s.a + float64(d.a*rem)}
 	}
 }
 
@@ -211,6 +211,201 @@ func downsample4x4RowScalar(out []renderColor, pixels []renderColor, stride, wid
 		s2 := renderColorAdd(renderColorAdd(r2[0], r2[1]), renderColorAdd(r2[2], r2[3]))
 		s3 := renderColorAdd(renderColorAdd(r3[0], r3[1]), renderColorAdd(r3[2], r3[3]))
 		out[col] = renderColorScale(renderColorAdd(renderColorAdd(s0, s1), renderColorAdd(s2, s3)), 0.0625)
+	}
+}
+
+// blendSolidRowScRGBScalar 使用标量实现执行ScRGB空间无掩模实色行源叠合成并检测算术溢出
+// 入参: dst 目标像素行, fg 预乘前景色, rem 背景保留系数(1-fg.a)
+// 返回: bool 是否全部通道保持有限
+func blendSolidRowScRGBScalar(dst []renderColor, fg renderColor, rem float64) bool {
+	for i, d := range dst {
+		r := fg.r + float64(d.r*rem)
+		g := fg.g + float64(d.g*rem)
+		b := fg.b + float64(d.b*rem)
+		a := fg.a + float64(d.a*rem)
+		if !finite4(r, g, b, a) {
+			return false
+		}
+		dst[i] = renderColor{r, g, b, a}
+	}
+	return true
+}
+
+// paintBinarySolidRowBlendScRGBScalar 使用标量实现执行ScRGB空间实色二值掩模行源叠合成并检测算术溢出
+// 入参: dst 目标像素行, mask 二值覆盖掩模行, fg 预乘前景色, rem 背景保留系数(1-fg.a)
+// 返回: bool 是否全部通道保持有限
+func paintBinarySolidRowBlendScRGBScalar(dst []renderColor, mask []byte, fg renderColor, rem float64) bool {
+	width := len(dst)
+	if width == 0 {
+		return true
+	}
+	_ = mask[width-1]
+	col := 0
+	for ; col+8 <= width; col += 8 {
+		word := binary.LittleEndian.Uint64(mask[col:])
+		if word == 0 {
+			continue
+		}
+		if word == 0xFFFFFFFFFFFFFFFF {
+			for k := range 8 {
+				d := dst[col+k]
+				r := fg.r + float64(d.r*rem)
+				g := fg.g + float64(d.g*rem)
+				b := fg.b + float64(d.b*rem)
+				a := fg.a + float64(d.a*rem)
+				if !finite4(r, g, b, a) {
+					return false
+				}
+				dst[col+k] = renderColor{r, g, b, a}
+			}
+			continue
+		}
+		for k := range 8 {
+			if mask[col+k] != 0 {
+				d := dst[col+k]
+				r := fg.r + float64(d.r*rem)
+				g := fg.g + float64(d.g*rem)
+				b := fg.b + float64(d.b*rem)
+				a := fg.a + float64(d.a*rem)
+				if !finite4(r, g, b, a) {
+					return false
+				}
+				dst[col+k] = renderColor{r, g, b, a}
+			}
+		}
+	}
+	for ; col < width; col++ {
+		if mask[col] != 0 {
+			d := dst[col]
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
+			if !finite4(r, g, b, a) {
+				return false
+			}
+			dst[col] = renderColor{r, g, b, a}
+		}
+	}
+	return true
+}
+
+// linearGradientSpanSRGBScalar 使用标量实现执行sRGB空间无掩模线性渐变单调段插值与源叠合成
+// 入参: dst 目标像素行, lo 段起点非预乘RGBA, diff 段差值RGBA, u0 起始局部比例, du 每像素局部步进, opacity 画刷不透明度
+func linearGradientSpanSRGBScalar(dst []renderColor, lo, diff [4]float64, u0, du, opacity float64) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	if lo[3] == 1 && diff[3] == 0 && opacity == 1 {
+		for i := range n {
+			u := u0 + float64(float64(i)*du)
+			dst[i] = renderColor{lo[0] + float64(diff[0]*u), lo[1] + float64(diff[1]*u), lo[2] + float64(diff[2]*u), 1}
+		}
+		return
+	}
+	for i := range n {
+		u := u0 + float64(float64(i)*du)
+		a := float64((lo[3] + float64(diff[3]*u)) * opacity)
+		if !(a > 0) {
+			continue
+		}
+		if a >= 1 {
+			dst[i] = renderColor{lo[0] + float64(diff[0]*u), lo[1] + float64(diff[1]*u), lo[2] + float64(diff[2]*u), 1}
+			continue
+		}
+		r := float64((lo[0] + float64(diff[0]*u)) * a)
+		g := float64((lo[1] + float64(diff[1]*u)) * a)
+		b := float64((lo[2] + float64(diff[2]*u)) * a)
+		rem := 1 - a
+		d := dst[i]
+		dst[i] = renderColor{r + float64(d.r*rem), g + float64(d.g*rem), b + float64(d.b*rem), a + float64(d.a*rem)}
+	}
+}
+
+// linearGradientSpanMaskSRGBScalar 使用标量实现执行sRGB空间二值掩模线性渐变单调段插值与源叠合成
+// 入参: dst 目标像素行, mask 二值覆盖掩模行, lo 段起点非预乘RGBA, diff 段差值RGBA, u0 起始局部比例, du 每像素局部步进, opacity 画刷不透明度
+func linearGradientSpanMaskSRGBScalar(dst []renderColor, mask []byte, lo, diff [4]float64, u0, du, opacity float64) {
+	n := len(dst)
+	if n == 0 {
+		return
+	}
+	_ = mask[n-1]
+	if lo[3] == 1 && diff[3] == 0 && opacity == 1 {
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			word := binary.LittleEndian.Uint64(mask[i:])
+			if word == 0 {
+				continue
+			}
+			if word == 0xFFFFFFFFFFFFFFFF {
+				for k := range 8 {
+					u := u0 + float64(float64(i+k)*du)
+					dst[i+k] = renderColor{lo[0] + float64(diff[0]*u), lo[1] + float64(diff[1]*u), lo[2] + float64(diff[2]*u), 1}
+				}
+				continue
+			}
+			for k := range 8 {
+				if mask[i+k] != 0 {
+					u := u0 + float64(float64(i+k)*du)
+					dst[i+k] = renderColor{lo[0] + float64(diff[0]*u), lo[1] + float64(diff[1]*u), lo[2] + float64(diff[2]*u), 1}
+				}
+			}
+		}
+		for ; i < n; i++ {
+			if mask[i] != 0 {
+				u := u0 + float64(float64(i)*du)
+				dst[i] = renderColor{lo[0] + float64(diff[0]*u), lo[1] + float64(diff[1]*u), lo[2] + float64(diff[2]*u), 1}
+			}
+		}
+		return
+	}
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		word := binary.LittleEndian.Uint64(mask[i:])
+		if word == 0 {
+			continue
+		}
+		for k := range 8 {
+			if mask[i+k] == 0 {
+				continue
+			}
+			u := u0 + float64(float64(i+k)*du)
+			a := float64((lo[3] + float64(diff[3]*u)) * opacity)
+			if !(a > 0) {
+				continue
+			}
+			if a >= 1 {
+				dst[i+k] = renderColor{lo[0] + float64(diff[0]*u), lo[1] + float64(diff[1]*u), lo[2] + float64(diff[2]*u), 1}
+				continue
+			}
+			r := float64((lo[0] + float64(diff[0]*u)) * a)
+			g := float64((lo[1] + float64(diff[1]*u)) * a)
+			b := float64((lo[2] + float64(diff[2]*u)) * a)
+			rem := 1 - a
+			d := dst[i+k]
+			dst[i+k] = renderColor{r + float64(d.r*rem), g + float64(d.g*rem), b + float64(d.b*rem), a + float64(d.a*rem)}
+		}
+	}
+	for ; i < n; i++ {
+		if mask[i] == 0 {
+			continue
+		}
+		u := u0 + float64(float64(i)*du)
+		a := float64((lo[3] + float64(diff[3]*u)) * opacity)
+		if !(a > 0) {
+			continue
+		}
+		if a >= 1 {
+			dst[i] = renderColor{lo[0] + float64(diff[0]*u), lo[1] + float64(diff[1]*u), lo[2] + float64(diff[2]*u), 1}
+			continue
+		}
+		r := float64((lo[0] + float64(diff[0]*u)) * a)
+		g := float64((lo[1] + float64(diff[1]*u)) * a)
+		b := float64((lo[2] + float64(diff[2]*u)) * a)
+		rem := 1 - a
+		d := dst[i]
+		dst[i] = renderColor{r + float64(d.r*rem), g + float64(d.g*rem), b + float64(d.b*rem), a + float64(d.a*rem)}
 	}
 }
 

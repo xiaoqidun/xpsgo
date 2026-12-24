@@ -5835,9 +5835,37 @@ func (r *sceneRenderer) tile(nodes []*sceneNode, surface *renderSurface, output 
 	surface.pixels = surface.pixels[:surface.bounds.Dx()*surface.bounds.Dy()]
 	subClip = subClip.Intersect(surface.bounds)
 	surface.resetUniform(r.options.background, samples)
-	for _, node := range nodes {
-		if err := r.draw(node, surface, renderBounds, subClip, nil, 0, 0, worker); err != nil {
-			return err
+	if surface.pixelMode {
+		var suffixStack [64]image.Rectangle
+		var suffix []image.Rectangle
+		if len(nodes) <= len(suffixStack) {
+			suffix = suffixStack[:len(nodes)]
+		} else {
+			suffix = make([]image.Rectangle, len(nodes))
+		}
+		var acc image.Rectangle
+		for i := len(nodes) - 1; i >= 0; i-- {
+			suffix[i] = acc
+			if nodes[i].opacity != 0 {
+				if inter := nodes[i].bounds.Intersect(renderBounds); !inter.Empty() {
+					acc = acc.Union(inter)
+				}
+			}
+		}
+		for i, node := range nodes {
+			surface.hasAfterBounds = true
+			surface.afterBounds = suffix[i]
+			if err := r.draw(node, surface, renderBounds, subClip, nil, 0, 0, worker); err != nil {
+				return err
+			}
+		}
+		surface.hasAfterBounds = false
+		surface.afterBounds = image.Rectangle{}
+	} else {
+		for _, node := range nodes {
+			if err := r.draw(node, surface, renderBounds, subClip, nil, 0, 0, worker); err != nil {
+				return err
+			}
 		}
 	}
 	blankPixels := tilePixels - uint64(renderBounds.Dx())*uint64(renderBounds.Dy())
@@ -6365,7 +6393,28 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 		childClipMask = nil
 	}
 	scale := float64(samples)
+	trackAfter := !isolated && surface.hasAfterBounds
+	savedAfter := surface.afterBounds
+	childrenUnion := savedAfter
+	if trackAfter {
+		for _, child := range node.children {
+			if child.opacity != 0 {
+				if inter := child.bounds.Intersect(drawBounds); !inter.Empty() {
+					childrenUnion = childrenUnion.Union(inter)
+				}
+			}
+		}
+	}
 	for i := range node.paints {
+		if trackAfter {
+			after := childrenUnion
+			for j := i + 1; j < len(node.paints); j++ {
+				if inter := node.paints[j].bounds.Intersect(drawBounds); !inter.Empty() {
+					after = after.Union(inter)
+				}
+			}
+			surface.afterBounds = after
+		}
 		paint := &node.paints[i]
 		paintTile := paint.bounds.Intersect(drawBounds)
 		if paintTile.Empty() {
@@ -6513,10 +6562,24 @@ func (r *sceneRenderer) draw(node *sceneNode, target *renderSurface, bounds, sub
 			return err
 		}
 	}
-	for _, child := range node.children {
+	for ci, child := range node.children {
+		if trackAfter {
+			after := savedAfter
+			for cj := ci + 1; cj < len(node.children); cj++ {
+				if node.children[cj].opacity != 0 {
+					if inter := node.children[cj].bounds.Intersect(drawBounds); !inter.Empty() {
+						after = after.Union(inter)
+					}
+				}
+			}
+			surface.afterBounds = after
+		}
 		if err := r.draw(child, surface, drawBounds, childClip, childClipMask, nextDepth, nextClipDepth, worker); err != nil {
 			return err
 		}
+	}
+	if trackAfter {
+		surface.afterBounds = savedAfter
 	}
 	if node.negative {
 		if err := r.negative(surface); err != nil {

@@ -352,11 +352,19 @@ func decodeRasterImageWithWarning(ctx context.Context, data []byte, media string
 	}
 	var decoded image.Image
 	if strings.EqualFold(media, "image/png") {
-		if metadata.bitDepth <= 8 && !metadata.hasAlpha {
-			if surf, gerr := gfxgo.DecodePNGToSurfaceContext(ctx, data); gerr == nil {
-				decoded = gfxSurfaceToImage(surf)
-			} else if ctxErr := checkContext(ctx); ctxErr != nil {
-				return nil, ctxErr
+		if metadata.bitDepth <= 8 {
+			if !metadata.hasAlpha {
+				if surf, gerr := gfxgo.DecodePNGToSurfaceContext(ctx, data); gerr == nil {
+					decoded = gfxSurfaceToImage(surf)
+				} else if ctxErr := checkContext(ctx); ctxErr != nil {
+					return nil, ctxErr
+				}
+			} else {
+				if nrgba, gerr := gfxgo.DecodePNGToNRGBAContext(ctx, data); gerr == nil {
+					decoded = nrgba
+				} else if ctxErr := checkContext(ctx); ctxErr != nil {
+					return nil, ctxErr
+				}
 			}
 		}
 		if decoded == nil {

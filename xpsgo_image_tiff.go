@@ -28,6 +28,8 @@ import (
 	"math"
 	"math/bits"
 	"sync"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 const (
@@ -3643,6 +3645,11 @@ func (d *tiffDirectory) jpegBlock(out *rasterImage, data []byte, tables tiffJPEG
 		if stream.components != 4 || stream.sampling != [5]byte{0x11, 0x11, 0x11, 0x11} {
 			return fmt.Errorf("%w: TIFF CMYK JPEG component layout", ErrInvalid)
 		}
+	}
+	if handled, gerr := d.decodeTIFFBaselineJPEGSIMD(out, stream, region, tiled, photo); handled {
+		return gerr
+	}
+	if photo == 5 {
 		hint := []byte{0xff, 0xd8, 0xff, 0xee, 0, 14, 'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, 0}
 		stream.data = append(hint, stream.data[2:]...)
 	}
@@ -3806,6 +3813,286 @@ func (d *tiffDirectory) jpegBlock(out *rasterImage, data []byte, tables tiffJPEG
 		}
 	}
 	return nil
+}
+
+// tiffJPEGBaselineLayout 判断TIFF内嵌JPEG块是否符合gfxgo原生Baseline SIMD解码条件并解析子采样比例与MCU倍率
+// 入参: stream 已规范化的JPEG块元数据, photo TIFF颜色解释
+// 返回: image.YCbCrSubsampleRatio 子采样枚举, int 水平MCU倍率, uint32 垂直MCU倍率, bool 是否支持gfxgo直解
+func tiffJPEGBaselineLayout(stream tiffJPEGTable, photo uint32) (image.YCbCrSubsampleRatio, int, uint32, bool) {
+	if stream.process != 0xc0 || stream.precision != 8 {
+		return 0, 0, 0, false
+	}
+	switch photo {
+	case 0, 1:
+		if stream.components != 1 {
+			return 0, 0, 0, false
+		}
+		return 0, 1, 1, true
+	case 2:
+		if stream.components != 3 || stream.sampling[0] != 0x11 || stream.sampling[1] != 0x11 || stream.sampling[2] != 0x11 {
+			return 0, 0, 0, false
+		}
+		return image.YCbCrSubsampleRatio444, 1, 1, true
+	case 5:
+		if stream.components != 4 || stream.sampling != [5]byte{0x11, 0x11, 0x11, 0x11} {
+			return 0, 0, 0, false
+		}
+		return 0, 1, 1, true
+	case 6:
+		if stream.components != 3 || stream.sampling[1] != 0x11 || stream.sampling[2] != 0x11 {
+			return 0, 0, 0, false
+		}
+		switch stream.sampling[0] {
+		case 0x11:
+			return image.YCbCrSubsampleRatio444, 1, 1, true
+		case 0x21:
+			return image.YCbCrSubsampleRatio422, 2, 1, true
+		case 0x12:
+			return image.YCbCrSubsampleRatio440, 1, 2, true
+		case 0x22:
+			return image.YCbCrSubsampleRatio420, 2, 2, true
+		default:
+			return 0, 0, 0, false
+		}
+	default:
+		return 0, 0, 0, false
+	}
+}
+
+// scanTIFFJPEGColorMarkers 轻量无分配扫描JPEG头部的JFIF、Adobe APP14变换码及SOF0前三分量ID
+// 入参: data JPEG码流
+// 返回: bool 是否含JFIF标记, bool 是否含Adobe APP14标记, byte Adobe变换码, [3]byte 前三分量ID, bool 是否解析到SOF0
+func scanTIFFJPEGColorMarkers(data []byte) (bool, bool, byte, [3]byte, bool) {
+	n := len(data)
+	if n < 2 || data[0] != 0xff || data[1] != 0xd8 {
+		return false, false, 0, [3]byte{}, false
+	}
+	var hasJFIF, hasAdobe, hasSOF bool
+	var adobeTransform byte
+	var compIDs [3]byte
+	for pos := 2; pos < n; {
+		if data[pos] != 0xff {
+			break
+		}
+		for pos < n && data[pos] == 0xff {
+			pos++
+		}
+		if pos >= n {
+			break
+		}
+		marker := data[pos]
+		pos++
+		if marker == 0x00 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+			continue
+		}
+		if marker == 0xd9 || marker == 0xda || pos+2 > n {
+			break
+		}
+		segLen := int(binary.BigEndian.Uint16(data[pos:]))
+		if segLen < 2 || pos+segLen > n {
+			break
+		}
+		seg := data[pos+2 : pos+segLen]
+		pos += segLen
+		switch marker {
+		case 0xe0:
+			if len(seg) >= 5 && seg[0] == 'J' && seg[1] == 'F' && seg[2] == 'I' && seg[3] == 'F' && seg[4] == 0 {
+				hasJFIF = true
+			}
+		case 0xee:
+			if len(seg) >= 12 && seg[0] == 'A' && seg[1] == 'd' && seg[2] == 'o' && seg[3] == 'b' && seg[4] == 'e' {
+				hasAdobe = true
+				adobeTransform = seg[11]
+			}
+		case 0xc0:
+			if !hasSOF && len(seg) >= 6 {
+				nc := int(seg[5])
+				if len(seg) == 6+nc*3 {
+					for i := range min(nc, 3) {
+						compIDs[i] = seg[6+i*3]
+					}
+					hasSOF = true
+				}
+			}
+		}
+	}
+	return hasJFIF, hasAdobe, adobeTransform, compIDs, hasSOF
+}
+
+// decodeTIFFBaselineJPEGSIMD 优先通过gfxgo SIMD解码TIFF内嵌Baseline JPEG块，遇不支持或错误码流返回false回退标准库
+// 入参: out 目标图像, stream 已规范化的JPEG块, region 存储矩形, tiled 是否采用图块组织, photo TIFF颜色标识
+// 返回: bool 是否已由SIMD路径接管处理, error 布局或MCU对齐错误
+func (d *tiffDirectory) decodeTIFFBaselineJPEGSIMD(out *rasterImage, stream tiffJPEGTable, region image.Rectangle, tiled bool, photo uint32) (bool, error) {
+	ratio, horizontal, vertical, ok := tiffJPEGBaselineLayout(stream, photo)
+	if !ok {
+		return false, nil
+	}
+	hasJFIF, hasAdobe, adobeTransform, compIDs, hasSOF := scanTIFFJPEGColorMarkers(stream.data)
+	if !hasSOF {
+		compIDs = [3]byte{stream.identities[0], stream.identities[1], stream.identities[2]}
+	}
+	if photo == 5 {
+		ct := gfxgo.JPEGColorTransformNone
+		if hasAdobe {
+			if adobeTransform != 0 && adobeTransform != 2 {
+				return false, nil
+			}
+			ct = gfxgo.JPEGColorTransformAuto
+		}
+		cmyk, err := gfxgo.DecodeJPEGCMYKPooledContext(context.Background(), stream.data, gfxgo.JPEGDecodeOptions{ColorTransform: ct})
+		if err != nil {
+			return false, nil
+		}
+		defer cmyk.Release()
+		if cmyk.Width != region.Dx() || cmyk.Height != region.Dy() {
+			return true, fmt.Errorf("%w: TIFF JPEG block dimensions", ErrInvalid)
+		}
+		if tiled {
+			if region.Dx()%8 != 0 || region.Dy()%8 != 0 {
+				return true, fmt.Errorf("%w: TIFF JPEG tile MCU alignment", ErrInvalid)
+			}
+		} else {
+			stripRows, err := d.number(278, ^uint32(0), true)
+			if err != nil {
+				return true, err
+			}
+			if outHeight := out.bounds().Dy(); outHeight > 0 && stripRows < uint32(outHeight) && stripRows%8 != 0 {
+				return true, fmt.Errorf("%w: TIFF JPEG strip MCU alignment", ErrInvalid)
+			}
+		}
+		visible := region.Intersect(out.bounds())
+		visW, visH := visible.Dx(), visible.Dy()
+		outW := out.bounds().Dx()
+		for y := range visH {
+			srcRow := cmyk.Data[y*cmyk.Stride : y*cmyk.Stride+visW*4]
+			dstBase := ((region.Min.Y+y)*outW + region.Min.X) * 4
+			for x := range visW {
+				si, di := x*4, dstBase+x*4
+				out.native.values[di] = 65535 - uint16(srcRow[si])*257
+				out.native.values[di+1] = 65535 - uint16(srcRow[si+1])*257
+				out.native.values[di+2] = 65535 - uint16(srcRow[si+2])*257
+				out.native.values[di+3] = 65535 - uint16(srcRow[si+3])*257
+			}
+		}
+		return true, nil
+	}
+	opts := gfxgo.JPEGDecodeOptions{}
+	if photo == 2 {
+		if hasJFIF || (hasAdobe && adobeTransform != 0) {
+			return false, nil
+		}
+		opts.ColorTransform = gfxgo.JPEGColorTransformNone
+	} else if photo == 6 {
+		if !hasJFIF && ((hasAdobe && adobeTransform == 0) || (compIDs[0] == 'R' && compIDs[1] == 'G' && compIDs[2] == 'B')) {
+			return false, nil
+		}
+		opts.ColorTransform = gfxgo.JPEGColorTransformAuto
+	}
+	directSingleYCbCr := out.pixels == nil && out.native == nil && photo == 6 && region.Min == (image.Point{})
+	var surf *gfxgo.Surface
+	var err error
+	if directSingleYCbCr {
+		surf, err = gfxgo.DecodeJPEGToSurfaceContext(context.Background(), stream.data, opts)
+	} else {
+		surf, err = gfxgo.DecodeJPEGToSurfacePooledContext(context.Background(), stream.data, opts)
+	}
+	if err != nil {
+		return false, nil
+	}
+	if !directSingleYCbCr {
+		defer surf.Release()
+	}
+	if surf.Width != region.Dx() || surf.Height != region.Dy() {
+		return true, fmt.Errorf("%w: TIFF JPEG block dimensions", ErrInvalid)
+	}
+	if photo <= 1 && surf.Format != gfxgo.PixelGray8 || photo >= 2 && surf.Format != gfxgo.PixelRGBA8Premul {
+		return false, nil
+	}
+	if photo == 6 {
+		if err := d.jpegSubsampling(ratio); err != nil {
+			return true, err
+		}
+	}
+	if tiled {
+		if region.Dx()%(8*horizontal) != 0 || region.Dy()%int(8*vertical) != 0 {
+			return true, fmt.Errorf("%w: TIFF JPEG tile MCU alignment", ErrInvalid)
+		}
+	} else {
+		stripRows, err := d.number(278, ^uint32(0), true)
+		if err != nil {
+			return true, err
+		}
+		if outHeight := out.bounds().Dy(); outHeight > 0 && stripRows < uint32(outHeight) && stripRows%(8*vertical) != 0 {
+			return true, fmt.Errorf("%w: TIFF JPEG strip MCU alignment", ErrInvalid)
+		}
+	}
+	if directSingleYCbCr {
+		out.pixels = &image.NRGBA{Pix: surf.Data, Stride: surf.Stride, Rect: region}
+		return true, nil
+	}
+	if out.pixels == nil && out.native == nil && photo == 6 {
+		out.pixels = image.NewNRGBA64(region)
+	}
+	visible := region.Intersect(out.bounds())
+	visW, visH := visible.Dx(), visible.Dy()
+	switch dst := out.pixels.(type) {
+	case *image.Gray:
+		for y := range visH {
+			srcRow := surf.Data[y*surf.Stride : y*surf.Stride+visW]
+			dstOff := dst.PixOffset(region.Min.X, region.Min.Y+y)
+			dstRow := dst.Pix[dstOff : dstOff+visW]
+			if photo == 0 {
+				for x := range visW {
+					dstRow[x] = 255 - srcRow[x]
+				}
+			} else {
+				copy(dstRow, srcRow)
+			}
+		}
+	case *image.NRGBA:
+		for y := range visH {
+			dstOff := dst.PixOffset(region.Min.X, region.Min.Y+y)
+			dstRow := dst.Pix[dstOff : dstOff+visW*4]
+			if surf.Format == gfxgo.PixelGray8 {
+				srcRow := surf.Data[y*surf.Stride : y*surf.Stride+visW]
+				for x := range visW {
+					v := srcRow[x]
+					if photo == 0 {
+						v = 255 - v
+					}
+					di := x * 4
+					dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3] = v, v, v, 255
+				}
+			} else {
+				srcRow := surf.Data[y*surf.Stride : y*surf.Stride+visW*4]
+				copy(dstRow, srcRow)
+			}
+		}
+	case *image.NRGBA64:
+		for y := range visH {
+			dstOff := dst.PixOffset(region.Min.X, region.Min.Y+y)
+			dstRow := dst.Pix[dstOff : dstOff+visW*8]
+			if surf.Format == gfxgo.PixelGray8 {
+				srcRow := surf.Data[y*surf.Stride : y*surf.Stride+visW]
+				for x := range visW {
+					v := srcRow[x]
+					if photo == 0 {
+						v = 255 - v
+					}
+					di := x * 8
+					dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3], dstRow[di+4], dstRow[di+5], dstRow[di+6], dstRow[di+7] = v, v, v, v, v, v, 255, 255
+				}
+			} else {
+				srcRow := surf.Data[y*surf.Stride : y*surf.Stride+visW*4]
+				for x := range visW {
+					si, di := x*4, x*8
+					r, g, b := srcRow[si], srcRow[si+1], srcRow[si+2]
+					dstRow[di], dstRow[di+1], dstRow[di+2], dstRow[di+3], dstRow[di+4], dstRow[di+5], dstRow[di+6], dstRow[di+7] = r, r, g, g, b, b, 255, 255
+				}
+			}
+		}
+	}
+	return true, nil
 }
 
 // tiffJPEGDecodeError 区分无效码流与标准解码器尚未提供的JPEG能力
@@ -4107,6 +4394,23 @@ func decodeTIFFJPEGPlanes(out *imageComponents, stream tiffJPEGTable) error {
 				data = appendTIFFJPEGMarker(data, 0xda, []byte{1, 1, payload[2+i*2], 0, 63, 0})
 				data = append(data, planes[i]...)
 				data = append(data, 255, 217)
+				if stream.process == 0xc0 {
+					if surf, gerr := gfxgo.DecodeJPEGToSurfacePooledContext(context.Background(), data, gfxgo.JPEGDecodeOptions{}); gerr == nil {
+						if surf.Format == gfxgo.PixelGray8 && surf.Width == out.bounds.Dx() && surf.Height == out.bounds.Dy() {
+							w := out.bounds.Dx()
+							for y := range out.bounds.Dy() {
+								srcRow := surf.Data[y*surf.Stride : y*surf.Stride+w]
+								dstBase := y * w * out.channels
+								for x := range w {
+									out.values[dstBase+x*out.channels+c] = uint16(srcRow[x]) * 257
+								}
+							}
+							surf.Release()
+							continue
+						}
+						surf.Release()
+					}
+				}
 				decoded, err := jpeg.Decode(bytes.NewReader(data))
 				if err != nil {
 					return tiffJPEGDecodeError(err)
@@ -4342,25 +4646,60 @@ func (d *tiffDirectory) legacyExtraJPEG(width, height, channels, bits uint32) (t
 	if err := validateTIFFLegacyExtraScans(stream, definitions, predictors, points, uint16(restart)); err != nil {
 		return result, err
 	}
+	entropy, err := extractTIFFLegacyExtraEntropy(source)
+	if err != nil {
+		return result, err
+	}
+	result.entropy = entropy
+	result.stream = stream
+	return result, nil
+}
+
+// extractTIFFLegacyExtraEntropy 从原始旧式多扫描JPEG交换流定位首个SOS之后的熵编码载荷，跳过独立TEM及重启标记并校验段长边界
+// 入参: source 原始JPEG交换流字节
+// 返回: []byte 首个SOS至EOI前的熵编码载荷视图, error 标记或截断格式错误
+func extractTIFFLegacyExtraEntropy(source []byte) ([]byte, error) {
+	if len(source) < 4 || source[0] != 0xff || source[1] != 0xd8 {
+		return nil, fmt.Errorf("%w: TIFF multiscan JPEG start marker", ErrInvalid)
+	}
 	for pos := 2; pos < len(source); {
-		for source[pos] == 255 {
+		if source[pos] != 0xff {
+			return nil, fmt.Errorf("%w: TIFF multiscan JPEG marker prefix", ErrInvalid)
+		}
+		for pos < len(source) && source[pos] == 0xff {
 			pos++
+		}
+		if pos >= len(source) {
+			return nil, fmt.Errorf("%w: truncated TIFF multiscan JPEG marker", ErrInvalid)
 		}
 		marker := source[pos]
 		pos++
+		if marker == 0xd9 {
+			break
+		}
+		if marker == 0x01 || marker == 0x00 || marker == 0xd8 || marker >= 0xd0 && marker <= 0xd7 {
+			continue
+		}
+		if pos+2 > len(source) {
+			return nil, fmt.Errorf("%w: truncated TIFF multiscan JPEG segment length", ErrInvalid)
+		}
 		size := int(binary.BigEndian.Uint16(source[pos:]))
+		if size < 2 || size > len(source)-pos {
+			return nil, fmt.Errorf("%w: invalid TIFF multiscan JPEG segment length", ErrInvalid)
+		}
 		pos += size
 		if marker == 0xda {
 			end := len(source) - 2
 			for end > pos && source[end-1] == 0xff {
 				end--
 			}
-			result.entropy = source[pos:end]
-			break
+			if end < pos {
+				return nil, fmt.Errorf("%w: invalid TIFF multiscan JPEG entropy range", ErrInvalid)
+			}
+			return source[pos:end], nil
 		}
 	}
-	result.stream = stream
-	return result, nil
+	return nil, nil
 }
 
 // validateTIFFLegacyExtraScans 按扫描时的码表及分量身份核对交换流，不假定全部分量共享一个扫描

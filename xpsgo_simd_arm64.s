@@ -32,6 +32,10 @@ DATA simdF64Inv64ARM<>+0(SB)/8, $0x3f90000000000000
 DATA simdF64Inv64ARM<>+8(SB)/8, $0x3f90000000000000
 GLOBL simdF64Inv64ARM<>(SB), RODATA|NOPTR, $16
 
+DATA simdF64ExpMaskARM<>+0(SB)/8, $0x7ff0000000000000
+DATA simdF64ExpMaskARM<>+8(SB)/8, $0x7ff0000000000000
+GLOBL simdF64ExpMaskARM<>(SB), RODATA|NOPTR, $16
+
 TEXT ·fillRenderColorNEON(SB), NOSPLIT, $0-24
 	MOVD dst+0(FP), R0
 	MOVD c+8(FP), R1
@@ -675,4 +679,553 @@ ds8_arm_store:
 	SUB $1, R3
 	CBNZ R3, ds8_arm_loop
 ds8_arm_done:
+	RET
+
+TEXT ·blendSolidRowScRGBNEON(SB), NOSPLIT, $0-33
+	MOVD dst+0(FP), R0
+	MOVD fg+8(FP), R1
+	MOVD rem+16(FP), R3
+	MOVD count+24(FP), R2
+	VLD1 (R1), [V0.D2, V1.D2]
+	VMOV R3, V2.D[0]
+	VMOV R3, V2.D[1]
+	MOVD $simdF64ExpMaskARM<>(SB), R4
+	VLD1 (R4), [V15.D2]
+blend_sc_arm_loop2:
+	CMP $2, R2
+	BLT blend_sc_arm_tail
+	VLD1 (R0), [V4.D2, V5.D2, V6.D2, V7.D2]
+	VFMUL V2.D2, V4.D2, V4.D2
+	VFMUL V2.D2, V5.D2, V5.D2
+	VFMUL V2.D2, V6.D2, V6.D2
+	VFMUL V2.D2, V7.D2, V7.D2
+	VFADD V0.D2, V4.D2, V4.D2
+	VFADD V1.D2, V5.D2, V5.D2
+	VFADD V0.D2, V6.D2, V6.D2
+	VFADD V1.D2, V7.D2, V7.D2
+	VAND V15.B16, V4.B16, V8.B16
+	VAND V15.B16, V5.B16, V9.B16
+	VAND V15.B16, V6.B16, V10.B16
+	VAND V15.B16, V7.B16, V11.B16
+	VCMEQ V15.D2, V8.D2, V8.D2
+	VCMEQ V15.D2, V9.D2, V9.D2
+	VCMEQ V15.D2, V10.D2, V10.D2
+	VCMEQ V15.D2, V11.D2, V11.D2
+	VORR V9.B16, V8.B16, V8.B16
+	VORR V11.B16, V10.B16, V10.B16
+	VORR V10.B16, V8.B16, V8.B16
+	VMOV V8.D[0], R5
+	VMOV V8.D[1], R6
+	ORR R5, R6, R5
+	CBNZ R5, blend_sc_arm_tail
+	VST1.P [V4.D2, V5.D2, V6.D2, V7.D2], 64(R0)
+	SUB $2, R2
+	B blend_sc_arm_loop2
+blend_sc_arm_tail:
+	CBZ R2, blend_sc_arm_ok
+blend_sc_arm_loop1:
+	VLD1 (R0), [V4.D2, V5.D2]
+	VFMUL V2.D2, V4.D2, V4.D2
+	VFMUL V2.D2, V5.D2, V5.D2
+	VFADD V0.D2, V4.D2, V4.D2
+	VFADD V1.D2, V5.D2, V5.D2
+	VAND V15.B16, V4.B16, V8.B16
+	VAND V15.B16, V5.B16, V9.B16
+	VCMEQ V15.D2, V8.D2, V8.D2
+	VCMEQ V15.D2, V9.D2, V9.D2
+	VORR V9.B16, V8.B16, V8.B16
+	VMOV V8.D[0], R5
+	VMOV V8.D[1], R6
+	ORR R5, R6, R5
+	CBNZ R5, blend_sc_arm_fail
+	VST1.P [V4.D2, V5.D2], 32(R0)
+	SUB $1, R2
+	CBNZ R2, blend_sc_arm_loop1
+blend_sc_arm_ok:
+	MOVD $1, R5
+	MOVB R5, ret+32(FP)
+	RET
+blend_sc_arm_fail:
+	MOVB ZR, ret+32(FP)
+	RET
+
+TEXT ·paintBinarySolidRowBlendScRGBNEON(SB), NOSPLIT, $0-41
+	MOVD dst+0(FP), R0
+	MOVD mask+8(FP), R1
+	MOVD fg+16(FP), R2
+	MOVD rem+24(FP), R4
+	MOVD count+32(FP), R3
+	VLD1 (R2), [V0.D2, V1.D2]
+	VMOV R4, V2.D[0]
+	VMOV R4, V2.D[1]
+	MOVD $simdF64ExpMaskARM<>(SB), R4
+	VLD1 (R4), [V15.D2]
+	MOVD $-1, R9
+pb_sc_arm_loop8:
+	CMP $8, R3
+	BLT pb_sc_arm_tail
+	MOVD (R1), R4
+	CBZ R4, pb_sc_arm_skip8
+	CMP R9, R4
+	BEQ pb_sc_arm_full8
+	MOVD $0, R5
+	MOVD R0, R6
+pb_sc_arm_part:
+	MOVBU (R1)(R5), R7
+	CBZ R7, pb_sc_arm_part_next
+	VLD1 (R6), [V4.D2, V5.D2]
+	VFMUL V2.D2, V4.D2, V4.D2
+	VFMUL V2.D2, V5.D2, V5.D2
+	VFADD V0.D2, V4.D2, V4.D2
+	VFADD V1.D2, V5.D2, V5.D2
+	VAND V15.B16, V4.B16, V8.B16
+	VAND V15.B16, V5.B16, V9.B16
+	VCMEQ V15.D2, V8.D2, V8.D2
+	VCMEQ V15.D2, V9.D2, V9.D2
+	VORR V9.B16, V8.B16, V8.B16
+	VMOV V8.D[0], R7
+	VMOV V8.D[1], R8
+	ORR R7, R8, R7
+	CBNZ R7, pb_sc_arm_fail
+	VST1 [V4.D2, V5.D2], (R6)
+pb_sc_arm_part_next:
+	ADD $32, R6
+	ADD $1, R5
+	CMP $8, R5
+	BLT pb_sc_arm_part
+	B pb_sc_arm_skip8
+pb_sc_arm_full8:
+	MOVD R0, R6
+	MOVD $4, R5
+pb_sc_arm_full_loop:
+	VLD1 (R6), [V4.D2, V5.D2, V6.D2, V7.D2]
+	VFMUL V2.D2, V4.D2, V4.D2
+	VFMUL V2.D2, V5.D2, V5.D2
+	VFMUL V2.D2, V6.D2, V6.D2
+	VFMUL V2.D2, V7.D2, V7.D2
+	VFADD V0.D2, V4.D2, V4.D2
+	VFADD V1.D2, V5.D2, V5.D2
+	VFADD V0.D2, V6.D2, V6.D2
+	VFADD V1.D2, V7.D2, V7.D2
+	VAND V15.B16, V4.B16, V8.B16
+	VAND V15.B16, V5.B16, V9.B16
+	VAND V15.B16, V6.B16, V10.B16
+	VAND V15.B16, V7.B16, V11.B16
+	VCMEQ V15.D2, V8.D2, V8.D2
+	VCMEQ V15.D2, V9.D2, V9.D2
+	VCMEQ V15.D2, V10.D2, V10.D2
+	VCMEQ V15.D2, V11.D2, V11.D2
+	VORR V9.B16, V8.B16, V8.B16
+	VORR V11.B16, V10.B16, V10.B16
+	VORR V10.B16, V8.B16, V8.B16
+	VMOV V8.D[0], R7
+	VMOV V8.D[1], R8
+	ORR R7, R8, R7
+	CBNZ R7, pb_sc_arm_full_one
+	VST1.P [V4.D2, V5.D2, V6.D2, V7.D2], 64(R6)
+	SUB $1, R5
+	CBNZ R5, pb_sc_arm_full_loop
+pb_sc_arm_skip8:
+	ADD $8, R1
+	ADD $256, R0
+	SUB $8, R3
+	B pb_sc_arm_loop8
+pb_sc_arm_full_one:
+	MOVD $2, R5
+pb_sc_arm_full_one_loop:
+	VLD1 (R6), [V4.D2, V5.D2]
+	VFMUL V2.D2, V4.D2, V4.D2
+	VFMUL V2.D2, V5.D2, V5.D2
+	VFADD V0.D2, V4.D2, V4.D2
+	VFADD V1.D2, V5.D2, V5.D2
+	VAND V15.B16, V4.B16, V8.B16
+	VAND V15.B16, V5.B16, V9.B16
+	VCMEQ V15.D2, V8.D2, V8.D2
+	VCMEQ V15.D2, V9.D2, V9.D2
+	VORR V9.B16, V8.B16, V8.B16
+	VMOV V8.D[0], R7
+	VMOV V8.D[1], R8
+	ORR R7, R8, R7
+	CBNZ R7, pb_sc_arm_fail
+	VST1.P [V4.D2, V5.D2], 32(R6)
+	SUB $1, R5
+	CBNZ R5, pb_sc_arm_full_one_loop
+	B pb_sc_arm_fail
+pb_sc_arm_tail:
+	CBZ R3, pb_sc_arm_ok
+pb_sc_arm_loop1:
+	MOVBU.P 1(R1), R4
+	CBZ R4, pb_sc_arm_next1
+	VLD1 (R0), [V4.D2, V5.D2]
+	VFMUL V2.D2, V4.D2, V4.D2
+	VFMUL V2.D2, V5.D2, V5.D2
+	VFADD V0.D2, V4.D2, V4.D2
+	VFADD V1.D2, V5.D2, V5.D2
+	VAND V15.B16, V4.B16, V8.B16
+	VAND V15.B16, V5.B16, V9.B16
+	VCMEQ V15.D2, V8.D2, V8.D2
+	VCMEQ V15.D2, V9.D2, V9.D2
+	VORR V9.B16, V8.B16, V8.B16
+	VMOV V8.D[0], R7
+	VMOV V8.D[1], R8
+	ORR R7, R8, R7
+	CBNZ R7, pb_sc_arm_fail
+	VST1 [V4.D2, V5.D2], (R0)
+pb_sc_arm_next1:
+	ADD $32, R0
+	SUB $1, R3
+	CBNZ R3, pb_sc_arm_loop1
+pb_sc_arm_ok:
+	MOVD $1, R5
+	MOVB R5, ret+40(FP)
+	RET
+pb_sc_arm_fail:
+	MOVB ZR, ret+40(FP)
+	RET
+
+TEXT ·linearGradientSpanSRGBNEON(SB), NOSPLIT, $0-56
+	MOVD dst+0(FP), R0
+	MOVD lo+8(FP), R1
+	MOVD diff+16(FP), R2
+	MOVD count+48(FP), R3
+	CBZ R3, lg_arm_done
+	VLD1 (R1), [V0.D2, V1.D2]
+	VLD1 (R2), [V2.D2, V3.D2]
+	FMOVD u0+24(FP), F16
+	FMOVD du+32(FP), F17
+	FMOVD opacity+40(FP), F18
+	MOVD $0x3ff0000000000000, R9
+	FMOVD R9, F19
+	FMOVD ZR, F20
+	MOVD $0, R4
+	MOVD 24(R1), R5
+	CMP R9, R5
+	BNE lg_arm_gen_loop
+	MOVD 24(R2), R5
+	LSL $1, R5, R5
+	CBNZ R5, lg_arm_gen_loop
+	MOVD opacity+40(FP), R5
+	CMP R9, R5
+	BNE lg_arm_gen_loop
+lg_arm_op_loop2:
+	CMP $2, R3
+	BLT lg_arm_op_tail
+	SCVTFD R4, F21
+	FMULD F17, F21, F21
+	FADDD F16, F21, F21
+	FMOVD F21, R6
+	VMOV R6, V4.D[0]
+	VMOV R6, V4.D[1]
+	ADD $1, R4, R7
+	SCVTFD R7, F22
+	FMULD F17, F22, F22
+	FADDD F16, F22, F22
+	FMOVD F22, R6
+	VMOV R6, V5.D[0]
+	VMOV R6, V5.D[1]
+	VFMUL V2.D2, V4.D2, V6.D2
+	VFMUL V3.D2, V4.D2, V7.D2
+	VFMUL V2.D2, V5.D2, V8.D2
+	VFMUL V3.D2, V5.D2, V9.D2
+	VFADD V0.D2, V6.D2, V6.D2
+	VFADD V1.D2, V7.D2, V7.D2
+	VFADD V0.D2, V8.D2, V8.D2
+	VFADD V1.D2, V9.D2, V9.D2
+	VMOV R9, V7.D[1]
+	VMOV R9, V9.D[1]
+	VST1.P [V6.D2, V7.D2, V8.D2, V9.D2], 64(R0)
+	ADD $2, R4
+	SUB $2, R3
+	B lg_arm_op_loop2
+lg_arm_op_tail:
+	CBZ R3, lg_arm_done
+	SCVTFD R4, F21
+	FMULD F17, F21, F21
+	FADDD F16, F21, F21
+	FMOVD F21, R6
+	VMOV R6, V4.D[0]
+	VMOV R6, V4.D[1]
+	VFMUL V2.D2, V4.D2, V6.D2
+	VFMUL V3.D2, V4.D2, V7.D2
+	VFADD V0.D2, V6.D2, V6.D2
+	VFADD V1.D2, V7.D2, V7.D2
+	VMOV R9, V7.D[1]
+	VST1 [V6.D2, V7.D2], (R0)
+	RET
+lg_arm_gen_loop:
+	SCVTFD R4, F21
+	FMULD F17, F21, F21
+	FADDD F16, F21, F21
+	FMOVD F21, R6
+	VMOV R6, V4.D[0]
+	VMOV R6, V4.D[1]
+	VFMUL V2.D2, V4.D2, V6.D2
+	VFMUL V3.D2, V4.D2, V7.D2
+	VFADD V0.D2, V6.D2, V6.D2
+	VFADD V1.D2, V7.D2, V7.D2
+	VMOV V7.D[1], R6
+	FMOVD R6, F22
+	FMULD F18, F22, F22
+	FCMPD F20, F22
+	BLE lg_arm_gen_next
+	FCMPD F19, F22
+	BGE lg_arm_gen_opaque
+	VMOV R9, V7.D[1]
+	FMOVD F22, R6
+	VMOV R6, V8.D[0]
+	VMOV R6, V8.D[1]
+	VFMUL V8.D2, V6.D2, V6.D2
+	VFMUL V8.D2, V7.D2, V7.D2
+	FSUBD F22, F19, F23
+	FMOVD F23, R6
+	VMOV R6, V9.D[0]
+	VMOV R6, V9.D[1]
+	VLD1 (R0), [V10.D2, V11.D2]
+	VFMUL V9.D2, V10.D2, V10.D2
+	VFMUL V9.D2, V11.D2, V11.D2
+	VFADD V6.D2, V10.D2, V10.D2
+	VFADD V7.D2, V11.D2, V11.D2
+	VST1 [V10.D2, V11.D2], (R0)
+	B lg_arm_gen_next
+lg_arm_gen_opaque:
+	VMOV R9, V7.D[1]
+	VST1 [V6.D2, V7.D2], (R0)
+lg_arm_gen_next:
+	ADD $1, R4
+	ADD $32, R0
+	SUB $1, R3
+	CBNZ R3, lg_arm_gen_loop
+lg_arm_done:
+	RET
+
+TEXT ·linearGradientSpanMaskSRGBNEON(SB), NOSPLIT, $0-64
+	MOVD dst+0(FP), R0
+	MOVD mask+8(FP), R10
+	MOVD lo+16(FP), R1
+	MOVD diff+24(FP), R2
+	MOVD count+56(FP), R3
+	CBZ R3, lgm_arm_done
+	VLD1 (R1), [V0.D2, V1.D2]
+	VLD1 (R2), [V2.D2, V3.D2]
+	FMOVD u0+32(FP), F16
+	FMOVD du+40(FP), F17
+	FMOVD opacity+48(FP), F18
+	MOVD $0x3ff0000000000000, R9
+	FMOVD R9, F19
+	FMOVD ZR, F20
+	MOVD $0, R4
+	MOVD $-1, R11
+	MOVD 24(R1), R5
+	CMP R9, R5
+	BNE lgm_arm_gen_loop8
+	MOVD 24(R2), R5
+	LSL $1, R5, R5
+	CBNZ R5, lgm_arm_gen_loop8
+	MOVD opacity+48(FP), R5
+	CMP R9, R5
+	BNE lgm_arm_gen_loop8
+lgm_arm_op_loop8:
+	CMP $8, R3
+	BLT lgm_arm_op_tail
+	MOVD (R10), R5
+	CBZ R5, lgm_arm_op_skip8
+	CMP R11, R5
+	BEQ lgm_arm_op_full8
+	MOVD $0, R8
+	MOVD R0, R12
+	MOVD R4, R13
+lgm_arm_op_part:
+	MOVBU (R10)(R8), R7
+	CBZ R7, lgm_arm_op_part_next
+	SCVTFD R13, F21
+	FMULD F17, F21, F21
+	FADDD F16, F21, F21
+	FMOVD F21, R6
+	VMOV R6, V4.D[0]
+	VMOV R6, V4.D[1]
+	VFMUL V2.D2, V4.D2, V6.D2
+	VFMUL V3.D2, V4.D2, V7.D2
+	VFADD V0.D2, V6.D2, V6.D2
+	VFADD V1.D2, V7.D2, V7.D2
+	VMOV R9, V7.D[1]
+	VST1 [V6.D2, V7.D2], (R12)
+lgm_arm_op_part_next:
+	ADD $32, R12
+	ADD $1, R13
+	ADD $1, R8
+	CMP $8, R8
+	BLT lgm_arm_op_part
+	B lgm_arm_op_skip8
+lgm_arm_op_full8:
+	MOVD R0, R12
+	MOVD R4, R13
+	MOVD $4, R8
+lgm_arm_op_full_loop:
+	SCVTFD R13, F21
+	FMULD F17, F21, F21
+	FADDD F16, F21, F21
+	FMOVD F21, R6
+	VMOV R6, V4.D[0]
+	VMOV R6, V4.D[1]
+	ADD $1, R13, R7
+	SCVTFD R7, F22
+	FMULD F17, F22, F22
+	FADDD F16, F22, F22
+	FMOVD F22, R6
+	VMOV R6, V5.D[0]
+	VMOV R6, V5.D[1]
+	VFMUL V2.D2, V4.D2, V6.D2
+	VFMUL V3.D2, V4.D2, V7.D2
+	VFMUL V2.D2, V5.D2, V8.D2
+	VFMUL V3.D2, V5.D2, V9.D2
+	VFADD V0.D2, V6.D2, V6.D2
+	VFADD V1.D2, V7.D2, V7.D2
+	VFADD V0.D2, V8.D2, V8.D2
+	VFADD V1.D2, V9.D2, V9.D2
+	VMOV R9, V7.D[1]
+	VMOV R9, V9.D[1]
+	VST1.P [V6.D2, V7.D2, V8.D2, V9.D2], 64(R12)
+	ADD $2, R13
+	SUB $1, R8
+	CBNZ R8, lgm_arm_op_full_loop
+lgm_arm_op_skip8:
+	ADD $8, R10
+	ADD $256, R0
+	ADD $8, R4
+	SUB $8, R3
+	B lgm_arm_op_loop8
+lgm_arm_op_tail:
+	CBZ R3, lgm_arm_done
+lgm_arm_op_loop1:
+	MOVBU.P 1(R10), R7
+	CBZ R7, lgm_arm_op_next1
+	SCVTFD R4, F21
+	FMULD F17, F21, F21
+	FADDD F16, F21, F21
+	FMOVD F21, R6
+	VMOV R6, V4.D[0]
+	VMOV R6, V4.D[1]
+	VFMUL V2.D2, V4.D2, V6.D2
+	VFMUL V3.D2, V4.D2, V7.D2
+	VFADD V0.D2, V6.D2, V6.D2
+	VFADD V1.D2, V7.D2, V7.D2
+	VMOV R9, V7.D[1]
+	VST1 [V6.D2, V7.D2], (R0)
+lgm_arm_op_next1:
+	ADD $32, R0
+	ADD $1, R4
+	SUB $1, R3
+	CBNZ R3, lgm_arm_op_loop1
+	RET
+lgm_arm_gen_loop8:
+	CMP $8, R3
+	BLT lgm_arm_gen_tail
+	MOVD (R10), R5
+	CBNZ R5, lgm_arm_gen_part_init
+	ADD $8, R10
+	ADD $256, R0
+	ADD $8, R4
+	SUB $8, R3
+	B lgm_arm_gen_loop8
+lgm_arm_gen_part_init:
+	MOVD $0, R8
+	MOVD R0, R12
+lgm_arm_gen_part:
+	MOVBU (R10)(R8), R7
+	CBZ R7, lgm_arm_gen_part_next
+	SCVTFD R4, F21
+	FMULD F17, F21, F21
+	FADDD F16, F21, F21
+	FMOVD F21, R6
+	VMOV R6, V4.D[0]
+	VMOV R6, V4.D[1]
+	VFMUL V2.D2, V4.D2, V6.D2
+	VFMUL V3.D2, V4.D2, V7.D2
+	VFADD V0.D2, V6.D2, V6.D2
+	VFADD V1.D2, V7.D2, V7.D2
+	VMOV V7.D[1], R6
+	FMOVD R6, F22
+	FMULD F18, F22, F22
+	FCMPD F20, F22
+	BLE lgm_arm_gen_part_next
+	FCMPD F19, F22
+	BGE lgm_arm_gen_part_opaque
+	VMOV R9, V7.D[1]
+	FMOVD F22, R6
+	VMOV R6, V8.D[0]
+	VMOV R6, V8.D[1]
+	VFMUL V8.D2, V6.D2, V6.D2
+	VFMUL V8.D2, V7.D2, V7.D2
+	FSUBD F22, F19, F23
+	FMOVD F23, R6
+	VMOV R6, V9.D[0]
+	VMOV R6, V9.D[1]
+	VLD1 (R12), [V10.D2, V11.D2]
+	VFMUL V9.D2, V10.D2, V10.D2
+	VFMUL V9.D2, V11.D2, V11.D2
+	VFADD V6.D2, V10.D2, V10.D2
+	VFADD V7.D2, V11.D2, V11.D2
+	VST1 [V10.D2, V11.D2], (R12)
+	B lgm_arm_gen_part_next
+lgm_arm_gen_part_opaque:
+	VMOV R9, V7.D[1]
+	VST1 [V6.D2, V7.D2], (R12)
+lgm_arm_gen_part_next:
+	ADD $32, R12
+	ADD $1, R4
+	ADD $1, R8
+	CMP $8, R8
+	BLT lgm_arm_gen_part
+	ADD $8, R10
+	ADD $256, R0
+	SUB $8, R3
+	B lgm_arm_gen_loop8
+lgm_arm_gen_tail:
+	CBZ R3, lgm_arm_done
+lgm_arm_gen_loop1:
+	MOVBU.P 1(R10), R7
+	CBZ R7, lgm_arm_gen_next1
+	SCVTFD R4, F21
+	FMULD F17, F21, F21
+	FADDD F16, F21, F21
+	FMOVD F21, R6
+	VMOV R6, V4.D[0]
+	VMOV R6, V4.D[1]
+	VFMUL V2.D2, V4.D2, V6.D2
+	VFMUL V3.D2, V4.D2, V7.D2
+	VFADD V0.D2, V6.D2, V6.D2
+	VFADD V1.D2, V7.D2, V7.D2
+	VMOV V7.D[1], R6
+	FMOVD R6, F22
+	FMULD F18, F22, F22
+	FCMPD F20, F22
+	BLE lgm_arm_gen_next1
+	FCMPD F19, F22
+	BGE lgm_arm_gen_tail_opaque
+	VMOV R9, V7.D[1]
+	FMOVD F22, R6
+	VMOV R6, V8.D[0]
+	VMOV R6, V8.D[1]
+	VFMUL V8.D2, V6.D2, V6.D2
+	VFMUL V8.D2, V7.D2, V7.D2
+	FSUBD F22, F19, F23
+	FMOVD F23, R6
+	VMOV R6, V9.D[0]
+	VMOV R6, V9.D[1]
+	VLD1 (R0), [V10.D2, V11.D2]
+	VFMUL V9.D2, V10.D2, V10.D2
+	VFMUL V9.D2, V11.D2, V11.D2
+	VFADD V6.D2, V10.D2, V10.D2
+	VFADD V7.D2, V11.D2, V11.D2
+	VST1 [V10.D2, V11.D2], (R0)
+	B lgm_arm_gen_next1
+lgm_arm_gen_tail_opaque:
+	VMOV R9, V7.D[1]
+	VST1 [V6.D2, V7.D2], (R0)
+lgm_arm_gen_next1:
+	ADD $32, R0
+	ADD $1, R4
+	SUB $1, R3
+	CBNZ R3, lgm_arm_gen_loop1
+lgm_arm_done:
 	RET

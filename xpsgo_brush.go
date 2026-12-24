@@ -250,6 +250,9 @@ type gradientSampler struct {
 	linX       float64
 	linY       float64
 	linDenom   float64
+	linStepOK  bool
+	linTX      float64
+	linTY      float64
 	radFast    bool
 	radDX      float64
 	radDY      float64
@@ -1170,6 +1173,19 @@ func newGradientSampler(brush *Brush, transform Matrix) (*gradientSampler, error
 				denom := x*x + y*y
 				if denom > 0 && finite3(x, y, denom) {
 					s.linFast, s.linScale, s.linX, s.linY, s.linDenom = true, scale, x, y, denom
+					if sd := scale * denom; !math.IsInf(sd, 0) && !math.IsNaN(sd) && sd != 0 {
+						kx := x / sd
+						ky := y / sd
+						inv := s.inverse
+						if s.singular {
+							inv = IdentityMatrix()
+						}
+						tx := inv.A*kx + inv.B*ky
+						ty := inv.C*kx + inv.D*ky
+						if finite4(kx, ky, tx, ty) {
+							s.linStepOK, s.linTX, s.linTY = true, tx, ty
+						}
+					}
 				}
 			}
 		}
@@ -2869,6 +2885,115 @@ func (s *gradientSampler) at(t float64) [4]float64 {
 	return gradientBlend(low.values, high.values, gradientFraction(t, low.offset, high.offset))
 }
 
+// linearFastT 在常规线性渐变快速参数化下求设备采样点的轴向参数
+// 入参: point 设备采样点
+// 返回: float64 轴向参数t, bool 是否成功在有限范围内求得
+func (s *gradientSampler) linearFastT(point Point) (float64, bool) {
+	sp := point
+	if !s.singular {
+		sp = s.inverse.Transform(point)
+		if !finite2(sp.X, sp.Y) {
+			return 0, false
+		}
+	}
+	qx, qy := sp.X-s.start.X, sp.Y-s.start.Y
+	if !finite2(qx, qy) {
+		return 0, false
+	}
+	cand := (qx/s.linScale*s.linX + qy/s.linScale*s.linY) / s.linDenom
+	if !finite1(cand) {
+		return 0, false
+	}
+	return cand, true
+}
+
+// linearRowParams 提取扫描行常数步进dt/dx并校验行首尾与仿射外推一致
+// 入参: x0 起始子像素横坐标, width 扫描行子像素宽度, py 当前行设备纵坐标, scale 子像素缩放倍率
+// 返回: float64 行首参数tStart, float64 子像素步进dtDx, bool 是否可安全启用常数步进
+func (s *gradientSampler) linearRowParams(x0, width int, py, scale float64) (float64, float64, bool) {
+	if s.kind != BrushLinearGradient || s.constant || !s.linFast || !s.linStepOK || width <= 0 {
+		return 0, 0, false
+	}
+	dtDx := s.linTX / scale
+	if !finite1(dtDx) {
+		return 0, 0, false
+	}
+	t0, ok0 := s.linearFastT(Point{(float64(x0) + 0.5) / scale, py})
+	if !ok0 {
+		return 0, 0, false
+	}
+	if width > 1 {
+		t1, ok1 := s.linearFastT(Point{(float64(x0+width-1) + 0.5) / scale, py})
+		if !ok1 {
+			return 0, 0, false
+		}
+		est := t0 + float64(float64(width-1)*dtDx)
+		tol := 1e-12 * max(1, max(math.Abs(t0), math.Abs(t1)))
+		if !finite1(est) || math.Abs(est-t1) > tol {
+			return 0, 0, false
+		}
+	}
+	return t0, dtDx, true
+}
+
+// findStopSegment 在单位区间内定位满足lo.offset<=t<hi.offset的停靠点区间，保持与at相同的右连续查找语义
+// 入参: t 落在[0,1)内的有效渐变参数
+// 返回: gradientSampleStop 左端点, gradientSampleStop 右端点, bool 是否定位到非零宽度区间
+func (s *gradientSampler) findStopSegment(t float64) (gradientSampleStop, gradientSampleStop, bool) {
+	if s.unitStops {
+		return s.stops[0], s.stops[1], true
+	}
+	lo, hi := 0, len(s.stops)
+	if s.useBuckets {
+		bucket := int(t * gradientStopBucketCount)
+		if bucket >= gradientStopBucketCount {
+			bucket = gradientStopBucketCount - 1
+		}
+		lo, hi = int(s.bucketLo[bucket]), int(s.bucketHi[bucket])
+	}
+	i := lo
+	if hi-lo <= 8 {
+		for i < hi && s.stops[i].offset <= t {
+			i++
+		}
+	} else {
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if s.stops[mid].offset > t {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		i = lo
+	}
+	if i == 0 || i == len(s.stops) {
+		return gradientSampleStop{}, gradientSampleStop{}, false
+	}
+	return s.stops[i-1], s.stops[i], s.stops[i].offset > s.stops[i-1].offset
+}
+
+// applySpread 对线性渐变参数应用延展规则
+// 入参: t 原始渐变参数
+// 返回: float64 应用延展后的参数
+func (s *gradientSampler) applySpread(t float64) float64 {
+	switch s.spread {
+	case SpreadRepeat:
+		return t - math.Floor(t)
+	case SpreadReflect:
+		t = math.Mod(t, 2)
+		if t < 0 {
+			t += 2
+		}
+		if t > 1 {
+			t = 2 - t
+		}
+		return t
+	default:
+		return t
+	}
+}
+
 // color 创建不与采样器共享分量切片的输出颜色
 // 入参: values 非预乘RGB及停靠点alpha
 // 返回: Color 插值空间颜色，不带原词法或ICC引用
@@ -3184,6 +3309,216 @@ func (s *imageSampler) axisVisMask(outCoord, samples int, scale, a, e, origin, s
 		}
 	}
 	return mask, nil
+}
+
+// axisVisMaskFiltered 计算轴对齐单轴在开启或关闭滤波时的子像素可见性位掩模
+// 入参: outCoord 输出像素坐标, samples 线性采样倍率, scale 子像素缩放倍率, a 逆变换线性项, e 逆变换平移项, origin 视口起点, size 视口长度, vbOrigin 视图框起点, vbSize 视图框长度, dpiScale 物理DPI缩放因子, maxPix 源图像轴像素上限, filtered 该轴是否启用均值滤波, flip 是否交替镜像
+// 返回: uint8 低samples位可见性掩模, error 坐标或相位溢出错误
+func (s *imageSampler) axisVisMaskFiltered(outCoord, samples int, scale, a, e, origin, size, vbOrigin, vbSize, dpiScale, maxPix float64, filtered, flip bool) (uint8, error) {
+	if !filtered {
+		return s.axisVisMask(outCoord, samples, scale, a, e, origin, size, vbOrigin, vbSize, dpiScale, maxPix, flip)
+	}
+	fullMask := uint8((1 << uint(samples)) - 1)
+	if s.tile != TileNone {
+		if !finite1(vbOrigin * dpiScale) {
+			return 0, fmt.Errorf("%w: image source coordinates", ErrLimit)
+		}
+		return fullMask, nil
+	}
+	if size == 0 {
+		return 0, nil
+	}
+	sub0 := (float64(outCoord*samples) + 0.5) / scale
+	sub1 := (float64(outCoord*samples+samples-1) + 0.5) / scale
+	v0 := a*sub0 + e
+	v1 := a*sub1 + e
+	hi := origin + size
+	if finite2(v0, v1) {
+		if v0 >= origin && v0 < hi && v1 >= origin && v1 < hi {
+			if !finite1(vbOrigin * dpiScale) {
+				return 0, fmt.Errorf("%w: image source coordinates", ErrLimit)
+			}
+			return fullMask, nil
+		}
+		if (v0 < origin && v1 < origin) || (v0 >= hi && v1 >= hi) {
+			return 0, nil
+		}
+	}
+	var mask uint8
+	for k := range samples {
+		p := (float64(outCoord*samples+k) + 0.5) / scale
+		v := a*p + e
+		if v >= origin && v < hi {
+			mask |= 1 << uint(k)
+		}
+	}
+	if mask != 0 && !finite1(vbOrigin*dpiScale) {
+		return 0, fmt.Errorf("%w: image source coordinates", ErrLimit)
+	}
+	return mask, nil
+}
+
+// filteredModulatedColor 读取滤波缓存均值并施加画刷不透明度调制
+// 入参: srcPoint 像素中心映射后的源图像坐标
+// 返回: renderColor 已调制的预乘颜色, error 缓存构建或颜色错误
+func (s *imageSampler) filteredModulatedColor(srcPoint Point) (renderColor, error) {
+	c, err := s.filteredColor(srcPoint)
+	if err != nil {
+		return renderColor{}, err
+	}
+	if s.space == renderSRGB && s.opacity == 1 && (c.a > 0 || c == (renderColor{})) {
+		return c, nil
+	}
+	return renderColorModulate(c, s.opacity, 1)
+}
+
+// sampleFilteredOutputPixelRotated 对旋转或错切滤波图像的单个输出像素判定掩模内可见子像素并仅采样一次中心颜色
+// 入参: outX 输出像素横坐标, outY 输出像素纵坐标, samples 线性采样倍率, scale 子像素缩放倍率, cellMask 当前输出像素的覆盖子像素位图
+// 返回: renderColor 输出像素中心滤波颜色, uint64 覆盖与可见子像素交集位图, error 坐标、相位或颜色错误
+func (s *imageSampler) sampleFilteredOutputPixelRotated(outX, outY, samples int, scale float64, cellMask uint64) (renderColor, uint64, error) {
+	if cellMask == 0 {
+		return renderColor{}, 0, nil
+	}
+	var fullMask uint64
+	if samples == 8 {
+		fullMask = ^uint64(0)
+	} else {
+		fullMask = (uint64(1) << uint(samples*samples)) - 1
+	}
+	var bm uint64
+	fastResolved := false
+	if cellMask == fullMask && s.tile == TileNone {
+		if (!s.filterX || s.viewport.Width != 0) && (!s.filterY || s.viewport.Height != 0) {
+			px0 := (float64(outX*samples) + 0.5) / scale
+			px1 := (float64(outX*samples+samples-1) + 0.5) / scale
+			py0 := (float64(outY*samples) + 0.5) / scale
+			py1 := (float64(outY*samples+samples-1) + 0.5) / scale
+			corners := [4]Point{{px0, py0}, {px1, py0}, {px0, py1}, {px1, py1}}
+			allIn := true
+			allXLo, allXHi, allYLo, allYHi := true, true, true, true
+			allInVP := true
+			allSrcXLo, allSrcXHi, allSrcYLo, allSrcYHi := true, true, true, true
+			vx0, vx1 := s.viewport.X, s.viewport.X+s.viewport.Width
+			vy0, vy1 := s.viewport.Y, s.viewport.Y+s.viewport.Height
+			cornersOK := true
+			for _, pt := range corners {
+				tp := s.inverse.Transform(pt)
+				if !finite2(tp.X, tp.Y) {
+					cornersOK = false
+					break
+				}
+				if tp.X >= vx0 {
+					allXLo = false
+				}
+				if tp.X < vx1 {
+					allXHi = false
+				}
+				if tp.Y >= vy0 {
+					allYLo = false
+				}
+				if tp.Y < vy1 {
+					allYHi = false
+				}
+				inX := tp.X >= vx0 && tp.X < vx1
+				inY := tp.Y >= vy0 && tp.Y < vy1
+				if !inX || !inY {
+					allIn = false
+					allInVP = false
+					continue
+				}
+				var srcX, srcY float64
+				if s.filterX {
+					srcX = s.viewbox.X * s.dpiScaleX
+				} else {
+					u := (tp.X - s.viewport.X) / s.viewport.Width
+					if !finite1(u) {
+						cornersOK = false
+						break
+					}
+					srcX = (s.viewbox.X + u*s.viewbox.Width) * s.dpiScaleX
+				}
+				if s.filterY {
+					srcY = s.viewbox.Y * s.dpiScaleY
+				} else {
+					v := (tp.Y - s.viewport.Y) / s.viewport.Height
+					if !finite1(v) {
+						cornersOK = false
+						break
+					}
+					srcY = (s.viewbox.Y + v*s.viewbox.Height) * s.dpiScaleY
+				}
+				if !finite2(srcX, srcY) {
+					cornersOK = false
+					break
+				}
+				if !s.filterX {
+					if srcX >= 0 {
+						allSrcXLo = false
+					}
+					if srcX < s.dxF {
+						allSrcXHi = false
+					}
+					if srcX < 0 || srcX >= s.dxF {
+						allIn = false
+					}
+				}
+				if !s.filterY {
+					if srcY >= 0 {
+						allSrcYLo = false
+					}
+					if srcY < s.dyF {
+						allSrcYHi = false
+					}
+					if srcY < 0 || srcY >= s.dyF {
+						allIn = false
+					}
+				}
+			}
+			if cornersOK {
+				if allIn {
+					bm = fullMask
+					fastResolved = true
+				} else if allXLo || allXHi || allYLo || allYHi || allInVP && ((!s.filterX && (allSrcXLo || allSrcXHi)) || (!s.filterY && (allSrcYLo || allSrcYHi))) {
+					return renderColor{}, 0, nil
+				}
+			}
+		} else {
+			return renderColor{}, 0, nil
+		}
+	}
+	if !fastResolved {
+		shift := uint(bits.TrailingZeros(uint(samples)))
+		subMask := samples - 1
+		m := cellMask
+		for m != 0 {
+			idx := bits.TrailingZeros64(m)
+			m &= m - 1
+			sx := idx & subMask
+			sy := idx >> shift
+			px := (float64(outX*samples+sx) + 0.5) / scale
+			py := (float64(outY*samples+sy) + 0.5) / scale
+			p, visible, err := s.coordinate(Point{px, py}, true)
+			if err != nil {
+				return renderColor{}, 0, err
+			}
+			if visible && (s.filterX || p.X >= 0 && p.X < s.dxF) && (s.filterY || p.Y >= 0 && p.Y < s.dyF) {
+				bm |= uint64(1) << uint(idx)
+			}
+		}
+	}
+	if bm == 0 {
+		return renderColor{}, 0, nil
+	}
+	center := Point{float64(outX) + 0.5, float64(outY) + 0.5}
+	pCenter, _, err := s.coordinate(center, false)
+	if err != nil {
+		return renderColor{}, 0, err
+	}
+	fg, err := s.filteredModulatedColor(pCenter)
+	if err != nil {
+		return renderColor{}, 0, err
+	}
+	return fg, bm, nil
 }
 
 // directRowPixel 从直接源像素行切片读取单个像素的预乘sRGB颜色，逐比特等价于pixelColorWithCache
@@ -4196,7 +4531,7 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 		releaseSceneWorker(worker)
 		if drawErr != nil {
 			r.releaseLive(total)
-			if drawErr == context.Canceled || drawErr == context.DeadlineExceeded {
+			if errors.Is(drawErr, context.Canceled) || errors.Is(drawErr, context.DeadlineExceeded) {
 				return nil, false, drawErr
 			}
 			return nil, false, nil
@@ -4263,7 +4598,7 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 			col, err := r.sampleNode(s.node, p, c, nil)
 			if err != nil {
 				r.releaseLive(total)
-				if err == context.Canceled || err == context.DeadlineExceeded {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return nil, false, err
 				}
 				return nil, false, nil
