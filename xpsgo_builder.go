@@ -370,7 +370,7 @@ func NewImageCMYK16(r image.Rectangle) *ImageCMYK16 {
 	}
 	w, h := r.Dx(), r.Dy()
 	if uint64(w) > uint64(^uint(0)>>1)/8 || uint64(w)*8 > uint64(^uint(0)>>1)/uint64(h) {
-		panic("xpsgo: NewImageCMYK16 rectangle too huge")
+		panic("NewImageCMYK16 rectangle too huge")
 	}
 	stride := 8 * w
 	return &ImageCMYK16{Pix: make([]uint8, stride*h), Stride: stride, Rect: r}

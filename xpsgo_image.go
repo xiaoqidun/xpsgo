@@ -444,6 +444,10 @@ func rasterImageDecodeError(err error) error {
 	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrLimit) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
+	var pngUnsupported png.UnsupportedError
+	if errors.As(err, &pngUnsupported) && string(pngUnsupported) == "dimension overflow" {
+		return fmt.Errorf("%w: image decode: %w", ErrLimit, err)
+	}
 	var unsupported jpeg.UnsupportedError
 	if errors.As(err, &unsupported) {
 		return fmt.Errorf("%w: image decode: %w", ErrUnsupported, err)

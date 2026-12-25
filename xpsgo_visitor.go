@@ -75,7 +75,7 @@ const (
 )
 
 // ErrSkipGroup 指示SceneVisitor.EnterGroup跳过当前隔离组的后代遍历及对应LeaveGroup回调并继续同级后续元素
-var ErrSkipGroup = errors.New("xpsgo: skip group")
+var ErrSkipGroup = errors.New("skip group")
 
 // WalkGroupKind 表示场景遍历器进入或离开的隔离组类别
 type WalkGroupKind uint8

@@ -31,7 +31,7 @@ const (
 )
 
 // errCacheSingleflightPanicked 表示共享缓存singleflight执行者发生panic导致并发加载中止
-var errCacheSingleflightPanicked = errors.New("xpsgo: cache singleflight panicked")
+var errCacheSingleflightPanicked = errors.New("cache singleflight panicked")
 
 // readerImageKey 按规范小写部件键与宽松恢复标志区分跨页共享解码图像
 type readerImageKey struct {

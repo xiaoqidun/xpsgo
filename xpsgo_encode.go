@@ -4890,18 +4890,6 @@ func (p *pageEncoder) glyphs(node *xmlElement, value *Glyphs, depth int) error {
 	return nil
 }
 
-// glyphIndices 保留簇前缀及各个度量的省略状态，按最终模式编码实数，不将省略的度量补为零
-// 入参: values 字形簇, depth 所属节点深度
-// 返回: string Indices属性, error 簇结构或预算错误
-func (p *pageEncoder) glyphIndices(values []GlyphCluster, depth int) (string, error) {
-	var err error
-	p.scratch, err = appendGlyphIndices(p.scratch[:0], values, depth, p.getStepFn(), p.limits.MaxPartBytes-p.bytes)
-	if err != nil {
-		return "", err
-	}
-	return string(p.scratch), nil
-}
-
 // geometryWithMode 按可选缩写判定编码PathGeometry节点，避免非紧凑路径在属性预检后重复消耗预算
 // 入参: value 几何模型, depth 几何节点深度, allowAbbreviated 是否检查并允许紧凑Figures缩写
 // 返回: *xmlElement 几何节点, error 模型或预算错误

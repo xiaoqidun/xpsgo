@@ -293,7 +293,7 @@ type imageSampler struct {
 	filter         *imageBrushFilter
 	filterErr      error
 	filterReady    atomic.Bool
-	filterWork     uint64
+	filterWork     atomic.Uint64
 	lastPoint      Point
 	lastColor      renderColor
 	lastValid      bool
@@ -4199,11 +4199,11 @@ func (s *imageSampler) pixelColorWithCache(x, y int, jxrCache *jxrRowCache) (ren
 func (s *imageSampler) imageFilterCharge(amount uint64) error {
 	if amount > 0 {
 		for {
-			cur := atomic.LoadUint64(&s.filterWork)
+			cur := s.filterWork.Load()
 			if amount > imageBrushFilterMaxWork-cur {
 				return fmt.Errorf("%w: image brush filter work", ErrLimit)
 			}
-			if atomic.CompareAndSwapUint64(&s.filterWork, cur, cur+amount) {
+			if s.filterWork.CompareAndSwap(cur, cur+amount) {
 				break
 			}
 		}
