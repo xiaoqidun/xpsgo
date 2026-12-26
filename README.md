@@ -2,9 +2,15 @@
 首个原生、全平台、纯 Go 语言高性能 XPS 引擎
 
 # 实施标准
-- 文档标准：XPS 1.0（.xps）、OpenXPS（.oxps）
-- 图像格式：PNG、JPEG、TIFF、JPEG XR（.wdp、.jxr）
+- 文档标准：XPS 1.0、ECMA-388（MCE）
+- 文档格式：XPS（.xps）、OpenXPS（.oxps）
+- 容器标准：OPC（ECMA-376 Part 2）
+- 图像格式：PNG、JPEG、TIFF、[JPEG XR](https://github.com/xiaoqidun/jxrgo)（.wdp、.jxr）
+- 色彩空间：sRGB、scRGB、ContextColor（ICC Profile）
 - 字体格式：TrueType（.ttf、.ttc）、CFF1（.otf）、混淆字体（.odttf）
+- 数字签名：XML-DSig 签名验签（C14N 1.0/1.1、Exclusive C14N、OPC Relationships Transform）
+- 信任校验：X.509 证书链
+- 打印标准：Print Schema（PrintTicket、PrintCapabilities、PrintDeviceCapabilities）
 
 # 安装指南
 ```shell
