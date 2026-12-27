@@ -121,7 +121,7 @@ var (
 
 // PrintRenderOptions 设置单页或拼版纸面的打印绘制、水印、签名、色彩与加载预算，默认白色背景且Render.Transform须为nil
 // Print用于单页打印入口；Transform在DPI缩放前应用于介质输出，MaxPages、MaxPageBytes、MaxResourceBytes与MaxXMLNodes用于拼版纸面入口
-// MaxPages默认4096，MaxPageBytes与MaxResourceBytes默认64MiB，MaxXMLNodes零值采用阅读器上限
+// MaxPages默认65536，MaxPageBytes与MaxResourceBytes默认64MiB，MaxXMLNodes零值采用阅读器上限，有符号预算字段负值表示不限制（仅保留平台切片可寻址防溢出检查）
 type PrintRenderOptions struct {
 	Print            PrintLayoutOptions
 	Render           RenderOptions
@@ -137,13 +137,16 @@ type PrintRenderOptions struct {
 
 // printSideXMLLoader 保存单次纸面绘制的XML预算及只读字典树，不与其他调用共享可变状态
 type printSideXMLLoader struct {
-	reader        *Reader
-	context       context.Context
-	pageBytes     int64
-	resourceBytes int64
-	totalBytes    int64
-	nodes         int
-	dictionaries  map[string]*xmlElement
+	reader                 *Reader
+	context                context.Context
+	pageBytes              int64
+	resourceBytes          int64
+	totalBytes             int64
+	nodes                  int
+	unlimitedPageBytes     bool
+	unlimitedResourceBytes bool
+	unlimitedNodes         bool
+	dictionaries           map[string]*xmlElement
 }
 
 // PrintWatermarkLayout 保存水印在源页坐标系中的定位矩阵、真实墨迹包围盒、字号、字形定位与合并矢量轮廓
@@ -361,9 +364,9 @@ func DefaultPrintRenderOptions() PrintRenderOptions {
 	return PrintRenderOptions{
 		Print:            PrintLayoutOptions{Settings: DefaultPrintSettingsOptions()},
 		Render:           render,
-		MaxPages:         4096,
-		MaxPageBytes:     64 << 20,
-		MaxResourceBytes: 64 << 20,
+		MaxPages:         printRenderDefaultMaxPages,
+		MaxPageBytes:     printRenderDefaultMaxPageBytes,
+		MaxResourceBytes: printRenderDefaultMaxResourceBytes,
 		MaxXMLNodes:      limits.MaxXMLNodes,
 	}
 }
@@ -1325,7 +1328,11 @@ func (l *printSideXMLLoader) scenePart(part string, budget *printSideGeometryBud
 	if err != nil {
 		return nil, err
 	}
-	page.resources, err = parseResourceGraphContext(part, root, r.format, r.limits, l.dictionary, l.context)
+	graphLimits := r.limits
+	if l.unlimitedNodes {
+		graphLimits.MaxXMLNodes = l.nodes
+	}
+	page.resources, err = parseResourceGraphContext(part, root, r.format, graphLimits, l.dictionary, l.context)
 	if err != nil {
 		return nil, err
 	}
@@ -1389,12 +1396,22 @@ func (l *printSideXMLLoader) read(part string, dictionary bool) (*xmlElement, er
 		return nil, err
 	}
 	remaining := l.pageBytes
+	unlimitedBytes := l.unlimitedPageBytes
 	if dictionary {
 		remaining = l.resourceBytes
+		unlimitedBytes = l.unlimitedResourceBytes
 	}
 	limits := l.reader.limits
-	limits.MaxPartBytes = min(limits.MaxPartBytes, remaining, l.totalBytes)
-	limits.MaxXMLNodes = min(limits.MaxXMLNodes, l.nodes)
+	if unlimitedBytes {
+		limits.MaxPartBytes = min(remaining, renderUnlimitedBytes)
+	} else {
+		limits.MaxPartBytes = min(limits.MaxPartBytes, remaining, l.totalBytes)
+	}
+	if l.unlimitedNodes {
+		limits.MaxXMLNodes = l.nodes
+	} else {
+		limits.MaxXMLNodes = min(limits.MaxXMLNodes, l.nodes)
+	}
 	if limits.MaxPartBytes < 1 || limits.MaxXMLNodes < 1 || size > uint64(limits.MaxPartBytes) {
 		return nil, &PartError{Part: canonical, Err: fmt.Errorf("%w: print side XML capacity", ErrLimit)}
 	}
@@ -1409,7 +1426,9 @@ func (l *printSideXMLLoader) read(part string, dictionary bool) (*xmlElement, er
 		return nil, err
 	}
 	l.nodes -= nodes
-	l.totalBytes -= int64(size)
+	if !unlimitedBytes {
+		l.totalBytes -= int64(size)
+	}
 	if dictionary {
 		l.resourceBytes -= int64(size)
 	} else {
@@ -2828,6 +2847,8 @@ func (c *printColorRuntime) image(brush *Brush, transform Matrix, alphaOnly bool
 		if err != nil {
 			return nil, err
 		}
+		sampler.ctx = normalizeContext(c.renderer.options.context)
+		sampler.filterMaxWork, sampler.filterMaxCache = deriveImageFilterLimits(c.renderer.options)
 		sampler.charge, sampler.reserve, sampler.release = c.renderer.charge, c.renderer.reservePixels, c.renderer.releaseLive
 		if sampler.filterX || sampler.filterY {
 			c.renderer.hasFiltered = true
@@ -2911,6 +2932,8 @@ func (c *printColorRuntime) image(brush *Brush, transform Matrix, alphaOnly bool
 	if err != nil {
 		return nil, err
 	}
+	sampler.ctx = normalizeContext(c.renderer.options.context)
+	sampler.filterMaxWork, sampler.filterMaxCache = deriveImageFilterLimits(c.renderer.options)
 	sampler.charge, sampler.reserve, sampler.release = c.renderer.charge, c.renderer.reservePixels, c.renderer.releaseLive
 	if sampler.filterX || sampler.filterY {
 		c.renderer.hasFiltered = true
@@ -3402,7 +3425,9 @@ func (p *printImageSampler) buildFilter() (*printImageFilter, error) {
 	if nx == 0 || ny == 0 {
 		first, count = 0, 1
 	}
-	if count > imageBrushFilterMaxCache || ny != 0 && nx > imageBrushFilterMaxWork/ny {
+	maxWork := s.effectiveFilterMaxWork()
+	maxCache := s.effectiveFilterMaxCache()
+	if count > maxCache || ny != 0 && nx > maxWork/ny {
 		return nil, fmt.Errorf("%w: image brush filter cache", ErrLimit)
 	}
 	if err := s.imageFilterCharge(nx*ny + uint64(count)*4); err != nil {

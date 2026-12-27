@@ -886,50 +886,6 @@ func strokeOutlineDirection(p, q Point) Point {
 	return Point{x / norm, y / norm}
 }
 
-// polygon 将局部凸多边形统一为正向绕序，再应用设备变换并添加闭合边
-// 入参: center 局部锚点, points 缩放前的相对顶点，允许重复及共线顶点, scale 非负局部缩放
-// 返回: error 数值表示或边数预算错误
-func (b *strokeOutlineBuilder) polygon(center Point, points []Point, scale float64) error {
-	for _, p := range points {
-		if !finite2(p.X, p.Y) {
-			return fmt.Errorf("%w: stroke outline coordinate overflow", ErrLimit)
-		}
-	}
-	sign := 0
-	for i := 1; i+1 < len(points); i++ {
-		if points[i] == points[0] || points[i+1] == points[0] {
-			continue
-		}
-		sign = strokeOutlineTriangleSign([3]Point{points[0], points[i], points[i+1]})
-		if sign != 0 {
-			break
-		}
-	}
-	if sign == 0 {
-		return nil
-	}
-	first, err := b.outlinePoint(center, points[0], scale)
-	if err != nil {
-		return err
-	}
-	previous := first
-	for j := 1; j < len(points); j++ {
-		i := j
-		if sign < 0 {
-			i = len(points) - j
-		}
-		next, err := b.outlinePoint(center, points[i], scale)
-		if err != nil {
-			return err
-		}
-		if err := b.fill.edge(previous, next); err != nil {
-			return err
-		}
-		previous = next
-	}
-	return b.fill.edge(previous, first)
-}
-
 // strokeOutlineTriangleSign 判定有限设备坐标三角形的绕向，近共线或溢出时精确计算
 // 入参: points 三角形顶点
 // 返回: int 正向为1，反向为负1，共线为0
@@ -971,377 +927,12 @@ func strokeOutlineTriangleSign(points [3]Point) int {
 	return left.Cmp(right)
 }
 
-// round 添加正向参数角不大于半周的圆扇区，圆弧在设备空间受误差及细分预算约束
-// 入参: center 局部圆心, from 单位起始半径, to 单位终止半径
-// 返回: error 数值表示或预算错误
-func (b *strokeOutlineBuilder) round(center, from, to Point) error {
-	if !(finite6(center.X, center.Y, from.X, from.Y, to.X, to.Y) && finite1(b.radius)) || from == (Point{}) || to == (Point{}) || b.radius < 0 {
-		return fmt.Errorf("%w: stroke round parameters", ErrInvalid)
-	}
-	turn := 0
-	if from != to && from != (Point{-to.X, -to.Y}) {
-		turn = strokeOutlineTriangleSign([3]Point{{}, from, to})
-	}
-	if turn < 0 {
-		return fmt.Errorf("%w: stroke round exceeds half turn", ErrInvalid)
-	}
-	if turn == 0 && (from.X != 0 && math.Signbit(from.X) == math.Signbit(to.X) || from.X == 0 && math.Signbit(from.Y) == math.Signbit(to.Y)) {
-		return nil
-	}
-	c, err := b.outlinePoint(center, Point{}, 1)
-	if err != nil {
-		return err
-	}
-	first, err := b.outlinePoint(center, from, b.radius)
-	if err != nil {
-		return err
-	}
-	last, err := b.outlinePoint(center, to, b.radius)
-	if err != nil {
-		return err
-	}
-	points, splits, ok, err := strokeRoundPoints(strokeMiterInterval{}, b, center, from, to, first, last, turn == 0)
-	for precision := uint(128); !ok && err == nil && precision <= 4096; precision *= 2 {
-		points, splits, ok, err = strokeRoundPoints(strokeMiterWide{precision: precision}, b, center, from, to, first, last, turn == 0)
-	}
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("%w: stroke round coordinate precision exceeds tolerance", ErrLimit)
-	}
-	b.fill.splits += splits
-	previous := c
-	for _, point := range points {
-		if err := b.fill.edge(previous, point); err != nil {
-			return err
-		}
-		previous = point
-	}
-	return b.fill.edge(previous, c)
-}
-
-// cap 构造半方形、半圆或等高三角形描边端帽
-// 入参: p 端点, outward 向路径外侧的单位切向, cap 端帽枚举
-// 返回: error 数值表示或预算错误
-func (b *strokeOutlineBuilder) cap(p, outward Point, cap LineCap) error {
-	n := Point{outward.Y, -outward.X}
-	switch cap {
-	case LineCapFlat:
-		return nil
-	case LineCapRound:
-		return b.round(p, n, Point{-n.X, -n.Y})
-	case LineCapSquare, LineCapTriangle:
-		var vertices [4]Point
-		right, err := b.outlinePoint(p, n, b.radius)
-		if err != nil {
-			return err
-		}
-		left, err := b.outlinePoint(p, Point{-n.X, -n.Y}, b.radius)
-		if err != nil {
-			return err
-		}
-		vertices[0] = right
-		if cap == LineCapTriangle {
-			vertices[1], err = b.outlinePoint(p, outward, b.radius)
-			vertices[2] = left
-			if err != nil {
-				return err
-			}
-			return b.devicePolygon(vertices[:3])
-		}
-		vertices[1], err = b.outlineCombination(p, n, outward, b.radius)
-		if err != nil {
-			return err
-		}
-		vertices[2], err = b.outlineCombination(p, Point{-n.X, -n.Y}, outward, b.radius)
-		if err != nil {
-			return err
-		}
-		vertices[3] = left
-		return b.devicePolygon(vertices[:])
-	}
-	return fmt.Errorf("%w: stroke cap", ErrInvalid)
-}
-
-// join 补齐路径外角连接，Miter超限时在角平分线法向平面裁剪
-// 入参: p 连接点, incoming 入射单位方向, outgoing 出射单位方向, join 连接枚举, limit 有效尖角限制
-// 返回: error 数值表示或预算错误
-func (b *strokeOutlineBuilder) join(p, incoming, outgoing Point, join LineJoin, limit float64) error {
-	if join == LineJoinMiter {
-		return b.miter(p, incoming, outgoing, limit)
-	}
-	cross := strokeOutlineTriangleSign([3]Point{{}, incoming, outgoing})
-	dot := incoming.X*outgoing.X + incoming.Y*outgoing.Y
-	if cross == 0 && dot >= 0 {
-		return nil
-	}
-	n1, n2 := Point{incoming.Y, -incoming.X}, Point{outgoing.Y, -outgoing.X}
-	if cross < 0 {
-		n1, n2 = Point{-n1.X, -n1.Y}, Point{-n2.X, -n2.Y}
-	}
-	if join == LineJoinRound {
-		if cross < 0 {
-			n1, n2 = n2, n1
-		}
-		return b.round(p, n1, n2)
-	}
-	if join == LineJoinBevel {
-		return b.polygon(p, []Point{{}, n1, n2}, b.radius)
-	}
-	return fmt.Errorf("%w: stroke join", ErrInvalid)
-}
-
-// outlinePoint 在设备空间检查缩放偏移与锚点的总舍入误差，极端抵消时直接计算精确仿射式
-// 入参: center 描边空间锚点, offset 未缩放偏移, scale 偏移比例
-// 返回: Point 设备坐标, error 无法满足坐标误差预算的错误
-func (b *strokeOutlineBuilder) outlinePoint(center, offset Point, scale float64) (Point, error) {
-	return b.outlineCombination(center, offset, Point{}, scale)
-}
-
-// outlineCombination 保留两个方向分量之和与半宽乘积的完整仿射表达式，避免端帽角点预舍入
-// 入参: center 描边空间锚点, offset 第一偏移, extra 第二偏移, scale 公共比例
-// 返回: Point 设备坐标, error 表示范围或数值精度错误
-func (b *strokeOutlineBuilder) outlineCombination(center, offset, extra Point, scale float64) (Point, error) {
-	m := b.transform
-	var result Point
-	combined := Point{offset.X + extra.X, offset.Y + extra.Y}
-	sx, sy := combined.X*scale, combined.Y*scale
-	underflow := scale != 0 && (combined.X != 0 && math.Abs(sx) < 0x1p-1022 || combined.Y != 0 && math.Abs(sy) < 0x1p-1022)
-	tolQuarter := b.fill.tolerance / 4
-	absScale := math.Abs(scale)
-	absX := math.Abs(center.X) + (math.Abs(offset.X)+math.Abs(extra.X))*absScale
-	absY := math.Abs(center.Y) + (math.Abs(offset.Y)+math.Abs(extra.Y))*absScale
-	fastReady := !underflow && finite4(sx, sy, absX, absY) && absX <= 0x1p900 && absY <= 0x1p900
-	intervalInit := false
-	var x, y strokeMiterInterval
-	for axis := 0; axis < 2; axis++ {
-		a, c, e := m.A, m.C, m.E
-		if axis == 1 {
-			a, c, e = m.B, m.D, m.F
-		}
-		anchor := geometryLinearCombination(e, a, center.X, c, center.Y)
-		value := math.NaN()
-		if finite3(anchor, sx, sy) {
-			value = geometryLinearCombination(anchor, a, sx, c, sy)
-		}
-		accepted := false
-		if fastReady && finite1(value) {
-			mag := math.Abs(e) + math.Abs(a)*absX + math.Abs(c)*absY
-			if finite1(mag) && mag <= 0x1p900 && mag*0x1p-46+0x1p-900 <= tolQuarter {
-				accepted = true
-			}
-		}
-		if !accepted {
-			if !intervalInit {
-				constant := strokeMiterInterval{}.constant
-				x = constant(center.X).add(constant(offset.X).add(constant(extra.X)).mul(constant(scale)))
-				y = constant(center.Y).add(constant(offset.Y).add(constant(extra.Y)).mul(constant(scale)))
-				intervalInit = true
-			}
-			constant := strokeMiterInterval{}.constant
-			interval := x.mul(constant(a)).add(y.mul(constant(c))).add(constant(e))
-			bound := math.Nextafter(max(value-interval.low, interval.high-value), math.Inf(1))
-			if underflow || !finite2(value, bound) || bound > tolQuarter {
-				xo := new(big.Rat).Add(new(big.Rat).SetFloat64(offset.X), new(big.Rat).SetFloat64(extra.X))
-				yo := new(big.Rat).Add(new(big.Rat).SetFloat64(offset.Y), new(big.Rat).SetFloat64(extra.Y))
-				xr := new(big.Rat).Add(new(big.Rat).SetFloat64(center.X), xo.Mul(xo, new(big.Rat).SetFloat64(scale)))
-				yr := new(big.Rat).Add(new(big.Rat).SetFloat64(center.Y), yo.Mul(yo, new(big.Rat).SetFloat64(scale)))
-				xr.Mul(xr, new(big.Rat).SetFloat64(a))
-				yr.Mul(yr, new(big.Rat).SetFloat64(c))
-				xr.Add(xr, yr).Add(xr, new(big.Rat).SetFloat64(e))
-				value, _ = xr.Float64()
-				if !finite1(value) {
-					return Point{}, fmt.Errorf("%w: stroke outline coordinate overflow", ErrLimit)
-				}
-				xr.Sub(xr, new(big.Rat).SetFloat64(value)).Abs(xr)
-				if xr.Cmp(new(big.Rat).SetFloat64(tolQuarter)) > 0 {
-					return Point{}, fmt.Errorf("%w: stroke outline coordinate precision exceeds tolerance", ErrLimit)
-				}
-			}
-		}
-		if axis == 0 {
-			result.X = value
-		} else {
-			result.Y = value
-		}
-	}
-	return result, nil
-}
-
-// devicePolygon 将已验证的设备多边形顶点按变换绕向加入统一覆盖，不再次变换坐标
-// 入参: points 设备空间凸多边形顶点
-// 返回: error 边数预算错误
-func (b *strokeOutlineBuilder) devicePolygon(points []Point) error {
-	orientation := geometryMatrixOrientation(b.transform)
-	sign := 0
-	for i := 1; i+1 < len(points) && sign == 0; i++ {
-		sign = strokeOutlineTriangleSign([3]Point{points[0], points[i], points[i+1]})
-	}
-	if sign == 0 || orientation == 0 {
-		return nil
-	}
-	previous := points[0]
-	for j := 1; j < len(points); j++ {
-		i := j
-		if sign != orientation {
-			i = len(points) - j
-		}
-		if err := b.fill.edge(previous, points[i]); err != nil {
-			return err
-		}
-		previous = points[i]
-	}
-	return b.fill.edge(previous, points[0])
-}
-
-// atLeast 检查浮点区间下界是否达到指定阈值
-// 入参: value 阈值
-// 返回: bool 是否可以证明不小于阈值
-func (v strokeMiterInterval) atLeast(value float64) bool {
-	return v.low >= value
-}
-
-// upperAbs 提取浮点区间绝对值的可靠上界
-// 返回: float64 绝对值上界，无效区间返回正无穷
-func (v strokeMiterInterval) upperAbs() float64 {
-	if math.IsNaN(v.low) || math.IsNaN(v.high) {
-		return math.Inf(1)
-	}
-	return max(math.Abs(v.low), math.Abs(v.high))
-}
-
-// near 检查共享截面坐标相对完整浮点区间的误差
-// 入参: value 既有设备坐标, tolerance 坐标轴误差预算
-// 返回: bool 是否获得误差证书
-func (v strokeMiterInterval) near(value, tolerance float64) bool {
-	bound := math.Nextafter(max(value-v.low, v.high-value), math.Inf(1))
-	return finite4(v.low, v.high, value, bound) && bound <= tolerance
-}
-
-// atLeast 检查高精度区间下界是否达到指定阈值
-// 入参: value 阈值
-// 返回: bool 是否可以证明不小于阈值
-func (v strokeMiterWide) atLeast(value float64) bool {
-	return v.low != nil && v.low.Cmp(new(big.Float).SetFloat64(value)) >= 0
-}
-
-// upperAbs 向上舍入高精度区间绝对值上界
-// 返回: float64 绝对值上界，无效或超范围区间返回正无穷
-func (v strokeMiterWide) upperAbs() float64 {
-	if v.low == nil {
-		return math.Inf(1)
-	}
-	lo, hi := new(big.Float).Abs(v.low), new(big.Float).Abs(v.high)
-	if lo.Cmp(hi) > 0 {
-		hi = lo
-	}
-	value, accuracy := hi.Float64()
-	if accuracy == big.Below {
-		value = math.Nextafter(value, math.Inf(1))
-	}
-	return value
-}
-
-// near 检查共享截面坐标相对完整高精度区间的误差
-// 入参: value 既有设备坐标, tolerance 坐标轴误差预算
-// 返回: bool 是否获得误差证书
-func (v strokeMiterWide) near(value, tolerance float64) bool {
-	if v.low == nil || !finite1(value) {
-		return false
-	}
-	x := new(big.Float).SetFloat64(value)
-	e0 := v.operation(x, new(big.Float).Neg(v.low), big.ToPositiveInf, '+')
-	e1 := v.operation(v.high, new(big.Float).Neg(x), big.ToPositiveInf, '+')
-	budget := new(big.Float).SetFloat64(tolerance)
-	return e0.Cmp(budget) <= 0 && e1.Cmp(budget) <= 0
-}
-
 // strokeRoundNormalize 以区间平方根归一化非零方向
 // 入参: vector 非零方向区间
 // 返回: [2]T 单位方向区间
 func strokeRoundNormalize[T strokeRoundNumber[T]](vector [2]T) [2]T {
 	norm := vector[0].square().add(vector[1].square()).sqrt()
 	return [2]T{vector[0].quo(norm), vector[1].quo(norm)}
-}
-
-// device 在完整设备仿射表达式末端计算圆上点或相对位移
-// 入参: vector 单位方向或相对方向区间, relative 是否忽略锚点和平移
-// 返回: [2]T 设备坐标或位移区间
-func (b *strokeRoundBuilder[T]) device(vector [2]T, relative bool) [2]T {
-	f := b.number.constant
-	m := b.source.transform
-	x, y := vector[0].mul(f(b.source.radius)), vector[1].mul(f(b.source.radius))
-	if !relative {
-		x, y = x.add(f(b.center.X)), y.add(f(b.center.Y))
-	}
-	x, y = x.mul(f(m.A)).add(y.mul(f(m.C))), x.mul(f(m.B)).add(y.mul(f(m.D)))
-	if !relative {
-		x, y = x.add(f(m.E)), y.add(f(m.F))
-	}
-	return [2]T{x, y}
-}
-
-// point 优先沿主体截面的仿射路径生成圆上点，不满足证书时采用区间中心候选
-// 入参: vector 精确单位方向区间, approximate 常规浮点单位方向候选
-// 返回: Point 设备坐标, bool 是否通过完整区间证书
-func (b *strokeRoundBuilder[T]) point(vector [2]T, approximate Point) (Point, bool) {
-	device := b.device(vector, false)
-	tolerance := b.source.fill.tolerance / 8
-	if finite2(approximate.X, approximate.Y) {
-		candidate, err := b.source.outlinePoint(b.center, approximate, b.source.radius)
-		if err == nil && device[0].near(candidate.X, tolerance) && device[1].near(candidate.Y, tolerance) {
-			return candidate, true
-		}
-	}
-	x, okX := device[0].coordinate(tolerance)
-	y, okY := device[1].coordinate(tolerance)
-	return Point{x, y}, okX && okY
-}
-
-// arc 用圆弧切线三角形到弦的设备距离上界决定是否接受叶片
-// 入参: u 单位起始方向, v 单位终止方向, approximateU 起始浮点候选, approximateV 终止浮点候选, last 共享终点坐标, depth 当前二分深度
-// 返回: bool 是否通过数值证书, error 深度或细分预算错误
-func (b *strokeRoundBuilder[T]) arc(u, v [2]T, approximateU, approximateV, last Point, depth int) (bool, error) {
-	f := b.number.constant
-	sum := [2]T{u[0].add(v[0]), u[1].add(v[1])}
-	squared := sum[0].square().add(sum[1].square())
-	if squared.atLeast(1) {
-		difference := u[0].sub(v[0]).square().add(u[1].sub(v[1]).square())
-		factor := difference.quo(squared.mul(f(2)))
-		delta := b.device([2]T{sum[0].mul(factor), sum[1].mul(factor)}, true)
-		for _, component := range delta {
-			uncertainty := component.sub(component).upperAbs()
-			if !finite1(uncertainty) || uncertainty > max(b.source.fill.tolerance/32, component.upperAbs()*0x1p-32) {
-				return false, nil
-			}
-		}
-		bound := math.Nextafter(fastHypot(delta[0].upperAbs(), delta[1].upperAbs()), math.Inf(1))
-		if bound <= b.source.fill.tolerance/2 {
-			if len(b.points) >= b.maxPoints {
-				return false, fmt.Errorf("%w: stroke round edge budget exceeded", ErrLimit)
-			}
-			b.points = append(b.points, last)
-			return true, nil
-		}
-	}
-	if depth >= 64 {
-		return false, nil
-	}
-	middle := strokeRoundNormalize(sum)
-	approximate := strokeOutlineDirection(Point{}, Point{approximateU.X + approximateV.X, approximateU.Y + approximateV.Y})
-	point, ok := b.point(middle, approximate)
-	if !ok {
-		return false, nil
-	}
-	if b.splits >= b.maxSplits {
-		return false, fmt.Errorf("%w: stroke round subdivision budget exceeded", ErrLimit)
-	}
-	b.splits++
-	if ok, err := b.arc(u, middle, approximateU, approximate, point, depth+1); !ok || err != nil {
-		return ok, err
-	}
-	return b.arc(middle, v, approximate, approximateV, last, depth+1)
 }
 
 // strokeRoundPoints 生成带端点一致性与设备误差证书的圆弧折线，半周先沿正向垂线分为两段
@@ -1400,216 +991,6 @@ func strokeRoundPoints[T strokeRoundNumber[T]](number T, source *strokeOutlineBu
 	return b.points, b.splits, true, nil
 }
 
-// constant 构造精确浮点常量区间
-// 入参: value 有限常量
-// 返回: strokeMiterInterval 单点区间
-func (v strokeMiterInterval) constant(value float64) strokeMiterInterval {
-	return strokeMiterInterval{value, value}
-}
-
-// add 向外舍入区间加法
-// 入参: w 加数
-// 返回: strokeMiterInterval 结果区间
-func (v strokeMiterInterval) add(w strokeMiterInterval) strokeMiterInterval {
-	return strokeMiterInterval{math.Nextafter(v.low+w.low, math.Inf(-1)), math.Nextafter(v.high+w.high, math.Inf(1))}
-}
-
-// sub 向外舍入区间减法
-// 入参: w 减数
-// 返回: strokeMiterInterval 结果区间
-func (v strokeMiterInterval) sub(w strokeMiterInterval) strokeMiterInterval {
-	return v.add(strokeMiterInterval{-w.high, -w.low})
-}
-
-// mul 向外舍入带符号区间乘法
-// 入参: w 乘数
-// 返回: strokeMiterInterval 结果区间
-func (v strokeMiterInterval) mul(w strokeMiterInterval) strokeMiterInterval {
-	a, b, c, d := v.low*w.low, v.low*w.high, v.high*w.low, v.high*w.high
-	return strokeMiterInterval{math.Nextafter(min(a, b, c, d), math.Inf(-1)), math.Nextafter(max(a, b, c, d), math.Inf(1))}
-}
-
-// quo 向外舍入正除数区间除法，包含零的除数留给高精度路径
-// 入参: w 正除数
-// 返回: strokeMiterInterval 结果区间
-func (v strokeMiterInterval) quo(w strokeMiterInterval) strokeMiterInterval {
-	if w.low <= 0 {
-		return strokeMiterInterval{math.NaN(), math.NaN()}
-	}
-	a, b, c, d := v.low/w.low, v.low/w.high, v.high/w.low, v.high/w.high
-	return strokeMiterInterval{math.Nextafter(min(a, b, c, d), math.Inf(-1)), math.Nextafter(max(a, b, c, d), math.Inf(1))}
-}
-
-// square 保留平方的非负范围，避免重复变量依赖产生负下界
-// 返回: strokeMiterInterval 平方区间
-func (v strokeMiterInterval) square() strokeMiterInterval {
-	a, b := v.low*v.low, v.high*v.high
-	lo := min(a, b)
-	if v.low <= 0 && v.high >= 0 {
-		lo = 0
-	}
-	return strokeMiterInterval{max(0, math.Nextafter(lo, math.Inf(-1))), math.Nextafter(max(a, b), math.Inf(1))}
-}
-
-// sqrt 向外舍入非负区间平方根
-// 返回: strokeMiterInterval 平方根区间
-func (v strokeMiterInterval) sqrt() strokeMiterInterval {
-	return strokeMiterInterval{max(0, math.Nextafter(math.Sqrt(max(0, v.low)), math.Inf(-1))), math.Nextafter(math.Sqrt(v.high), math.Inf(1))}
-}
-
-// minimum 包围两种尖角延伸长度的较小值，临界处不猜测裁切分支
-// 入参: w 另一长度区间
-// 返回: strokeMiterInterval 最小值区间
-func (v strokeMiterInterval) minimum(w strokeMiterInterval) strokeMiterInterval {
-	return strokeMiterInterval{min(v.low, w.low), min(v.high, w.high)}
-}
-
-// coordinate 仅在整个设备坐标区间满足绝对误差时接受舍入值
-// 入参: tolerance 坐标轴误差预算
-// 返回: float64 坐标, bool 是否获得有限误差证书
-func (v strokeMiterInterval) coordinate(tolerance float64) (float64, bool) {
-	value := v.low/2 + v.high/2
-	errorBound := math.Nextafter(max(value-v.low, v.high-value), math.Inf(1))
-	return value, finite4(v.low, v.high, value, errorBound) && v.low <= v.high && errorBound <= tolerance
-}
-
-// constant 在当前精度构造精确的二进制浮点常量
-// 入参: value 有限常量
-// 返回: strokeMiterWide 单点区间
-func (v strokeMiterWide) constant(value float64) strokeMiterWide {
-	x := new(big.Float).SetPrec(v.precision).SetFloat64(value)
-	return strokeMiterWide{x, x, v.precision}
-}
-
-// operation 对端点执行指定舍入方向的基本运算
-// 入参: x 左值, y 右值, mode 舍入方向, operator 运算符
-// 返回: *big.Float 运算结果
-func (v strokeMiterWide) operation(x, y *big.Float, mode big.RoundingMode, operator byte) *big.Float {
-	z := new(big.Float).SetPrec(v.precision).SetMode(mode)
-	switch operator {
-	case '+':
-		return z.Add(x, y)
-	case '*':
-		return z.Mul(x, y)
-	case '/':
-		return z.Quo(x, y)
-	default:
-		return z.Sqrt(x)
-	}
-}
-
-// add 计算向外舍入的高精度区间和
-// 入参: w 加数
-// 返回: strokeMiterWide 结果区间
-func (v strokeMiterWide) add(w strokeMiterWide) strokeMiterWide {
-	if v.low == nil || w.low == nil {
-		return strokeMiterWide{precision: v.precision}
-	}
-	return strokeMiterWide{v.operation(v.low, w.low, big.ToNegativeInf, '+'), v.operation(v.high, w.high, big.ToPositiveInf, '+'), v.precision}
-}
-
-// sub 计算向外舍入的高精度区间差
-// 入参: w 减数
-// 返回: strokeMiterWide 结果区间
-func (v strokeMiterWide) sub(w strokeMiterWide) strokeMiterWide {
-	if w.low == nil {
-		return strokeMiterWide{precision: v.precision}
-	}
-	return v.add(strokeMiterWide{new(big.Float).Neg(w.high), new(big.Float).Neg(w.low), v.precision})
-}
-
-// binary 计算乘除端点组合的向外舍入包围
-// 入参: w 右区间, operator 乘法或除法
-// 返回: strokeMiterWide 结果区间
-func (v strokeMiterWide) binary(w strokeMiterWide, operator byte) strokeMiterWide {
-	if v.low == nil || w.low == nil || operator == '/' && w.low.Sign() <= 0 {
-		return strokeMiterWide{precision: v.precision}
-	}
-	var low, high *big.Float
-	for _, x := range [2]*big.Float{v.low, v.high} {
-		for _, y := range [2]*big.Float{w.low, w.high} {
-			a, b := v.operation(x, y, big.ToNegativeInf, operator), v.operation(x, y, big.ToPositiveInf, operator)
-			if low == nil || a.Cmp(low) < 0 {
-				low = a
-			}
-			if high == nil || b.Cmp(high) > 0 {
-				high = b
-			}
-		}
-	}
-	return strokeMiterWide{low, high, v.precision}
-}
-
-// mul 计算高精度区间积
-// 入参: w 乘数
-// 返回: strokeMiterWide 结果区间
-func (v strokeMiterWide) mul(w strokeMiterWide) strokeMiterWide {
-	return v.binary(w, '*')
-}
-
-// quo 计算正除数的高精度区间商
-// 入参: w 除数
-// 返回: strokeMiterWide 结果区间
-func (v strokeMiterWide) quo(w strokeMiterWide) strokeMiterWide {
-	return v.binary(w, '/')
-}
-
-// square 计算非负高精度平方区间
-// 返回: strokeMiterWide 平方区间
-func (v strokeMiterWide) square() strokeMiterWide {
-	w := v.mul(v)
-	if w.low != nil && w.low.Sign() < 0 {
-		w.low = new(big.Float).SetPrec(v.precision)
-	}
-	return w
-}
-
-// sqrt 计算向外舍入的高精度平方根区间
-// 返回: strokeMiterWide 平方根区间
-func (v strokeMiterWide) sqrt() strokeMiterWide {
-	if v.low == nil {
-		return v
-	}
-	return strokeMiterWide{v.operation(v.low, nil, big.ToNegativeInf, 's'), v.operation(v.high, nil, big.ToPositiveInf, 's'), v.precision}
-}
-
-// minimum 包围高精度区间的最小值，避免裁切阈值附近的不稳定分支
-// 入参: w 另一长度区间
-// 返回: strokeMiterWide 最小值区间
-func (v strokeMiterWide) minimum(w strokeMiterWide) strokeMiterWide {
-	if v.low == nil || w.low == nil {
-		return strokeMiterWide{precision: v.precision}
-	}
-	lo, hi := v.low, v.high
-	if w.low.Cmp(lo) < 0 {
-		lo = w.low
-	}
-	if w.high.Cmp(hi) < 0 {
-		hi = w.high
-	}
-	return strokeMiterWide{lo, hi, v.precision}
-}
-
-// coordinate 验证最终float64坐标相对高精度区间两端的最大误差
-// 入参: tolerance 坐标轴误差预算
-// 返回: float64 坐标, bool 是否满足有限表示及绝对误差
-func (v strokeMiterWide) coordinate(tolerance float64) (float64, bool) {
-	if v.low == nil {
-		return 0, false
-	}
-	mid := new(big.Float).SetPrec(v.precision).Add(v.low, v.high)
-	mid.Quo(mid, new(big.Float).SetInt64(2))
-	value, _ := mid.Float64()
-	if !finite1(value) {
-		return 0, false
-	}
-	x := new(big.Float).SetFloat64(value)
-	e0 := v.operation(x, new(big.Float).Neg(v.low), big.ToPositiveInf, '+')
-	e1 := v.operation(v.high, new(big.Float).Neg(x), big.ToPositiveInf, '+')
-	budget := new(big.Float).SetFloat64(tolerance)
-	return value, e0.Cmp(budget) <= 0 && e1.Cmp(budget) <= 0
-}
-
 // strokeMiterCoordinates 由精确浮点射线方向归一化后计算裁切尖角，并在最终设备空间认证误差
 // 入参: number 数值区间原型, center 连接点, incoming 入射方向, outgoing 出射方向, radius 半宽, limit 尖角限制, transform 设备矩阵, tolerance 坐标轴误差, turn 精确转向符号
 // 返回: [5]Point 同一尖角的顶点, bool 是否获得全部坐标的误差证书
@@ -1649,28 +1030,6 @@ func strokeMiterCoordinates[T strokeMiterNumber[T]](number T, center, incoming, 
 		}
 	}
 	return result, true
-}
-
-// miter 以浮点区间作为常规路径，必要时有限次提升精度，裁切及设备舍入均不得静默超差
-// 入参: p 连接点, incoming 入射方向, outgoing 出射方向, limit 有效尖角限制
-// 返回: error 无法证明设备误差或边数预算不足的错误
-func (b *strokeOutlineBuilder) miter(p, incoming, outgoing Point, limit float64) error {
-	if !(finite6(p.X, p.Y, incoming.X, incoming.Y, outgoing.X, outgoing.Y) && finite2(limit, b.radius)) || incoming == (Point{}) || outgoing == (Point{}) || limit < 1 || b.radius < 0 {
-		return fmt.Errorf("%w: stroke miter parameters", ErrInvalid)
-	}
-	turn := strokeOutlineTriangleSign([3]Point{{}, incoming, outgoing})
-	if turn == 0 && (incoming.X != 0 && math.Signbit(incoming.X) == math.Signbit(outgoing.X) || incoming.X == 0 && math.Signbit(incoming.Y) == math.Signbit(outgoing.Y)) {
-		return nil
-	}
-	tolerance := b.fill.tolerance / 4
-	points, ok := strokeMiterCoordinates(strokeMiterInterval{}, p, incoming, outgoing, b.radius, limit, b.transform, tolerance, turn)
-	for precision := uint(128); !ok && precision <= 4096; precision *= 2 {
-		points, ok = strokeMiterCoordinates(strokeMiterWide{precision: precision}, p, incoming, outgoing, b.radius, limit, b.transform, tolerance, turn)
-	}
-	if !ok {
-		return fmt.Errorf("%w: stroke miter coordinate precision exceeds tolerance", ErrLimit)
-	}
-	return b.devicePolygon(points[:])
 }
 
 // pathStrokeEdgesContext 在支持取消检查与可选标称细线宽的条件下生成闭合非零规则描边边集
@@ -2458,216 +1817,6 @@ func strokePathPositionIndex(run strokePathRun, distance float64, outgoing bool)
 	return max(1, i)
 }
 
-// pathPieceContext 在支持取消检查的条件下扩展描边片段的连续轮廓带、连接与端帽
-// 入参: ctx 取消Context, piece 中心线片段及端帽, style 原始描边参数
-// 返回: error 数值、资源限制或取消错误
-func (b *strokeOutlineBuilder) pathPieceContext(ctx context.Context, piece strokePathPiece, style strokeOutlineStyle) error {
-	type strokePieceSegment struct {
-		p, q             Point
-		startDir, endDir Point
-		joinPrev         bool
-		gapPrev          bool
-		explicitStart    bool
-		explicitEnd      bool
-	}
-	segs := make([]strokePieceSegment, 0, max(0, len(piece.points)-1))
-	first, previous := -1, -1
-	for i := 1; i < len(piece.points); i++ {
-		if i&63 == 0 {
-			if err := checkContext(ctx); err != nil {
-				return err
-			}
-		}
-		p, q := piece.points[i-1], piece.points[i]
-		if p == q {
-			continue
-		}
-		direction := strokeOutlineDirection(p, q)
-		startDirection, endDirection := direction, direction
-		explicitStart, explicitEnd := false, false
-		if len(piece.directions) != 0 {
-			if piece.directions[i-1].outgoing != (Point{}) {
-				startDirection, explicitStart = piece.directions[i-1].outgoing, true
-			}
-			if piece.directions[i].incoming != (Point{}) {
-				endDirection, explicitEnd = piece.directions[i].incoming, true
-			}
-		}
-		if first < 0 {
-			first = i
-		}
-		segs = append(segs, strokePieceSegment{
-			p: p, q: q, startDir: startDirection, endDir: endDirection,
-			joinPrev: previous >= 0 && piece.joins[i-1], gapPrev: previous >= 0 && i-previous > 1,
-			explicitStart: explicitStart, explicitEnd: explicitEnd,
-		})
-		previous = i
-	}
-	if len(segs) == 0 {
-		if piece.closed {
-			if err := b.round(piece.points[0], Point{1, 0}, Point{-1, 0}); err != nil {
-				return err
-			}
-			return b.round(piece.points[0], Point{-1, 0}, Point{1, 0})
-		}
-		if err := b.cap(piece.points[0], Point{-piece.startDir.X, -piece.startDir.Y}, piece.startCap); err != nil {
-			return err
-		}
-		return b.cap(piece.points[len(piece.points)-1], piece.endDir, piece.endCap)
-	}
-	firstDirection, lastDirection := segs[0].startDir, segs[len(segs)-1].endDir
-	reversals := make([]bool, len(segs))
-	for k := 1; k < len(segs); k++ {
-		if segs[k].joinPrev || segs[k].gapPrev {
-			continue
-		}
-		dot := segs[k-1].endDir.X*segs[k].startDir.X + segs[k-1].endDir.Y*segs[k].startDir.Y
-		if math.Abs(dot) < 0.5 {
-			return fmt.Errorf("%w: stroke subdivision direction continuity", ErrLimit)
-		}
-		if dot < 0 {
-			reversals[k] = true
-			continue
-		}
-		if !segs[k-1].explicitEnd && !segs[k].explicitStart && segs[k-1].endDir != segs[k].startDir {
-			bisect := strokeOutlineDirection(Point{}, Point{segs[k-1].endDir.X + segs[k].startDir.X, segs[k-1].endDir.Y + segs[k].startDir.Y})
-			segs[k-1].endDir, segs[k].startDir = bisect, bisect
-		}
-	}
-	orientation := geometryMatrixOrientation(b.transform)
-	var ribbonLeft, ribbonRight []Point
-	flushRibbon := func() error {
-		n := len(ribbonLeft)
-		if n < 2 {
-			ribbonLeft, ribbonRight = ribbonLeft[:0], ribbonRight[:0]
-			return nil
-		}
-		if err := b.fill.edge(ribbonLeft[0], ribbonRight[0]); err != nil {
-			return err
-		}
-		for i := 1; i < n; i++ {
-			if err := b.fill.edge(ribbonRight[i-1], ribbonRight[i]); err != nil {
-				return err
-			}
-		}
-		if err := b.fill.edge(ribbonRight[n-1], ribbonLeft[n-1]); err != nil {
-			return err
-		}
-		for i := n - 1; i >= 1; i-- {
-			if err := b.fill.edge(ribbonLeft[i], ribbonLeft[i-1]); err != nil {
-				return err
-			}
-		}
-		ribbonLeft, ribbonRight = ribbonLeft[:0], ribbonRight[:0]
-		return nil
-	}
-	emitFolded := func(vertices [4]Point) error {
-		for _, triangle := range [][3]Point{{vertices[0], vertices[1], vertices[2]}, {vertices[0], vertices[2], vertices[3]}} {
-			sign := strokeOutlineTriangleSign(triangle)
-			if sign == 0 || orientation == 0 {
-				continue
-			}
-			if sign != orientation {
-				triangle[1], triangle[2] = triangle[2], triangle[1]
-			}
-			for i, point := range triangle {
-				if err := b.fill.edge(point, triangle[(i+1)%3]); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	for k, seg := range segs {
-		if k&63 == 0 {
-			if err := checkContext(ctx); err != nil {
-				return err
-			}
-		}
-		if k > 0 {
-			prev := segs[k-1]
-			if seg.joinPrev || seg.gapPrev || reversals[k] || prev.endDir != seg.startDir {
-				if err := flushRibbon(); err != nil {
-					return err
-				}
-				if !reversals[k] {
-					join, limit := LineJoinRound, style.miter
-					if seg.joinPrev || seg.gapPrev {
-						join = style.join
-					}
-					if seg.gapPrev {
-						limit = 1
-					}
-					if err := b.join(seg.p, prev.endDir, seg.startDir, join, limit); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		var startL, startR Point
-		var err error
-		if len(ribbonLeft) > 0 {
-			startL, startR = ribbonLeft[len(ribbonLeft)-1], ribbonRight[len(ribbonRight)-1]
-		} else {
-			nStart := Point{-seg.startDir.Y, seg.startDir.X}
-			startL, err = b.outlinePoint(seg.p, nStart, b.radius)
-			if err != nil {
-				return err
-			}
-			startR, err = b.outlinePoint(seg.p, Point{-nStart.X, -nStart.Y}, b.radius)
-			if err != nil {
-				return err
-			}
-		}
-		nEnd := Point{-seg.endDir.Y, seg.endDir.X}
-		endL, err := b.outlinePoint(seg.q, nEnd, b.radius)
-		if err != nil {
-			return err
-		}
-		endR, err := b.outlinePoint(seg.q, Point{-nEnd.X, -nEnd.Y}, b.radius)
-		if err != nil {
-			return err
-		}
-		convex := orientation != 0
-		if convex {
-			s0 := strokeOutlineTriangleSign([3]Point{startL, startR, endR})
-			s1 := strokeOutlineTriangleSign([3]Point{startR, endR, endL})
-			s2 := strokeOutlineTriangleSign([3]Point{endR, endL, startL})
-			s3 := strokeOutlineTriangleSign([3]Point{endL, startL, startR})
-			convex = (s0 == 0 || s0 == orientation) && (s1 == 0 || s1 == orientation) && (s2 == 0 || s2 == orientation) && (s3 == 0 || s3 == orientation)
-		}
-		if convex {
-			if len(ribbonLeft) == 0 {
-				ribbonLeft = append(ribbonLeft, startL)
-				ribbonRight = append(ribbonRight, startR)
-			}
-			ribbonLeft = append(ribbonLeft, endL)
-			ribbonRight = append(ribbonRight, endR)
-		} else {
-			if err := flushRibbon(); err != nil {
-				return err
-			}
-			if err := emitFolded([4]Point{startL, startR, endR, endL}); err != nil {
-				return err
-			}
-		}
-	}
-	if err := flushRibbon(); err != nil {
-		return err
-	}
-	if piece.closed {
-		limit := style.miter
-		if first > 1 || previous < len(piece.points)-1 {
-			limit = 1
-		}
-		return b.join(piece.points[0], lastDirection, firstDirection, style.join, limit)
-	}
-	if err := b.cap(piece.points[0], Point{-piece.startDir.X, -piece.startDir.Y}, piece.startCap); err != nil {
-		return err
-	}
-	return b.cap(piece.points[len(piece.points)-1], piece.endDir, piece.endCap)
-}
-
 // normalizePathStrokeDefaults 为未显式指定的路径描边端帽、连接样式与斜接上限补齐ECMA-388默认值
 // 入参: path 待补齐默认描边属性的路径
 func normalizePathStrokeDefaults(path *Path) {
@@ -3176,6 +2325,1186 @@ func strokeCurveSumError(a, b, sum float64) float64 {
 	return math.Abs((a - (sum - v)) + (b - v))
 }
 
+// strokeCurveExactControls 精确变换原始控制差，供零导数及角度边界证书使用
+// 入参: source 原始控制点, n 点数, m 几何变换
+// 返回: [4]strokeCurveExact 相对首点的精确控制点
+func strokeCurveExactControls(source [4]Point, n int, m Matrix) [4]strokeCurveExact {
+	var out [4]strokeCurveExact
+	for i := 0; i < n; i++ {
+		dx := new(big.Rat).Sub(new(big.Rat).SetFloat64(source[i].X), new(big.Rat).SetFloat64(source[0].X))
+		dy := new(big.Rat).Sub(new(big.Rat).SetFloat64(source[i].Y), new(big.Rat).SetFloat64(source[0].Y))
+		for axis := 0; axis < 2; axis++ {
+			a, c := m.A, m.C
+			if axis == 1 {
+				a, c = m.B, m.D
+			}
+			out[i][axis] = new(big.Rat).Add(new(big.Rat).Mul(dx, new(big.Rat).SetFloat64(a)), new(big.Rat).Mul(dy, new(big.Rat).SetFloat64(c)))
+		}
+	}
+	return out
+}
+
+// strokeCurveExactLerp 对精确二维值进行仿射插值
+// 入参: a 首值, b 末值, t 参数
+// 返回: strokeCurveExact 插值结果
+func strokeCurveExactLerp(a, b strokeCurveExact, t *big.Rat) strokeCurveExact {
+	var out strokeCurveExact
+	for axis := range out {
+		out[axis] = new(big.Rat).Sub(b[axis], a[axis])
+		out[axis].Mul(out[axis], t).Add(out[axis], a[axis])
+	}
+	return out
+}
+
+// strokeCurveExactSplit 按精确参数分割Bezier，保留非二进制尖点的位置和零导数
+// 入参: p 控制点, n 点数, t 分割参数
+// 返回: [4]strokeCurveExact 左段, [4]strokeCurveExact 右段
+func strokeCurveExactSplit(p [4]strokeCurveExact, n int, t *big.Rat) ([4]strokeCurveExact, [4]strokeCurveExact) {
+	var left, right [4]strokeCurveExact
+	left[0], right[n-1] = p[0], p[n-1]
+	for level := 1; level < n; level++ {
+		for i := 0; i < n-level; i++ {
+			p[i] = strokeCurveExactLerp(p[i], p[i+1], t)
+		}
+		left[level], right[n-level-1] = p[0], p[n-level-1]
+	}
+	return left, right
+}
+
+// strokeCurveExactFloat 将精确控制点转换为有限浮点及外扩误差半径
+// 入参: value 精确二维值
+// 返回: Point 近似值, float64 舍入半径, error 数值范围错误
+func strokeCurveExactFloat(value strokeCurveExact) (Point, float64, error) {
+	var p, e [2]float64
+	for axis := range p {
+		v, exact := value[axis].Float64()
+		if !finite1(v) {
+			return Point{}, 0, fmt.Errorf("%w: stroke angular control overflow", ErrLimit)
+		}
+		p[axis] = v
+		if !exact {
+			r := new(big.Rat).Sub(value[axis], new(big.Rat).SetFloat64(v))
+			r.Abs(r)
+			e[axis], _ = r.Float64()
+			e[axis] = math.Nextafter(e[axis], math.Inf(1))
+		}
+	}
+	return Point{p[0], p[1]}, strokeCurveUp(fastHypot(e[0], e[1])), nil
+}
+
+// strokeCurveExactCone 检查非负组合的导数向量是否位于实际输出弦的凸角锥中
+// 入参: vector 精确导数向量, start 输出起点, end 输出终点, slope 保守角锥斜率
+// 返回: bool 该向量是否获得证书，精确零向量不约束方向
+func strokeCurveExactCone(vector strokeCurveExact, start, end Point, slope float64) bool {
+	if vector[0].Sign() == 0 && vector[1].Sign() == 0 {
+		return true
+	}
+	x := new(big.Rat).Sub(new(big.Rat).SetFloat64(end.X), new(big.Rat).SetFloat64(start.X))
+	y := new(big.Rat).Sub(new(big.Rat).SetFloat64(end.Y), new(big.Rat).SetFloat64(start.Y))
+	dot := new(big.Rat).Add(new(big.Rat).Mul(x, vector[0]), new(big.Rat).Mul(y, vector[1]))
+	if dot.Sign() <= 0 {
+		return false
+	}
+	cross := new(big.Rat).Sub(new(big.Rat).Mul(x, vector[1]), new(big.Rat).Mul(y, vector[0]))
+	cross.Abs(cross)
+	return cross.Cmp(dot.Mul(dot, new(big.Rat).SetFloat64(slope))) <= 0
+}
+
+// strokeCurveCone 检查带误差圆盘的导数控制向量，边界不确定时交给精确证书
+// 入参: vector 导数向量, radius 误差半径, start 输出起点, end 输出终点, slope 角锥斜率
+// 返回: int 正值表示已证明，负值表示证书不成立，零表示需要精确判定
+func strokeCurveCone(vector Point, radius float64, start, end Point, slope float64) int {
+	if vector == (Point{}) && radius == 0 {
+		return 1
+	}
+	x, y := end.X-start.X, end.Y-start.Y
+	scale, vscale := max(math.Abs(x), math.Abs(y)), max(math.Abs(vector.X), math.Abs(vector.Y))
+	if !finite3(scale, vscale, radius) || scale == 0 || vscale == 0 {
+		return 0
+	}
+	e := (strokeCurveSumError(end.X, -start.X, x) + strokeCurveSumError(end.Y, -start.Y, y)) / scale
+	x, y = x/scale, y/scale
+	u, v := vector.X/vscale, vector.Y/vscale
+	margin := strokeCurveUp(2*(radius/vscale+e) + 0x1p-45)
+	dot, cross := math.FMA(x, u, y*v), math.FMA(x, v, -y*u)
+	if dot-margin > 0 && math.Abs(cross)+margin <= slope*(dot-margin) {
+		return 1
+	}
+	if dot+margin < 0 || math.Abs(cross)-margin > slope*max(0, dot+margin) {
+		return -1
+	}
+	return 0
+}
+
+// strokeCurveDerivativePolynomial 将精确Bezier导数转换为降序幂系数，省略公共正次数因子
+// 入参: p 精确控制点, n 点数, axis 坐标轴
+// 返回: [3]*big.Rat 二次、一次及常数系数
+func strokeCurveDerivativePolynomial(p [4]strokeCurveExact, n, axis int) [3]*big.Rat {
+	a, b := new(big.Rat), new(big.Rat)
+	c := new(big.Rat).Sub(p[1][axis], p[0][axis])
+	if n > 2 {
+		d := new(big.Rat).Sub(p[2][axis], p[1][axis])
+		b.Sub(d, c)
+		if n > 3 {
+			e := new(big.Rat).Sub(p[3][axis], p[2][axis])
+			a.Sub(e, d).Sub(a, b)
+			b.Mul(b, big.NewRat(2, 1))
+		}
+	}
+	return [3]*big.Rat{a, b, c}
+}
+
+// strokeCurvePolynomialValue 精确计算二次多项式
+// 入参: p 降序系数, t 参数
+// 返回: *big.Rat 多项式值
+func strokeCurvePolynomialValue(p [3]*big.Rat, t *big.Rat) *big.Rat {
+	v := new(big.Rat).Mul(p[0], t)
+	return v.Add(v, p[1]).Mul(v, t).Add(v, p[2])
+}
+
+// strokeCurveRegularBezier 通过单坐标导数控制区间严格同号排除内部零导数，避免常规曲线预先构造有理数
+// 入参: p 浮点控制点, radius 舍入半径, n 点数
+// 返回: bool 是否已证明至少一个导数分量始终非零
+func strokeCurveRegularBezier(p [4]Point, radius [4]float64, n int) bool {
+	for axis := 0; axis < 2; axis++ {
+		positive, negative := true, true
+		for i := 0; i < n-1; i++ {
+			a, c := p[i].X, p[i+1].X
+			if axis == 1 {
+				a, c = p[i].Y, p[i+1].Y
+			}
+			d := c - a
+			if !finite1(d) {
+				positive, negative = false, false
+				break
+			}
+			e := strokeCurveUp(strokeCurveSumError(c, -a, d) + radius[i] + radius[i+1])
+			positive = positive && d > e
+			negative = negative && d < -e
+		}
+		if positive || negative {
+			return true
+		}
+	}
+	return false
+}
+
+// strokeCurveRootIntervals 以有理数及定向平方根隔离二次多项式的内部简单实根
+// 入参: p 降序精确系数
+// 返回: [][2]*big.Rat 有序根区间, error 无法隔离端点附近根的精度错误
+func strokeCurveRootIntervals(p [3]*big.Rat) ([][2]*big.Rat, error) {
+	var roots [][2]*big.Rat
+	if p[0].Sign() == 0 {
+		if p[1].Sign() != 0 {
+			r := new(big.Rat).Neg(new(big.Rat).Quo(p[2], p[1]))
+			roots = append(roots, [2]*big.Rat{r, r})
+		}
+	} else {
+		discriminant := new(big.Rat).Sub(new(big.Rat).Mul(p[1], p[1]), new(big.Rat).Mul(big.NewRat(4, 1), new(big.Rat).Mul(p[0], p[2])))
+		if discriminant.Sign() > 0 {
+			lower := new(big.Float).SetPrec(256).SetMode(big.ToNegativeInf).SetRat(discriminant)
+			upper := new(big.Float).SetPrec(256).SetMode(big.ToPositiveInf).SetRat(discriminant)
+			lower.Sqrt(lower)
+			upper.Sqrt(upper)
+			lo, _ := lower.Rat(nil)
+			hi, _ := upper.Rat(nil)
+			denominator := new(big.Rat).Mul(big.NewRat(2, 1), p[0])
+			for _, sign := range []int64{-1, 1} {
+				a := new(big.Rat).Mul(big.NewRat(sign, 1), lo)
+				c := new(big.Rat).Mul(big.NewRat(sign, 1), hi)
+				a.Sub(a, p[1]).Quo(a, denominator)
+				c.Sub(c, p[1]).Quo(c, denominator)
+				if a.Cmp(c) > 0 {
+					a, c = c, a
+				}
+				roots = append(roots, [2]*big.Rat{a, c})
+			}
+			if roots[0][0].Cmp(roots[1][0]) > 0 {
+				roots[0], roots[1] = roots[1], roots[0]
+			}
+		}
+	}
+	inside := roots[:0]
+	for _, root := range roots {
+		if root[1].Sign() <= 0 || root[0].Cmp(big.NewRat(1, 1)) >= 0 {
+			continue
+		}
+		if root[0].Sign() <= 0 || root[1].Cmp(big.NewRat(1, 1)) >= 0 {
+			return nil, fmt.Errorf("%w: stroke stationary root isolation exhausted", ErrLimit)
+		}
+		inside = append(inside, root)
+	}
+	return inside, nil
+}
+
+// strokeCurveArcSquaredChord 精确计算接近直径时的归一化半弦平方，保留小圆心偏移
+// 入参: start 原始起点, end 原始终点, rx 横半径, ry 纵半径, sin 旋转正弦, cos 旋转余弦
+// 返回: *big.Rat 归一化半弦平方
+func strokeCurveArcSquaredChord(start, end Point, rx, ry, sin, cos float64) *big.Rat {
+	dx := new(big.Rat).Sub(new(big.Rat).SetFloat64(start.X), new(big.Rat).SetFloat64(end.X))
+	dy := new(big.Rat).Sub(new(big.Rat).SetFloat64(start.Y), new(big.Rat).SetFloat64(end.Y))
+	dx.Quo(dx, big.NewRat(2, 1))
+	dy.Quo(dy, big.NewRat(2, 1))
+	x := new(big.Rat).Add(new(big.Rat).Mul(dx, new(big.Rat).SetFloat64(cos)), new(big.Rat).Mul(dy, new(big.Rat).SetFloat64(sin)))
+	y := new(big.Rat).Add(new(big.Rat).Mul(dx, new(big.Rat).SetFloat64(-sin)), new(big.Rat).Mul(dy, new(big.Rat).SetFloat64(cos)))
+	x.Quo(x, new(big.Rat).SetFloat64(rx))
+	y.Quo(y, new(big.Rat).SetFloat64(ry))
+	x.Mul(x, x)
+	y.Mul(y, y)
+	return x.Add(x, y)
+}
+
+// strokeCurveArcPreciseDirection 在端点导数接近消减极限时区分代数零与微小非零切线
+// 入参: x 半弦横坐标, y 半弦纵坐标, rx 横半径, ry 纵半径, sin 旋转正弦, cos 旋转余弦, chordExponent 半弦二进制缩放指数, m 几何线性变换, large 大弧标志, clockwise 顺时针标志, end 终点标志
+// 返回: Point 正向单位切线，精确零导数返回零, error 切线方向无法可靠表示的错误
+func strokeCurveArcPreciseDirection(x, y, rx, ry, sin, cos float64, chordExponent int, m Matrix, large, clockwise, end bool) (Point, error) {
+	rat := func(v float64) *big.Rat { return new(big.Rat).SetFloat64(v) }
+	mul := func(a, b *big.Rat) *big.Rat { return new(big.Rat).Mul(a, b) }
+	add := func(a, b *big.Rat) *big.Rat { return new(big.Rat).Add(a, b) }
+	xr, yr, rxx, ryy := rat(x), rat(y), rat(rx), rat(ry)
+	if chordExponent != 0 {
+		shift := new(big.Int).Lsh(big.NewInt(1), uint(max(chordExponent, -chordExponent)))
+		factor := new(big.Rat).SetInt(shift)
+		if chordExponent < 0 {
+			factor.Inv(factor)
+		}
+		xr.Mul(xr, factor)
+		yr.Mul(yr, factor)
+	}
+	x2, y2, rx2, ry2 := mul(xr, xr), mul(yr, yr), mul(rxx, rxx), mul(ryy, ryy)
+	denominator := add(mul(rx2, y2), mul(ry2, x2))
+	if denominator.Sign() == 0 {
+		return Point{}, fmt.Errorf("%w: stroke arc tangent normalization exhausted", ErrLimit)
+	}
+	radical := new(big.Rat).Quo(mul(rx2, ry2), denominator)
+	radical.Sub(radical, rat(1))
+	if radical.Sign() < 0 {
+		radical.SetInt64(0)
+	}
+	ux := new(big.Rat).Neg(new(big.Rat).Quo(mul(rxx, yr), ryy))
+	uy := new(big.Rat).Quo(mul(ryy, xr), rxx)
+	if end {
+		ux.Neg(ux)
+		uy.Neg(uy)
+	}
+	vx, vy := new(big.Rat).Neg(xr), new(big.Rat).Neg(yr)
+	if large == clockwise {
+		vx.Neg(vx)
+		vy.Neg(vy)
+	}
+	rotation := func(a, b float64) (*big.Rat, *big.Rat) {
+		return add(mul(rat(a), rat(cos)), mul(rat(b), rat(sin))), add(mul(rat(-a), rat(sin)), mul(rat(b), rat(cos)))
+	}
+	var values [2]*big.Float
+	for axis := range values {
+		a, c := m.A, m.C
+		if axis == 1 {
+			a, c = m.B, m.D
+		}
+		l, r := rotation(a, c)
+		u, v := add(mul(l, ux), mul(r, uy)), add(mul(l, vx), mul(r, vy))
+		values[axis] = new(big.Float).SetPrec(256)
+		if (u.Sign() == 0 && (v.Sign() == 0 || radical.Sign() == 0)) || (u.Sign()*v.Sign() < 0 && mul(u, u).Cmp(mul(radical, mul(v, v))) == 0) {
+			continue
+		}
+		f := new(big.Float).SetPrec(256).SetRat(radical)
+		f.Sqrt(f).Mul(f, new(big.Float).SetPrec(256).SetRat(v))
+		fu := new(big.Float).SetPrec(256).SetRat(u)
+		values[axis].Add(fu, f)
+		magnitude := new(big.Float).SetPrec(256).Add(new(big.Float).Abs(fu), new(big.Float).Abs(f))
+		threshold := new(big.Float).SetPrec(256).SetMantExp(magnitude, -200)
+		if new(big.Float).Abs(values[axis]).Cmp(threshold) <= 0 {
+			return Point{}, fmt.Errorf("%w: stroke arc tangent precision exhausted", ErrLimit)
+		}
+	}
+	scale := new(big.Float).Abs(values[0])
+	if other := new(big.Float).Abs(values[1]); other.Cmp(scale) > 0 {
+		scale = other
+	}
+	if scale.Sign() == 0 {
+		return Point{}, nil
+	}
+	dx, _ := new(big.Float).SetPrec(256).Quo(values[0], scale).Float64()
+	dy, _ := new(big.Float).SetPrec(256).Quo(values[1], scale).Float64()
+	norm := fastHypot(dx, dy)
+	if !clockwise {
+		norm = -norm
+	}
+	return Point{dx / norm, dy / norm}, nil
+}
+
+// strokeCurveArcTangent 按正向参数求单位切线，零一阶导数时取单侧二阶导数
+// 入参: p 径向量, q 切向量, angle 参数角, span 有向总角, end 是否为终点
+// 返回: Point 单位切线，完全退化时为零
+func strokeCurveArcTangent(p, q Point, angle, span float64, end bool) Point {
+	s, c := math.Sincos(angle)
+	sign := math.Copysign(1, span)
+	v := Point{geometryLinearCombination(0, -s, p.X, c, q.X), geometryLinearCombination(0, -s, p.Y, c, q.Y)}
+	if v == (Point{}) {
+		sign = 1
+		if end {
+			sign = -1
+		}
+		v = Point{geometryLinearCombination(0, -c, p.X, -s, q.X), geometryLinearCombination(0, -c, p.Y, -s, q.Y)}
+	}
+	if v == (Point{}) || !finite2(v.X, v.Y) {
+		return Point{}
+	}
+	v = strokeOutlineDirection(Point{}, v)
+	return Point{sign * v.X, sign * v.Y}
+}
+
+// polygon 将局部凸多边形统一为正向绕序，再应用设备变换并添加闭合边
+// 入参: center 局部锚点, points 缩放前的相对顶点，允许重复及共线顶点, scale 非负局部缩放
+// 返回: error 数值表示或边数预算错误
+func (b *strokeOutlineBuilder) polygon(center Point, points []Point, scale float64) error {
+	for _, p := range points {
+		if !finite2(p.X, p.Y) {
+			return fmt.Errorf("%w: stroke outline coordinate overflow", ErrLimit)
+		}
+	}
+	sign := 0
+	for i := 1; i+1 < len(points); i++ {
+		if points[i] == points[0] || points[i+1] == points[0] {
+			continue
+		}
+		sign = strokeOutlineTriangleSign([3]Point{points[0], points[i], points[i+1]})
+		if sign != 0 {
+			break
+		}
+	}
+	if sign == 0 {
+		return nil
+	}
+	first, err := b.outlinePoint(center, points[0], scale)
+	if err != nil {
+		return err
+	}
+	previous := first
+	for j := 1; j < len(points); j++ {
+		i := j
+		if sign < 0 {
+			i = len(points) - j
+		}
+		next, err := b.outlinePoint(center, points[i], scale)
+		if err != nil {
+			return err
+		}
+		if err := b.fill.edge(previous, next); err != nil {
+			return err
+		}
+		previous = next
+	}
+	return b.fill.edge(previous, first)
+}
+
+// round 添加正向参数角不大于半周的圆扇区，圆弧在设备空间受误差及细分预算约束
+// 入参: center 局部圆心, from 单位起始半径, to 单位终止半径
+// 返回: error 数值表示或预算错误
+func (b *strokeOutlineBuilder) round(center, from, to Point) error {
+	if !(finite6(center.X, center.Y, from.X, from.Y, to.X, to.Y) && finite1(b.radius)) || from == (Point{}) || to == (Point{}) || b.radius < 0 {
+		return fmt.Errorf("%w: stroke round parameters", ErrInvalid)
+	}
+	turn := 0
+	if from != to && from != (Point{-to.X, -to.Y}) {
+		turn = strokeOutlineTriangleSign([3]Point{{}, from, to})
+	}
+	if turn < 0 {
+		return fmt.Errorf("%w: stroke round exceeds half turn", ErrInvalid)
+	}
+	if turn == 0 && (from.X != 0 && math.Signbit(from.X) == math.Signbit(to.X) || from.X == 0 && math.Signbit(from.Y) == math.Signbit(to.Y)) {
+		return nil
+	}
+	c, err := b.outlinePoint(center, Point{}, 1)
+	if err != nil {
+		return err
+	}
+	first, err := b.outlinePoint(center, from, b.radius)
+	if err != nil {
+		return err
+	}
+	last, err := b.outlinePoint(center, to, b.radius)
+	if err != nil {
+		return err
+	}
+	points, splits, ok, err := strokeRoundPoints(strokeMiterInterval{}, b, center, from, to, first, last, turn == 0)
+	for precision := uint(128); !ok && err == nil && precision <= 4096; precision *= 2 {
+		points, splits, ok, err = strokeRoundPoints(strokeMiterWide{precision: precision}, b, center, from, to, first, last, turn == 0)
+	}
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w: stroke round coordinate precision exceeds tolerance", ErrLimit)
+	}
+	b.fill.splits += splits
+	previous := c
+	for _, point := range points {
+		if err := b.fill.edge(previous, point); err != nil {
+			return err
+		}
+		previous = point
+	}
+	return b.fill.edge(previous, c)
+}
+
+// cap 构造半方形、半圆或等高三角形描边端帽
+// 入参: p 端点, outward 向路径外侧的单位切向, cap 端帽枚举
+// 返回: error 数值表示或预算错误
+func (b *strokeOutlineBuilder) cap(p, outward Point, cap LineCap) error {
+	n := Point{outward.Y, -outward.X}
+	switch cap {
+	case LineCapFlat:
+		return nil
+	case LineCapRound:
+		return b.round(p, n, Point{-n.X, -n.Y})
+	case LineCapSquare, LineCapTriangle:
+		var vertices [4]Point
+		right, err := b.outlinePoint(p, n, b.radius)
+		if err != nil {
+			return err
+		}
+		left, err := b.outlinePoint(p, Point{-n.X, -n.Y}, b.radius)
+		if err != nil {
+			return err
+		}
+		vertices[0] = right
+		if cap == LineCapTriangle {
+			vertices[1], err = b.outlinePoint(p, outward, b.radius)
+			vertices[2] = left
+			if err != nil {
+				return err
+			}
+			return b.devicePolygon(vertices[:3])
+		}
+		vertices[1], err = b.outlineCombination(p, n, outward, b.radius)
+		if err != nil {
+			return err
+		}
+		vertices[2], err = b.outlineCombination(p, Point{-n.X, -n.Y}, outward, b.radius)
+		if err != nil {
+			return err
+		}
+		vertices[3] = left
+		return b.devicePolygon(vertices[:])
+	}
+	return fmt.Errorf("%w: stroke cap", ErrInvalid)
+}
+
+// join 补齐路径外角连接，Miter超限时在角平分线法向平面裁剪
+// 入参: p 连接点, incoming 入射单位方向, outgoing 出射单位方向, join 连接枚举, limit 有效尖角限制
+// 返回: error 数值表示或预算错误
+func (b *strokeOutlineBuilder) join(p, incoming, outgoing Point, join LineJoin, limit float64) error {
+	if join == LineJoinMiter {
+		return b.miter(p, incoming, outgoing, limit)
+	}
+	cross := strokeOutlineTriangleSign([3]Point{{}, incoming, outgoing})
+	dot := incoming.X*outgoing.X + incoming.Y*outgoing.Y
+	if cross == 0 && dot >= 0 {
+		return nil
+	}
+	n1, n2 := Point{incoming.Y, -incoming.X}, Point{outgoing.Y, -outgoing.X}
+	if cross < 0 {
+		n1, n2 = Point{-n1.X, -n1.Y}, Point{-n2.X, -n2.Y}
+	}
+	if join == LineJoinRound {
+		if cross < 0 {
+			n1, n2 = n2, n1
+		}
+		return b.round(p, n1, n2)
+	}
+	if join == LineJoinBevel {
+		return b.polygon(p, []Point{{}, n1, n2}, b.radius)
+	}
+	return fmt.Errorf("%w: stroke join", ErrInvalid)
+}
+
+// outlinePoint 在设备空间检查缩放偏移与锚点的总舍入误差，极端抵消时直接计算精确仿射式
+// 入参: center 描边空间锚点, offset 未缩放偏移, scale 偏移比例
+// 返回: Point 设备坐标, error 无法满足坐标误差预算的错误
+func (b *strokeOutlineBuilder) outlinePoint(center, offset Point, scale float64) (Point, error) {
+	return b.outlineCombination(center, offset, Point{}, scale)
+}
+
+// outlineCombination 保留两个方向分量之和与半宽乘积的完整仿射表达式，避免端帽角点预舍入
+// 入参: center 描边空间锚点, offset 第一偏移, extra 第二偏移, scale 公共比例
+// 返回: Point 设备坐标, error 表示范围或数值精度错误
+func (b *strokeOutlineBuilder) outlineCombination(center, offset, extra Point, scale float64) (Point, error) {
+	m := b.transform
+	var result Point
+	combined := Point{offset.X + extra.X, offset.Y + extra.Y}
+	sx, sy := combined.X*scale, combined.Y*scale
+	underflow := scale != 0 && (combined.X != 0 && math.Abs(sx) < 0x1p-1022 || combined.Y != 0 && math.Abs(sy) < 0x1p-1022)
+	tolQuarter := b.fill.tolerance / 4
+	absScale := math.Abs(scale)
+	absX := math.Abs(center.X) + (math.Abs(offset.X)+math.Abs(extra.X))*absScale
+	absY := math.Abs(center.Y) + (math.Abs(offset.Y)+math.Abs(extra.Y))*absScale
+	fastReady := !underflow && finite4(sx, sy, absX, absY) && absX <= 0x1p900 && absY <= 0x1p900
+	intervalInit := false
+	var x, y strokeMiterInterval
+	for axis := 0; axis < 2; axis++ {
+		a, c, e := m.A, m.C, m.E
+		if axis == 1 {
+			a, c, e = m.B, m.D, m.F
+		}
+		anchor := geometryLinearCombination(e, a, center.X, c, center.Y)
+		value := math.NaN()
+		if finite3(anchor, sx, sy) {
+			value = geometryLinearCombination(anchor, a, sx, c, sy)
+		}
+		accepted := false
+		if fastReady && finite1(value) {
+			mag := math.Abs(e) + math.Abs(a)*absX + math.Abs(c)*absY
+			if finite1(mag) && mag <= 0x1p900 && mag*0x1p-46+0x1p-900 <= tolQuarter {
+				accepted = true
+			}
+		}
+		if !accepted {
+			if !intervalInit {
+				constant := strokeMiterInterval{}.constant
+				x = constant(center.X).add(constant(offset.X).add(constant(extra.X)).mul(constant(scale)))
+				y = constant(center.Y).add(constant(offset.Y).add(constant(extra.Y)).mul(constant(scale)))
+				intervalInit = true
+			}
+			constant := strokeMiterInterval{}.constant
+			interval := x.mul(constant(a)).add(y.mul(constant(c))).add(constant(e))
+			bound := math.Nextafter(max(value-interval.low, interval.high-value), math.Inf(1))
+			if underflow || !finite2(value, bound) || bound > tolQuarter {
+				xo := new(big.Rat).Add(new(big.Rat).SetFloat64(offset.X), new(big.Rat).SetFloat64(extra.X))
+				yo := new(big.Rat).Add(new(big.Rat).SetFloat64(offset.Y), new(big.Rat).SetFloat64(extra.Y))
+				xr := new(big.Rat).Add(new(big.Rat).SetFloat64(center.X), xo.Mul(xo, new(big.Rat).SetFloat64(scale)))
+				yr := new(big.Rat).Add(new(big.Rat).SetFloat64(center.Y), yo.Mul(yo, new(big.Rat).SetFloat64(scale)))
+				xr.Mul(xr, new(big.Rat).SetFloat64(a))
+				yr.Mul(yr, new(big.Rat).SetFloat64(c))
+				xr.Add(xr, yr).Add(xr, new(big.Rat).SetFloat64(e))
+				value, _ = xr.Float64()
+				if !finite1(value) {
+					return Point{}, fmt.Errorf("%w: stroke outline coordinate overflow", ErrLimit)
+				}
+				xr.Sub(xr, new(big.Rat).SetFloat64(value)).Abs(xr)
+				if xr.Cmp(new(big.Rat).SetFloat64(tolQuarter)) > 0 {
+					return Point{}, fmt.Errorf("%w: stroke outline coordinate precision exceeds tolerance", ErrLimit)
+				}
+			}
+		}
+		if axis == 0 {
+			result.X = value
+		} else {
+			result.Y = value
+		}
+	}
+	return result, nil
+}
+
+// devicePolygon 将已验证的设备多边形顶点按变换绕向加入统一覆盖，不再次变换坐标
+// 入参: points 设备空间凸多边形顶点
+// 返回: error 边数预算错误
+func (b *strokeOutlineBuilder) devicePolygon(points []Point) error {
+	orientation := geometryMatrixOrientation(b.transform)
+	sign := 0
+	for i := 1; i+1 < len(points) && sign == 0; i++ {
+		sign = strokeOutlineTriangleSign([3]Point{points[0], points[i], points[i+1]})
+	}
+	if sign == 0 || orientation == 0 {
+		return nil
+	}
+	previous := points[0]
+	for j := 1; j < len(points); j++ {
+		i := j
+		if sign != orientation {
+			i = len(points) - j
+		}
+		if err := b.fill.edge(previous, points[i]); err != nil {
+			return err
+		}
+		previous = points[i]
+	}
+	return b.fill.edge(previous, points[0])
+}
+
+// atLeast 检查浮点区间下界是否达到指定阈值
+// 入参: value 阈值
+// 返回: bool 是否可以证明不小于阈值
+func (v strokeMiterInterval) atLeast(value float64) bool {
+	return v.low >= value
+}
+
+// upperAbs 提取浮点区间绝对值的可靠上界
+// 返回: float64 绝对值上界，无效区间返回正无穷
+func (v strokeMiterInterval) upperAbs() float64 {
+	if math.IsNaN(v.low) || math.IsNaN(v.high) {
+		return math.Inf(1)
+	}
+	return max(math.Abs(v.low), math.Abs(v.high))
+}
+
+// near 检查共享截面坐标相对完整浮点区间的误差
+// 入参: value 既有设备坐标, tolerance 坐标轴误差预算
+// 返回: bool 是否获得误差证书
+func (v strokeMiterInterval) near(value, tolerance float64) bool {
+	bound := math.Nextafter(max(value-v.low, v.high-value), math.Inf(1))
+	return finite4(v.low, v.high, value, bound) && bound <= tolerance
+}
+
+// atLeast 检查高精度区间下界是否达到指定阈值
+// 入参: value 阈值
+// 返回: bool 是否可以证明不小于阈值
+func (v strokeMiterWide) atLeast(value float64) bool {
+	return v.low != nil && v.low.Cmp(new(big.Float).SetFloat64(value)) >= 0
+}
+
+// upperAbs 向上舍入高精度区间绝对值上界
+// 返回: float64 绝对值上界，无效或超范围区间返回正无穷
+func (v strokeMiterWide) upperAbs() float64 {
+	if v.low == nil {
+		return math.Inf(1)
+	}
+	lo, hi := new(big.Float).Abs(v.low), new(big.Float).Abs(v.high)
+	if lo.Cmp(hi) > 0 {
+		hi = lo
+	}
+	value, accuracy := hi.Float64()
+	if accuracy == big.Below {
+		value = math.Nextafter(value, math.Inf(1))
+	}
+	return value
+}
+
+// near 检查共享截面坐标相对完整高精度区间的误差
+// 入参: value 既有设备坐标, tolerance 坐标轴误差预算
+// 返回: bool 是否获得误差证书
+func (v strokeMiterWide) near(value, tolerance float64) bool {
+	if v.low == nil || !finite1(value) {
+		return false
+	}
+	x := new(big.Float).SetFloat64(value)
+	e0 := v.operation(x, new(big.Float).Neg(v.low), big.ToPositiveInf, '+')
+	e1 := v.operation(v.high, new(big.Float).Neg(x), big.ToPositiveInf, '+')
+	budget := new(big.Float).SetFloat64(tolerance)
+	return e0.Cmp(budget) <= 0 && e1.Cmp(budget) <= 0
+}
+
+// device 在完整设备仿射表达式末端计算圆上点或相对位移
+// 入参: vector 单位方向或相对方向区间, relative 是否忽略锚点和平移
+// 返回: [2]T 设备坐标或位移区间
+func (b *strokeRoundBuilder[T]) device(vector [2]T, relative bool) [2]T {
+	f := b.number.constant
+	m := b.source.transform
+	x, y := vector[0].mul(f(b.source.radius)), vector[1].mul(f(b.source.radius))
+	if !relative {
+		x, y = x.add(f(b.center.X)), y.add(f(b.center.Y))
+	}
+	x, y = x.mul(f(m.A)).add(y.mul(f(m.C))), x.mul(f(m.B)).add(y.mul(f(m.D)))
+	if !relative {
+		x, y = x.add(f(m.E)), y.add(f(m.F))
+	}
+	return [2]T{x, y}
+}
+
+// point 优先沿主体截面的仿射路径生成圆上点，不满足证书时采用区间中心候选
+// 入参: vector 精确单位方向区间, approximate 常规浮点单位方向候选
+// 返回: Point 设备坐标, bool 是否通过完整区间证书
+func (b *strokeRoundBuilder[T]) point(vector [2]T, approximate Point) (Point, bool) {
+	device := b.device(vector, false)
+	tolerance := b.source.fill.tolerance / 8
+	if finite2(approximate.X, approximate.Y) {
+		candidate, err := b.source.outlinePoint(b.center, approximate, b.source.radius)
+		if err == nil && device[0].near(candidate.X, tolerance) && device[1].near(candidate.Y, tolerance) {
+			return candidate, true
+		}
+	}
+	x, okX := device[0].coordinate(tolerance)
+	y, okY := device[1].coordinate(tolerance)
+	return Point{x, y}, okX && okY
+}
+
+// arc 用圆弧切线三角形到弦的设备距离上界决定是否接受叶片
+// 入参: u 单位起始方向, v 单位终止方向, approximateU 起始浮点候选, approximateV 终止浮点候选, last 共享终点坐标, depth 当前二分深度
+// 返回: bool 是否通过数值证书, error 深度或细分预算错误
+func (b *strokeRoundBuilder[T]) arc(u, v [2]T, approximateU, approximateV, last Point, depth int) (bool, error) {
+	f := b.number.constant
+	sum := [2]T{u[0].add(v[0]), u[1].add(v[1])}
+	squared := sum[0].square().add(sum[1].square())
+	if squared.atLeast(1) {
+		difference := u[0].sub(v[0]).square().add(u[1].sub(v[1]).square())
+		factor := difference.quo(squared.mul(f(2)))
+		delta := b.device([2]T{sum[0].mul(factor), sum[1].mul(factor)}, true)
+		for _, component := range delta {
+			uncertainty := component.sub(component).upperAbs()
+			if !finite1(uncertainty) || uncertainty > max(b.source.fill.tolerance/32, component.upperAbs()*0x1p-32) {
+				return false, nil
+			}
+		}
+		bound := math.Nextafter(fastHypot(delta[0].upperAbs(), delta[1].upperAbs()), math.Inf(1))
+		if bound <= b.source.fill.tolerance/2 {
+			if len(b.points) >= b.maxPoints {
+				return false, fmt.Errorf("%w: stroke round edge budget exceeded", ErrLimit)
+			}
+			b.points = append(b.points, last)
+			return true, nil
+		}
+	}
+	if depth >= 64 {
+		return false, nil
+	}
+	middle := strokeRoundNormalize(sum)
+	approximate := strokeOutlineDirection(Point{}, Point{approximateU.X + approximateV.X, approximateU.Y + approximateV.Y})
+	point, ok := b.point(middle, approximate)
+	if !ok {
+		return false, nil
+	}
+	if b.splits >= b.maxSplits {
+		return false, fmt.Errorf("%w: stroke round subdivision budget exceeded", ErrLimit)
+	}
+	b.splits++
+	if ok, err := b.arc(u, middle, approximateU, approximate, point, depth+1); !ok || err != nil {
+		return ok, err
+	}
+	return b.arc(middle, v, approximate, approximateV, last, depth+1)
+}
+
+// constant 构造精确浮点常量区间
+// 入参: value 有限常量
+// 返回: strokeMiterInterval 单点区间
+func (v strokeMiterInterval) constant(value float64) strokeMiterInterval {
+	return strokeMiterInterval{value, value}
+}
+
+// add 向外舍入区间加法
+// 入参: w 加数
+// 返回: strokeMiterInterval 结果区间
+func (v strokeMiterInterval) add(w strokeMiterInterval) strokeMiterInterval {
+	return strokeMiterInterval{math.Nextafter(v.low+w.low, math.Inf(-1)), math.Nextafter(v.high+w.high, math.Inf(1))}
+}
+
+// sub 向外舍入区间减法
+// 入参: w 减数
+// 返回: strokeMiterInterval 结果区间
+func (v strokeMiterInterval) sub(w strokeMiterInterval) strokeMiterInterval {
+	return v.add(strokeMiterInterval{-w.high, -w.low})
+}
+
+// mul 向外舍入带符号区间乘法
+// 入参: w 乘数
+// 返回: strokeMiterInterval 结果区间
+func (v strokeMiterInterval) mul(w strokeMiterInterval) strokeMiterInterval {
+	a, b, c, d := v.low*w.low, v.low*w.high, v.high*w.low, v.high*w.high
+	return strokeMiterInterval{math.Nextafter(min(a, b, c, d), math.Inf(-1)), math.Nextafter(max(a, b, c, d), math.Inf(1))}
+}
+
+// quo 向外舍入正除数区间除法，包含零的除数留给高精度路径
+// 入参: w 正除数
+// 返回: strokeMiterInterval 结果区间
+func (v strokeMiterInterval) quo(w strokeMiterInterval) strokeMiterInterval {
+	if w.low <= 0 {
+		return strokeMiterInterval{math.NaN(), math.NaN()}
+	}
+	a, b, c, d := v.low/w.low, v.low/w.high, v.high/w.low, v.high/w.high
+	return strokeMiterInterval{math.Nextafter(min(a, b, c, d), math.Inf(-1)), math.Nextafter(max(a, b, c, d), math.Inf(1))}
+}
+
+// square 保留平方的非负范围，避免重复变量依赖产生负下界
+// 返回: strokeMiterInterval 平方区间
+func (v strokeMiterInterval) square() strokeMiterInterval {
+	a, b := v.low*v.low, v.high*v.high
+	lo := min(a, b)
+	if v.low <= 0 && v.high >= 0 {
+		lo = 0
+	}
+	return strokeMiterInterval{max(0, math.Nextafter(lo, math.Inf(-1))), math.Nextafter(max(a, b), math.Inf(1))}
+}
+
+// sqrt 向外舍入非负区间平方根
+// 返回: strokeMiterInterval 平方根区间
+func (v strokeMiterInterval) sqrt() strokeMiterInterval {
+	return strokeMiterInterval{max(0, math.Nextafter(math.Sqrt(max(0, v.low)), math.Inf(-1))), math.Nextafter(math.Sqrt(v.high), math.Inf(1))}
+}
+
+// minimum 包围两种尖角延伸长度的较小值，临界处不猜测裁切分支
+// 入参: w 另一长度区间
+// 返回: strokeMiterInterval 最小值区间
+func (v strokeMiterInterval) minimum(w strokeMiterInterval) strokeMiterInterval {
+	return strokeMiterInterval{min(v.low, w.low), min(v.high, w.high)}
+}
+
+// coordinate 仅在整个设备坐标区间满足绝对误差时接受舍入值
+// 入参: tolerance 坐标轴误差预算
+// 返回: float64 坐标, bool 是否获得有限误差证书
+func (v strokeMiterInterval) coordinate(tolerance float64) (float64, bool) {
+	value := v.low/2 + v.high/2
+	errorBound := math.Nextafter(max(value-v.low, v.high-value), math.Inf(1))
+	return value, finite4(v.low, v.high, value, errorBound) && v.low <= v.high && errorBound <= tolerance
+}
+
+// constant 在当前精度构造精确的二进制浮点常量
+// 入参: value 有限常量
+// 返回: strokeMiterWide 单点区间
+func (v strokeMiterWide) constant(value float64) strokeMiterWide {
+	x := new(big.Float).SetPrec(v.precision).SetFloat64(value)
+	return strokeMiterWide{x, x, v.precision}
+}
+
+// operation 对端点执行指定舍入方向的基本运算
+// 入参: x 左值, y 右值, mode 舍入方向, operator 运算符
+// 返回: *big.Float 运算结果
+func (v strokeMiterWide) operation(x, y *big.Float, mode big.RoundingMode, operator byte) *big.Float {
+	z := new(big.Float).SetPrec(v.precision).SetMode(mode)
+	switch operator {
+	case '+':
+		return z.Add(x, y)
+	case '*':
+		return z.Mul(x, y)
+	case '/':
+		return z.Quo(x, y)
+	default:
+		return z.Sqrt(x)
+	}
+}
+
+// add 计算向外舍入的高精度区间和
+// 入参: w 加数
+// 返回: strokeMiterWide 结果区间
+func (v strokeMiterWide) add(w strokeMiterWide) strokeMiterWide {
+	if v.low == nil || w.low == nil {
+		return strokeMiterWide{precision: v.precision}
+	}
+	return strokeMiterWide{v.operation(v.low, w.low, big.ToNegativeInf, '+'), v.operation(v.high, w.high, big.ToPositiveInf, '+'), v.precision}
+}
+
+// sub 计算向外舍入的高精度区间差
+// 入参: w 减数
+// 返回: strokeMiterWide 结果区间
+func (v strokeMiterWide) sub(w strokeMiterWide) strokeMiterWide {
+	if w.low == nil {
+		return strokeMiterWide{precision: v.precision}
+	}
+	return v.add(strokeMiterWide{new(big.Float).Neg(w.high), new(big.Float).Neg(w.low), v.precision})
+}
+
+// binary 计算乘除端点组合的向外舍入包围
+// 入参: w 右区间, operator 乘法或除法
+// 返回: strokeMiterWide 结果区间
+func (v strokeMiterWide) binary(w strokeMiterWide, operator byte) strokeMiterWide {
+	if v.low == nil || w.low == nil || operator == '/' && w.low.Sign() <= 0 {
+		return strokeMiterWide{precision: v.precision}
+	}
+	var low, high *big.Float
+	for _, x := range [2]*big.Float{v.low, v.high} {
+		for _, y := range [2]*big.Float{w.low, w.high} {
+			a, b := v.operation(x, y, big.ToNegativeInf, operator), v.operation(x, y, big.ToPositiveInf, operator)
+			if low == nil || a.Cmp(low) < 0 {
+				low = a
+			}
+			if high == nil || b.Cmp(high) > 0 {
+				high = b
+			}
+		}
+	}
+	return strokeMiterWide{low, high, v.precision}
+}
+
+// mul 计算高精度区间积
+// 入参: w 乘数
+// 返回: strokeMiterWide 结果区间
+func (v strokeMiterWide) mul(w strokeMiterWide) strokeMiterWide {
+	return v.binary(w, '*')
+}
+
+// quo 计算正除数的高精度区间商
+// 入参: w 除数
+// 返回: strokeMiterWide 结果区间
+func (v strokeMiterWide) quo(w strokeMiterWide) strokeMiterWide {
+	return v.binary(w, '/')
+}
+
+// square 计算非负高精度平方区间
+// 返回: strokeMiterWide 平方区间
+func (v strokeMiterWide) square() strokeMiterWide {
+	w := v.mul(v)
+	if w.low != nil && w.low.Sign() < 0 {
+		w.low = new(big.Float).SetPrec(v.precision)
+	}
+	return w
+}
+
+// sqrt 计算向外舍入的高精度平方根区间
+// 返回: strokeMiterWide 平方根区间
+func (v strokeMiterWide) sqrt() strokeMiterWide {
+	if v.low == nil {
+		return v
+	}
+	return strokeMiterWide{v.operation(v.low, nil, big.ToNegativeInf, 's'), v.operation(v.high, nil, big.ToPositiveInf, 's'), v.precision}
+}
+
+// minimum 包围高精度区间的最小值，避免裁切阈值附近的不稳定分支
+// 入参: w 另一长度区间
+// 返回: strokeMiterWide 最小值区间
+func (v strokeMiterWide) minimum(w strokeMiterWide) strokeMiterWide {
+	if v.low == nil || w.low == nil {
+		return strokeMiterWide{precision: v.precision}
+	}
+	lo, hi := v.low, v.high
+	if w.low.Cmp(lo) < 0 {
+		lo = w.low
+	}
+	if w.high.Cmp(hi) < 0 {
+		hi = w.high
+	}
+	return strokeMiterWide{lo, hi, v.precision}
+}
+
+// coordinate 验证最终float64坐标相对高精度区间两端的最大误差
+// 入参: tolerance 坐标轴误差预算
+// 返回: float64 坐标, bool 是否满足有限表示及绝对误差
+func (v strokeMiterWide) coordinate(tolerance float64) (float64, bool) {
+	if v.low == nil {
+		return 0, false
+	}
+	mid := new(big.Float).SetPrec(v.precision).Add(v.low, v.high)
+	mid.Quo(mid, new(big.Float).SetInt64(2))
+	value, _ := mid.Float64()
+	if !finite1(value) {
+		return 0, false
+	}
+	x := new(big.Float).SetFloat64(value)
+	e0 := v.operation(x, new(big.Float).Neg(v.low), big.ToPositiveInf, '+')
+	e1 := v.operation(v.high, new(big.Float).Neg(x), big.ToPositiveInf, '+')
+	budget := new(big.Float).SetFloat64(tolerance)
+	return value, e0.Cmp(budget) <= 0 && e1.Cmp(budget) <= 0
+}
+
+// miter 以浮点区间作为常规路径，必要时有限次提升精度，裁切及设备舍入均不得静默超差
+// 入参: p 连接点, incoming 入射方向, outgoing 出射方向, limit 有效尖角限制
+// 返回: error 无法证明设备误差或边数预算不足的错误
+func (b *strokeOutlineBuilder) miter(p, incoming, outgoing Point, limit float64) error {
+	if !(finite6(p.X, p.Y, incoming.X, incoming.Y, outgoing.X, outgoing.Y) && finite2(limit, b.radius)) || incoming == (Point{}) || outgoing == (Point{}) || limit < 1 || b.radius < 0 {
+		return fmt.Errorf("%w: stroke miter parameters", ErrInvalid)
+	}
+	turn := strokeOutlineTriangleSign([3]Point{{}, incoming, outgoing})
+	if turn == 0 && (incoming.X != 0 && math.Signbit(incoming.X) == math.Signbit(outgoing.X) || incoming.X == 0 && math.Signbit(incoming.Y) == math.Signbit(outgoing.Y)) {
+		return nil
+	}
+	tolerance := b.fill.tolerance / 4
+	points, ok := strokeMiterCoordinates(strokeMiterInterval{}, p, incoming, outgoing, b.radius, limit, b.transform, tolerance, turn)
+	for precision := uint(128); !ok && precision <= 4096; precision *= 2 {
+		points, ok = strokeMiterCoordinates(strokeMiterWide{precision: precision}, p, incoming, outgoing, b.radius, limit, b.transform, tolerance, turn)
+	}
+	if !ok {
+		return fmt.Errorf("%w: stroke miter coordinate precision exceeds tolerance", ErrLimit)
+	}
+	return b.devicePolygon(points[:])
+}
+
+// pathPieceContext 在支持取消检查的条件下扩展描边片段的连续轮廓带、连接与端帽
+// 入参: ctx 取消Context, piece 中心线片段及端帽, style 原始描边参数
+// 返回: error 数值、资源限制或取消错误
+func (b *strokeOutlineBuilder) pathPieceContext(ctx context.Context, piece strokePathPiece, style strokeOutlineStyle) error {
+	type strokePieceSegment struct {
+		p, q             Point
+		startDir, endDir Point
+		joinPrev         bool
+		gapPrev          bool
+		explicitStart    bool
+		explicitEnd      bool
+	}
+	segs := make([]strokePieceSegment, 0, max(0, len(piece.points)-1))
+	first, previous := -1, -1
+	for i := 1; i < len(piece.points); i++ {
+		if i&63 == 0 {
+			if err := checkContext(ctx); err != nil {
+				return err
+			}
+		}
+		p, q := piece.points[i-1], piece.points[i]
+		if p == q {
+			continue
+		}
+		direction := strokeOutlineDirection(p, q)
+		startDirection, endDirection := direction, direction
+		explicitStart, explicitEnd := false, false
+		if len(piece.directions) != 0 {
+			if piece.directions[i-1].outgoing != (Point{}) {
+				startDirection, explicitStart = piece.directions[i-1].outgoing, true
+			}
+			if piece.directions[i].incoming != (Point{}) {
+				endDirection, explicitEnd = piece.directions[i].incoming, true
+			}
+		}
+		if first < 0 {
+			first = i
+		}
+		segs = append(segs, strokePieceSegment{
+			p: p, q: q, startDir: startDirection, endDir: endDirection,
+			joinPrev: previous >= 0 && piece.joins[i-1], gapPrev: previous >= 0 && i-previous > 1,
+			explicitStart: explicitStart, explicitEnd: explicitEnd,
+		})
+		previous = i
+	}
+	if len(segs) == 0 {
+		if piece.closed {
+			if err := b.round(piece.points[0], Point{1, 0}, Point{-1, 0}); err != nil {
+				return err
+			}
+			return b.round(piece.points[0], Point{-1, 0}, Point{1, 0})
+		}
+		if err := b.cap(piece.points[0], Point{-piece.startDir.X, -piece.startDir.Y}, piece.startCap); err != nil {
+			return err
+		}
+		return b.cap(piece.points[len(piece.points)-1], piece.endDir, piece.endCap)
+	}
+	firstDirection, lastDirection := segs[0].startDir, segs[len(segs)-1].endDir
+	reversals := make([]bool, len(segs))
+	for k := 1; k < len(segs); k++ {
+		if segs[k].joinPrev || segs[k].gapPrev {
+			continue
+		}
+		dot := segs[k-1].endDir.X*segs[k].startDir.X + segs[k-1].endDir.Y*segs[k].startDir.Y
+		if math.Abs(dot) < 0.5 {
+			return fmt.Errorf("%w: stroke subdivision direction continuity", ErrLimit)
+		}
+		if dot < 0 {
+			reversals[k] = true
+			continue
+		}
+		if !segs[k-1].explicitEnd && !segs[k].explicitStart && segs[k-1].endDir != segs[k].startDir {
+			bisect := strokeOutlineDirection(Point{}, Point{segs[k-1].endDir.X + segs[k].startDir.X, segs[k-1].endDir.Y + segs[k].startDir.Y})
+			segs[k-1].endDir, segs[k].startDir = bisect, bisect
+		}
+	}
+	orientation := geometryMatrixOrientation(b.transform)
+	var ribbonLeft, ribbonRight []Point
+	flushRibbon := func() error {
+		n := len(ribbonLeft)
+		if n < 2 {
+			ribbonLeft, ribbonRight = ribbonLeft[:0], ribbonRight[:0]
+			return nil
+		}
+		if err := b.fill.edge(ribbonLeft[0], ribbonRight[0]); err != nil {
+			return err
+		}
+		for i := 1; i < n; i++ {
+			if err := b.fill.edge(ribbonRight[i-1], ribbonRight[i]); err != nil {
+				return err
+			}
+		}
+		if err := b.fill.edge(ribbonRight[n-1], ribbonLeft[n-1]); err != nil {
+			return err
+		}
+		for i := n - 1; i >= 1; i-- {
+			if err := b.fill.edge(ribbonLeft[i], ribbonLeft[i-1]); err != nil {
+				return err
+			}
+		}
+		ribbonLeft, ribbonRight = ribbonLeft[:0], ribbonRight[:0]
+		return nil
+	}
+	emitFolded := func(vertices [4]Point) error {
+		for _, triangle := range [][3]Point{{vertices[0], vertices[1], vertices[2]}, {vertices[0], vertices[2], vertices[3]}} {
+			sign := strokeOutlineTriangleSign(triangle)
+			if sign == 0 || orientation == 0 {
+				continue
+			}
+			if sign != orientation {
+				triangle[1], triangle[2] = triangle[2], triangle[1]
+			}
+			for i, point := range triangle {
+				if err := b.fill.edge(point, triangle[(i+1)%3]); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for k, seg := range segs {
+		if k&63 == 0 {
+			if err := checkContext(ctx); err != nil {
+				return err
+			}
+		}
+		if k > 0 {
+			prev := segs[k-1]
+			if seg.joinPrev || seg.gapPrev || reversals[k] || prev.endDir != seg.startDir {
+				if err := flushRibbon(); err != nil {
+					return err
+				}
+				if !reversals[k] {
+					join, limit := LineJoinRound, style.miter
+					if seg.joinPrev || seg.gapPrev {
+						join = style.join
+					}
+					if seg.gapPrev {
+						limit = 1
+					}
+					if err := b.join(seg.p, prev.endDir, seg.startDir, join, limit); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		var startL, startR Point
+		var err error
+		if len(ribbonLeft) > 0 {
+			startL, startR = ribbonLeft[len(ribbonLeft)-1], ribbonRight[len(ribbonRight)-1]
+		} else {
+			nStart := Point{-seg.startDir.Y, seg.startDir.X}
+			startL, err = b.outlinePoint(seg.p, nStart, b.radius)
+			if err != nil {
+				return err
+			}
+			startR, err = b.outlinePoint(seg.p, Point{-nStart.X, -nStart.Y}, b.radius)
+			if err != nil {
+				return err
+			}
+		}
+		nEnd := Point{-seg.endDir.Y, seg.endDir.X}
+		endL, err := b.outlinePoint(seg.q, nEnd, b.radius)
+		if err != nil {
+			return err
+		}
+		endR, err := b.outlinePoint(seg.q, Point{-nEnd.X, -nEnd.Y}, b.radius)
+		if err != nil {
+			return err
+		}
+		convex := orientation != 0
+		if convex {
+			s0 := strokeOutlineTriangleSign([3]Point{startL, startR, endR})
+			s1 := strokeOutlineTriangleSign([3]Point{startR, endR, endL})
+			s2 := strokeOutlineTriangleSign([3]Point{endR, endL, startL})
+			s3 := strokeOutlineTriangleSign([3]Point{endL, startL, startR})
+			convex = (s0 == 0 || s0 == orientation) && (s1 == 0 || s1 == orientation) && (s2 == 0 || s2 == orientation) && (s3 == 0 || s3 == orientation)
+		}
+		if convex {
+			if len(ribbonLeft) == 0 {
+				ribbonLeft = append(ribbonLeft, startL)
+				ribbonRight = append(ribbonRight, startR)
+			}
+			ribbonLeft = append(ribbonLeft, endL)
+			ribbonRight = append(ribbonRight, endR)
+		} else {
+			if err := flushRibbon(); err != nil {
+				return err
+			}
+			if err := emitFolded([4]Point{startL, startR, endR, endL}); err != nil {
+				return err
+			}
+		}
+	}
+	if err := flushRibbon(); err != nil {
+		return err
+	}
+	if piece.closed {
+		limit := style.miter
+		if first > 1 || previous < len(piece.points)-1 {
+			limit = 1
+		}
+		return b.join(piece.points[0], lastDirection, firstDirection, style.join, limit)
+	}
+	if err := b.cap(piece.points[0], Point{-piece.startDir.X, -piece.startDir.Y}, piece.startCap); err != nil {
+		return err
+	}
+	return b.cap(piece.points[len(piece.points)-1], piece.endDir, piece.endCap)
+}
+
 // output 将相对点还原为描边坐标，并检查输出舍入和末点贴合误差
 // 入参: p 相对点, final 是否使用原始终点
 // 返回: Point 输出点, float64 位置误差半径, error 坐标溢出错误
@@ -3295,117 +3624,6 @@ func (b *strokeCurveBuilder) bezier(p [4]Point, radius [4]float64, n, depth int,
 	return b.bezier(right, re, n, depth+1, budget/2, mid, hi, final)
 }
 
-// strokeCurveExactControls 精确变换原始控制差，供零导数及角度边界证书使用
-// 入参: source 原始控制点, n 点数, m 几何变换
-// 返回: [4]strokeCurveExact 相对首点的精确控制点
-func strokeCurveExactControls(source [4]Point, n int, m Matrix) [4]strokeCurveExact {
-	var out [4]strokeCurveExact
-	for i := 0; i < n; i++ {
-		dx := new(big.Rat).Sub(new(big.Rat).SetFloat64(source[i].X), new(big.Rat).SetFloat64(source[0].X))
-		dy := new(big.Rat).Sub(new(big.Rat).SetFloat64(source[i].Y), new(big.Rat).SetFloat64(source[0].Y))
-		for axis := 0; axis < 2; axis++ {
-			a, c := m.A, m.C
-			if axis == 1 {
-				a, c = m.B, m.D
-			}
-			out[i][axis] = new(big.Rat).Add(new(big.Rat).Mul(dx, new(big.Rat).SetFloat64(a)), new(big.Rat).Mul(dy, new(big.Rat).SetFloat64(c)))
-		}
-	}
-	return out
-}
-
-// strokeCurveExactLerp 对精确二维值进行仿射插值
-// 入参: a 首值, b 末值, t 参数
-// 返回: strokeCurveExact 插值结果
-func strokeCurveExactLerp(a, b strokeCurveExact, t *big.Rat) strokeCurveExact {
-	var out strokeCurveExact
-	for axis := range out {
-		out[axis] = new(big.Rat).Sub(b[axis], a[axis])
-		out[axis].Mul(out[axis], t).Add(out[axis], a[axis])
-	}
-	return out
-}
-
-// strokeCurveExactSplit 按精确参数分割Bezier，保留非二进制尖点的位置和零导数
-// 入参: p 控制点, n 点数, t 分割参数
-// 返回: [4]strokeCurveExact 左段, [4]strokeCurveExact 右段
-func strokeCurveExactSplit(p [4]strokeCurveExact, n int, t *big.Rat) ([4]strokeCurveExact, [4]strokeCurveExact) {
-	var left, right [4]strokeCurveExact
-	left[0], right[n-1] = p[0], p[n-1]
-	for level := 1; level < n; level++ {
-		for i := 0; i < n-level; i++ {
-			p[i] = strokeCurveExactLerp(p[i], p[i+1], t)
-		}
-		left[level], right[n-level-1] = p[0], p[n-level-1]
-	}
-	return left, right
-}
-
-// strokeCurveExactFloat 将精确控制点转换为有限浮点及外扩误差半径
-// 入参: value 精确二维值
-// 返回: Point 近似值, float64 舍入半径, error 数值范围错误
-func strokeCurveExactFloat(value strokeCurveExact) (Point, float64, error) {
-	var p, e [2]float64
-	for axis := range p {
-		v, exact := value[axis].Float64()
-		if !finite1(v) {
-			return Point{}, 0, fmt.Errorf("%w: stroke angular control overflow", ErrLimit)
-		}
-		p[axis] = v
-		if !exact {
-			r := new(big.Rat).Sub(value[axis], new(big.Rat).SetFloat64(v))
-			r.Abs(r)
-			e[axis], _ = r.Float64()
-			e[axis] = math.Nextafter(e[axis], math.Inf(1))
-		}
-	}
-	return Point{p[0], p[1]}, strokeCurveUp(fastHypot(e[0], e[1])), nil
-}
-
-// strokeCurveExactCone 检查非负组合的导数向量是否位于实际输出弦的凸角锥中
-// 入参: vector 精确导数向量, start 输出起点, end 输出终点, slope 保守角锥斜率
-// 返回: bool 该向量是否获得证书，精确零向量不约束方向
-func strokeCurveExactCone(vector strokeCurveExact, start, end Point, slope float64) bool {
-	if vector[0].Sign() == 0 && vector[1].Sign() == 0 {
-		return true
-	}
-	x := new(big.Rat).Sub(new(big.Rat).SetFloat64(end.X), new(big.Rat).SetFloat64(start.X))
-	y := new(big.Rat).Sub(new(big.Rat).SetFloat64(end.Y), new(big.Rat).SetFloat64(start.Y))
-	dot := new(big.Rat).Add(new(big.Rat).Mul(x, vector[0]), new(big.Rat).Mul(y, vector[1]))
-	if dot.Sign() <= 0 {
-		return false
-	}
-	cross := new(big.Rat).Sub(new(big.Rat).Mul(x, vector[1]), new(big.Rat).Mul(y, vector[0]))
-	cross.Abs(cross)
-	return cross.Cmp(dot.Mul(dot, new(big.Rat).SetFloat64(slope))) <= 0
-}
-
-// strokeCurveCone 检查带误差圆盘的导数控制向量，边界不确定时交给精确证书
-// 入参: vector 导数向量, radius 误差半径, start 输出起点, end 输出终点, slope 角锥斜率
-// 返回: int 正值表示已证明，负值表示证书不成立，零表示需要精确判定
-func strokeCurveCone(vector Point, radius float64, start, end Point, slope float64) int {
-	if vector == (Point{}) && radius == 0 {
-		return 1
-	}
-	x, y := end.X-start.X, end.Y-start.Y
-	scale, vscale := max(math.Abs(x), math.Abs(y)), max(math.Abs(vector.X), math.Abs(vector.Y))
-	if !finite3(scale, vscale, radius) || scale == 0 || vscale == 0 {
-		return 0
-	}
-	e := (strokeCurveSumError(end.X, -start.X, x) + strokeCurveSumError(end.Y, -start.Y, y)) / scale
-	x, y = x/scale, y/scale
-	u, v := vector.X/vscale, vector.Y/vscale
-	margin := strokeCurveUp(2*(radius/vscale+e) + 0x1p-45)
-	dot, cross := math.FMA(x, u, y*v), math.FMA(x, v, -y*u)
-	if dot-margin > 0 && math.Abs(cross)+margin <= slope*(dot-margin) {
-		return 1
-	}
-	if dot+margin < 0 || math.Abs(cross)-margin > slope*max(0, dot+margin) {
-		return -1
-	}
-	return 0
-}
-
 // bezierAngle 以导数Bernstein控制锥约束叶内所有非零切线，不使用参数采样替代证书
 // 入参: p 近似控制点, radius 控制误差, n 点数, start 输出起点, end 输出终点, lo 参数下界, hi 参数上界
 // 返回: bool 是否证明整叶满足角度约束
@@ -3452,32 +3670,6 @@ func (b *strokeCurveBuilder) bezierAngle(p [4]Point, radius [4]float64, n int, s
 		}
 	}
 	return true
-}
-
-// strokeCurveDerivativePolynomial 将精确Bezier导数转换为降序幂系数，省略公共正次数因子
-// 入参: p 精确控制点, n 点数, axis 坐标轴
-// 返回: [3]*big.Rat 二次、一次及常数系数
-func strokeCurveDerivativePolynomial(p [4]strokeCurveExact, n, axis int) [3]*big.Rat {
-	a, b := new(big.Rat), new(big.Rat)
-	c := new(big.Rat).Sub(p[1][axis], p[0][axis])
-	if n > 2 {
-		d := new(big.Rat).Sub(p[2][axis], p[1][axis])
-		b.Sub(d, c)
-		if n > 3 {
-			e := new(big.Rat).Sub(p[3][axis], p[2][axis])
-			a.Sub(e, d).Sub(a, b)
-			b.Mul(b, big.NewRat(2, 1))
-		}
-	}
-	return [3]*big.Rat{a, b, c}
-}
-
-// strokeCurvePolynomialValue 精确计算二次多项式
-// 入参: p 降序系数, t 参数
-// 返回: *big.Rat 多项式值
-func strokeCurvePolynomialValue(p [3]*big.Rat, t *big.Rat) *big.Rat {
-	v := new(big.Rat).Mul(p[0], t)
-	return v.Add(v, p[1]).Mul(v, t).Add(v, p[2])
 }
 
 // bezierStart 显式隔离共线回折及公共零导数尖点，使可处理零导数不触发无限二分
@@ -3542,81 +3734,6 @@ func (b *strokeCurveBuilder) bezierStart(p [4]Point, radius [4]float64, n int) e
 		}
 	}
 	return b.bezier(p, radius, n, 0, b.lengthTolerance, 0, 1, true)
-}
-
-// strokeCurveRegularBezier 通过单坐标导数控制区间严格同号排除内部零导数，避免常规曲线预先构造有理数
-// 入参: p 浮点控制点, radius 舍入半径, n 点数
-// 返回: bool 是否已证明至少一个导数分量始终非零
-func strokeCurveRegularBezier(p [4]Point, radius [4]float64, n int) bool {
-	for axis := 0; axis < 2; axis++ {
-		positive, negative := true, true
-		for i := 0; i < n-1; i++ {
-			a, c := p[i].X, p[i+1].X
-			if axis == 1 {
-				a, c = p[i].Y, p[i+1].Y
-			}
-			d := c - a
-			if !finite1(d) {
-				positive, negative = false, false
-				break
-			}
-			e := strokeCurveUp(strokeCurveSumError(c, -a, d) + radius[i] + radius[i+1])
-			positive = positive && d > e
-			negative = negative && d < -e
-		}
-		if positive || negative {
-			return true
-		}
-	}
-	return false
-}
-
-// strokeCurveRootIntervals 以有理数及定向平方根隔离二次多项式的内部简单实根
-// 入参: p 降序精确系数
-// 返回: [][2]*big.Rat 有序根区间, error 无法隔离端点附近根的精度错误
-func strokeCurveRootIntervals(p [3]*big.Rat) ([][2]*big.Rat, error) {
-	var roots [][2]*big.Rat
-	if p[0].Sign() == 0 {
-		if p[1].Sign() != 0 {
-			r := new(big.Rat).Neg(new(big.Rat).Quo(p[2], p[1]))
-			roots = append(roots, [2]*big.Rat{r, r})
-		}
-	} else {
-		discriminant := new(big.Rat).Sub(new(big.Rat).Mul(p[1], p[1]), new(big.Rat).Mul(big.NewRat(4, 1), new(big.Rat).Mul(p[0], p[2])))
-		if discriminant.Sign() > 0 {
-			lower := new(big.Float).SetPrec(256).SetMode(big.ToNegativeInf).SetRat(discriminant)
-			upper := new(big.Float).SetPrec(256).SetMode(big.ToPositiveInf).SetRat(discriminant)
-			lower.Sqrt(lower)
-			upper.Sqrt(upper)
-			lo, _ := lower.Rat(nil)
-			hi, _ := upper.Rat(nil)
-			denominator := new(big.Rat).Mul(big.NewRat(2, 1), p[0])
-			for _, sign := range []int64{-1, 1} {
-				a := new(big.Rat).Mul(big.NewRat(sign, 1), lo)
-				c := new(big.Rat).Mul(big.NewRat(sign, 1), hi)
-				a.Sub(a, p[1]).Quo(a, denominator)
-				c.Sub(c, p[1]).Quo(c, denominator)
-				if a.Cmp(c) > 0 {
-					a, c = c, a
-				}
-				roots = append(roots, [2]*big.Rat{a, c})
-			}
-			if roots[0][0].Cmp(roots[1][0]) > 0 {
-				roots[0], roots[1] = roots[1], roots[0]
-			}
-		}
-	}
-	inside := roots[:0]
-	for _, root := range roots {
-		if root[1].Sign() <= 0 || root[0].Cmp(big.NewRat(1, 1)) >= 0 {
-			continue
-		}
-		if root[0].Sign() <= 0 || root[1].Cmp(big.NewRat(1, 1)) >= 0 {
-			return nil, fmt.Errorf("%w: stroke stationary root isolation exhausted", ErrLimit)
-		}
-		inside = append(inside, root)
-	}
-	return inside, nil
 }
 
 // collinearBezier 对精确共线曲线按真实驻点划分单调区间，零导数不添加虚构角度
@@ -3921,123 +4038,6 @@ func (b *strokeCurveBuilder) collinearArc(p, q Point, span float64, m Matrix) er
 		previousAngle, previousError = angle, errorRadius
 	}
 	return nil
-}
-
-// strokeCurveArcSquaredChord 精确计算接近直径时的归一化半弦平方，保留小圆心偏移
-// 入参: start 原始起点, end 原始终点, rx 横半径, ry 纵半径, sin 旋转正弦, cos 旋转余弦
-// 返回: *big.Rat 归一化半弦平方
-func strokeCurveArcSquaredChord(start, end Point, rx, ry, sin, cos float64) *big.Rat {
-	dx := new(big.Rat).Sub(new(big.Rat).SetFloat64(start.X), new(big.Rat).SetFloat64(end.X))
-	dy := new(big.Rat).Sub(new(big.Rat).SetFloat64(start.Y), new(big.Rat).SetFloat64(end.Y))
-	dx.Quo(dx, big.NewRat(2, 1))
-	dy.Quo(dy, big.NewRat(2, 1))
-	x := new(big.Rat).Add(new(big.Rat).Mul(dx, new(big.Rat).SetFloat64(cos)), new(big.Rat).Mul(dy, new(big.Rat).SetFloat64(sin)))
-	y := new(big.Rat).Add(new(big.Rat).Mul(dx, new(big.Rat).SetFloat64(-sin)), new(big.Rat).Mul(dy, new(big.Rat).SetFloat64(cos)))
-	x.Quo(x, new(big.Rat).SetFloat64(rx))
-	y.Quo(y, new(big.Rat).SetFloat64(ry))
-	x.Mul(x, x)
-	y.Mul(y, y)
-	return x.Add(x, y)
-}
-
-// strokeCurveArcPreciseDirection 在端点导数接近消减极限时区分代数零与微小非零切线
-// 入参: x 半弦横坐标, y 半弦纵坐标, rx 横半径, ry 纵半径, sin 旋转正弦, cos 旋转余弦, chordExponent 半弦二进制缩放指数, m 几何线性变换, large 大弧标志, clockwise 顺时针标志, end 终点标志
-// 返回: Point 正向单位切线，精确零导数返回零, error 切线方向无法可靠表示的错误
-func strokeCurveArcPreciseDirection(x, y, rx, ry, sin, cos float64, chordExponent int, m Matrix, large, clockwise, end bool) (Point, error) {
-	rat := func(v float64) *big.Rat { return new(big.Rat).SetFloat64(v) }
-	mul := func(a, b *big.Rat) *big.Rat { return new(big.Rat).Mul(a, b) }
-	add := func(a, b *big.Rat) *big.Rat { return new(big.Rat).Add(a, b) }
-	xr, yr, rxx, ryy := rat(x), rat(y), rat(rx), rat(ry)
-	if chordExponent != 0 {
-		shift := new(big.Int).Lsh(big.NewInt(1), uint(max(chordExponent, -chordExponent)))
-		factor := new(big.Rat).SetInt(shift)
-		if chordExponent < 0 {
-			factor.Inv(factor)
-		}
-		xr.Mul(xr, factor)
-		yr.Mul(yr, factor)
-	}
-	x2, y2, rx2, ry2 := mul(xr, xr), mul(yr, yr), mul(rxx, rxx), mul(ryy, ryy)
-	denominator := add(mul(rx2, y2), mul(ry2, x2))
-	if denominator.Sign() == 0 {
-		return Point{}, fmt.Errorf("%w: stroke arc tangent normalization exhausted", ErrLimit)
-	}
-	radical := new(big.Rat).Quo(mul(rx2, ry2), denominator)
-	radical.Sub(radical, rat(1))
-	if radical.Sign() < 0 {
-		radical.SetInt64(0)
-	}
-	ux := new(big.Rat).Neg(new(big.Rat).Quo(mul(rxx, yr), ryy))
-	uy := new(big.Rat).Quo(mul(ryy, xr), rxx)
-	if end {
-		ux.Neg(ux)
-		uy.Neg(uy)
-	}
-	vx, vy := new(big.Rat).Neg(xr), new(big.Rat).Neg(yr)
-	if large == clockwise {
-		vx.Neg(vx)
-		vy.Neg(vy)
-	}
-	rotation := func(a, b float64) (*big.Rat, *big.Rat) {
-		return add(mul(rat(a), rat(cos)), mul(rat(b), rat(sin))), add(mul(rat(-a), rat(sin)), mul(rat(b), rat(cos)))
-	}
-	var values [2]*big.Float
-	for axis := range values {
-		a, c := m.A, m.C
-		if axis == 1 {
-			a, c = m.B, m.D
-		}
-		l, r := rotation(a, c)
-		u, v := add(mul(l, ux), mul(r, uy)), add(mul(l, vx), mul(r, vy))
-		values[axis] = new(big.Float).SetPrec(256)
-		if (u.Sign() == 0 && (v.Sign() == 0 || radical.Sign() == 0)) || (u.Sign()*v.Sign() < 0 && mul(u, u).Cmp(mul(radical, mul(v, v))) == 0) {
-			continue
-		}
-		f := new(big.Float).SetPrec(256).SetRat(radical)
-		f.Sqrt(f).Mul(f, new(big.Float).SetPrec(256).SetRat(v))
-		fu := new(big.Float).SetPrec(256).SetRat(u)
-		values[axis].Add(fu, f)
-		magnitude := new(big.Float).SetPrec(256).Add(new(big.Float).Abs(fu), new(big.Float).Abs(f))
-		threshold := new(big.Float).SetPrec(256).SetMantExp(magnitude, -200)
-		if new(big.Float).Abs(values[axis]).Cmp(threshold) <= 0 {
-			return Point{}, fmt.Errorf("%w: stroke arc tangent precision exhausted", ErrLimit)
-		}
-	}
-	scale := new(big.Float).Abs(values[0])
-	if other := new(big.Float).Abs(values[1]); other.Cmp(scale) > 0 {
-		scale = other
-	}
-	if scale.Sign() == 0 {
-		return Point{}, nil
-	}
-	dx, _ := new(big.Float).SetPrec(256).Quo(values[0], scale).Float64()
-	dy, _ := new(big.Float).SetPrec(256).Quo(values[1], scale).Float64()
-	norm := fastHypot(dx, dy)
-	if !clockwise {
-		norm = -norm
-	}
-	return Point{dx / norm, dy / norm}, nil
-}
-
-// strokeCurveArcTangent 按正向参数求单位切线，零一阶导数时取单侧二阶导数
-// 入参: p 径向量, q 切向量, angle 参数角, span 有向总角, end 是否为终点
-// 返回: Point 单位切线，完全退化时为零
-func strokeCurveArcTangent(p, q Point, angle, span float64, end bool) Point {
-	s, c := math.Sincos(angle)
-	sign := math.Copysign(1, span)
-	v := Point{geometryLinearCombination(0, -s, p.X, c, q.X), geometryLinearCombination(0, -s, p.Y, c, q.Y)}
-	if v == (Point{}) {
-		sign = 1
-		if end {
-			sign = -1
-		}
-		v = Point{geometryLinearCombination(0, -c, p.X, -s, q.X), geometryLinearCombination(0, -c, p.Y, -s, q.Y)}
-	}
-	if v == (Point{}) || !finite2(v.X, v.Y) {
-		return Point{}
-	}
-	v = strokeOutlineDirection(Point{}, v)
-	return Point{sign * v.X, sign * v.Y}
 }
 
 // arcAngle 以短弧导数的正弦插值区间证书检查所有切线，零端点需已有精确判定

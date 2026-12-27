@@ -427,279 +427,10 @@ type printNormalizer struct {
 	remaining   int
 }
 
-// String 返回Feature选择方式的名称
-// 返回: string 选择方式名称
-func (s PrintSelection) String() string {
-	switch s {
-	case PrintSelectionUnknown:
-		return "Unknown"
-	case PrintSelectionOne:
-		return "PickOne"
-	case PrintSelectionMany:
-		return "PickMany"
-	default:
-		return fmt.Sprintf("PrintSelection(%d)", s)
-	}
-}
-
-// String 返回打印票据作用域的名称
-// 返回: string 作用域名称
-func (s PrintScope) String() string {
-	switch s {
-	case PrintScopeUnknown:
-		return "Unknown"
-	case PrintScopeJob:
-		return "Job"
-	case PrintScopeDocument:
-		return "Document"
-	case PrintScopePage:
-		return "Page"
-	default:
-		return fmt.Sprintf("PrintScope(%d)", s)
-	}
-}
-
-// String 返回Framework元素类型的名称
-// 返回: string 元素类型名称
-func (k PrintSettingKind) String() string {
-	if k == PrintSettingUnknown {
-		return "Unknown"
-	}
-	if int(k) < len(printSettingNames) {
-		return printSettingNames[k]
-	}
-	return fmt.Sprintf("PrintSettingKind(%d)", k)
-}
-
-// String 返回Option选择约束的名称
-// 返回: string 约束状态名称
-func (c PrintConstraint) String() string {
-	if c == PrintConstraintUnknown {
-		return "Unknown"
-	}
-	if int(c) < len(printConstraintNames) {
-		return printConstraintNames[c]
-	}
-	return fmt.Sprintf("PrintConstraint(%d)", c)
-}
-
 // DefaultPrintSettingsOptions 返回默认的打印设置解析与校验参数
 // 返回: PrintSettingsOptions 打印设置参数
 func DefaultPrintSettingsOptions() PrintSettingsOptions {
 	return PrintSettingsOptions{Limits: DefaultLimits(), MaxNumericDigits: 4096, MaxOptionComparisons: 100000}
-}
-
-// Selection 返回Feature的选择方式，能力文档省略声明时默认为PickOne
-// 返回: PrintSelection 选择方式, error 元素或属性错误
-func (p PrintSetting) Selection() (PrintSelection, error) {
-	if p.Kind != PrintSettingFeature {
-		return PrintSelectionUnknown, fmt.Errorf("%w: selection on non-Feature", ErrInvalid)
-	}
-	for _, property := range p.Children {
-		if property.Kind != PrintSettingProperty || !printFrameworkSpace(property.Name.Space) || property.Name.Local != "SelectionType" {
-			continue
-		}
-		value, err := printCommonValue(property)
-		if err != nil || value.Type != (xml.Name{Space: printValueNS, Local: "QName"}) || !printPublicKeywordSpace(value.QName.Space) {
-			return PrintSelectionUnknown, fmt.Errorf("%w: print SelectionType value", ErrInvalid)
-		}
-		switch value.QName.Local {
-		case "PickOne":
-			return PrintSelectionOne, nil
-		case "PickMany":
-			return PrintSelectionMany, nil
-		default:
-			return PrintSelectionUnknown, fmt.Errorf("%w: print SelectionType keyword", ErrInvalid)
-		}
-	}
-	return PrintSelectionOne, nil
-}
-
-// Identity 返回Option是否声明为恒等选项，省略时默认为false
-// 返回: bool 恒等选项声明, error 元素或属性错误
-func (p PrintSetting) Identity() (bool, error) {
-	if p.Kind != PrintSettingOption {
-		return false, fmt.Errorf("%w: identity on non-Option", ErrInvalid)
-	}
-	for _, property := range p.Children {
-		if property.Kind != PrintSettingProperty || !printFrameworkSpace(property.Name.Space) || property.Name.Local != "IdentityOption" {
-			continue
-		}
-		value, err := printCommonValue(property)
-		if err != nil || value.Type != (xml.Name{Space: printValueNS, Local: "string"}) {
-			return false, fmt.Errorf("%w: print IdentityOption value", ErrInvalid)
-		}
-		switch value.Text {
-		case "True":
-			return true, nil
-		case "False":
-			return false, nil
-		default:
-			return false, fmt.Errorf("%w: print IdentityOption keyword", ErrInvalid)
-		}
-	}
-	return false, nil
-}
-
-// Feature 按完整xml.Name只读检索根级Feature并返回独立深拷贝
-// 入参: name 目标Feature的展开名称
-// 返回: PrintSetting 独立Feature副本, bool 是否找到
-func (p *PrintSettings) Feature(name xml.Name) (PrintSetting, bool) {
-	if p == nil {
-		return PrintSetting{}, false
-	}
-	return printFindChildSetting(p.Elements, PrintSettingFeature, name)
-}
-
-// Option 按Feature的完整xml.Name只读检索其首个直接Option并返回独立深拷贝
-// 入参: feature 目标Feature的展开名称
-// 返回: PrintSetting 独立Option副本, bool 是否找到
-func (p *PrintSettings) Option(feature xml.Name) (PrintSetting, bool) {
-	found, ok := p.Feature(feature)
-	if !ok {
-		return PrintSetting{}, false
-	}
-	return found.Option()
-}
-
-// Options 按Feature的完整xml.Name只读检索其全部直接Option并返回独立深拷贝切片
-// 入参: feature 目标Feature的展开名称
-// 返回: []PrintSetting 独立Option列表，未找到时为nil
-func (p *PrintSettings) Options(feature xml.Name) []PrintSetting {
-	found, ok := p.Feature(feature)
-	if !ok {
-		return nil
-	}
-	return found.Options()
-}
-
-// ScoredProperty 按Feature与ScoredProperty的完整xml.Name只读检索首个Option下的ScoredProperty并返回独立深拷贝
-// 入参: feature 目标Feature的展开名称, property 目标ScoredProperty的展开名称
-// 返回: PrintSetting 独立ScoredProperty副本, bool 是否找到
-func (p *PrintSettings) ScoredProperty(feature, property xml.Name) (PrintSetting, bool) {
-	option, ok := p.Option(feature)
-	if !ok {
-		return PrintSetting{}, false
-	}
-	return option.ScoredProperty(property)
-}
-
-// Property 按完整xml.Name只读检索根级Property并返回独立深拷贝
-// 入参: name 目标Property的展开名称
-// 返回: PrintSetting 独立Property副本, bool 是否找到
-func (p *PrintSettings) Property(name xml.Name) (PrintSetting, bool) {
-	if p == nil {
-		return PrintSetting{}, false
-	}
-	return printFindChildSetting(p.Elements, PrintSettingProperty, name)
-}
-
-// ParameterInit 按完整xml.Name只读检索根级ParameterInit并返回独立深拷贝
-// 入参: name 目标ParameterInit的展开名称
-// 返回: PrintSetting 独立ParameterInit副本, bool 是否找到
-func (p *PrintSettings) ParameterInit(name xml.Name) (PrintSetting, bool) {
-	if p == nil {
-		return PrintSetting{}, false
-	}
-	return printFindChildSetting(p.Elements, PrintSettingParameterInit, name)
-}
-
-// ParameterDef 按完整xml.Name只读检索根级ParameterDef并返回独立深拷贝
-// 入参: name 目标ParameterDef的展开名称
-// 返回: PrintSetting 独立ParameterDef副本, bool 是否找到
-func (p *PrintSettings) ParameterDef(name xml.Name) (PrintSetting, bool) {
-	if p == nil {
-		return PrintSetting{}, false
-	}
-	return printFindChildSetting(p.Elements, PrintSettingParameterDef, name)
-}
-
-// Feature 按完整xml.Name只读检索当前节点的直接子Feature并返回独立深拷贝
-// 入参: name 目标子Feature的展开名称
-// 返回: PrintSetting 独立子Feature副本, bool 是否找到
-func (p PrintSetting) Feature(name xml.Name) (PrintSetting, bool) {
-	return printFindChildSetting(p.Children, PrintSettingFeature, name)
-}
-
-// Option 只读检索当前节点的首个直接子Option并返回独立深拷贝
-// 返回: PrintSetting 独立Option副本, bool 是否找到
-func (p PrintSetting) Option() (PrintSetting, bool) {
-	for _, child := range p.Children {
-		if child.Kind == PrintSettingOption {
-			return printCloneSetting(child), true
-		}
-	}
-	return PrintSetting{}, false
-}
-
-// Options 只读检索当前节点的全部直接子Option并返回独立深拷贝切片
-// 返回: []PrintSetting 独立Option列表，无直接Option时为nil
-func (p PrintSetting) Options() []PrintSetting {
-	var result []PrintSetting
-	for _, child := range p.Children {
-		if child.Kind == PrintSettingOption {
-			result = append(result, printCloneSetting(child))
-		}
-	}
-	return result
-}
-
-// ScoredProperty 按完整xml.Name只读检索当前节点的直接子ScoredProperty并返回独立深拷贝
-// 入参: name 目标ScoredProperty的展开名称
-// 返回: PrintSetting 独立ScoredProperty副本, bool 是否找到
-func (p PrintSetting) ScoredProperty(name xml.Name) (PrintSetting, bool) {
-	return printFindChildSetting(p.Children, PrintSettingScoredProperty, name)
-}
-
-// Property 按完整xml.Name只读检索当前节点的直接子Property并返回独立深拷贝
-// 入参: name 目标Property的展开名称
-// 返回: PrintSetting 独立Property副本, bool 是否找到
-func (p PrintSetting) Property(name xml.Name) (PrintSetting, bool) {
-	return printFindChildSetting(p.Children, PrintSettingProperty, name)
-}
-
-// ScalarValue 只读提取当前节点的直接标量Value并返回独立深拷贝
-// 返回: *PrintValue 独立值副本, bool 是否存在标量值
-func (p PrintSetting) ScalarValue() (*PrintValue, bool) {
-	if p.Kind == PrintSettingValue && p.Value != nil {
-		val := *p.Value
-		return &val, true
-	}
-	for _, child := range p.Children {
-		if child.Kind == PrintSettingValue && child.Value != nil {
-			val := *child.Value
-			return &val, true
-		}
-	}
-	return nil, false
-}
-
-// PrintTicket 读取指定固定布局部件的打印票据，没有关联时返回nil
-// 入参: ctx 取消Context，nil采用Background, source 源部件名称，空字符串表示当前文档序列
-// 返回: *PrintTicket 独立票据数据, error 关联、读取、资源或取消错误
-func (r *Reader) PrintTicket(ctx context.Context, source string) (*PrintTicket, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	if source == "" {
-		source = r.sequence
-	}
-	return r.readPrintTicket(ctx, source)
-}
-
-// PrintTicketHierarchy 依次读取指定页面的作业、文档及页面票据，省略没有票据的层级
-// 关联层级不等同于参数合并，具体打印语义由票据格式和打印设备决定
-// 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的全局页号
-// 返回: []PrintTicket 独立票据数据, error 序号、关联、读取、资源或取消错误
-func (r *Reader) PrintTicketHierarchy(ctx context.Context, pageIndex int) ([]PrintTicket, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return nil, err
-	}
-	defer r.mu.RUnlock()
-	return r.readPrintTicketHierarchyOptions(pageIndex, r.limits, ctx)
 }
 
 // ParsePrintSettings 解析Microsoft PrintTicket并校验Framework结构、QName及基本值类型
@@ -722,28 +453,6 @@ func ParsePrintSettings(ctx context.Context, data []byte, options *PrintSettings
 		return nil, err
 	}
 	return parsePrintSettings(root, configuration)
-}
-
-// Settings 解析Print Schema1.1及2.0票据，默认采用票据关联层级过滤根设置
-// 能力文档及自定义票据格式返回ErrUnsupported，不把未知格式误判为损坏XML
-// 入参: ctx 取消Context，nil采用Background, options 解析参数，非Unknown的Scope覆盖票据层级，nil采用默认值
-// 返回: *PrintSettings 独立设置结构, error 内容类型、XML、Framework或资源错误
-func (t *PrintTicket) Settings(ctx context.Context, options *PrintSettingsOptions) (*PrintSettings, error) {
-	ctx = normalizeContext(ctx)
-	if t == nil {
-		return nil, fmt.Errorf("%w: nil print ticket", ErrInvalid)
-	}
-	if known, capabilities := printResourceMedia(t.ContentType); !known || capabilities {
-		return nil, fmt.Errorf("%w: print ticket format %s", ErrUnsupported, t.ContentType)
-	}
-	configuration := PrintSettingsOptions{}
-	if options != nil {
-		configuration = *options
-	}
-	if configuration.Scope == PrintScopeUnknown {
-		configuration.Scope = t.Scope
-	}
-	return ParsePrintSettings(ctx, t.Data, &configuration)
 }
 
 // MergePrintSettings 合并根设置，同名Feature递归合并子Feature、Option与Property，其他同名项由delta覆盖
@@ -821,19 +530,6 @@ func ParsePrintCapabilities(ctx context.Context, data []byte, options *PrintSett
 	return &PrintCapabilities{Version: value.Version, Elements: value.Elements}, nil
 }
 
-// Settings 返回当前PrintCapabilities的独立PrintSettings能力树副本，可直接用于规范化与合并
-// 返回: *PrintSettings 独立能力树副本，接收者为nil时返回nil
-func (p *PrintCapabilities) Settings() *PrintSettings {
-	if p == nil {
-		return nil
-	}
-	elements := make([]PrintSetting, len(p.Elements))
-	for index, element := range p.Elements {
-		elements[index] = printCloneSetting(element)
-	}
-	return &PrintSettings{Version: p.Version, Elements: elements}
-}
-
 // EncodePrintCapabilities 校验并编码能力文档，省略的版本采用1，不修改调用方模型
 // Framework、预算或取消错误不会提前写入输出流
 // 入参: ctx 取消Context，nil采用Background, output 输出流, capabilities 能力结构, options 资源参数，Scope须为Unknown
@@ -851,46 +547,6 @@ func EncodePrintCapabilities(ctx context.Context, output io.Writer, capabilities
 		return 0, err
 	}
 	return writeEncodedPrintSettings(output, validated, configuration, printDocumentCapabilities)
-}
-
-// ParameterValue 校验被引用参数的显式值，仅Optional参数允许省略初始值并采用设备默认值
-// 不按Multiple量化，不推断私有单位或进行设备配置调整
-// 入参: ctx 取消Context，nil采用Background, name 参数展开名称, initializer 显式初始值或nil, options 资源及参数算术预算，Scope须为Unknown
-// 返回: *PrintValue 独立参数值, error 未支持参数、定义、类型、范围、资源或取消错误
-func (p *PrintCapabilities) ParameterValue(ctx context.Context, name xml.Name, initializer *PrintValue, options *PrintSettingsOptions) (*PrintValue, error) {
-	configuration, err := printSettingsOptions(ctx, options)
-	if err != nil {
-		return nil, err
-	}
-	if p == nil {
-		return nil, fmt.Errorf("%w: nil print capabilities", ErrInvalid)
-	}
-	if configuration.Scope != PrintScopeUnknown {
-		return nil, fmt.Errorf("%w: scope on print capabilities", ErrInvalid)
-	}
-	model, err := validatePrintSettingsModel(&PrintSettings{Version: p.Version, Elements: p.Elements}, configuration, printDocumentCapabilities)
-	if err != nil {
-		return nil, err
-	}
-	target := printCanonicalKey(name)
-	for _, parameter := range model.Elements {
-		if parameter.Kind != PrintSettingParameterDef || printCanonicalKey(parameter.Name) != target {
-			continue
-		}
-		domain, err := printParameterDefinition(parameter, configuration)
-		if err != nil {
-			return nil, err
-		}
-		value := initializer
-		if value == nil {
-			if domain.mandatory != "Optional" {
-				return nil, fmt.Errorf("%w: print parameter requires explicit initialization", ErrInvalid)
-			}
-			value = &domain.defaultValue
-		}
-		return domain.value(value, configuration)
-	}
-	return nil, fmt.Errorf("%w: print parameter definition not available", ErrUnsupported)
 }
 
 // ResolvePrintParameters 按能力文档校验票据的已知参数初始值，并将ParameterRef替换为独立值
@@ -1021,255 +677,6 @@ func EncodePrintDeviceCapabilities(ctx context.Context, output io.Writer, settin
 		return 0, err
 	}
 	return writeEncodedPrintSettings(output, validated, configuration, printDocumentDeviceCapabilities)
-}
-
-// Summary 使用默认资源预算提取PrintCapabilities的通用只读能力摘要视图，涵盖可打印区、支持纸型微米表、DPI列表、参数域与标准/自定义Feature
-// 返回: PrintCapabilitiesSummary 只读能力摘要视图, error 接收者为空、资源预算或能力模型非法错误
-func (p *PrintCapabilities) Summary() (PrintCapabilitiesSummary, error) {
-	return p.SummaryWithOptions(context.Background(), nil)
-}
-
-// SummaryWithOptions 按指定取消Context与自定义资源预算提取PrintCapabilities的通用只读能力摘要视图，支持高复杂度与大体积能力文档
-// 入参: ctx 取消Context，nil采用Background, options 校验预算参数，Scope须为Unknown，nil采用默认值
-// 返回: PrintCapabilitiesSummary 只读能力摘要视图, error 接收者为空、参数、预算、取消或能力模型非法错误
-func (p *PrintCapabilities) SummaryWithOptions(ctx context.Context, options *PrintSettingsOptions) (PrintCapabilitiesSummary, error) {
-	if p == nil {
-		return PrintCapabilitiesSummary{}, fmt.Errorf("%w: nil print capabilities", ErrInvalid)
-	}
-	configuration, err := printSettingsOptions(ctx, options)
-	if err != nil {
-		return PrintCapabilitiesSummary{}, err
-	}
-	if configuration.Scope != PrintScopeUnknown {
-		return PrintCapabilitiesSummary{}, fmt.Errorf("%w: scope on print capabilities summary", ErrInvalid)
-	}
-	model, err := validatePrintSettingsModel(&PrintSettings{Version: p.Version, Elements: p.Elements}, configuration, printDocumentCapabilities)
-	if err != nil {
-		return PrintCapabilitiesSummary{}, err
-	}
-	summary := PrintCapabilitiesSummary{Version: model.Version}
-	paramDefaults := make(map[xml.Name]*PrintValue)
-	copiesPriority := 0
-	for _, el := range model.Elements {
-		if el.Kind != PrintSettingParameterDef {
-			continue
-		}
-		param := printExtractParameterSummary(el)
-		summary.Parameters = append(summary.Parameters, param)
-		for _, prop := range el.Children {
-			if prop.Kind == PrintSettingProperty && printFrameworkSpace(prop.Name.Space) && prop.Name.Local == "DefaultValue" && len(prop.Children) == 1 && prop.Children[0].Value != nil {
-				valCopy := *prop.Children[0].Value
-				paramDefaults[printCanonicalKey(el.Name)] = &valCopy
-				break
-			}
-		}
-		if printPublicKeywordSpace(el.Name.Space) && param.DataType == "integer" {
-			priority := 0
-			switch el.Name.Local {
-			case "JobCopiesAllDocuments":
-				priority = 3
-			case "DocumentCopiesAllPages":
-				priority = 2
-			case "PageCopies":
-				priority = 1
-			}
-			if priority > copiesPriority {
-				if maxVal, err := strconv.ParseInt(strings.TrimSpace(param.MaxValue), 10, 64); err == nil && maxVal > 0 && maxVal <= int64(math.MaxInt) {
-					summary.MaxCopies = int(maxVal)
-					copiesPriority = priority
-				}
-			}
-		}
-	}
-	for _, el := range model.Elements {
-		if el.Kind == PrintSettingProperty && printPublicKeywordSpace(el.Name.Space) && el.Name.Local == "PageImageableSize" {
-			if area, ok := printExtractPageImageableSummary(el); ok {
-				summary.ImageableArea = &area
-			}
-			continue
-		}
-		if el.Kind != PrintSettingFeature {
-			continue
-		}
-		featSummary, err := printExtractFeatureSummary(el, model.Version)
-		if err != nil {
-			return PrintCapabilitiesSummary{}, err
-		}
-		summary.Features = append(summary.Features, featSummary)
-		if !printPublicKeywordSpace(el.Name.Space) {
-			continue
-		}
-		defaultIdx := printCapabilityDefaultOptionIndex(el, model.Version)
-		switch el.Name.Local {
-		case "PageMediaSize":
-			optIdx := 0
-			for _, child := range el.Children {
-				if child.Kind != PrintSettingOption {
-					continue
-				}
-				media := PrintMediaSummary{
-					Name:        child.Name,
-					Default:     optIdx == defaultIdx,
-					Constrained: child.Constraint,
-				}
-				if printPublicKeywordSpace(child.Name.Space) {
-					media.StandardName = child.Name.Local
-				}
-				media.WidthMicrons = printOptionScoredInt64(child, "MediaSizeWidth", paramDefaults, configuration.MaxNumericDigits)
-				media.HeightMicrons = printOptionScoredInt64(child, "MediaSizeHeight", paramDefaults, configuration.MaxNumericDigits)
-				if (media.WidthMicrons == 0 || media.HeightMicrons == 0) && media.StandardName != "" {
-					if dims, ok := printMediaSizes[media.StandardName]; ok {
-						if media.WidthMicrons == 0 {
-							media.WidthMicrons = int64(dims[0])
-						}
-						if media.HeightMicrons == 0 {
-							media.HeightMicrons = int64(dims[1])
-						}
-					}
-				}
-				for _, prop := range child.Children {
-					if prop.Kind == PrintSettingProperty && len(prop.Children) == 1 && prop.Children[0].Value != nil && prop.Children[0].Value.Type == (xml.Name{Space: printFramework2NS, Local: "ImageableAreaType"}) {
-						if area, ok := printParseImageableArea(prop.Children[0].Value.Text); ok {
-							media.ImageableArea = &PrintImageableAreaSummary{
-								WidthMicrons:        media.WidthMicrons,
-								HeightMicrons:       media.HeightMicrons,
-								OriginWidthMicrons:  area[0],
-								OriginHeightMicrons: area[1],
-								ExtentWidthMicrons:  area[2],
-								ExtentHeightMicrons: area[3],
-							}
-						}
-					}
-				}
-				summary.MediaSizes = append(summary.MediaSizes, media)
-				optIdx++
-			}
-		case "PageResolution":
-			optIdx := 0
-			for _, child := range el.Children {
-				if child.Kind != PrintSettingOption {
-					continue
-				}
-				summary.Resolutions = append(summary.Resolutions, PrintResolutionSummary{
-					Name:        child.Name,
-					X:           printOptionScoredInt(child, "ResolutionX", paramDefaults, configuration.MaxNumericDigits),
-					Y:           printOptionScoredInt(child, "ResolutionY", paramDefaults, configuration.MaxNumericDigits),
-					Qualitative: printOptionScoredKeyword(child, "QualitativeResolution", paramDefaults),
-					Default:     optIdx == defaultIdx,
-					Constrained: child.Constraint,
-				})
-				optIdx++
-			}
-		case "PageOrientation":
-			summary.Orientations = printCollectPublicOptionKeywords(el, summary.Orientations)
-		case "PageScaling":
-			summary.Scalings = printCollectPublicOptionKeywords(el, summary.Scalings)
-		case "PageMirrorImage":
-			summary.MirrorImage = printCollectPublicOptionKeywords(el, summary.MirrorImage)
-		case "JobPageOrder":
-			summary.PageOrders = printCollectPublicOptionKeywords(el, summary.PageOrders)
-		case "JobCollateAllDocuments", "DocumentCollate":
-			summary.CollateModes = printCollectPublicOptionKeywords(el, summary.CollateModes)
-		case "DocumentDuplex", "JobDuplexAllDocumentsContiguously":
-			for _, child := range el.Children {
-				if child.Kind != PrintSettingOption || !printOptionUnconstrained(child) || !printPublicKeywordSpace(child.Name.Space) {
-					continue
-				}
-				var mode PrintDuplex
-				switch child.Name.Local {
-				case "OneSided":
-					mode = PrintSimplex
-				case "TwoSidedLongEdge":
-					mode = PrintDuplexLongEdge
-				case "TwoSidedShortEdge":
-					mode = PrintDuplexShortEdge
-				default:
-					continue
-				}
-				if !slices.Contains(summary.DuplexModes, mode) {
-					summary.DuplexModes = append(summary.DuplexModes, mode)
-				}
-			}
-		case "DocumentNUp", "JobNUpAllDocumentsContiguously":
-			for _, child := range el.Children {
-				if child.Kind != PrintSettingOption || !printOptionUnconstrained(child) {
-					continue
-				}
-				if count := printOptionScoredInt(child, "PagesPerSheet", paramDefaults, configuration.MaxNumericDigits); count > 0 && !slices.Contains(summary.NUpCounts, count) {
-					summary.NUpCounts = append(summary.NUpCounts, count)
-				}
-			}
-		case "PagePoster":
-			for _, child := range el.Children {
-				if child.Kind != PrintSettingOption || !printOptionUnconstrained(child) {
-					continue
-				}
-				if count := printOptionScoredInt(child, "SheetsPerPage", paramDefaults, configuration.MaxNumericDigits); count > 0 && !slices.Contains(summary.PosterCounts, count) {
-					summary.PosterCounts = append(summary.PosterCounts, count)
-				}
-			}
-		case "PageOutputColor":
-			for _, child := range el.Children {
-				if child.Kind != PrintSettingOption || !printOptionUnconstrained(child) || !printPublicKeywordSpace(child.Name.Space) {
-					continue
-				}
-				var mode PrintColorMode
-				switch child.Name.Local {
-				case "Color":
-					mode = PrintColorPreserve
-				case "Grayscale":
-					mode = PrintColorGrayscale
-				case "Monochrome":
-					mode = PrintColorMonochrome
-				default:
-					continue
-				}
-				if !slices.Contains(summary.ColorModes, mode) {
-					summary.ColorModes = append(summary.ColorModes, mode)
-				}
-			}
-		case "PageColorManagement":
-			summary.ColorManagements = printCollectPublicOptionKeywords(el, summary.ColorManagements)
-		case "PageICMRenderingIntent":
-			summary.RenderingIntents = printCollectPublicOptionKeywords(el, summary.RenderingIntents)
-		case "PageOutputQuality":
-			summary.OutputQualities = printCollectPublicOptionKeywords(el, summary.OutputQualities)
-		case "PagePhotoPrintingIntent":
-			summary.PhotoPrintingIntents = printCollectPublicOptionKeywords(el, summary.PhotoPrintingIntents)
-		case "JobInputBin", "DocumentInputBin", "PageInputBin":
-			summary.InputBins = printCollectPublicOptionKeywords(el, summary.InputBins)
-		case "JobOutputBin", "DocumentOutputBin", "PageOutputBin":
-			summary.OutputBins = printCollectPublicOptionKeywords(el, summary.OutputBins)
-		case "PageMediaType":
-			summary.MediaTypes = printCollectPublicOptionKeywords(el, summary.MediaTypes)
-		case "DocumentBinding", "JobBindAllDocuments":
-			for _, child := range el.Children {
-				if child.Kind != PrintSettingOption || !printOptionUnconstrained(child) || !printPublicKeywordSpace(child.Name.Space) {
-					continue
-				}
-				if binding, ok := printBindingNames[child.Name.Local]; ok && !slices.Contains(summary.Bindings, binding) {
-					summary.Bindings = append(summary.Bindings, binding)
-				}
-			}
-		case "DocumentStaple", "JobStapleAllDocuments":
-			summary.Staples = printCollectPublicOptionKeywords(el, summary.Staples)
-		case "DocumentHolePunch", "JobHolePunch":
-			summary.HolePunches = printCollectPublicOptionKeywords(el, summary.HolePunches)
-		case "PageBorderless":
-			for _, child := range el.Children {
-				if child.Kind == PrintSettingOption && printOptionUnconstrained(child) && printPublicKeywordSpace(child.Name.Space) && child.Name.Local == "Borderless" {
-					summary.Borderless = true
-				}
-			}
-		case "PageWatermark":
-			for _, child := range el.Children {
-				if child.Kind == PrintSettingOption && printOptionUnconstrained(child) && (!printPublicKeywordSpace(child.Name.Space) || child.Name.Local != "None") {
-					summary.Watermark = true
-				}
-			}
-		}
-	}
-	return summary, nil
 }
 
 // NormalizePrintTicket 直接基于PrintCapabilities对基础票据与增量票据执行合并、约束消解、默认补全与参数量化
@@ -1403,117 +810,6 @@ func validatePrintCommon(settings []PrintSetting, parent PrintSettingKind, capab
 	return nil
 }
 
-// readPrintTicketHierarchyOptions 按调用方和阅读器的共同预算读取票据链，在读取步骤检查取消
-// 入参: index 页面序号, limits 本次读取预算, ctx 取消Context
-// 返回: []PrintTicket 独立票据链, error 状态、关联、读取、资源或取消错误
-func (r *Reader) readPrintTicketHierarchyOptions(index int, limits Limits, ctx context.Context) ([]PrintTicket, error) {
-	if r.closed {
-		return nil, ErrClosed
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if index < 0 || index >= len(r.pages) {
-		return nil, fmt.Errorf("%w: page index out of range: %d", ErrInvalid, index)
-	}
-	page := r.pages[index].Part
-	document, _, _ := r.pageLocation(index)
-	var result []PrintTicket
-	remaining := min(r.limits.MaxPackageBytes, r.limits.MaxMetadataBytes, limits.MaxPackageBytes, limits.MaxMetadataBytes)
-	for _, source := range []string{r.sequence, document, page} {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
-		}
-		value, err := r.printTicketReference(source)
-		if err != nil {
-			return nil, err
-		}
-		if value == nil {
-			continue
-		}
-		if err := r.readPrintTicketData(value, min(remaining, r.limits.MaxPartBytes, limits.MaxPartBytes), ctx); err != nil {
-			return nil, err
-		}
-		remaining -= int64(len(value.Data))
-		result = append(result, *value)
-	}
-	return result, nil
-}
-
-// readPrintTicketData 在给定载荷预算内读取已定位的票据，供层级读取和作业缓存共用
-// 入参: ticket 票据位置及数据接收者, maximum 字节上限, ctx 取消Context
-// 返回: error 输入、资源或取消错误
-func (r *Reader) readPrintTicketData(ticket *PrintTicket, maximum int64, ctx context.Context) error {
-	if maximum <= 0 {
-		return &PartError{Part: ticket.Part, Err: fmt.Errorf("%w: print ticket bytes", ErrLimit)}
-	}
-	input, err := r.pkg.openPartStream(ctx, strings.ToLower(ticket.Part), PartReadOptions{MaxBytes: maximum})
-	if err != nil {
-		return &PartError{Part: ticket.Part, Err: err}
-	}
-	data, err := io.ReadAll(input)
-	closeErr := input.Close()
-	if err != nil {
-		return &PartError{Part: ticket.Part, Err: err}
-	}
-	if closeErr != nil {
-		return &PartError{Part: ticket.Part, Err: closeErr}
-	}
-	if r.pkg.cache != nil {
-		r.pkg.cache.mark(strings.ToLower(ticket.Part))
-	}
-	ticket.Data = data
-	return nil
-}
-
-// readPrintTicket 在调用方持有读锁时读取一个层级的独立票据数据
-// 入参: ctx 取消Context, source 源部件名称
-// 返回: *PrintTicket 票据数据, error 关联、读取、预算或取消错误
-func (r *Reader) readPrintTicket(ctx context.Context, source string) (*PrintTicket, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	value, err := r.printTicketReference(source)
-	if err != nil || value == nil {
-		return value, err
-	}
-	if err := r.readPrintTicketData(value, min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes, r.limits.MaxPackageBytes), ctx); err != nil {
-		return nil, err
-	}
-	return value, nil
-}
-
-// printTicketReference 校验源部件及唯一的内部票据关联，不读取票据载荷
-// 入参: source 源部件名称
-// 返回: *PrintTicket 票据位置，没有关联时为nil, error 来源或关系错误
-func (r *Reader) printTicketReference(source string) (*PrintTicket, error) {
-	canonical, err := opcPartName(source)
-	if err != nil {
-		return nil, err
-	}
-	media, err := r.pkg.contentType(canonical)
-	if err != nil {
-		return nil, err
-	}
-	scope := printTicketScope(media)
-	if scope == PrintScopeUnknown {
-		return nil, &PartError{Part: canonical, Err: fmt.Errorf("%w: print ticket source", ErrInvalid)}
-	}
-	relations, err := r.pkg.relationships(canonical)
-	if err != nil {
-		return nil, err
-	}
-	part, err := printTicketTarget(canonical, relations, r.format)
-	if err != nil || part == "" {
-		return nil, err
-	}
-	typeName, err := r.pkg.contentType(part)
-	if err != nil {
-		return nil, &PartError{Part: part, Err: err}
-	}
-	return &PrintTicket{Source: r.pkg.names[strings.ToLower(canonical)], Part: r.pkg.names[strings.ToLower(part)], Scope: scope, ContentType: typeName}, nil
-}
-
 // printTicketScope 根据固定布局部件的内容类型确定关联层级
 // 入参: media 内容类型
 // 返回: PrintScope 关联层级，其他内容类型返回Unknown
@@ -1555,78 +851,6 @@ func printTicketTarget(source string, relations []Relationship, format Format) (
 		}
 	}
 	return part, nil
-}
-
-// validatePrintTicketLinks 校验输出包中当前方言的票据关联及已识别Microsoft票据的Framework结构
-// 入参: ctx 取消Context
-// 返回: error 来源、关系、缺失目标或取消错误
-func (r *Reader) validatePrintTicketLinks(ctx context.Context) error {
-	checked := make(map[string]map[PrintScope]bool)
-	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
-		if !opcRelationshipName(key) {
-			continue
-		}
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
-		source := relationshipSource(r.pkg.names[key])
-		relations, err := r.pkg.relationships(source)
-		if err != nil {
-			return err
-		}
-		part, err := printTicketTarget(source, relations, r.format)
-		if err != nil {
-			return err
-		}
-		if part == "" {
-			continue
-		}
-		if source == "/" {
-			return &PartError{Part: source, Err: fmt.Errorf("%w: print ticket source", ErrInvalid)}
-		}
-		media, err := r.pkg.contentType(source)
-		scope := printTicketScope(media)
-		if err != nil || scope == PrintScopeUnknown {
-			return &PartError{Part: source, Err: fmt.Errorf("%w: print ticket source", ErrInvalid)}
-		}
-		typeName, err := r.pkg.contentType(part)
-		if err != nil {
-			return &PartError{Part: part, Err: err}
-		}
-		if r.format == FormatXPS && !matchStandardContentType(FormatXPS, typeName, printTicketType) {
-			return &PartError{Part: part, Err: fmt.Errorf("%w: XPS print ticket content type", ErrInvalid)}
-		}
-		baseType := opcMediaTypeBase(typeName)
-		known, capabilities := printResourceMedia(baseType)
-		profile := known && !capabilities
-		partKey := strings.ToLower(part)
-		if !profile || checked[partKey][scope] {
-			continue
-		}
-		data, err := r.pkg.readItems(partKey, min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes))
-		if err != nil {
-			return &PartError{Part: part, Err: err}
-		}
-		configuration, err := printSettingsOptions(ctx, &PrintSettingsOptions{Limits: r.limits, Scope: scope})
-		if err != nil {
-			return &PartError{Part: part, Err: err}
-		}
-		root, err := decodeXML(data, configuration.Limits)
-		if err != nil {
-			return &PartError{Part: part, Err: err}
-		}
-		if _, err := parsePrintSettings(root, configuration); err != nil {
-			return &PartError{Part: part, Err: err}
-		}
-		if err := xmlNamespaceTreeOutput(root, ctx); err != nil {
-			return &PartError{Part: part, Err: err}
-		}
-		if checked[partKey] == nil {
-			checked[partKey] = make(map[PrintScope]bool)
-		}
-		checked[partKey][scope] = true
-	}
-	return nil
 }
 
 // printSettingsOptions 合并默认资源上限并检查作用域和上限
@@ -2818,620 +2042,6 @@ func encodePrintSettingsDocument(output io.Writer, settings *PrintSettings, opti
 	return enc.bytes, nil
 }
 
-// writeRaw 累计字节并按需向输出流写入未转义原始片段
-// 入参: text 待写入原始字符串
-// 返回: error 字节预算超限或输出错误
-func (e *printSettingsEncoder) writeRaw(text string) error {
-	size := int64(len(text))
-	if size > e.limit-e.bytes {
-		return fmt.Errorf("%w: print settings byte budget", ErrLimit)
-	}
-	e.bytes += size
-	if e.out == nil {
-		return nil
-	}
-	if e.strOut != nil {
-		_, err := e.strOut.WriteString(text)
-		return err
-	}
-	_, err := io.WriteString(e.out, text)
-	return err
-}
-
-// writeEscaped 按XML属性或字符数据规则转义并写出字符串，文本模式保持制表符与换行符单字节不膨胀
-// 入参: text 待转义文本, attr 是否作为XML属性值转义
-// 返回: error 字节预算超限或输出错误
-func (e *printSettingsEncoder) writeEscaped(text string, attr bool) error {
-	start := 0
-	for i := range len(text) {
-		var esc string
-		switch text[i] {
-		case '"':
-			esc = "&#34;"
-		case '\'':
-			esc = "&#39;"
-		case '&':
-			esc = "&amp;"
-		case '<':
-			esc = "&lt;"
-		case '>':
-			esc = "&gt;"
-		case '\t':
-			if attr {
-				esc = "&#x9;"
-			}
-		case '\n':
-			if attr {
-				esc = "&#xA;"
-			}
-		case '\r':
-			esc = "&#xD;"
-		}
-		if esc == "" {
-			continue
-		}
-		if i > start {
-			if err := e.writeRaw(text[start:i]); err != nil {
-				return err
-			}
-		}
-		if err := e.writeRaw(esc); err != nil {
-			return err
-		}
-		start = i + 1
-	}
-	if start < len(text) {
-		return e.writeRaw(text[start:])
-	}
-	return nil
-}
-
-// writeAttr 写出单个带前导空格与双引号转义值的XML属性
-// 入参: name 属性词法名称, value 属性值文本
-// 返回: error 字节预算超限或输出错误
-func (e *printSettingsEncoder) writeAttr(name, value string) error {
-	if err := e.writeRaw(" "); err != nil {
-		return err
-	}
-	if err := e.writeRaw(name); err != nil {
-		return err
-	}
-	if err := e.writeRaw(`="`); err != nil {
-		return err
-	}
-	if err := e.writeEscaped(value, true); err != nil {
-		return err
-	}
-	return e.writeRaw(`"`)
-}
-
-// bindRoot 为展开名称分配确定性根命名空间前缀并写入根作用域映射
-// 入参: name 展开名称
-// 返回: error 名称或命名空间错误
-func (e *printSettingsEncoder) bindRoot(name xml.Name) error {
-	if name.Space == "" {
-		return nil
-	}
-	if _, exists := e.prefixes[name.Space]; exists {
-		return nil
-	}
-	if name.Space == xmlnsNamespace {
-		return fmt.Errorf("%w: reserved print settings namespace", ErrInvalid)
-	}
-	prefix := printKnownNamespacePrefix(name.Space)
-	if prefix == "" || e.scope[prefix] != "" && e.scope[prefix] != name.Space {
-		for {
-			e.nextPrefix++
-			prefix = "n" + strconv.Itoa(e.nextPrefix)
-			if e.scope[prefix] == "" || e.scope[prefix] == name.Space {
-				break
-			}
-		}
-	}
-	e.prefixes[name.Space] = prefix
-	e.scope[prefix] = name.Space
-	return nil
-}
-
-// resolveQName 在给定冻结作用域中将展开名称解析为确定性词法QName
-// 入参: scope 生效命名空间作用域, name 展开名称
-// 返回: string 词法QName字符串
-func (e *printSettingsEncoder) resolveQName(scope map[string]string, name xml.Name) string {
-	if name.Space == "" {
-		return name.Local
-	}
-	return printSettingsPrefix(scope, name.Space) + ":" + name.Local
-}
-
-// writeQName 按当前命名空间作用域零拼接写出或计费限定名
-// 入参: scope 命名空间作用域, name 展开名称, attr 是否按属性值规则转义本地名
-// 返回: error 字节预算超限或输出错误
-func (e *printSettingsEncoder) writeQName(scope map[string]string, name xml.Name, attr bool) error {
-	if name.Space != "" {
-		if err := e.writeRaw(printSettingsPrefix(scope, name.Space)); err != nil {
-			return err
-		}
-		if err := e.writeRaw(":"); err != nil {
-			return err
-		}
-	}
-	return e.writeEscaped(name.Local, attr)
-}
-
-// writeAttrQName 零拼接写出属性限定名与QName属性值
-// 入参: scope 命名空间作用域, attrName 属性展开名称, value QName属性值
-// 返回: error 字节预算超限或输出错误
-func (e *printSettingsEncoder) writeAttrQName(scope map[string]string, attrName, value xml.Name) error {
-	if err := e.writeRaw(" "); err != nil {
-		return err
-	}
-	if err := e.writeQName(scope, attrName, false); err != nil {
-		return err
-	}
-	if err := e.writeRaw(`="`); err != nil {
-		return err
-	}
-	if err := e.writeQName(scope, value, true); err != nil {
-		return err
-	}
-	return e.writeRaw(`"`)
-}
-
-// collectValueQName 在Pass1收集含QName标量值所需的前缀，保留无冲突词法前缀以便保持值长度不变
-// 入参: value 含非空QName的标量值, hasChildren 所在元素是否含XML子节点
-// 返回: error 命名空间错误
-func (e *printSettingsEncoder) collectValueQName(value PrintValue, hasChildren bool) error {
-	text := strings.Trim(value.Text, " \t\r\n")
-	prefix, local, qualified := strings.Cut(text, ":")
-	if !qualified && text == value.QName.Local && xmlNCName(text) {
-		if value.QName.Space != "" && hasChildren {
-			return e.bindRoot(value.QName)
-		}
-		return nil
-	}
-	if qualified && xmlNCName(prefix) && xmlNCName(local) && prefix != "xmlns" && local == value.QName.Local && value.QName.Space != "" && (prefix != "xml" || value.QName.Space == xmlNamespace) {
-		if bound := e.scope[prefix]; bound == "" || bound == value.QName.Space {
-			if !xmlTextValid(value.QName.Space) || value.QName.Space == xmlnsNamespace || (prefix == "xml") != (value.QName.Space == xmlNamespace) {
-				return fmt.Errorf("%w: print value namespace", ErrInvalid)
-			}
-			if bound == "" {
-				e.scope[prefix] = value.QName.Space
-			}
-			return nil
-		}
-		if hasChildren {
-			return e.bindRoot(value.QName)
-		}
-		return nil
-	}
-	return e.bindRoot(value.QName)
-}
-
-// resolveValueQName 在Pass2决定含QName标量值的最终词法文本及必要时的局部命名空间重绑定作用域
-// 入参: value 含非空QName的标量值, nodeSpace 所在元素命名空间, hasChildren 所在元素是否含XML子节点
-// 返回: string 最终词法文本, map[string]string 局部作用域映射, [][2]string 局部xmlns声明列表, error 命名空间错误
-func (e *printSettingsEncoder) resolveValueQName(value PrintValue, nodeSpace string, hasChildren bool) (string, map[string]string, [][2]string, error) {
-	text := strings.Trim(value.Text, " \t\r\n")
-	prefix, local, qualified := strings.Cut(text, ":")
-	if !qualified && text == value.QName.Local && xmlNCName(text) {
-		if value.QName.Space != "" {
-			if hasChildren {
-				return e.resolveQName(e.scope, value.QName), nil, nil, nil
-			}
-			localScope, localAttrs, err := e.buildLocalScope(nodeSpace, "", value.QName.Space)
-			return text, localScope, localAttrs, err
-		}
-		return text, nil, nil, nil
-	}
-	if qualified && xmlNCName(prefix) && xmlNCName(local) && prefix != "xmlns" && local == value.QName.Local && value.QName.Space != "" && (prefix != "xml" || value.QName.Space == xmlNamespace) {
-		if e.scope[prefix] == value.QName.Space {
-			return text, nil, nil, nil
-		}
-		if hasChildren {
-			return e.resolveQName(e.scope, value.QName), nil, nil, nil
-		}
-		localScope, localAttrs, err := e.buildLocalScope(nodeSpace, prefix, value.QName.Space)
-		return text, localScope, localAttrs, err
-	}
-	return e.resolveQName(e.scope, value.QName), nil, nil, nil
-}
-
-// buildLocalScope 为存在前缀冲突的值节点构造局部命名空间作用域，并确保Framework、当前元素、xsi与xs均具无冲突前缀
-// 入参: nodeSpace 元素命名空间, prefix 需局部绑定的前缀或空默认前缀, uri 局部绑定命名空间URI
-// 返回: map[string]string 局部命名空间作用域, [][2]string 待写出的局部xmlns声明对, error 输出命名空间非法错误
-func (e *printSettingsEncoder) buildLocalScope(nodeSpace, prefix, uri string) (map[string]string, [][2]string, error) {
-	scope := make(map[string]string, len(e.scope)+5)
-	maps.Copy(scope, e.scope)
-	attrs := make([][2]string, 0, 5)
-	addLocal := func(name, namespace string) error {
-		if err := xmlNamespaceOutput(name, namespace); err != nil {
-			return err
-		}
-		scope[name] = namespace
-		attrs = append(attrs, [2]string{name, namespace})
-		return nil
-	}
-	if err := addLocal(prefix, uri); err != nil {
-		return nil, nil, err
-	}
-	required := []string{e.framework, xsiNamespace, printValueNS}
-	if nodeSpace != "" && nodeSpace != e.framework && nodeSpace != xsiNamespace && nodeSpace != printValueNS {
-		required = append(required, nodeSpace)
-	}
-	for _, namespace := range required {
-		if printSettingsPrefix(scope, namespace) != "" {
-			continue
-		}
-		index := 1
-		name := "p1"
-		for scope[name] != "" {
-			index++
-			name = "p" + strconv.Itoa(index)
-		}
-		if err := addLocal(name, namespace); err != nil {
-			return nil, nil, err
-		}
-	}
-	return scope, attrs, nil
-}
-
-// collectV1 在Pass1遍历PSF1设置子树收集根命名空间前缀
-// 入参: value 已校验设置节点
-// 返回: error 命名空间或取消错误
-func (e *printSettingsEncoder) collectV1(value PrintSetting) error {
-	if err := checkContext(e.options.context); err != nil {
-		return err
-	}
-	if err := e.bindRoot(xml.Name{Space: printFrameworkNS, Local: printSettingNames[value.Kind]}); err != nil {
-		return err
-	}
-	if value.Constraint != PrintConstraintUnknown {
-		if err := e.bindRoot(xml.Name{Space: printKeywordsNS, Local: printConstraintNames[value.Constraint]}); err != nil {
-			return err
-		}
-	}
-	if value.Kind == PrintSettingValue {
-		kind := value.Value.Type
-		if kind == (xml.Name{}) {
-			kind = xml.Name{Space: printValueNS, Local: "string"}
-		}
-		if err := e.bindRoot(kind); err != nil {
-			return err
-		}
-		if err := e.bindRoot(xml.Name{Space: xsiNamespace, Local: "type"}); err != nil {
-			return err
-		}
-		if (kind == (xml.Name{Space: printValueNS, Local: "QName"}) || kind == (xml.Name{Space: printValueNS, Local: "string"})) && value.Value.QName != (xml.Name{}) {
-			normalized := *value.Value
-			normalized.Type = kind
-			return e.collectValueQName(normalized, false)
-		}
-		return nil
-	}
-	if value.Name != (xml.Name{}) {
-		if err := e.bindRoot(value.Name); err != nil {
-			return err
-		}
-	}
-	for _, child := range value.Children {
-		if err := e.collectV1(child); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// collectV2 在Pass1遍历PSF2直接关键字子树收集根命名空间前缀
-// 入参: value 已校验设置节点
-// 返回: error 命名空间或取消错误
-func (e *printSettingsEncoder) collectV2(value PrintSetting) error {
-	if err := checkContext(e.options.context); err != nil {
-		return err
-	}
-	if err := e.bindRoot(value.Name); err != nil {
-		return err
-	}
-	if value.Kind == PrintSettingOption && value.Constraint != PrintConstraintUnknown {
-		if err := e.bindRoot(xml.Name{Space: printKeywordsNS, Local: printConstraintNames[value.Constraint]}); err != nil {
-			return err
-		}
-	}
-	selectionIndex, valueIndex, refIndex := -1, -1, -1
-	xmlChildCount := 0
-	for index, child := range value.Children {
-		if e.capabilities && value.Kind == PrintSettingFeature && child.Kind == PrintSettingProperty && printFrameworkSpace(child.Name.Space) && child.Name.Local == "SelectionType" {
-			selVal, err := printCommonValue(child)
-			if err != nil {
-				return err
-			}
-			if err := e.bindRoot(selVal.QName); err != nil {
-				return err
-			}
-			selectionIndex = index
-			continue
-		}
-		if child.Kind == PrintSettingValue {
-			valueIndex = index
-			continue
-		}
-		if child.Kind == PrintSettingParameterRef {
-			refIndex = index
-			continue
-		}
-		xmlChildCount++
-	}
-	for index, child := range value.Children {
-		if index == selectionIndex || index == valueIndex || index == refIndex {
-			continue
-		}
-		if err := e.collectV2(child); err != nil {
-			return err
-		}
-	}
-	if refIndex >= 0 {
-		if err := e.bindRoot(xml.Name{Space: printFrameworkNS, Local: "ParameterRef"}); err != nil {
-			return err
-		}
-		if err := e.bindRoot(xml.Name{Space: xsiNamespace, Local: "type"}); err != nil {
-			return err
-		}
-		if err := e.bindRoot(value.Children[refIndex].Name); err != nil {
-			return err
-		}
-	}
-	if valueIndex >= 0 {
-		valChild := value.Children[valueIndex]
-		kind := valChild.Value.Type
-		if kind == (xml.Name{}) {
-			kind = xml.Name{Space: printValueNS, Local: "string"}
-		}
-		if err := e.bindRoot(kind); err != nil {
-			return err
-		}
-		if err := e.bindRoot(xml.Name{Space: xsiNamespace, Local: "type"}); err != nil {
-			return err
-		}
-		if (kind == (xml.Name{Space: printValueNS, Local: "QName"}) || kind == (xml.Name{Space: printValueNS, Local: "string"})) && valChild.Value.QName != (xml.Name{}) {
-			normalized := *valChild.Value
-			normalized.Type = kind
-			if err := e.collectValueQName(normalized, xmlChildCount > 0); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// writeV1 在Pass2按PSF1包装元素语法流式写出或精确计费节点子树
-// 入参: value 已校验设置节点
-// 返回: error 命名空间、预算、取消或输出错误
-func (e *printSettingsEncoder) writeV1(value PrintSetting) error {
-	if err := checkContext(e.options.context); err != nil {
-		return err
-	}
-	local := printSettingNames[value.Kind]
-	if value.Kind == PrintSettingValue {
-		kind := value.Value.Type
-		if kind == (xml.Name{}) {
-			kind = xml.Name{Space: printValueNS, Local: "string"}
-		}
-		text := value.Value.Text
-		activeScope := e.scope
-		var localAttrs [][2]string
-		if (kind == (xml.Name{Space: printValueNS, Local: "QName"}) || kind == (xml.Name{Space: printValueNS, Local: "string"})) && value.Value.QName != (xml.Name{}) {
-			normalized := *value.Value
-			normalized.Type = kind
-			var localScope map[string]string
-			var err error
-			text, localScope, localAttrs, err = e.resolveValueQName(normalized, printFrameworkNS, false)
-			if err != nil {
-				return err
-			}
-			if localScope != nil {
-				activeScope = localScope
-			}
-		}
-		tagName := xml.Name{Space: printFrameworkNS, Local: local}
-		if err := e.writeRaw("<"); err != nil {
-			return err
-		}
-		if err := e.writeQName(activeScope, tagName, false); err != nil {
-			return err
-		}
-		if err := e.writeAttrQName(activeScope, xml.Name{Space: xsiNamespace, Local: "type"}, kind); err != nil {
-			return err
-		}
-		for _, pair := range localAttrs {
-			if pair[0] == "" {
-				if err := e.writeAttr("xmlns", pair[1]); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := e.writeRaw(" xmlns:"); err != nil {
-				return err
-			}
-			if err := e.writeRaw(pair[0]); err != nil {
-				return err
-			}
-			if err := e.writeRaw(`="`); err != nil {
-				return err
-			}
-			if err := e.writeEscaped(pair[1], true); err != nil {
-				return err
-			}
-			if err := e.writeRaw(`"`); err != nil {
-				return err
-			}
-		}
-		if err := e.writeRaw(">"); err != nil {
-			return err
-		}
-		if err := e.writeEscaped(text, false); err != nil {
-			return err
-		}
-		if err := e.writeRaw("</"); err != nil {
-			return err
-		}
-		if err := e.writeQName(activeScope, tagName, false); err != nil {
-			return err
-		}
-		return e.writeRaw(">")
-	}
-	tagName := xml.Name{Space: printFrameworkNS, Local: local}
-	if err := e.writeRaw("<"); err != nil {
-		return err
-	}
-	if err := e.writeQName(e.scope, tagName, false); err != nil {
-		return err
-	}
-	if value.Constraint != PrintConstraintUnknown {
-		if err := e.writeAttrQName(e.scope, xml.Name{Local: "constrained"}, xml.Name{Space: printKeywordsNS, Local: printConstraintNames[value.Constraint]}); err != nil {
-			return err
-		}
-	}
-	if value.Name != (xml.Name{}) {
-		if err := e.writeAttrQName(e.scope, xml.Name{Local: "name"}, value.Name); err != nil {
-			return err
-		}
-	}
-	if err := e.writeRaw(">"); err != nil {
-		return err
-	}
-	for _, child := range value.Children {
-		if err := e.writeV1(child); err != nil {
-			return err
-		}
-	}
-	if err := e.writeRaw("</"); err != nil {
-		return err
-	}
-	if err := e.writeQName(e.scope, tagName, false); err != nil {
-		return err
-	}
-	return e.writeRaw(">")
-}
-
-// writeV2 在Pass2按PSF2直接关键字语法流式写出或精确计费节点子树
-// 入参: value 已校验设置节点
-// 返回: error 命名空间、预算、取消或输出错误
-func (e *printSettingsEncoder) writeV2(value PrintSetting) error {
-	if err := checkContext(e.options.context); err != nil {
-		return err
-	}
-	selectionIndex, valueIndex, refIndex := -1, -1, -1
-	xmlChildCount := 0
-	var selQName xml.Name
-	for index, child := range value.Children {
-		if e.capabilities && value.Kind == PrintSettingFeature && child.Kind == PrintSettingProperty && printFrameworkSpace(child.Name.Space) && child.Name.Local == "SelectionType" {
-			selVal, err := printCommonValue(child)
-			if err != nil {
-				return err
-			}
-			selQName = selVal.QName
-			selectionIndex = index
-			continue
-		}
-		if child.Kind == PrintSettingValue {
-			valueIndex = index
-			continue
-		}
-		if child.Kind == PrintSettingParameterRef {
-			refIndex = index
-			continue
-		}
-		xmlChildCount++
-	}
-	activeScope := e.scope
-	var localAttrs [][2]string
-	var xsiTypeVal, text string
-	hasXsiType := false
-	if refIndex >= 0 {
-		hasXsiType = true
-		xsiTypeVal = e.resolveQName(activeScope, xml.Name{Space: printFrameworkNS, Local: "ParameterRef"})
-		text = e.resolveQName(activeScope, value.Children[refIndex].Name)
-	} else if valueIndex >= 0 {
-		valChild := value.Children[valueIndex]
-		kind := valChild.Value.Type
-		if kind == (xml.Name{}) {
-			kind = xml.Name{Space: printValueNS, Local: "string"}
-		}
-		text = valChild.Value.Text
-		if (kind == (xml.Name{Space: printValueNS, Local: "QName"}) || kind == (xml.Name{Space: printValueNS, Local: "string"})) && valChild.Value.QName != (xml.Name{}) {
-			normalized := *valChild.Value
-			normalized.Type = kind
-			var localScope map[string]string
-			var err error
-			text, localScope, localAttrs, err = e.resolveValueQName(normalized, value.Name.Space, xmlChildCount > 0)
-			if err != nil {
-				return err
-			}
-			if localScope != nil {
-				activeScope = localScope
-			}
-		}
-		hasXsiType = true
-		xsiTypeVal = e.resolveQName(activeScope, kind)
-	}
-	tag := e.resolveQName(activeScope, value.Name)
-	psf2Prefix := printSettingsPrefix(activeScope, printFramework2NS)
-	if err := e.writeRaw("<" + tag); err != nil {
-		return err
-	}
-	if err := e.writeAttr(psf2Prefix+":psftype", printSettingNames[value.Kind]); err != nil {
-		return err
-	}
-	if value.Kind == PrintSettingOption {
-		if value.HasDefault || value.Default {
-			if err := e.writeAttr(psf2Prefix+":default", strconv.FormatBool(value.Default)); err != nil {
-				return err
-			}
-		}
-		if value.Constraint != PrintConstraintUnknown {
-			cVal := e.resolveQName(activeScope, xml.Name{Space: printKeywordsNS, Local: printConstraintNames[value.Constraint]})
-			if err := e.writeAttr(psf2Prefix+":constrained", cVal); err != nil {
-				return err
-			}
-		}
-	}
-	if selectionIndex >= 0 {
-		if err := e.writeAttr(psf2Prefix+":selectiontype", e.resolveQName(activeScope, selQName)); err != nil {
-			return err
-		}
-	}
-	if hasXsiType {
-		if err := e.writeAttr(e.resolveQName(activeScope, xml.Name{Space: xsiNamespace, Local: "type"}), xsiTypeVal); err != nil {
-			return err
-		}
-	}
-	for _, pair := range localAttrs {
-		attrName := "xmlns"
-		if pair[0] != "" {
-			attrName += ":" + pair[0]
-		}
-		if err := e.writeAttr(attrName, pair[1]); err != nil {
-			return err
-		}
-	}
-	if err := e.writeRaw(">"); err != nil {
-		return err
-	}
-	if text != "" {
-		if err := e.writeEscaped(text, false); err != nil {
-			return err
-		}
-	}
-	for index, child := range value.Children {
-		if index == selectionIndex || index == valueIndex || index == refIndex {
-			continue
-		}
-		if err := e.writeV2(child); err != nil {
-			return err
-		}
-	}
-	return e.writeRaw("</" + tag + ">")
-}
-
 // printSettingsPrefix 从当前作用域选取实际绑定的非默认前缀，不依赖固定拼写
 // 入参: scope 命名空间作用域, uri 命名空间
 // 返回: string 确定性前缀，没有绑定时为空
@@ -3583,79 +2193,6 @@ func printParameterDefinition(parameter PrintSetting, options printSettingsConfi
 	return domain, nil
 }
 
-// value 校验已经声明类型的参数值，返回独立副本，不舍入、截断或补造数值
-// 入参: value 待校验值, options 已校验参数
-// 返回: *PrintValue 独立副本, error 类型、基础域、资源或取消错误
-func (p *printParameterDomain) value(value *PrintValue, options printSettingsConfig) (*PrintValue, error) {
-	if err := checkContext(options.context); err != nil {
-		return nil, err
-	}
-	if value == nil {
-		return nil, fmt.Errorf("%w: nil print parameter value", ErrInvalid)
-	}
-	kind := value.Type
-	if kind == (xml.Name{}) {
-		kind = xml.Name{Space: printValueNS, Local: "string"}
-	}
-	if kind != p.kind {
-		return nil, fmt.Errorf("%w: print parameter value type", ErrInvalid)
-	}
-	parsed, err := validatePrintValueModel(value, false, options)
-	if err != nil {
-		return nil, err
-	}
-	value = parsed
-	var measure *big.Rat
-	if kind.Local == "integer" || kind.Local == "decimal" {
-		text := strings.Trim(value.Text, " \t\r\n")
-		if kind.Local == "integer" && !printInteger(text) || kind.Local == "decimal" && !printDecimal(text) {
-			return nil, fmt.Errorf("%w: print parameter numeric value", ErrInvalid)
-		}
-		var err error
-		measure, err = printParameterNumber(text, options)
-		if err != nil {
-			return nil, err
-		}
-	} else if kind.Local == "string" {
-		if p.unit == "numeric" {
-			for _, character := range value.Text {
-				if character < '0' || character > '9' {
-					return nil, fmt.Errorf("%w: numeric print parameter string", ErrInvalid)
-				}
-			}
-		} else if p.unit == "sRGB" {
-			if len(value.Text) != 9 || value.Text[0] != '#' {
-				return nil, fmt.Errorf("%w: sRGB print parameter string", ErrInvalid)
-			}
-			for _, character := range value.Text[1:] {
-				if !((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') || (character >= 'A' && character <= 'F')) {
-					return nil, fmt.Errorf("%w: sRGB print parameter string", ErrInvalid)
-				}
-			}
-		}
-		measure = big.NewRat(int64(utf8.RuneCountInString(value.Text)), 1)
-	} else {
-		if !xmlNCName(value.QName.Local) || !xmlTextValid(value.QName.Space) || value.QName.Space != "" && !uriReference(value.QName.Space) {
-			return nil, fmt.Errorf("%w: unresolved print parameter QName", ErrInvalid)
-		}
-		trimmed := strings.Trim(value.Text, " \t\r\n")
-		if trimmed == "" {
-			trimmed = value.QName.Local
-		}
-		measure = big.NewRat(int64(utf8.RuneCountInString(trimmed)), 1)
-	}
-	if measure.Cmp(p.minimum) < 0 || measure.Cmp(p.maximum) > 0 {
-		return nil, fmt.Errorf("%w: print parameter value outside range", ErrInvalid)
-	}
-	if p.multiple != nil {
-		diff := new(big.Rat).Sub(measure, p.minimum)
-		if !new(big.Rat).Quo(diff, p.multiple).IsInt() {
-			return nil, fmt.Errorf("%w: print parameter value multiple step", ErrInvalid)
-		}
-	}
-	return value, nil
-}
-
 // printParameterNumber 在算术精度预算内解析有限十进制数，不使用浮点近似
 // 入参: text 数字文本, options 已校验参数
 // 返回: *big.Rat 精确数值, error 词法、资源或取消错误
@@ -3774,162 +2311,6 @@ func resolvePrintParameterRefs(settings []PrintSetting, domains map[xml.Name]*pr
 		*setting = PrintSetting{Kind: PrintSettingValue, Value: &copy}
 	}
 	return nil
-}
-
-// collectNamespaces 递归收集能力文档声明的全部关键字命名空间
-// 入参: settings 能力内容
-func (c *printSelectionChecker) collectNamespaces(settings []PrintSetting) {
-	for _, setting := range settings {
-		if setting.Name.Space != "" {
-			c.namespaces[printCanonicalKey(setting.Name).Space] = true
-		}
-		c.collectNamespaces(setting.Children)
-	}
-}
-
-// filter 在参数解析前忽略未声明命名空间的设置，开启IgnoreUndeclaredFeatures时亦忽略已知命名空间中能力未声明的扩展Feature并记录诊断
-// 入参: settings 已复制的候选内容, supported 同层级能力内容
-// 返回: []PrintSetting 保留内容
-func (c *printSelectionChecker) filter(settings, supported []PrintSetting) []PrintSetting {
-	var capFeats map[xml.Name]PrintSetting
-	if c.options.IgnoreUndeclaredFeatures && len(supported) > 0 {
-		capFeats = make(map[xml.Name]PrintSetting)
-		for _, item := range supported {
-			if item.Kind == PrintSettingFeature {
-				capFeats[printCanonicalKey(item.Name)] = item
-			}
-		}
-	}
-	result := settings[:0]
-	for _, setting := range settings {
-		if setting.Kind != PrintSettingOption && setting.Kind != PrintSettingParameterRef && setting.Name.Space != "" && !c.namespaces[printCanonicalKey(setting.Name).Space] {
-			c.diagnostics = append(c.diagnostics, Diagnostic{Element: printSettingNames[setting.Kind], Attribute: "name", Message: "unknown print setting namespace ignored"})
-			continue
-		}
-		var nextSupported []PrintSetting
-		if setting.Kind == PrintSettingFeature && c.options.IgnoreUndeclaredFeatures {
-			capFeat, exists := capFeats[printCanonicalKey(setting.Name)]
-			if !exists {
-				c.diagnostics = append(c.diagnostics, Diagnostic{Element: "Feature", Attribute: "name", Message: "undeclared print Feature ignored"})
-				continue
-			}
-			nextSupported = capFeat.Children
-		}
-		setting.Children = c.filter(setting.Children, nextSupported)
-		result = append(result, setting)
-	}
-	return result
-}
-
-// step 在比较前检查取消及总工作量上限
-// 返回: error 资源或取消错误
-func (c *printSelectionChecker) step() error {
-	if err := checkContext(c.options.context); err != nil {
-		return err
-	}
-	if c.remaining == 0 {
-		return fmt.Errorf("%w: print Option comparison budget", ErrLimit)
-	}
-	c.remaining--
-	return nil
-}
-
-// features 在同一层级按展开名称匹配Feature，未知命名空间不影响已知设置的校验
-// 入参: requested 候选内容, supported 能力内容
-// 返回: error 已知Feature未支持、选择或资源错误
-func (c *printSelectionChecker) features(requested, supported []PrintSetting) error {
-	index := make(map[xml.Name]PrintSetting)
-	for _, setting := range supported {
-		if setting.Kind == PrintSettingFeature {
-			index[printCanonicalKey(setting.Name)] = setting
-		}
-	}
-	for _, setting := range requested {
-		if setting.Kind != PrintSettingFeature {
-			continue
-		}
-		if err := c.step(); err != nil {
-			return err
-		}
-		capability, exists := index[printCanonicalKey(setting.Name)]
-		if !exists {
-			return fmt.Errorf("%w: print Feature not declared by capabilities", ErrUnsupported)
-		}
-		if err := c.feature(setting, capability); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// feature 校验直接Option的选择数量及声明，递归处理同组子Feature
-// 入参: requested 候选Feature, supported 能力Feature
-// 返回: error 选择、约束或资源错误
-func (c *printSelectionChecker) feature(requested, supported PrintSetting) error {
-	selection, err := supported.Selection()
-	if err != nil {
-		return err
-	}
-	var options []PrintSetting
-	byName := make(map[xml.Name][]PrintSetting)
-	for _, setting := range supported.Children {
-		if setting.Kind == PrintSettingOption {
-			options = append(options, setting)
-			key := printCanonicalKey(setting.Name)
-			byName[key] = append(byName[key], setting)
-		}
-	}
-	count, identities := 0, 0
-	for _, requestedOption := range requested.Children {
-		if requestedOption.Kind != PrintSettingOption {
-			continue
-		}
-		count++
-		candidates := options
-		named := false
-		reqKey := printCanonicalKey(requestedOption.Name)
-		if requestedOption.Name != (xml.Name{}) && len(byName[reqKey]) > 0 {
-			candidates, named = byName[reqKey], true
-		}
-		matched := false
-		for _, candidate := range candidates {
-			if err := c.step(); err != nil {
-				return err
-			}
-			if candidate.Constraint != PrintConstraintUnknown && candidate.Constraint != PrintConstraintNone {
-				continue
-			}
-			if !named && reqKey != printCanonicalKey(candidate.Name) && printScoredCount(requestedOption.Children) == 0 {
-				continue
-			}
-			same, err := printMatchScoredExact(requestedOption.Children, candidate.Children, named, c.domains, nil, c.options, c.step, true)
-			if err != nil {
-				return err
-			}
-			if !same {
-				continue
-			}
-			identity, err := candidate.Identity()
-			if err != nil {
-				return err
-			}
-			if identity {
-				identities++
-			}
-			matched = true
-			break
-		}
-		if !matched {
-			return fmt.Errorf("%w: print Option not supported by current capabilities", ErrUnsupported)
-		}
-	}
-	if len(options) != 0 && (count == 0 || selection == PrintSelectionOne && count != 1) {
-		return fmt.Errorf("%w: print Feature selection count", ErrInvalid)
-	}
-	if identities > 0 && count > 1 {
-		c.diagnostics = append(c.diagnostics, Diagnostic{Element: "Feature", Message: "identity print Option selected with other Options"})
-	}
-	return c.features(requested.Children, supported.Children)
 }
 
 // printScoredCount 统计当前层级的ScoredProperty，不让说明性Property影响匹配
@@ -4198,370 +2579,6 @@ func validatePrintSettingsModelMode(settings *PrintSettings, options printSettin
 		return nil, err
 	}
 	return result, nil
-}
-
-// reserve 在纯内存校验阶段累计最小序列化字节下界并检查是否超出预算
-// 入参: size 本次新增最小字节数
-// 返回: error 字节预算超限错误
-func (v *printModelValidator) reserve(size int64) error {
-	if size > v.limit-v.bytes {
-		return fmt.Errorf("%w: print settings byte budget", ErrLimit)
-	}
-	v.bytes += size
-	return nil
-}
-
-// validateName 校验展开名称的本地名、命名空间URI合法性及字节预算
-// 入参: name 待校验展开名称
-// 返回: error 名称非法或预算超限错误
-func (v *printModelValidator) validateName(name xml.Name) error {
-	if int64(len(name.Space)) > v.limit-int64(len(name.Local)) {
-		return fmt.Errorf("%w: print settings expanded name byte budget", ErrLimit)
-	}
-	if !xmlNCName(name.Local) || !xmlTextValid(name.Space) || name.Space == xmlnsNamespace || v.strictURI && name.Space != "" && !uriReference(name.Space) {
-		return fmt.Errorf("%w: print settings expanded name", ErrInvalid)
-	}
-	return nil
-}
-
-// setting 按节点所属框架版本分派纯内存结构校验
-// 入参: value 待校验设置元素, version 节点适用框架版本, depth 当前XML深度, nesting 各类型祖先嵌套层数
-// 返回: PrintSetting 校验并深拷贝后的元素, error 结构、预算或取消错误
-func (v *printModelValidator) setting(value PrintSetting, version uint32, depth int, nesting [len(printSettingNames)]uint8) (PrintSetting, error) {
-	if version == 2 {
-		return v.settingV2(value, depth, nesting)
-	}
-	return v.settingV1(value, depth, nesting)
-}
-
-// settingV1 按Print Schema v1语法规则纯内存校验设置节点及其子树
-// 入参: value 待校验设置元素, depth 当前XML深度, nesting 各类型祖先嵌套层数
-// 返回: PrintSetting 校验并深拷贝后的元素, error 结构、预算或取消错误
-func (v *printModelValidator) settingV1(value PrintSetting, depth int, nesting [len(printSettingNames)]uint8) (PrintSetting, error) {
-	if err := checkContext(v.options.context); err != nil {
-		return PrintSetting{}, err
-	}
-	v.nodes++
-	if v.nodes > v.options.Limits.MaxXMLNodes || depth > v.options.Limits.MaxXMLDepth {
-		return PrintSetting{}, fmt.Errorf("%w: print settings XML complexity", ErrLimit)
-	}
-	if value.Kind == PrintSettingUnknown || int(value.Kind) >= len(printSettingNames) {
-		return PrintSetting{}, fmt.Errorf("%w: print settings element kind", ErrInvalid)
-	}
-	if value.HasDefault || value.Default {
-		return PrintSetting{}, fmt.Errorf("%w: print settings Option default requires version 2", ErrInvalid)
-	}
-	nesting[value.Kind]++
-	if (v.capabilities || value.Kind == PrintSettingFeature) && nesting[value.Kind] > 10 {
-		return PrintSetting{}, fmt.Errorf("%w: print settings element nesting", ErrInvalid)
-	}
-	local := printSettingNames[value.Kind]
-	cost := int64(2*len(local) + 13)
-	if value.Constraint != PrintConstraintUnknown {
-		if !v.capabilities || value.Kind != PrintSettingOption || int(value.Constraint) >= len(printConstraintNames) {
-			return PrintSetting{}, fmt.Errorf("%w: print settings Option constraint", ErrInvalid)
-		}
-		cost += int64(len(printConstraintNames[value.Constraint])) + 19
-	}
-	if value.Kind == PrintSettingValue {
-		if value.Value == nil || value.Name != (xml.Name{}) || len(value.Children) != 0 {
-			return PrintSetting{}, fmt.Errorf("%w: print settings Value structure", ErrInvalid)
-		}
-		validatedVal, err := validatePrintValueModelMode(value.Value, false, v.strictURI, v.options)
-		if err != nil {
-			return PrintSetting{}, err
-		}
-		cost += int64(len(validatedVal.Text)) + int64(len(validatedVal.Type.Local)) + 12
-		if err := v.reserve(cost); err != nil {
-			return PrintSetting{}, err
-		}
-		return PrintSetting{Kind: PrintSettingValue, Value: validatedVal}, nil
-	}
-	if value.Value != nil {
-		return PrintSetting{}, fmt.Errorf("%w: value on print settings container", ErrInvalid)
-	}
-	if value.Name == (xml.Name{}) {
-		if value.Kind != PrintSettingOption {
-			return PrintSetting{}, fmt.Errorf("%w: missing print settings name", ErrInvalid)
-		}
-	} else {
-		if value.Name.Space == "" {
-			return PrintSetting{}, fmt.Errorf("%w: print settings keyword without namespace", ErrInvalid)
-		}
-		if err := v.validateName(value.Name); err != nil {
-			return PrintSetting{}, err
-		}
-		cost += int64(len(value.Name.Local)) + 10
-	}
-	if err := v.reserve(cost); err != nil {
-		return PrintSetting{}, err
-	}
-	out := PrintSetting{Kind: value.Kind, Name: value.Name, Constraint: value.Constraint}
-	seen := make(map[xml.Name]bool, len(value.Children))
-	values, choices := 0, 0
-	for _, child := range value.Children {
-		allowed := false
-		switch value.Kind {
-		case PrintSettingFeature:
-			allowed = child.Kind == PrintSettingProperty || child.Kind == PrintSettingFeature || child.Kind == PrintSettingOption
-		case PrintSettingOption:
-			allowed = child.Kind == PrintSettingProperty || child.Kind == PrintSettingScoredProperty
-		case PrintSettingProperty:
-			allowed = child.Kind == PrintSettingValue || child.Kind == PrintSettingProperty
-		case PrintSettingScoredProperty:
-			allowed = child.Kind == PrintSettingValue || child.Kind == PrintSettingParameterRef || child.Kind == PrintSettingProperty || child.Kind == PrintSettingScoredProperty
-		case PrintSettingParameterInit:
-			allowed = child.Kind == PrintSettingValue
-		case PrintSettingParameterDef:
-			allowed = v.capabilities && child.Kind == PrintSettingProperty
-		}
-		if !allowed {
-			return PrintSetting{}, fmt.Errorf("%w: %s child in print settings %s", ErrInvalid, child.Kind.String(), value.Kind.String())
-		}
-		parsed, err := v.settingV1(child, depth+1, nesting)
-		if err != nil {
-			return PrintSetting{}, err
-		}
-		if parsed.Kind != PrintSettingOption && parsed.Name != (xml.Name{}) {
-			key := printCanonicalKey(parsed.Name)
-			if seen[key] {
-				return PrintSetting{}, fmt.Errorf("%w: duplicate print setting child {%s}%s", ErrInvalid, parsed.Name.Space, parsed.Name.Local)
-			}
-			seen[key] = true
-		}
-		if parsed.Kind == PrintSettingValue || parsed.Kind == PrintSettingParameterRef {
-			values++
-		}
-		if parsed.Kind == PrintSettingFeature || parsed.Kind == PrintSettingOption {
-			choices++
-		}
-		out.Children = append(out.Children, parsed)
-	}
-	valid := true
-	switch out.Kind {
-	case PrintSettingFeature:
-		valid = choices > 0
-	case PrintSettingProperty:
-		valid = len(out.Children) > 0 && values <= 1
-	case PrintSettingScoredProperty, PrintSettingParameterInit:
-		valid = values == 1
-	case PrintSettingParameterRef:
-		valid = len(out.Children) == 0
-	case PrintSettingParameterDef:
-		valid = v.capabilities
-	}
-	if !valid {
-		return PrintSetting{}, fmt.Errorf("%w: print settings %s child count", ErrInvalid, out.Kind.String())
-	}
-	if out.Kind == PrintSettingParameterDef {
-		if err := validatePrintParameterDefaultQName(&out, v.strictURI); err != nil {
-			return PrintSetting{}, err
-		}
-	}
-	return out, nil
-}
-
-// settingV2 按Print Schema v2语法规则纯内存校验直接关键字节点、内联值、内联ParameterRef与属性约束
-// 入参: value 待校验设置元素, depth 当前XML深度, nesting 各类型祖先嵌套层数
-// 返回: PrintSetting 校验并深拷贝后的元素, error 结构、预算或取消错误
-func (v *printModelValidator) settingV2(value PrintSetting, depth int, nesting [len(printSettingNames)]uint8) (PrintSetting, error) {
-	if err := checkContext(v.options.context); err != nil {
-		return PrintSetting{}, err
-	}
-	v.nodes++
-	if v.nodes > v.options.Limits.MaxXMLNodes || depth > v.options.Limits.MaxXMLDepth {
-		return PrintSetting{}, fmt.Errorf("%w: print settings XML complexity", ErrLimit)
-	}
-	if value.Kind == PrintSettingUnknown || int(value.Kind) >= len(printSettingNames) || value.Kind == PrintSettingValue {
-		return PrintSetting{}, fmt.Errorf("%w: print settings v2 element kind", ErrInvalid)
-	}
-	if value.Value != nil {
-		return PrintSetting{}, fmt.Errorf("%w: value on print settings container", ErrInvalid)
-	}
-	if (value.HasDefault || value.Default) && (!v.capabilities || value.Kind != PrintSettingOption) {
-		return PrintSetting{}, fmt.Errorf("%w: print settings default requires capability Option", ErrInvalid)
-	}
-	if value.Constraint != PrintConstraintUnknown && (!v.capabilities || value.Kind != PrintSettingOption || int(value.Constraint) >= len(printConstraintNames)) {
-		return PrintSetting{}, fmt.Errorf("%w: print settings Option constraint", ErrInvalid)
-	}
-	if value.Name.Space == "" {
-		return PrintSetting{}, fmt.Errorf("%w: missing print settings v2 keyword name", ErrInvalid)
-	}
-	if printFrameworkSpace(value.Name.Space) && (printSettingKind(xml.Name{Space: printFrameworkNS, Local: value.Name.Local}) != PrintSettingUnknown || value.Name.Local == "PrintTicket" || value.Name.Local == "PrintCapabilities" || value.Name.Local == "PrintDeviceCapabilities") {
-		return PrintSetting{}, fmt.Errorf("%w: print settings v2 framework wrapper element", ErrInvalid)
-	}
-	if err := v.validateName(value.Name); err != nil {
-		return PrintSetting{}, err
-	}
-	nesting[value.Kind]++
-	if (v.capabilities || value.Kind == PrintSettingFeature) && nesting[value.Kind] > 10 {
-		return PrintSetting{}, fmt.Errorf("%w: print settings element nesting", ErrInvalid)
-	}
-	local := printSettingNames[value.Kind]
-	cost := int64(2*len(value.Name.Local) + len(local) + 22)
-	out := PrintSetting{Kind: value.Kind, Name: value.Name, Constraint: value.Constraint}
-	if value.Kind == PrintSettingOption {
-		if value.HasDefault || value.Default {
-			out.HasDefault = true
-			out.Default = value.Default
-			cost += 20
-		}
-		if value.Constraint != PrintConstraintUnknown {
-			cost += int64(len(printConstraintNames[value.Constraint])) + 24
-		}
-	}
-	selectionIndex, valueIndex, refIndex := -1, -1, -1
-	var selectionProp *PrintSetting
-	for index, child := range value.Children {
-		if v.capabilities && value.Kind == PrintSettingFeature && child.Kind == PrintSettingProperty && printFrameworkSpace(child.Name.Space) && child.Name.Local == "SelectionType" {
-			if selectionIndex >= 0 {
-				return PrintSetting{}, fmt.Errorf("%w: duplicate print settings SelectionType", ErrInvalid)
-			}
-			if child.Value != nil || child.Constraint != PrintConstraintUnknown || child.HasDefault || child.Default || len(child.Children) != 1 {
-				return PrintSetting{}, fmt.Errorf("%w: print settings SelectionType structure", ErrInvalid)
-			}
-			if err := v.validateName(child.Name); err != nil {
-				return PrintSetting{}, err
-			}
-			valChild := child.Children[0]
-			if valChild.Kind != PrintSettingValue || valChild.Value == nil || valChild.Name != (xml.Name{}) || len(valChild.Children) != 0 || valChild.Constraint != PrintConstraintUnknown || valChild.HasDefault || valChild.Default {
-				return PrintSetting{}, fmt.Errorf("%w: print settings SelectionType value structure", ErrInvalid)
-			}
-			validatedSel, err := validatePrintValueModel(valChild.Value, false, v.options)
-			if err != nil {
-				return PrintSetting{}, err
-			}
-			if validatedSel.Type != (xml.Name{Space: printValueNS, Local: "QName"}) || !printPublicKeywordSpace(validatedSel.QName.Space) || (validatedSel.QName.Local != "PickOne" && validatedSel.QName.Local != "PickMany") {
-				return PrintSetting{}, fmt.Errorf("%w: print settings SelectionType value", ErrInvalid)
-			}
-			prop := PrintSetting{
-				Kind: PrintSettingProperty,
-				Name: xml.Name{Space: printFrameworkNS, Local: "SelectionType"},
-				Children: []PrintSetting{{
-					Kind:  PrintSettingValue,
-					Value: validatedSel,
-				}},
-			}
-			selectionProp = &prop
-			cost += int64(len(valChild.Value.Text)) + int64(len(validatedSel.QName.Local)) + 26
-			selectionIndex = index
-			continue
-		}
-		if child.Kind == PrintSettingValue {
-			if value.Kind != PrintSettingProperty && value.Kind != PrintSettingScoredProperty && value.Kind != PrintSettingParameterInit {
-				return PrintSetting{}, fmt.Errorf("%w: print settings v2 Value child", ErrInvalid)
-			}
-			if valueIndex >= 0 || refIndex >= 0 {
-				return PrintSetting{}, fmt.Errorf("%w: multiple print settings values", ErrInvalid)
-			}
-			valueIndex = index
-		}
-		if child.Kind == PrintSettingParameterRef {
-			if value.Kind != PrintSettingScoredProperty {
-				return PrintSetting{}, fmt.Errorf("%w: print settings v2 ParameterRef child", ErrInvalid)
-			}
-			if valueIndex >= 0 || refIndex >= 0 {
-				return PrintSetting{}, fmt.Errorf("%w: multiple print settings values", ErrInvalid)
-			}
-			refIndex = index
-		}
-	}
-	if err := v.reserve(cost); err != nil {
-		return PrintSetting{}, err
-	}
-	seen := make(map[xml.Name]bool, len(value.Children))
-	values, choices := 0, 0
-	if selectionProp != nil {
-		seen[printCanonicalKey(selectionProp.Name)] = true
-		out.Children = append(out.Children, *selectionProp)
-	}
-	if refIndex >= 0 {
-		refChild := value.Children[refIndex]
-		if refChild.Name.Space == "" || len(refChild.Children) != 0 || refChild.Value != nil || refChild.Constraint != PrintConstraintUnknown || refChild.HasDefault || refChild.Default {
-			return PrintSetting{}, fmt.Errorf("%w: print settings ParameterRef structure", ErrInvalid)
-		}
-		if err := v.validateName(refChild.Name); err != nil {
-			return PrintSetting{}, err
-		}
-		if err := v.reserve(int64(len(refChild.Name.Local)) + 26); err != nil {
-			return PrintSetting{}, err
-		}
-		values++
-		out.Children = append(out.Children, PrintSetting{Kind: PrintSettingParameterRef, Name: refChild.Name})
-	}
-	if valueIndex >= 0 {
-		valChild := value.Children[valueIndex]
-		if valChild.Value == nil || valChild.Name != (xml.Name{}) || len(valChild.Children) != 0 || valChild.Constraint != PrintConstraintUnknown || valChild.HasDefault || valChild.Default {
-			return PrintSetting{}, fmt.Errorf("%w: print settings Value structure", ErrInvalid)
-		}
-		validatedVal, err := validatePrintValueModelMode(valChild.Value, v.capabilities, v.strictURI, v.options)
-		if err != nil {
-			return PrintSetting{}, err
-		}
-		if err := v.reserve(int64(len(validatedVal.Text)) + int64(len(validatedVal.Type.Local)) + 12); err != nil {
-			return PrintSetting{}, err
-		}
-		values++
-		out.Children = append(out.Children, PrintSetting{Kind: PrintSettingValue, Value: validatedVal})
-	}
-	for index, child := range value.Children {
-		if index == selectionIndex || index == valueIndex || index == refIndex {
-			continue
-		}
-		allowed := false
-		switch value.Kind {
-		case PrintSettingFeature:
-			allowed = child.Kind == PrintSettingProperty || child.Kind == PrintSettingFeature || child.Kind == PrintSettingOption
-		case PrintSettingOption:
-			allowed = child.Kind == PrintSettingProperty || child.Kind == PrintSettingScoredProperty
-		case PrintSettingProperty:
-			allowed = child.Kind == PrintSettingProperty
-		case PrintSettingScoredProperty:
-			allowed = child.Kind == PrintSettingProperty || child.Kind == PrintSettingScoredProperty
-		case PrintSettingParameterDef:
-			allowed = v.capabilities && child.Kind == PrintSettingProperty
-		}
-		if !allowed {
-			return PrintSetting{}, fmt.Errorf("%w: %s child in print settings %s", ErrInvalid, child.Kind.String(), value.Kind.String())
-		}
-		parsed, err := v.settingV2(child, depth+1, nesting)
-		if err != nil {
-			return PrintSetting{}, err
-		}
-		if parsed.Kind != PrintSettingOption && parsed.Name != (xml.Name{}) {
-			key := printCanonicalKey(parsed.Name)
-			if seen[key] {
-				return PrintSetting{}, fmt.Errorf("%w: duplicate print setting child {%s}%s", ErrInvalid, parsed.Name.Space, parsed.Name.Local)
-			}
-			seen[key] = true
-		}
-		if parsed.Kind == PrintSettingFeature || parsed.Kind == PrintSettingOption {
-			choices++
-		}
-		out.Children = append(out.Children, parsed)
-	}
-	valid := true
-	switch out.Kind {
-	case PrintSettingFeature:
-		valid = choices > 0
-	case PrintSettingProperty:
-		valid = len(out.Children) > 0 && values <= 1
-	case PrintSettingScoredProperty, PrintSettingParameterInit:
-		valid = values == 1
-	case PrintSettingParameterRef:
-		valid = len(out.Children) == 0
-	case PrintSettingParameterDef:
-		valid = v.capabilities
-	}
-	if !valid {
-		return PrintSetting{}, fmt.Errorf("%w: print settings %s child count", ErrInvalid, out.Kind.String())
-	}
-	if out.Kind == PrintSettingParameterDef {
-		if err := validatePrintParameterDefaultQName(&out, v.strictURI); err != nil {
-			return PrintSetting{}, err
-		}
-	}
-	return out, nil
 }
 
 // validatePrintValueModel 在纯内存中校验单个PrintValue的类型、词法、QName、命名空间URI与字节预算，不构造临时XML节点
@@ -5272,6 +3289,2284 @@ func normalizePrintSettingsInternal(base, delta, capabilities *PrintSettings, ca
 	return result, normalizer.diagnostics, nil
 }
 
+// printBuildMutexKeyGroups 合并公共异名互斥表与printPrefixFamily同族规则，为同层级元素构造无重互斥键组列表
+// 入参: keys 按出现顺序排列的规范键列表, settings 键到元素映射, explicitGroups 显式公共异名互斥本地名组列表
+// 返回: [][]xml.Name 合并后的互斥键组列表
+func printBuildMutexKeyGroups(keys []xml.Name, settings map[xml.Name]PrintSetting, explicitGroups [][]string) [][]xml.Name {
+	parent := make(map[xml.Name]xml.Name, len(keys))
+	for _, key := range keys {
+		parent[key] = key
+	}
+	var find func(xml.Name) xml.Name
+	find = func(k xml.Name) xml.Name {
+		for parent[k] != k {
+			parent[k] = parent[parent[k]]
+			k = parent[k]
+		}
+		return k
+	}
+	unite := func(a, b xml.Name) {
+		ra, rb := find(a), find(b)
+		if ra != rb {
+			parent[rb] = ra
+		}
+	}
+	for _, names := range explicitGroups {
+		var matched []xml.Name
+		for _, key := range keys {
+			if !printPublicKeywordSpace(key.Space) {
+				continue
+			}
+			for _, local := range names {
+				if key.Local == local {
+					matched = append(matched, key)
+					break
+				}
+			}
+		}
+		for i := 1; i < len(matched); i++ {
+			unite(matched[0], matched[i])
+		}
+	}
+	byFamily := make(map[printPrefixKey][]xml.Name)
+	for _, key := range keys {
+		if familyKey, _, ok := printPrefixFamily(settings[key]); ok {
+			byFamily[familyKey] = append(byFamily[familyKey], key)
+		}
+	}
+	for _, members := range byFamily {
+		for i := 1; i < len(members); i++ {
+			unite(members[0], members[i])
+		}
+	}
+	grouped := make(map[xml.Name][]xml.Name)
+	var roots []xml.Name
+	for _, key := range keys {
+		root := find(key)
+		if _, exists := grouped[root]; !exists {
+			roots = append(roots, root)
+		}
+		grouped[root] = append(grouped[root], key)
+	}
+	var result [][]xml.Name
+	for _, root := range roots {
+		if len(grouped[root]) >= 2 {
+			result = append(result, grouped[root])
+		}
+	}
+	return result
+}
+
+// printMutexFeatureNoOp 判断互斥装订、双面、拼版、钉装或打孔Feature在请求中是否为无效果恒等项
+// 入参: feature 请求的Feature节点, paramValues 票据参数初值映射
+// 返回: bool 是否为无效果恒等项
+func printMutexFeatureNoOp(feature PrintSetting, paramValues map[xml.Name]*PrintValue) bool {
+	for _, child := range feature.Children {
+		if child.Kind != PrintSettingOption {
+			continue
+		}
+		switch feature.Name.Local {
+		case "JobBindAllDocuments", "DocumentBinding", "JobStapleAllDocuments", "DocumentStaple", "JobHolePunch", "DocumentHolePunch":
+			return printPublicKeywordSpace(child.Name.Space) && child.Name.Local == "None"
+		case "JobDuplexAllDocumentsContiguously", "DocumentDuplex":
+			return printPublicKeywordSpace(child.Name.Space) && child.Name.Local == "OneSided"
+		case "JobNUpAllDocumentsContiguously", "DocumentNUp":
+			for _, prop := range child.Children {
+				if prop.Kind == PrintSettingScoredProperty && printPublicKeywordSpace(prop.Name.Space) && prop.Name.Local == "PagesPerSheet" {
+					val, ref := printScoredValue(prop.Children)
+					if ref != (xml.Name{}) {
+						val = paramValues[printCanonicalKey(ref)]
+					}
+					return val != nil && strings.Trim(val.Text, " \t\r\n") == "1"
+				}
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// printFeatureSuppressesSubFeatures 判断指定Feature在当前选中项下是否应跳过子Feature默认补全及丢弃冲突子Feature
+// 入参: featureName Feature名称, selectedOptions 最终选中的Option切片, hasRequestedSub 请求中是否显式声明了子Feature
+// 返回: bool 是否跳过子Feature补全, bool 是否必须移除请求中携带的子Feature
+func printFeatureSuppressesSubFeatures(featureName xml.Name, selectedOptions []PrintSetting, hasRequestedSub bool) (bool, bool) {
+	if !printPublicKeywordSpace(featureName.Space) || len(selectedOptions) == 0 {
+		return false, false
+	}
+	onlyNone := true
+	for _, opt := range selectedOptions {
+		if !printPublicKeywordSpace(opt.Name.Space) || opt.Name.Local != "None" {
+			onlyNone = false
+			break
+		}
+	}
+	if !onlyNone {
+		return false, false
+	}
+	if featureName.Local == "PageWatermark" {
+		return true, true
+	}
+	if featureName.Local == "PageScaling" && !hasRequestedSub {
+		return true, false
+	}
+	return false, false
+}
+
+// printCompleteOptionFromCapability 将匹配能力的请求Option转为合法票据Option，优先采用能力声明的规范Name并补齐缺失ScoredProperty与ParameterRef
+// 入参: reqOpt 请求Option节点, capOpt 匹配的能力Option节点
+// 返回: PrintSetting 补齐后的独立票据Option节点
+func printCompleteOptionFromCapability(reqOpt, capOpt PrintSetting) PrintSetting {
+	kept := printTicketOptionFromCapability(reqOpt)
+	if capOpt.Name != (xml.Name{}) {
+		kept.Name = capOpt.Name
+	}
+	kept.Children = printMergeMissingScored(kept.Children, capOpt.Children)
+	return kept
+}
+
+// printMergeMissingScored 递归将能力节点中缺失的ScoredProperty补入目标节点子列表，保持请求既有值不变
+// 入参: dstChildren 请求侧已拷贝子列表, capChildren 能力侧子列表
+// 返回: []PrintSetting 补齐后的子列表
+func printMergeMissingScored(dstChildren, capChildren []PrintSetting) []PrintSetting {
+	existing := make(map[xml.Name]int)
+	for index, child := range dstChildren {
+		if child.Kind == PrintSettingScoredProperty {
+			existing[printCanonicalKey(child.Name)] = index
+		}
+	}
+	for _, capChild := range capChildren {
+		if capChild.Kind != PrintSettingScoredProperty {
+			continue
+		}
+		key := printCanonicalKey(capChild.Name)
+		if idx, ok := existing[key]; ok {
+			dstChildren[idx].Children = printMergeMissingScored(dstChildren[idx].Children, capChild.Children)
+			continue
+		}
+		dstChildren = append(dstChildren, printTicketOptionFromCapability(capChild))
+		existing[key] = len(dstChildren) - 1
+	}
+	return dstChildren
+}
+
+// printFormatDecimalRat 将有限十进制有理数精确格式化为XML Schema十进制词法字符串
+// 入参: value 精确有理数, maxDigits 最大允许小数位数上限
+// 返回: string 无多余尾随零的十进制字符串
+func printFormatDecimalRat(value *big.Rat, maxDigits int) string {
+	if value.IsInt() {
+		return value.Num().String()
+	}
+	denom := new(big.Int).Set(value.Denom())
+	two, five, zero := big.NewInt(2), big.NewInt(5), big.NewInt(0)
+	rem := new(big.Int)
+	c2, c5 := 0, 0
+	for {
+		q, _ := new(big.Int).QuoRem(denom, two, rem)
+		if rem.Cmp(zero) != 0 {
+			break
+		}
+		denom = q
+		c2++
+	}
+	for {
+		q, _ := new(big.Int).QuoRem(denom, five, rem)
+		if rem.Cmp(zero) != 0 {
+			break
+		}
+		denom = q
+		c5++
+	}
+	prec := max(c2, c5)
+	if denom.Cmp(big.NewInt(1)) != 0 || prec > maxDigits {
+		prec = min(maxDigits, 32)
+	}
+	text := value.FloatString(prec)
+	if strings.Contains(text, ".") {
+		text = strings.TrimRight(text, "0")
+		text = strings.TrimRight(text, ".")
+	}
+	return text
+}
+
+// printTruncateRunes 按Unicode码点数量截断字符串至指定上限
+// 入参: text 原字符串, limit 最大Unicode码点数
+// 返回: string 截断后的字符串
+func printTruncateRunes(text string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	count := 0
+	for index := range text {
+		if count == limit {
+			return text[:index]
+		}
+		count++
+	}
+	return text
+}
+
+// printCollectParameterRefs 递归收集设置树中全部ParameterRef的规范化名称
+// 入参: settings 设置树元素列表, target 输出引用集合
+func printCollectParameterRefs(settings []PrintSetting, target map[xml.Name]bool) {
+	for _, setting := range settings {
+		if setting.Kind == PrintSettingParameterRef {
+			target[printCanonicalKey(setting.Name)] = true
+			continue
+		}
+		printCollectParameterRefs(setting.Children, target)
+	}
+}
+
+// printTicketOptionFromCapability 将能力或候选Option深拷贝为不含能力专属元数据的票据Option
+// 入参: option 源Option节点
+// 返回: PrintSetting 独立票据Option节点
+func printTicketOptionFromCapability(option PrintSetting) PrintSetting {
+	result := PrintSetting{Kind: option.Kind, Name: option.Name}
+	if option.Value != nil {
+		val := *option.Value
+		result.Value = &val
+	}
+	for _, child := range option.Children {
+		if child.Kind == PrintSettingProperty && (printFrameworkSpace(child.Name.Space) && (child.Name.Local == "SelectionType" || child.Name.Local == "IdentityOption") || printPublicKeywordSpace(child.Name.Space) && (child.Name.Local == "DisplayName" || child.Name.Local == "DisplayUI") || printSettingHasImageableAreaType(child)) {
+			continue
+		}
+		result.Children = append(result.Children, printTicketOptionFromCapability(child))
+	}
+	return result
+}
+
+// printSettingHasImageableAreaType 检查Property节点或其子节点是否包含psf2:ImageableAreaType值
+// 入参: setting 待检查设置节点
+// 返回: bool 是否含PSF2可打印区域类型值
+func printSettingHasImageableAreaType(setting PrintSetting) bool {
+	if setting.Kind == PrintSettingValue && setting.Value != nil && setting.Value.Type == (xml.Name{Space: printFramework2NS, Local: "ImageableAreaType"}) {
+		return true
+	}
+	for _, child := range setting.Children {
+		if printSettingHasImageableAreaType(child) {
+			return true
+		}
+	}
+	return false
+}
+
+// printCloneSetting 深拷贝单个PrintSetting及其全部子元素和值指针
+// 入参: setting 源设置节点
+// 返回: PrintSetting 独立副本
+func printCloneSetting(setting PrintSetting) PrintSetting {
+	result := setting
+	if setting.Value != nil {
+		val := *setting.Value
+		result.Value = &val
+	}
+	if len(setting.Children) > 0 {
+		result.Children = make([]PrintSetting, len(setting.Children))
+		for index, child := range setting.Children {
+			result.Children[index] = printCloneSetting(child)
+		}
+	}
+	return result
+}
+
+// printCloneSettings 深拷贝PrintSettings结构及其全部节点树与PDC变更标识
+// 入参: src 源打印设置
+// 返回: *PrintSettings 独立深拷贝
+func printCloneSettings(src *PrintSettings) *PrintSettings {
+	dst := &PrintSettings{Version: src.Version, CapabilitiesChangeID: src.CapabilitiesChangeID}
+	if len(src.Elements) != 0 {
+		dst.Elements = make([]PrintSetting, len(src.Elements))
+		for index, element := range src.Elements {
+			dst.Elements[index] = printCloneSetting(element)
+		}
+	}
+	return dst
+}
+
+// String 返回Feature选择方式的名称
+// 返回: string 选择方式名称
+func (s PrintSelection) String() string {
+	switch s {
+	case PrintSelectionUnknown:
+		return "Unknown"
+	case PrintSelectionOne:
+		return "PickOne"
+	case PrintSelectionMany:
+		return "PickMany"
+	default:
+		return fmt.Sprintf("PrintSelection(%d)", s)
+	}
+}
+
+// String 返回打印票据作用域的名称
+// 返回: string 作用域名称
+func (s PrintScope) String() string {
+	switch s {
+	case PrintScopeUnknown:
+		return "Unknown"
+	case PrintScopeJob:
+		return "Job"
+	case PrintScopeDocument:
+		return "Document"
+	case PrintScopePage:
+		return "Page"
+	default:
+		return fmt.Sprintf("PrintScope(%d)", s)
+	}
+}
+
+// String 返回Framework元素类型的名称
+// 返回: string 元素类型名称
+func (k PrintSettingKind) String() string {
+	if k == PrintSettingUnknown {
+		return "Unknown"
+	}
+	if int(k) < len(printSettingNames) {
+		return printSettingNames[k]
+	}
+	return fmt.Sprintf("PrintSettingKind(%d)", k)
+}
+
+// String 返回Option选择约束的名称
+// 返回: string 约束状态名称
+func (c PrintConstraint) String() string {
+	if c == PrintConstraintUnknown {
+		return "Unknown"
+	}
+	if int(c) < len(printConstraintNames) {
+		return printConstraintNames[c]
+	}
+	return fmt.Sprintf("PrintConstraint(%d)", c)
+}
+
+// Selection 返回Feature的选择方式，能力文档省略声明时默认为PickOne
+// 返回: PrintSelection 选择方式, error 元素或属性错误
+func (p PrintSetting) Selection() (PrintSelection, error) {
+	if p.Kind != PrintSettingFeature {
+		return PrintSelectionUnknown, fmt.Errorf("%w: selection on non-Feature", ErrInvalid)
+	}
+	for _, property := range p.Children {
+		if property.Kind != PrintSettingProperty || !printFrameworkSpace(property.Name.Space) || property.Name.Local != "SelectionType" {
+			continue
+		}
+		value, err := printCommonValue(property)
+		if err != nil || value.Type != (xml.Name{Space: printValueNS, Local: "QName"}) || !printPublicKeywordSpace(value.QName.Space) {
+			return PrintSelectionUnknown, fmt.Errorf("%w: print SelectionType value", ErrInvalid)
+		}
+		switch value.QName.Local {
+		case "PickOne":
+			return PrintSelectionOne, nil
+		case "PickMany":
+			return PrintSelectionMany, nil
+		default:
+			return PrintSelectionUnknown, fmt.Errorf("%w: print SelectionType keyword", ErrInvalid)
+		}
+	}
+	return PrintSelectionOne, nil
+}
+
+// Identity 返回Option是否声明为恒等选项，省略时默认为false
+// 返回: bool 恒等选项声明, error 元素或属性错误
+func (p PrintSetting) Identity() (bool, error) {
+	if p.Kind != PrintSettingOption {
+		return false, fmt.Errorf("%w: identity on non-Option", ErrInvalid)
+	}
+	for _, property := range p.Children {
+		if property.Kind != PrintSettingProperty || !printFrameworkSpace(property.Name.Space) || property.Name.Local != "IdentityOption" {
+			continue
+		}
+		value, err := printCommonValue(property)
+		if err != nil || value.Type != (xml.Name{Space: printValueNS, Local: "string"}) {
+			return false, fmt.Errorf("%w: print IdentityOption value", ErrInvalid)
+		}
+		switch value.Text {
+		case "True":
+			return true, nil
+		case "False":
+			return false, nil
+		default:
+			return false, fmt.Errorf("%w: print IdentityOption keyword", ErrInvalid)
+		}
+	}
+	return false, nil
+}
+
+// Feature 按完整xml.Name只读检索根级Feature并返回独立深拷贝
+// 入参: name 目标Feature的展开名称
+// 返回: PrintSetting 独立Feature副本, bool 是否找到
+func (p *PrintSettings) Feature(name xml.Name) (PrintSetting, bool) {
+	if p == nil {
+		return PrintSetting{}, false
+	}
+	return printFindChildSetting(p.Elements, PrintSettingFeature, name)
+}
+
+// Option 按Feature的完整xml.Name只读检索其首个直接Option并返回独立深拷贝
+// 入参: feature 目标Feature的展开名称
+// 返回: PrintSetting 独立Option副本, bool 是否找到
+func (p *PrintSettings) Option(feature xml.Name) (PrintSetting, bool) {
+	found, ok := p.Feature(feature)
+	if !ok {
+		return PrintSetting{}, false
+	}
+	return found.Option()
+}
+
+// Options 按Feature的完整xml.Name只读检索其全部直接Option并返回独立深拷贝切片
+// 入参: feature 目标Feature的展开名称
+// 返回: []PrintSetting 独立Option列表，未找到时为nil
+func (p *PrintSettings) Options(feature xml.Name) []PrintSetting {
+	found, ok := p.Feature(feature)
+	if !ok {
+		return nil
+	}
+	return found.Options()
+}
+
+// ScoredProperty 按Feature与ScoredProperty的完整xml.Name只读检索首个Option下的ScoredProperty并返回独立深拷贝
+// 入参: feature 目标Feature的展开名称, property 目标ScoredProperty的展开名称
+// 返回: PrintSetting 独立ScoredProperty副本, bool 是否找到
+func (p *PrintSettings) ScoredProperty(feature, property xml.Name) (PrintSetting, bool) {
+	option, ok := p.Option(feature)
+	if !ok {
+		return PrintSetting{}, false
+	}
+	return option.ScoredProperty(property)
+}
+
+// Property 按完整xml.Name只读检索根级Property并返回独立深拷贝
+// 入参: name 目标Property的展开名称
+// 返回: PrintSetting 独立Property副本, bool 是否找到
+func (p *PrintSettings) Property(name xml.Name) (PrintSetting, bool) {
+	if p == nil {
+		return PrintSetting{}, false
+	}
+	return printFindChildSetting(p.Elements, PrintSettingProperty, name)
+}
+
+// ParameterInit 按完整xml.Name只读检索根级ParameterInit并返回独立深拷贝
+// 入参: name 目标ParameterInit的展开名称
+// 返回: PrintSetting 独立ParameterInit副本, bool 是否找到
+func (p *PrintSettings) ParameterInit(name xml.Name) (PrintSetting, bool) {
+	if p == nil {
+		return PrintSetting{}, false
+	}
+	return printFindChildSetting(p.Elements, PrintSettingParameterInit, name)
+}
+
+// ParameterDef 按完整xml.Name只读检索根级ParameterDef并返回独立深拷贝
+// 入参: name 目标ParameterDef的展开名称
+// 返回: PrintSetting 独立ParameterDef副本, bool 是否找到
+func (p *PrintSettings) ParameterDef(name xml.Name) (PrintSetting, bool) {
+	if p == nil {
+		return PrintSetting{}, false
+	}
+	return printFindChildSetting(p.Elements, PrintSettingParameterDef, name)
+}
+
+// Feature 按完整xml.Name只读检索当前节点的直接子Feature并返回独立深拷贝
+// 入参: name 目标子Feature的展开名称
+// 返回: PrintSetting 独立子Feature副本, bool 是否找到
+func (p PrintSetting) Feature(name xml.Name) (PrintSetting, bool) {
+	return printFindChildSetting(p.Children, PrintSettingFeature, name)
+}
+
+// Option 只读检索当前节点的首个直接子Option并返回独立深拷贝
+// 返回: PrintSetting 独立Option副本, bool 是否找到
+func (p PrintSetting) Option() (PrintSetting, bool) {
+	for _, child := range p.Children {
+		if child.Kind == PrintSettingOption {
+			return printCloneSetting(child), true
+		}
+	}
+	return PrintSetting{}, false
+}
+
+// Options 只读检索当前节点的全部直接子Option并返回独立深拷贝切片
+// 返回: []PrintSetting 独立Option列表，无直接Option时为nil
+func (p PrintSetting) Options() []PrintSetting {
+	var result []PrintSetting
+	for _, child := range p.Children {
+		if child.Kind == PrintSettingOption {
+			result = append(result, printCloneSetting(child))
+		}
+	}
+	return result
+}
+
+// ScoredProperty 按完整xml.Name只读检索当前节点的直接子ScoredProperty并返回独立深拷贝
+// 入参: name 目标ScoredProperty的展开名称
+// 返回: PrintSetting 独立ScoredProperty副本, bool 是否找到
+func (p PrintSetting) ScoredProperty(name xml.Name) (PrintSetting, bool) {
+	return printFindChildSetting(p.Children, PrintSettingScoredProperty, name)
+}
+
+// Property 按完整xml.Name只读检索当前节点的直接子Property并返回独立深拷贝
+// 入参: name 目标Property的展开名称
+// 返回: PrintSetting 独立Property副本, bool 是否找到
+func (p PrintSetting) Property(name xml.Name) (PrintSetting, bool) {
+	return printFindChildSetting(p.Children, PrintSettingProperty, name)
+}
+
+// ScalarValue 只读提取当前节点的直接标量Value并返回独立深拷贝
+// 返回: *PrintValue 独立值副本, bool 是否存在标量值
+func (p PrintSetting) ScalarValue() (*PrintValue, bool) {
+	if p.Kind == PrintSettingValue && p.Value != nil {
+		val := *p.Value
+		return &val, true
+	}
+	for _, child := range p.Children {
+		if child.Kind == PrintSettingValue && child.Value != nil {
+			val := *child.Value
+			return &val, true
+		}
+	}
+	return nil, false
+}
+
+// PrintTicket 读取指定固定布局部件的打印票据，没有关联时返回nil
+// 入参: ctx 取消Context，nil采用Background, source 源部件名称，空字符串表示当前文档序列
+// 返回: *PrintTicket 独立票据数据, error 关联、读取、资源或取消错误
+func (r *Reader) PrintTicket(ctx context.Context, source string) (*PrintTicket, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	if source == "" {
+		source = r.sequence
+	}
+	return r.readPrintTicket(ctx, source)
+}
+
+// PrintTicketHierarchy 依次读取指定页面的作业、文档及页面票据，省略没有票据的层级
+// 关联层级不等同于参数合并，具体打印语义由票据格式和打印设备决定
+// 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的全局页号
+// 返回: []PrintTicket 独立票据数据, error 序号、关联、读取、资源或取消错误
+func (r *Reader) PrintTicketHierarchy(ctx context.Context, pageIndex int) ([]PrintTicket, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return nil, err
+	}
+	defer r.mu.RUnlock()
+	return r.readPrintTicketHierarchyOptions(pageIndex, r.limits, ctx)
+}
+
+// Settings 解析Print Schema1.1及2.0票据，默认采用票据关联层级过滤根设置
+// 能力文档及自定义票据格式返回ErrUnsupported，不把未知格式误判为损坏XML
+// 入参: ctx 取消Context，nil采用Background, options 解析参数，非Unknown的Scope覆盖票据层级，nil采用默认值
+// 返回: *PrintSettings 独立设置结构, error 内容类型、XML、Framework或资源错误
+func (t *PrintTicket) Settings(ctx context.Context, options *PrintSettingsOptions) (*PrintSettings, error) {
+	ctx = normalizeContext(ctx)
+	if t == nil {
+		return nil, fmt.Errorf("%w: nil print ticket", ErrInvalid)
+	}
+	if known, capabilities := printResourceMedia(t.ContentType); !known || capabilities {
+		return nil, fmt.Errorf("%w: print ticket format %s", ErrUnsupported, t.ContentType)
+	}
+	configuration := PrintSettingsOptions{}
+	if options != nil {
+		configuration = *options
+	}
+	if configuration.Scope == PrintScopeUnknown {
+		configuration.Scope = t.Scope
+	}
+	return ParsePrintSettings(ctx, t.Data, &configuration)
+}
+
+// Settings 返回当前PrintCapabilities的独立PrintSettings能力树副本，可直接用于规范化与合并
+// 返回: *PrintSettings 独立能力树副本，接收者为nil时返回nil
+func (p *PrintCapabilities) Settings() *PrintSettings {
+	if p == nil {
+		return nil
+	}
+	elements := make([]PrintSetting, len(p.Elements))
+	for index, element := range p.Elements {
+		elements[index] = printCloneSetting(element)
+	}
+	return &PrintSettings{Version: p.Version, Elements: elements}
+}
+
+// ParameterValue 校验被引用参数的显式值，仅Optional参数允许省略初始值并采用设备默认值
+// 不按Multiple量化，不推断私有单位或进行设备配置调整
+// 入参: ctx 取消Context，nil采用Background, name 参数展开名称, initializer 显式初始值或nil, options 资源及参数算术预算，Scope须为Unknown
+// 返回: *PrintValue 独立参数值, error 未支持参数、定义、类型、范围、资源或取消错误
+func (p *PrintCapabilities) ParameterValue(ctx context.Context, name xml.Name, initializer *PrintValue, options *PrintSettingsOptions) (*PrintValue, error) {
+	configuration, err := printSettingsOptions(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return nil, fmt.Errorf("%w: nil print capabilities", ErrInvalid)
+	}
+	if configuration.Scope != PrintScopeUnknown {
+		return nil, fmt.Errorf("%w: scope on print capabilities", ErrInvalid)
+	}
+	model, err := validatePrintSettingsModel(&PrintSettings{Version: p.Version, Elements: p.Elements}, configuration, printDocumentCapabilities)
+	if err != nil {
+		return nil, err
+	}
+	target := printCanonicalKey(name)
+	for _, parameter := range model.Elements {
+		if parameter.Kind != PrintSettingParameterDef || printCanonicalKey(parameter.Name) != target {
+			continue
+		}
+		domain, err := printParameterDefinition(parameter, configuration)
+		if err != nil {
+			return nil, err
+		}
+		value := initializer
+		if value == nil {
+			if domain.mandatory != "Optional" {
+				return nil, fmt.Errorf("%w: print parameter requires explicit initialization", ErrInvalid)
+			}
+			value = &domain.defaultValue
+		}
+		return domain.value(value, configuration)
+	}
+	return nil, fmt.Errorf("%w: print parameter definition not available", ErrUnsupported)
+}
+
+// Summary 使用默认资源预算提取PrintCapabilities的通用只读能力摘要视图，涵盖可打印区、支持纸型微米表、DPI列表、参数域与标准/自定义Feature
+// 返回: PrintCapabilitiesSummary 只读能力摘要视图, error 接收者为空、资源预算或能力模型非法错误
+func (p *PrintCapabilities) Summary() (PrintCapabilitiesSummary, error) {
+	return p.SummaryWithOptions(context.Background(), nil)
+}
+
+// SummaryWithOptions 按指定取消Context与自定义资源预算提取PrintCapabilities的通用只读能力摘要视图，支持高复杂度与大体积能力文档
+// 入参: ctx 取消Context，nil采用Background, options 校验预算参数，Scope须为Unknown，nil采用默认值
+// 返回: PrintCapabilitiesSummary 只读能力摘要视图, error 接收者为空、参数、预算、取消或能力模型非法错误
+func (p *PrintCapabilities) SummaryWithOptions(ctx context.Context, options *PrintSettingsOptions) (PrintCapabilitiesSummary, error) {
+	if p == nil {
+		return PrintCapabilitiesSummary{}, fmt.Errorf("%w: nil print capabilities", ErrInvalid)
+	}
+	configuration, err := printSettingsOptions(ctx, options)
+	if err != nil {
+		return PrintCapabilitiesSummary{}, err
+	}
+	if configuration.Scope != PrintScopeUnknown {
+		return PrintCapabilitiesSummary{}, fmt.Errorf("%w: scope on print capabilities summary", ErrInvalid)
+	}
+	model, err := validatePrintSettingsModel(&PrintSettings{Version: p.Version, Elements: p.Elements}, configuration, printDocumentCapabilities)
+	if err != nil {
+		return PrintCapabilitiesSummary{}, err
+	}
+	summary := PrintCapabilitiesSummary{Version: model.Version}
+	paramDefaults := make(map[xml.Name]*PrintValue)
+	copiesPriority := 0
+	for _, el := range model.Elements {
+		if el.Kind != PrintSettingParameterDef {
+			continue
+		}
+		param := printExtractParameterSummary(el)
+		summary.Parameters = append(summary.Parameters, param)
+		for _, prop := range el.Children {
+			if prop.Kind == PrintSettingProperty && printFrameworkSpace(prop.Name.Space) && prop.Name.Local == "DefaultValue" && len(prop.Children) == 1 && prop.Children[0].Value != nil {
+				valCopy := *prop.Children[0].Value
+				paramDefaults[printCanonicalKey(el.Name)] = &valCopy
+				break
+			}
+		}
+		if printPublicKeywordSpace(el.Name.Space) && param.DataType == "integer" {
+			priority := 0
+			switch el.Name.Local {
+			case "JobCopiesAllDocuments":
+				priority = 3
+			case "DocumentCopiesAllPages":
+				priority = 2
+			case "PageCopies":
+				priority = 1
+			}
+			if priority > copiesPriority {
+				if maxVal, err := strconv.ParseInt(strings.TrimSpace(param.MaxValue), 10, 64); err == nil && maxVal > 0 && maxVal <= int64(math.MaxInt) {
+					summary.MaxCopies = int(maxVal)
+					copiesPriority = priority
+				}
+			}
+		}
+	}
+	for _, el := range model.Elements {
+		if el.Kind == PrintSettingProperty && printPublicKeywordSpace(el.Name.Space) && el.Name.Local == "PageImageableSize" {
+			if area, ok := printExtractPageImageableSummary(el); ok {
+				summary.ImageableArea = &area
+			}
+			continue
+		}
+		if el.Kind != PrintSettingFeature {
+			continue
+		}
+		featSummary, err := printExtractFeatureSummary(el, model.Version)
+		if err != nil {
+			return PrintCapabilitiesSummary{}, err
+		}
+		summary.Features = append(summary.Features, featSummary)
+		if !printPublicKeywordSpace(el.Name.Space) {
+			continue
+		}
+		defaultIdx := printCapabilityDefaultOptionIndex(el, model.Version)
+		switch el.Name.Local {
+		case "PageMediaSize":
+			optIdx := 0
+			for _, child := range el.Children {
+				if child.Kind != PrintSettingOption {
+					continue
+				}
+				media := PrintMediaSummary{
+					Name:        child.Name,
+					Default:     optIdx == defaultIdx,
+					Constrained: child.Constraint,
+				}
+				if printPublicKeywordSpace(child.Name.Space) {
+					media.StandardName = child.Name.Local
+				}
+				media.WidthMicrons = printOptionScoredInt64(child, "MediaSizeWidth", paramDefaults, configuration.MaxNumericDigits)
+				media.HeightMicrons = printOptionScoredInt64(child, "MediaSizeHeight", paramDefaults, configuration.MaxNumericDigits)
+				if (media.WidthMicrons == 0 || media.HeightMicrons == 0) && media.StandardName != "" {
+					if dims, ok := printMediaSizes[media.StandardName]; ok {
+						if media.WidthMicrons == 0 {
+							media.WidthMicrons = int64(dims[0])
+						}
+						if media.HeightMicrons == 0 {
+							media.HeightMicrons = int64(dims[1])
+						}
+					}
+				}
+				for _, prop := range child.Children {
+					if prop.Kind == PrintSettingProperty && len(prop.Children) == 1 && prop.Children[0].Value != nil && prop.Children[0].Value.Type == (xml.Name{Space: printFramework2NS, Local: "ImageableAreaType"}) {
+						if area, ok := printParseImageableArea(prop.Children[0].Value.Text); ok {
+							media.ImageableArea = &PrintImageableAreaSummary{
+								WidthMicrons:        media.WidthMicrons,
+								HeightMicrons:       media.HeightMicrons,
+								OriginWidthMicrons:  area[0],
+								OriginHeightMicrons: area[1],
+								ExtentWidthMicrons:  area[2],
+								ExtentHeightMicrons: area[3],
+							}
+						}
+					}
+				}
+				summary.MediaSizes = append(summary.MediaSizes, media)
+				optIdx++
+			}
+		case "PageResolution":
+			optIdx := 0
+			for _, child := range el.Children {
+				if child.Kind != PrintSettingOption {
+					continue
+				}
+				summary.Resolutions = append(summary.Resolutions, PrintResolutionSummary{
+					Name:        child.Name,
+					X:           printOptionScoredInt(child, "ResolutionX", paramDefaults, configuration.MaxNumericDigits),
+					Y:           printOptionScoredInt(child, "ResolutionY", paramDefaults, configuration.MaxNumericDigits),
+					Qualitative: printOptionScoredKeyword(child, "QualitativeResolution", paramDefaults),
+					Default:     optIdx == defaultIdx,
+					Constrained: child.Constraint,
+				})
+				optIdx++
+			}
+		case "PageOrientation":
+			summary.Orientations = printCollectPublicOptionKeywords(el, summary.Orientations)
+		case "PageScaling":
+			summary.Scalings = printCollectPublicOptionKeywords(el, summary.Scalings)
+		case "PageMirrorImage":
+			summary.MirrorImage = printCollectPublicOptionKeywords(el, summary.MirrorImage)
+		case "JobPageOrder":
+			summary.PageOrders = printCollectPublicOptionKeywords(el, summary.PageOrders)
+		case "JobCollateAllDocuments", "DocumentCollate":
+			summary.CollateModes = printCollectPublicOptionKeywords(el, summary.CollateModes)
+		case "DocumentDuplex", "JobDuplexAllDocumentsContiguously":
+			for _, child := range el.Children {
+				if child.Kind != PrintSettingOption || !printOptionUnconstrained(child) || !printPublicKeywordSpace(child.Name.Space) {
+					continue
+				}
+				var mode PrintDuplex
+				switch child.Name.Local {
+				case "OneSided":
+					mode = PrintSimplex
+				case "TwoSidedLongEdge":
+					mode = PrintDuplexLongEdge
+				case "TwoSidedShortEdge":
+					mode = PrintDuplexShortEdge
+				default:
+					continue
+				}
+				if !slices.Contains(summary.DuplexModes, mode) {
+					summary.DuplexModes = append(summary.DuplexModes, mode)
+				}
+			}
+		case "DocumentNUp", "JobNUpAllDocumentsContiguously":
+			for _, child := range el.Children {
+				if child.Kind != PrintSettingOption || !printOptionUnconstrained(child) {
+					continue
+				}
+				if count := printOptionScoredInt(child, "PagesPerSheet", paramDefaults, configuration.MaxNumericDigits); count > 0 && !slices.Contains(summary.NUpCounts, count) {
+					summary.NUpCounts = append(summary.NUpCounts, count)
+				}
+			}
+		case "PagePoster":
+			for _, child := range el.Children {
+				if child.Kind != PrintSettingOption || !printOptionUnconstrained(child) {
+					continue
+				}
+				if count := printOptionScoredInt(child, "SheetsPerPage", paramDefaults, configuration.MaxNumericDigits); count > 0 && !slices.Contains(summary.PosterCounts, count) {
+					summary.PosterCounts = append(summary.PosterCounts, count)
+				}
+			}
+		case "PageOutputColor":
+			for _, child := range el.Children {
+				if child.Kind != PrintSettingOption || !printOptionUnconstrained(child) || !printPublicKeywordSpace(child.Name.Space) {
+					continue
+				}
+				var mode PrintColorMode
+				switch child.Name.Local {
+				case "Color":
+					mode = PrintColorPreserve
+				case "Grayscale":
+					mode = PrintColorGrayscale
+				case "Monochrome":
+					mode = PrintColorMonochrome
+				default:
+					continue
+				}
+				if !slices.Contains(summary.ColorModes, mode) {
+					summary.ColorModes = append(summary.ColorModes, mode)
+				}
+			}
+		case "PageColorManagement":
+			summary.ColorManagements = printCollectPublicOptionKeywords(el, summary.ColorManagements)
+		case "PageICMRenderingIntent":
+			summary.RenderingIntents = printCollectPublicOptionKeywords(el, summary.RenderingIntents)
+		case "PageOutputQuality":
+			summary.OutputQualities = printCollectPublicOptionKeywords(el, summary.OutputQualities)
+		case "PagePhotoPrintingIntent":
+			summary.PhotoPrintingIntents = printCollectPublicOptionKeywords(el, summary.PhotoPrintingIntents)
+		case "JobInputBin", "DocumentInputBin", "PageInputBin":
+			summary.InputBins = printCollectPublicOptionKeywords(el, summary.InputBins)
+		case "JobOutputBin", "DocumentOutputBin", "PageOutputBin":
+			summary.OutputBins = printCollectPublicOptionKeywords(el, summary.OutputBins)
+		case "PageMediaType":
+			summary.MediaTypes = printCollectPublicOptionKeywords(el, summary.MediaTypes)
+		case "DocumentBinding", "JobBindAllDocuments":
+			for _, child := range el.Children {
+				if child.Kind != PrintSettingOption || !printOptionUnconstrained(child) || !printPublicKeywordSpace(child.Name.Space) {
+					continue
+				}
+				if binding, ok := printBindingNames[child.Name.Local]; ok && !slices.Contains(summary.Bindings, binding) {
+					summary.Bindings = append(summary.Bindings, binding)
+				}
+			}
+		case "DocumentStaple", "JobStapleAllDocuments":
+			summary.Staples = printCollectPublicOptionKeywords(el, summary.Staples)
+		case "DocumentHolePunch", "JobHolePunch":
+			summary.HolePunches = printCollectPublicOptionKeywords(el, summary.HolePunches)
+		case "PageBorderless":
+			for _, child := range el.Children {
+				if child.Kind == PrintSettingOption && printOptionUnconstrained(child) && printPublicKeywordSpace(child.Name.Space) && child.Name.Local == "Borderless" {
+					summary.Borderless = true
+				}
+			}
+		case "PageWatermark":
+			for _, child := range el.Children {
+				if child.Kind == PrintSettingOption && printOptionUnconstrained(child) && (!printPublicKeywordSpace(child.Name.Space) || child.Name.Local != "None") {
+					summary.Watermark = true
+				}
+			}
+		}
+	}
+	return summary, nil
+}
+
+// readPrintTicketHierarchyOptions 按调用方和阅读器的共同预算读取票据链，在读取步骤检查取消
+// 入参: index 页面序号, limits 本次读取预算, ctx 取消Context
+// 返回: []PrintTicket 独立票据链, error 状态、关联、读取、资源或取消错误
+func (r *Reader) readPrintTicketHierarchyOptions(index int, limits Limits, ctx context.Context) ([]PrintTicket, error) {
+	if r.closed {
+		return nil, ErrClosed
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if index < 0 || index >= len(r.pages) {
+		return nil, fmt.Errorf("%w: page index out of range: %d", ErrInvalid, index)
+	}
+	page := r.pages[index].Part
+	document, _, _ := r.pageLocation(index)
+	var result []PrintTicket
+	remaining := min(r.limits.MaxPackageBytes, r.limits.MaxMetadataBytes, limits.MaxPackageBytes, limits.MaxMetadataBytes)
+	for _, source := range []string{r.sequence, document, page} {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+		value, err := r.printTicketReference(source)
+		if err != nil {
+			return nil, err
+		}
+		if value == nil {
+			continue
+		}
+		if err := r.readPrintTicketData(value, min(remaining, r.limits.MaxPartBytes, limits.MaxPartBytes), ctx); err != nil {
+			return nil, err
+		}
+		remaining -= int64(len(value.Data))
+		result = append(result, *value)
+	}
+	return result, nil
+}
+
+// readPrintTicketData 在给定载荷预算内读取已定位的票据，供层级读取和作业缓存共用
+// 入参: ticket 票据位置及数据接收者, maximum 字节上限, ctx 取消Context
+// 返回: error 输入、资源或取消错误
+func (r *Reader) readPrintTicketData(ticket *PrintTicket, maximum int64, ctx context.Context) error {
+	if maximum <= 0 {
+		return &PartError{Part: ticket.Part, Err: fmt.Errorf("%w: print ticket bytes", ErrLimit)}
+	}
+	input, err := r.pkg.openPartStream(ctx, strings.ToLower(ticket.Part), PartReadOptions{MaxBytes: maximum})
+	if err != nil {
+		return &PartError{Part: ticket.Part, Err: err}
+	}
+	data, err := io.ReadAll(input)
+	closeErr := input.Close()
+	if err != nil {
+		return &PartError{Part: ticket.Part, Err: err}
+	}
+	if closeErr != nil {
+		return &PartError{Part: ticket.Part, Err: closeErr}
+	}
+	if r.pkg.cache != nil {
+		r.pkg.cache.mark(strings.ToLower(ticket.Part))
+	}
+	ticket.Data = data
+	return nil
+}
+
+// readPrintTicket 在调用方持有读锁时读取一个层级的独立票据数据
+// 入参: ctx 取消Context, source 源部件名称
+// 返回: *PrintTicket 票据数据, error 关联、读取、预算或取消错误
+func (r *Reader) readPrintTicket(ctx context.Context, source string) (*PrintTicket, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	value, err := r.printTicketReference(source)
+	if err != nil || value == nil {
+		return value, err
+	}
+	if err := r.readPrintTicketData(value, min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes, r.limits.MaxPackageBytes), ctx); err != nil {
+		return nil, err
+	}
+	return value, nil
+}
+
+// printTicketReference 校验源部件及唯一的内部票据关联，不读取票据载荷
+// 入参: source 源部件名称
+// 返回: *PrintTicket 票据位置，没有关联时为nil, error 来源或关系错误
+func (r *Reader) printTicketReference(source string) (*PrintTicket, error) {
+	canonical, err := opcPartName(source)
+	if err != nil {
+		return nil, err
+	}
+	media, err := r.pkg.contentType(canonical)
+	if err != nil {
+		return nil, err
+	}
+	scope := printTicketScope(media)
+	if scope == PrintScopeUnknown {
+		return nil, &PartError{Part: canonical, Err: fmt.Errorf("%w: print ticket source", ErrInvalid)}
+	}
+	relations, err := r.pkg.relationships(canonical)
+	if err != nil {
+		return nil, err
+	}
+	part, err := printTicketTarget(canonical, relations, r.format)
+	if err != nil || part == "" {
+		return nil, err
+	}
+	typeName, err := r.pkg.contentType(part)
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	return &PrintTicket{Source: r.pkg.names[strings.ToLower(canonical)], Part: r.pkg.names[strings.ToLower(part)], Scope: scope, ContentType: typeName}, nil
+}
+
+// validatePrintTicketLinks 校验输出包中当前方言的票据关联及已识别Microsoft票据的Framework结构
+// 入参: ctx 取消Context
+// 返回: error 来源、关系、缺失目标或取消错误
+func (r *Reader) validatePrintTicketLinks(ctx context.Context) error {
+	checked := make(map[string]map[PrintScope]bool)
+	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
+		if !opcRelationshipName(key) {
+			continue
+		}
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		source := relationshipSource(r.pkg.names[key])
+		relations, err := r.pkg.relationships(source)
+		if err != nil {
+			return err
+		}
+		part, err := printTicketTarget(source, relations, r.format)
+		if err != nil {
+			return err
+		}
+		if part == "" {
+			continue
+		}
+		if source == "/" {
+			return &PartError{Part: source, Err: fmt.Errorf("%w: print ticket source", ErrInvalid)}
+		}
+		media, err := r.pkg.contentType(source)
+		scope := printTicketScope(media)
+		if err != nil || scope == PrintScopeUnknown {
+			return &PartError{Part: source, Err: fmt.Errorf("%w: print ticket source", ErrInvalid)}
+		}
+		typeName, err := r.pkg.contentType(part)
+		if err != nil {
+			return &PartError{Part: part, Err: err}
+		}
+		if r.format == FormatXPS && !matchStandardContentType(FormatXPS, typeName, printTicketType) {
+			return &PartError{Part: part, Err: fmt.Errorf("%w: XPS print ticket content type", ErrInvalid)}
+		}
+		baseType := opcMediaTypeBase(typeName)
+		known, capabilities := printResourceMedia(baseType)
+		profile := known && !capabilities
+		partKey := strings.ToLower(part)
+		if !profile || checked[partKey][scope] {
+			continue
+		}
+		data, err := r.pkg.readItems(partKey, min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes))
+		if err != nil {
+			return &PartError{Part: part, Err: err}
+		}
+		configuration, err := printSettingsOptions(ctx, &PrintSettingsOptions{Limits: r.limits, Scope: scope})
+		if err != nil {
+			return &PartError{Part: part, Err: err}
+		}
+		root, err := decodeXML(data, configuration.Limits)
+		if err != nil {
+			return &PartError{Part: part, Err: err}
+		}
+		if _, err := parsePrintSettings(root, configuration); err != nil {
+			return &PartError{Part: part, Err: err}
+		}
+		if err := xmlNamespaceTreeOutput(root, ctx); err != nil {
+			return &PartError{Part: part, Err: err}
+		}
+		if checked[partKey] == nil {
+			checked[partKey] = make(map[PrintScope]bool)
+		}
+		checked[partKey][scope] = true
+	}
+	return nil
+}
+
+// writeRaw 累计字节并按需向输出流写入未转义原始片段
+// 入参: text 待写入原始字符串
+// 返回: error 字节预算超限或输出错误
+func (e *printSettingsEncoder) writeRaw(text string) error {
+	size := int64(len(text))
+	if size > e.limit-e.bytes {
+		return fmt.Errorf("%w: print settings byte budget", ErrLimit)
+	}
+	e.bytes += size
+	if e.out == nil {
+		return nil
+	}
+	if e.strOut != nil {
+		_, err := e.strOut.WriteString(text)
+		return err
+	}
+	_, err := io.WriteString(e.out, text)
+	return err
+}
+
+// writeEscaped 按XML属性或字符数据规则转义并写出字符串，文本模式保持制表符与换行符单字节不膨胀
+// 入参: text 待转义文本, attr 是否作为XML属性值转义
+// 返回: error 字节预算超限或输出错误
+func (e *printSettingsEncoder) writeEscaped(text string, attr bool) error {
+	start := 0
+	for i := range len(text) {
+		var esc string
+		switch text[i] {
+		case '"':
+			esc = "&#34;"
+		case '\'':
+			esc = "&#39;"
+		case '&':
+			esc = "&amp;"
+		case '<':
+			esc = "&lt;"
+		case '>':
+			esc = "&gt;"
+		case '\t':
+			if attr {
+				esc = "&#x9;"
+			}
+		case '\n':
+			if attr {
+				esc = "&#xA;"
+			}
+		case '\r':
+			esc = "&#xD;"
+		}
+		if esc == "" {
+			continue
+		}
+		if i > start {
+			if err := e.writeRaw(text[start:i]); err != nil {
+				return err
+			}
+		}
+		if err := e.writeRaw(esc); err != nil {
+			return err
+		}
+		start = i + 1
+	}
+	if start < len(text) {
+		return e.writeRaw(text[start:])
+	}
+	return nil
+}
+
+// writeAttr 写出单个带前导空格与双引号转义值的XML属性
+// 入参: name 属性词法名称, value 属性值文本
+// 返回: error 字节预算超限或输出错误
+func (e *printSettingsEncoder) writeAttr(name, value string) error {
+	if err := e.writeRaw(" "); err != nil {
+		return err
+	}
+	if err := e.writeRaw(name); err != nil {
+		return err
+	}
+	if err := e.writeRaw(`="`); err != nil {
+		return err
+	}
+	if err := e.writeEscaped(value, true); err != nil {
+		return err
+	}
+	return e.writeRaw(`"`)
+}
+
+// bindRoot 为展开名称分配确定性根命名空间前缀并写入根作用域映射
+// 入参: name 展开名称
+// 返回: error 名称或命名空间错误
+func (e *printSettingsEncoder) bindRoot(name xml.Name) error {
+	if name.Space == "" {
+		return nil
+	}
+	if _, exists := e.prefixes[name.Space]; exists {
+		return nil
+	}
+	if name.Space == xmlnsNamespace {
+		return fmt.Errorf("%w: reserved print settings namespace", ErrInvalid)
+	}
+	prefix := printKnownNamespacePrefix(name.Space)
+	if prefix == "" || e.scope[prefix] != "" && e.scope[prefix] != name.Space {
+		for {
+			e.nextPrefix++
+			prefix = "n" + strconv.Itoa(e.nextPrefix)
+			if e.scope[prefix] == "" || e.scope[prefix] == name.Space {
+				break
+			}
+		}
+	}
+	e.prefixes[name.Space] = prefix
+	e.scope[prefix] = name.Space
+	return nil
+}
+
+// resolveQName 在给定冻结作用域中将展开名称解析为确定性词法QName
+// 入参: scope 生效命名空间作用域, name 展开名称
+// 返回: string 词法QName字符串
+func (e *printSettingsEncoder) resolveQName(scope map[string]string, name xml.Name) string {
+	if name.Space == "" {
+		return name.Local
+	}
+	return printSettingsPrefix(scope, name.Space) + ":" + name.Local
+}
+
+// writeQName 按当前命名空间作用域零拼接写出或计费限定名
+// 入参: scope 命名空间作用域, name 展开名称, attr 是否按属性值规则转义本地名
+// 返回: error 字节预算超限或输出错误
+func (e *printSettingsEncoder) writeQName(scope map[string]string, name xml.Name, attr bool) error {
+	if name.Space != "" {
+		if err := e.writeRaw(printSettingsPrefix(scope, name.Space)); err != nil {
+			return err
+		}
+		if err := e.writeRaw(":"); err != nil {
+			return err
+		}
+	}
+	return e.writeEscaped(name.Local, attr)
+}
+
+// writeAttrQName 零拼接写出属性限定名与QName属性值
+// 入参: scope 命名空间作用域, attrName 属性展开名称, value QName属性值
+// 返回: error 字节预算超限或输出错误
+func (e *printSettingsEncoder) writeAttrQName(scope map[string]string, attrName, value xml.Name) error {
+	if err := e.writeRaw(" "); err != nil {
+		return err
+	}
+	if err := e.writeQName(scope, attrName, false); err != nil {
+		return err
+	}
+	if err := e.writeRaw(`="`); err != nil {
+		return err
+	}
+	if err := e.writeQName(scope, value, true); err != nil {
+		return err
+	}
+	return e.writeRaw(`"`)
+}
+
+// collectValueQName 在Pass1收集含QName标量值所需的前缀，保留无冲突词法前缀以便保持值长度不变
+// 入参: value 含非空QName的标量值, hasChildren 所在元素是否含XML子节点
+// 返回: error 命名空间错误
+func (e *printSettingsEncoder) collectValueQName(value PrintValue, hasChildren bool) error {
+	text := strings.Trim(value.Text, " \t\r\n")
+	prefix, local, qualified := strings.Cut(text, ":")
+	if !qualified && text == value.QName.Local && xmlNCName(text) {
+		if value.QName.Space != "" && hasChildren {
+			return e.bindRoot(value.QName)
+		}
+		return nil
+	}
+	if qualified && xmlNCName(prefix) && xmlNCName(local) && prefix != "xmlns" && local == value.QName.Local && value.QName.Space != "" && (prefix != "xml" || value.QName.Space == xmlNamespace) {
+		if bound := e.scope[prefix]; bound == "" || bound == value.QName.Space {
+			if !xmlTextValid(value.QName.Space) || value.QName.Space == xmlnsNamespace || (prefix == "xml") != (value.QName.Space == xmlNamespace) {
+				return fmt.Errorf("%w: print value namespace", ErrInvalid)
+			}
+			if bound == "" {
+				e.scope[prefix] = value.QName.Space
+			}
+			return nil
+		}
+		if hasChildren {
+			return e.bindRoot(value.QName)
+		}
+		return nil
+	}
+	return e.bindRoot(value.QName)
+}
+
+// resolveValueQName 在Pass2决定含QName标量值的最终词法文本及必要时的局部命名空间重绑定作用域
+// 入参: value 含非空QName的标量值, nodeSpace 所在元素命名空间, hasChildren 所在元素是否含XML子节点
+// 返回: string 最终词法文本, map[string]string 局部作用域映射, [][2]string 局部xmlns声明列表, error 命名空间错误
+func (e *printSettingsEncoder) resolveValueQName(value PrintValue, nodeSpace string, hasChildren bool) (string, map[string]string, [][2]string, error) {
+	text := strings.Trim(value.Text, " \t\r\n")
+	prefix, local, qualified := strings.Cut(text, ":")
+	if !qualified && text == value.QName.Local && xmlNCName(text) {
+		if value.QName.Space != "" {
+			if hasChildren {
+				return e.resolveQName(e.scope, value.QName), nil, nil, nil
+			}
+			localScope, localAttrs, err := e.buildLocalScope(nodeSpace, "", value.QName.Space)
+			return text, localScope, localAttrs, err
+		}
+		return text, nil, nil, nil
+	}
+	if qualified && xmlNCName(prefix) && xmlNCName(local) && prefix != "xmlns" && local == value.QName.Local && value.QName.Space != "" && (prefix != "xml" || value.QName.Space == xmlNamespace) {
+		if e.scope[prefix] == value.QName.Space {
+			return text, nil, nil, nil
+		}
+		if hasChildren {
+			return e.resolveQName(e.scope, value.QName), nil, nil, nil
+		}
+		localScope, localAttrs, err := e.buildLocalScope(nodeSpace, prefix, value.QName.Space)
+		return text, localScope, localAttrs, err
+	}
+	return e.resolveQName(e.scope, value.QName), nil, nil, nil
+}
+
+// buildLocalScope 为存在前缀冲突的值节点构造局部命名空间作用域，并确保Framework、当前元素、xsi与xs均具无冲突前缀
+// 入参: nodeSpace 元素命名空间, prefix 需局部绑定的前缀或空默认前缀, uri 局部绑定命名空间URI
+// 返回: map[string]string 局部命名空间作用域, [][2]string 待写出的局部xmlns声明对, error 输出命名空间非法错误
+func (e *printSettingsEncoder) buildLocalScope(nodeSpace, prefix, uri string) (map[string]string, [][2]string, error) {
+	scope := make(map[string]string, len(e.scope)+5)
+	maps.Copy(scope, e.scope)
+	attrs := make([][2]string, 0, 5)
+	addLocal := func(name, namespace string) error {
+		if err := xmlNamespaceOutput(name, namespace); err != nil {
+			return err
+		}
+		scope[name] = namespace
+		attrs = append(attrs, [2]string{name, namespace})
+		return nil
+	}
+	if err := addLocal(prefix, uri); err != nil {
+		return nil, nil, err
+	}
+	required := []string{e.framework, xsiNamespace, printValueNS}
+	if nodeSpace != "" && nodeSpace != e.framework && nodeSpace != xsiNamespace && nodeSpace != printValueNS {
+		required = append(required, nodeSpace)
+	}
+	for _, namespace := range required {
+		if printSettingsPrefix(scope, namespace) != "" {
+			continue
+		}
+		index := 1
+		name := "p1"
+		for scope[name] != "" {
+			index++
+			name = "p" + strconv.Itoa(index)
+		}
+		if err := addLocal(name, namespace); err != nil {
+			return nil, nil, err
+		}
+	}
+	return scope, attrs, nil
+}
+
+// collectV1 在Pass1遍历PSF1设置子树收集根命名空间前缀
+// 入参: value 已校验设置节点
+// 返回: error 命名空间或取消错误
+func (e *printSettingsEncoder) collectV1(value PrintSetting) error {
+	if err := checkContext(e.options.context); err != nil {
+		return err
+	}
+	if err := e.bindRoot(xml.Name{Space: printFrameworkNS, Local: printSettingNames[value.Kind]}); err != nil {
+		return err
+	}
+	if value.Constraint != PrintConstraintUnknown {
+		if err := e.bindRoot(xml.Name{Space: printKeywordsNS, Local: printConstraintNames[value.Constraint]}); err != nil {
+			return err
+		}
+	}
+	if value.Kind == PrintSettingValue {
+		kind := value.Value.Type
+		if kind == (xml.Name{}) {
+			kind = xml.Name{Space: printValueNS, Local: "string"}
+		}
+		if err := e.bindRoot(kind); err != nil {
+			return err
+		}
+		if err := e.bindRoot(xml.Name{Space: xsiNamespace, Local: "type"}); err != nil {
+			return err
+		}
+		if (kind == (xml.Name{Space: printValueNS, Local: "QName"}) || kind == (xml.Name{Space: printValueNS, Local: "string"})) && value.Value.QName != (xml.Name{}) {
+			normalized := *value.Value
+			normalized.Type = kind
+			return e.collectValueQName(normalized, false)
+		}
+		return nil
+	}
+	if value.Name != (xml.Name{}) {
+		if err := e.bindRoot(value.Name); err != nil {
+			return err
+		}
+	}
+	for _, child := range value.Children {
+		if err := e.collectV1(child); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// collectV2 在Pass1遍历PSF2直接关键字子树收集根命名空间前缀
+// 入参: value 已校验设置节点
+// 返回: error 命名空间或取消错误
+func (e *printSettingsEncoder) collectV2(value PrintSetting) error {
+	if err := checkContext(e.options.context); err != nil {
+		return err
+	}
+	if err := e.bindRoot(value.Name); err != nil {
+		return err
+	}
+	if value.Kind == PrintSettingOption && value.Constraint != PrintConstraintUnknown {
+		if err := e.bindRoot(xml.Name{Space: printKeywordsNS, Local: printConstraintNames[value.Constraint]}); err != nil {
+			return err
+		}
+	}
+	selectionIndex, valueIndex, refIndex := -1, -1, -1
+	xmlChildCount := 0
+	for index, child := range value.Children {
+		if e.capabilities && value.Kind == PrintSettingFeature && child.Kind == PrintSettingProperty && printFrameworkSpace(child.Name.Space) && child.Name.Local == "SelectionType" {
+			selVal, err := printCommonValue(child)
+			if err != nil {
+				return err
+			}
+			if err := e.bindRoot(selVal.QName); err != nil {
+				return err
+			}
+			selectionIndex = index
+			continue
+		}
+		if child.Kind == PrintSettingValue {
+			valueIndex = index
+			continue
+		}
+		if child.Kind == PrintSettingParameterRef {
+			refIndex = index
+			continue
+		}
+		xmlChildCount++
+	}
+	for index, child := range value.Children {
+		if index == selectionIndex || index == valueIndex || index == refIndex {
+			continue
+		}
+		if err := e.collectV2(child); err != nil {
+			return err
+		}
+	}
+	if refIndex >= 0 {
+		if err := e.bindRoot(xml.Name{Space: printFrameworkNS, Local: "ParameterRef"}); err != nil {
+			return err
+		}
+		if err := e.bindRoot(xml.Name{Space: xsiNamespace, Local: "type"}); err != nil {
+			return err
+		}
+		if err := e.bindRoot(value.Children[refIndex].Name); err != nil {
+			return err
+		}
+	}
+	if valueIndex >= 0 {
+		valChild := value.Children[valueIndex]
+		kind := valChild.Value.Type
+		if kind == (xml.Name{}) {
+			kind = xml.Name{Space: printValueNS, Local: "string"}
+		}
+		if err := e.bindRoot(kind); err != nil {
+			return err
+		}
+		if err := e.bindRoot(xml.Name{Space: xsiNamespace, Local: "type"}); err != nil {
+			return err
+		}
+		if (kind == (xml.Name{Space: printValueNS, Local: "QName"}) || kind == (xml.Name{Space: printValueNS, Local: "string"})) && valChild.Value.QName != (xml.Name{}) {
+			normalized := *valChild.Value
+			normalized.Type = kind
+			if err := e.collectValueQName(normalized, xmlChildCount > 0); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// writeV1 在Pass2按PSF1包装元素语法流式写出或精确计费节点子树
+// 入参: value 已校验设置节点
+// 返回: error 命名空间、预算、取消或输出错误
+func (e *printSettingsEncoder) writeV1(value PrintSetting) error {
+	if err := checkContext(e.options.context); err != nil {
+		return err
+	}
+	local := printSettingNames[value.Kind]
+	if value.Kind == PrintSettingValue {
+		kind := value.Value.Type
+		if kind == (xml.Name{}) {
+			kind = xml.Name{Space: printValueNS, Local: "string"}
+		}
+		text := value.Value.Text
+		activeScope := e.scope
+		var localAttrs [][2]string
+		if (kind == (xml.Name{Space: printValueNS, Local: "QName"}) || kind == (xml.Name{Space: printValueNS, Local: "string"})) && value.Value.QName != (xml.Name{}) {
+			normalized := *value.Value
+			normalized.Type = kind
+			var localScope map[string]string
+			var err error
+			text, localScope, localAttrs, err = e.resolveValueQName(normalized, printFrameworkNS, false)
+			if err != nil {
+				return err
+			}
+			if localScope != nil {
+				activeScope = localScope
+			}
+		}
+		tagName := xml.Name{Space: printFrameworkNS, Local: local}
+		if err := e.writeRaw("<"); err != nil {
+			return err
+		}
+		if err := e.writeQName(activeScope, tagName, false); err != nil {
+			return err
+		}
+		if err := e.writeAttrQName(activeScope, xml.Name{Space: xsiNamespace, Local: "type"}, kind); err != nil {
+			return err
+		}
+		for _, pair := range localAttrs {
+			if pair[0] == "" {
+				if err := e.writeAttr("xmlns", pair[1]); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := e.writeRaw(" xmlns:"); err != nil {
+				return err
+			}
+			if err := e.writeRaw(pair[0]); err != nil {
+				return err
+			}
+			if err := e.writeRaw(`="`); err != nil {
+				return err
+			}
+			if err := e.writeEscaped(pair[1], true); err != nil {
+				return err
+			}
+			if err := e.writeRaw(`"`); err != nil {
+				return err
+			}
+		}
+		if err := e.writeRaw(">"); err != nil {
+			return err
+		}
+		if err := e.writeEscaped(text, false); err != nil {
+			return err
+		}
+		if err := e.writeRaw("</"); err != nil {
+			return err
+		}
+		if err := e.writeQName(activeScope, tagName, false); err != nil {
+			return err
+		}
+		return e.writeRaw(">")
+	}
+	tagName := xml.Name{Space: printFrameworkNS, Local: local}
+	if err := e.writeRaw("<"); err != nil {
+		return err
+	}
+	if err := e.writeQName(e.scope, tagName, false); err != nil {
+		return err
+	}
+	if value.Constraint != PrintConstraintUnknown {
+		if err := e.writeAttrQName(e.scope, xml.Name{Local: "constrained"}, xml.Name{Space: printKeywordsNS, Local: printConstraintNames[value.Constraint]}); err != nil {
+			return err
+		}
+	}
+	if value.Name != (xml.Name{}) {
+		if err := e.writeAttrQName(e.scope, xml.Name{Local: "name"}, value.Name); err != nil {
+			return err
+		}
+	}
+	if err := e.writeRaw(">"); err != nil {
+		return err
+	}
+	for _, child := range value.Children {
+		if err := e.writeV1(child); err != nil {
+			return err
+		}
+	}
+	if err := e.writeRaw("</"); err != nil {
+		return err
+	}
+	if err := e.writeQName(e.scope, tagName, false); err != nil {
+		return err
+	}
+	return e.writeRaw(">")
+}
+
+// writeV2 在Pass2按PSF2直接关键字语法流式写出或精确计费节点子树
+// 入参: value 已校验设置节点
+// 返回: error 命名空间、预算、取消或输出错误
+func (e *printSettingsEncoder) writeV2(value PrintSetting) error {
+	if err := checkContext(e.options.context); err != nil {
+		return err
+	}
+	selectionIndex, valueIndex, refIndex := -1, -1, -1
+	xmlChildCount := 0
+	var selQName xml.Name
+	for index, child := range value.Children {
+		if e.capabilities && value.Kind == PrintSettingFeature && child.Kind == PrintSettingProperty && printFrameworkSpace(child.Name.Space) && child.Name.Local == "SelectionType" {
+			selVal, err := printCommonValue(child)
+			if err != nil {
+				return err
+			}
+			selQName = selVal.QName
+			selectionIndex = index
+			continue
+		}
+		if child.Kind == PrintSettingValue {
+			valueIndex = index
+			continue
+		}
+		if child.Kind == PrintSettingParameterRef {
+			refIndex = index
+			continue
+		}
+		xmlChildCount++
+	}
+	activeScope := e.scope
+	var localAttrs [][2]string
+	var xsiTypeVal, text string
+	hasXsiType := false
+	if refIndex >= 0 {
+		hasXsiType = true
+		xsiTypeVal = e.resolveQName(activeScope, xml.Name{Space: printFrameworkNS, Local: "ParameterRef"})
+		text = e.resolveQName(activeScope, value.Children[refIndex].Name)
+	} else if valueIndex >= 0 {
+		valChild := value.Children[valueIndex]
+		kind := valChild.Value.Type
+		if kind == (xml.Name{}) {
+			kind = xml.Name{Space: printValueNS, Local: "string"}
+		}
+		text = valChild.Value.Text
+		if (kind == (xml.Name{Space: printValueNS, Local: "QName"}) || kind == (xml.Name{Space: printValueNS, Local: "string"})) && valChild.Value.QName != (xml.Name{}) {
+			normalized := *valChild.Value
+			normalized.Type = kind
+			var localScope map[string]string
+			var err error
+			text, localScope, localAttrs, err = e.resolveValueQName(normalized, value.Name.Space, xmlChildCount > 0)
+			if err != nil {
+				return err
+			}
+			if localScope != nil {
+				activeScope = localScope
+			}
+		}
+		hasXsiType = true
+		xsiTypeVal = e.resolveQName(activeScope, kind)
+	}
+	tag := e.resolveQName(activeScope, value.Name)
+	psf2Prefix := printSettingsPrefix(activeScope, printFramework2NS)
+	if err := e.writeRaw("<" + tag); err != nil {
+		return err
+	}
+	if err := e.writeAttr(psf2Prefix+":psftype", printSettingNames[value.Kind]); err != nil {
+		return err
+	}
+	if value.Kind == PrintSettingOption {
+		if value.HasDefault || value.Default {
+			if err := e.writeAttr(psf2Prefix+":default", strconv.FormatBool(value.Default)); err != nil {
+				return err
+			}
+		}
+		if value.Constraint != PrintConstraintUnknown {
+			cVal := e.resolveQName(activeScope, xml.Name{Space: printKeywordsNS, Local: printConstraintNames[value.Constraint]})
+			if err := e.writeAttr(psf2Prefix+":constrained", cVal); err != nil {
+				return err
+			}
+		}
+	}
+	if selectionIndex >= 0 {
+		if err := e.writeAttr(psf2Prefix+":selectiontype", e.resolveQName(activeScope, selQName)); err != nil {
+			return err
+		}
+	}
+	if hasXsiType {
+		if err := e.writeAttr(e.resolveQName(activeScope, xml.Name{Space: xsiNamespace, Local: "type"}), xsiTypeVal); err != nil {
+			return err
+		}
+	}
+	for _, pair := range localAttrs {
+		attrName := "xmlns"
+		if pair[0] != "" {
+			attrName += ":" + pair[0]
+		}
+		if err := e.writeAttr(attrName, pair[1]); err != nil {
+			return err
+		}
+	}
+	if err := e.writeRaw(">"); err != nil {
+		return err
+	}
+	if text != "" {
+		if err := e.writeEscaped(text, false); err != nil {
+			return err
+		}
+	}
+	for index, child := range value.Children {
+		if index == selectionIndex || index == valueIndex || index == refIndex {
+			continue
+		}
+		if err := e.writeV2(child); err != nil {
+			return err
+		}
+	}
+	return e.writeRaw("</" + tag + ">")
+}
+
+// value 校验已经声明类型的参数值，返回独立副本，不舍入、截断或补造数值
+// 入参: value 待校验值, options 已校验参数
+// 返回: *PrintValue 独立副本, error 类型、基础域、资源或取消错误
+func (p *printParameterDomain) value(value *PrintValue, options printSettingsConfig) (*PrintValue, error) {
+	if err := checkContext(options.context); err != nil {
+		return nil, err
+	}
+	if value == nil {
+		return nil, fmt.Errorf("%w: nil print parameter value", ErrInvalid)
+	}
+	kind := value.Type
+	if kind == (xml.Name{}) {
+		kind = xml.Name{Space: printValueNS, Local: "string"}
+	}
+	if kind != p.kind {
+		return nil, fmt.Errorf("%w: print parameter value type", ErrInvalid)
+	}
+	parsed, err := validatePrintValueModel(value, false, options)
+	if err != nil {
+		return nil, err
+	}
+	value = parsed
+	var measure *big.Rat
+	if kind.Local == "integer" || kind.Local == "decimal" {
+		text := strings.Trim(value.Text, " \t\r\n")
+		if kind.Local == "integer" && !printInteger(text) || kind.Local == "decimal" && !printDecimal(text) {
+			return nil, fmt.Errorf("%w: print parameter numeric value", ErrInvalid)
+		}
+		var err error
+		measure, err = printParameterNumber(text, options)
+		if err != nil {
+			return nil, err
+		}
+	} else if kind.Local == "string" {
+		if p.unit == "numeric" {
+			for _, character := range value.Text {
+				if character < '0' || character > '9' {
+					return nil, fmt.Errorf("%w: numeric print parameter string", ErrInvalid)
+				}
+			}
+		} else if p.unit == "sRGB" {
+			if len(value.Text) != 9 || value.Text[0] != '#' {
+				return nil, fmt.Errorf("%w: sRGB print parameter string", ErrInvalid)
+			}
+			for _, character := range value.Text[1:] {
+				if !((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') || (character >= 'A' && character <= 'F')) {
+					return nil, fmt.Errorf("%w: sRGB print parameter string", ErrInvalid)
+				}
+			}
+		}
+		measure = big.NewRat(int64(utf8.RuneCountInString(value.Text)), 1)
+	} else {
+		if !xmlNCName(value.QName.Local) || !xmlTextValid(value.QName.Space) || value.QName.Space != "" && !uriReference(value.QName.Space) {
+			return nil, fmt.Errorf("%w: unresolved print parameter QName", ErrInvalid)
+		}
+		trimmed := strings.Trim(value.Text, " \t\r\n")
+		if trimmed == "" {
+			trimmed = value.QName.Local
+		}
+		measure = big.NewRat(int64(utf8.RuneCountInString(trimmed)), 1)
+	}
+	if measure.Cmp(p.minimum) < 0 || measure.Cmp(p.maximum) > 0 {
+		return nil, fmt.Errorf("%w: print parameter value outside range", ErrInvalid)
+	}
+	if p.multiple != nil {
+		diff := new(big.Rat).Sub(measure, p.minimum)
+		if !new(big.Rat).Quo(diff, p.multiple).IsInt() {
+			return nil, fmt.Errorf("%w: print parameter value multiple step", ErrInvalid)
+		}
+	}
+	return value, nil
+}
+
+// collectNamespaces 递归收集能力文档声明的全部关键字命名空间
+// 入参: settings 能力内容
+func (c *printSelectionChecker) collectNamespaces(settings []PrintSetting) {
+	for _, setting := range settings {
+		if setting.Name.Space != "" {
+			c.namespaces[printCanonicalKey(setting.Name).Space] = true
+		}
+		c.collectNamespaces(setting.Children)
+	}
+}
+
+// filter 在参数解析前忽略未声明命名空间的设置，开启IgnoreUndeclaredFeatures时亦忽略已知命名空间中能力未声明的扩展Feature并记录诊断
+// 入参: settings 已复制的候选内容, supported 同层级能力内容
+// 返回: []PrintSetting 保留内容
+func (c *printSelectionChecker) filter(settings, supported []PrintSetting) []PrintSetting {
+	var capFeats map[xml.Name]PrintSetting
+	if c.options.IgnoreUndeclaredFeatures && len(supported) > 0 {
+		capFeats = make(map[xml.Name]PrintSetting)
+		for _, item := range supported {
+			if item.Kind == PrintSettingFeature {
+				capFeats[printCanonicalKey(item.Name)] = item
+			}
+		}
+	}
+	result := settings[:0]
+	for _, setting := range settings {
+		if setting.Kind != PrintSettingOption && setting.Kind != PrintSettingParameterRef && setting.Name.Space != "" && !c.namespaces[printCanonicalKey(setting.Name).Space] {
+			c.diagnostics = append(c.diagnostics, Diagnostic{Element: printSettingNames[setting.Kind], Attribute: "name", Message: "unknown print setting namespace ignored"})
+			continue
+		}
+		var nextSupported []PrintSetting
+		if setting.Kind == PrintSettingFeature && c.options.IgnoreUndeclaredFeatures {
+			capFeat, exists := capFeats[printCanonicalKey(setting.Name)]
+			if !exists {
+				c.diagnostics = append(c.diagnostics, Diagnostic{Element: "Feature", Attribute: "name", Message: "undeclared print Feature ignored"})
+				continue
+			}
+			nextSupported = capFeat.Children
+		}
+		setting.Children = c.filter(setting.Children, nextSupported)
+		result = append(result, setting)
+	}
+	return result
+}
+
+// step 在比较前检查取消及总工作量上限
+// 返回: error 资源或取消错误
+func (c *printSelectionChecker) step() error {
+	if err := checkContext(c.options.context); err != nil {
+		return err
+	}
+	if c.remaining == 0 {
+		return fmt.Errorf("%w: print Option comparison budget", ErrLimit)
+	}
+	c.remaining--
+	return nil
+}
+
+// features 在同一层级按展开名称匹配Feature，未知命名空间不影响已知设置的校验
+// 入参: requested 候选内容, supported 能力内容
+// 返回: error 已知Feature未支持、选择或资源错误
+func (c *printSelectionChecker) features(requested, supported []PrintSetting) error {
+	index := make(map[xml.Name]PrintSetting)
+	for _, setting := range supported {
+		if setting.Kind == PrintSettingFeature {
+			index[printCanonicalKey(setting.Name)] = setting
+		}
+	}
+	for _, setting := range requested {
+		if setting.Kind != PrintSettingFeature {
+			continue
+		}
+		if err := c.step(); err != nil {
+			return err
+		}
+		capability, exists := index[printCanonicalKey(setting.Name)]
+		if !exists {
+			return fmt.Errorf("%w: print Feature not declared by capabilities", ErrUnsupported)
+		}
+		if err := c.feature(setting, capability); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// feature 校验直接Option的选择数量及声明，递归处理同组子Feature
+// 入参: requested 候选Feature, supported 能力Feature
+// 返回: error 选择、约束或资源错误
+func (c *printSelectionChecker) feature(requested, supported PrintSetting) error {
+	selection, err := supported.Selection()
+	if err != nil {
+		return err
+	}
+	var options []PrintSetting
+	byName := make(map[xml.Name][]PrintSetting)
+	for _, setting := range supported.Children {
+		if setting.Kind == PrintSettingOption {
+			options = append(options, setting)
+			key := printCanonicalKey(setting.Name)
+			byName[key] = append(byName[key], setting)
+		}
+	}
+	count, identities := 0, 0
+	for _, requestedOption := range requested.Children {
+		if requestedOption.Kind != PrintSettingOption {
+			continue
+		}
+		count++
+		candidates := options
+		named := false
+		reqKey := printCanonicalKey(requestedOption.Name)
+		if requestedOption.Name != (xml.Name{}) && len(byName[reqKey]) > 0 {
+			candidates, named = byName[reqKey], true
+		}
+		matched := false
+		for _, candidate := range candidates {
+			if err := c.step(); err != nil {
+				return err
+			}
+			if candidate.Constraint != PrintConstraintUnknown && candidate.Constraint != PrintConstraintNone {
+				continue
+			}
+			if !named && reqKey != printCanonicalKey(candidate.Name) && printScoredCount(requestedOption.Children) == 0 {
+				continue
+			}
+			same, err := printMatchScoredExact(requestedOption.Children, candidate.Children, named, c.domains, nil, c.options, c.step, true)
+			if err != nil {
+				return err
+			}
+			if !same {
+				continue
+			}
+			identity, err := candidate.Identity()
+			if err != nil {
+				return err
+			}
+			if identity {
+				identities++
+			}
+			matched = true
+			break
+		}
+		if !matched {
+			return fmt.Errorf("%w: print Option not supported by current capabilities", ErrUnsupported)
+		}
+	}
+	if len(options) != 0 && (count == 0 || selection == PrintSelectionOne && count != 1) {
+		return fmt.Errorf("%w: print Feature selection count", ErrInvalid)
+	}
+	if identities > 0 && count > 1 {
+		c.diagnostics = append(c.diagnostics, Diagnostic{Element: "Feature", Message: "identity print Option selected with other Options"})
+	}
+	return c.features(requested.Children, supported.Children)
+}
+
+// reserve 在纯内存校验阶段累计最小序列化字节下界并检查是否超出预算
+// 入参: size 本次新增最小字节数
+// 返回: error 字节预算超限错误
+func (v *printModelValidator) reserve(size int64) error {
+	if size > v.limit-v.bytes {
+		return fmt.Errorf("%w: print settings byte budget", ErrLimit)
+	}
+	v.bytes += size
+	return nil
+}
+
+// validateName 校验展开名称的本地名、命名空间URI合法性及字节预算
+// 入参: name 待校验展开名称
+// 返回: error 名称非法或预算超限错误
+func (v *printModelValidator) validateName(name xml.Name) error {
+	if int64(len(name.Space)) > v.limit-int64(len(name.Local)) {
+		return fmt.Errorf("%w: print settings expanded name byte budget", ErrLimit)
+	}
+	if !xmlNCName(name.Local) || !xmlTextValid(name.Space) || name.Space == xmlnsNamespace || v.strictURI && name.Space != "" && !uriReference(name.Space) {
+		return fmt.Errorf("%w: print settings expanded name", ErrInvalid)
+	}
+	return nil
+}
+
+// setting 按节点所属框架版本分派纯内存结构校验
+// 入参: value 待校验设置元素, version 节点适用框架版本, depth 当前XML深度, nesting 各类型祖先嵌套层数
+// 返回: PrintSetting 校验并深拷贝后的元素, error 结构、预算或取消错误
+func (v *printModelValidator) setting(value PrintSetting, version uint32, depth int, nesting [len(printSettingNames)]uint8) (PrintSetting, error) {
+	if version == 2 {
+		return v.settingV2(value, depth, nesting)
+	}
+	return v.settingV1(value, depth, nesting)
+}
+
+// settingV1 按Print Schema v1语法规则纯内存校验设置节点及其子树
+// 入参: value 待校验设置元素, depth 当前XML深度, nesting 各类型祖先嵌套层数
+// 返回: PrintSetting 校验并深拷贝后的元素, error 结构、预算或取消错误
+func (v *printModelValidator) settingV1(value PrintSetting, depth int, nesting [len(printSettingNames)]uint8) (PrintSetting, error) {
+	if err := checkContext(v.options.context); err != nil {
+		return PrintSetting{}, err
+	}
+	v.nodes++
+	if v.nodes > v.options.Limits.MaxXMLNodes || depth > v.options.Limits.MaxXMLDepth {
+		return PrintSetting{}, fmt.Errorf("%w: print settings XML complexity", ErrLimit)
+	}
+	if value.Kind == PrintSettingUnknown || int(value.Kind) >= len(printSettingNames) {
+		return PrintSetting{}, fmt.Errorf("%w: print settings element kind", ErrInvalid)
+	}
+	if value.HasDefault || value.Default {
+		return PrintSetting{}, fmt.Errorf("%w: print settings Option default requires version 2", ErrInvalid)
+	}
+	nesting[value.Kind]++
+	if (v.capabilities || value.Kind == PrintSettingFeature) && nesting[value.Kind] > 10 {
+		return PrintSetting{}, fmt.Errorf("%w: print settings element nesting", ErrInvalid)
+	}
+	local := printSettingNames[value.Kind]
+	cost := int64(2*len(local) + 13)
+	if value.Constraint != PrintConstraintUnknown {
+		if !v.capabilities || value.Kind != PrintSettingOption || int(value.Constraint) >= len(printConstraintNames) {
+			return PrintSetting{}, fmt.Errorf("%w: print settings Option constraint", ErrInvalid)
+		}
+		cost += int64(len(printConstraintNames[value.Constraint])) + 19
+	}
+	if value.Kind == PrintSettingValue {
+		if value.Value == nil || value.Name != (xml.Name{}) || len(value.Children) != 0 {
+			return PrintSetting{}, fmt.Errorf("%w: print settings Value structure", ErrInvalid)
+		}
+		validatedVal, err := validatePrintValueModelMode(value.Value, false, v.strictURI, v.options)
+		if err != nil {
+			return PrintSetting{}, err
+		}
+		cost += int64(len(validatedVal.Text)) + int64(len(validatedVal.Type.Local)) + 12
+		if err := v.reserve(cost); err != nil {
+			return PrintSetting{}, err
+		}
+		return PrintSetting{Kind: PrintSettingValue, Value: validatedVal}, nil
+	}
+	if value.Value != nil {
+		return PrintSetting{}, fmt.Errorf("%w: value on print settings container", ErrInvalid)
+	}
+	if value.Name == (xml.Name{}) {
+		if value.Kind != PrintSettingOption {
+			return PrintSetting{}, fmt.Errorf("%w: missing print settings name", ErrInvalid)
+		}
+	} else {
+		if value.Name.Space == "" {
+			return PrintSetting{}, fmt.Errorf("%w: print settings keyword without namespace", ErrInvalid)
+		}
+		if err := v.validateName(value.Name); err != nil {
+			return PrintSetting{}, err
+		}
+		cost += int64(len(value.Name.Local)) + 10
+	}
+	if err := v.reserve(cost); err != nil {
+		return PrintSetting{}, err
+	}
+	out := PrintSetting{Kind: value.Kind, Name: value.Name, Constraint: value.Constraint}
+	seen := make(map[xml.Name]bool, len(value.Children))
+	values, choices := 0, 0
+	for _, child := range value.Children {
+		allowed := false
+		switch value.Kind {
+		case PrintSettingFeature:
+			allowed = child.Kind == PrintSettingProperty || child.Kind == PrintSettingFeature || child.Kind == PrintSettingOption
+		case PrintSettingOption:
+			allowed = child.Kind == PrintSettingProperty || child.Kind == PrintSettingScoredProperty
+		case PrintSettingProperty:
+			allowed = child.Kind == PrintSettingValue || child.Kind == PrintSettingProperty
+		case PrintSettingScoredProperty:
+			allowed = child.Kind == PrintSettingValue || child.Kind == PrintSettingParameterRef || child.Kind == PrintSettingProperty || child.Kind == PrintSettingScoredProperty
+		case PrintSettingParameterInit:
+			allowed = child.Kind == PrintSettingValue
+		case PrintSettingParameterDef:
+			allowed = v.capabilities && child.Kind == PrintSettingProperty
+		}
+		if !allowed {
+			return PrintSetting{}, fmt.Errorf("%w: %s child in print settings %s", ErrInvalid, child.Kind.String(), value.Kind.String())
+		}
+		parsed, err := v.settingV1(child, depth+1, nesting)
+		if err != nil {
+			return PrintSetting{}, err
+		}
+		if parsed.Kind != PrintSettingOption && parsed.Name != (xml.Name{}) {
+			key := printCanonicalKey(parsed.Name)
+			if seen[key] {
+				return PrintSetting{}, fmt.Errorf("%w: duplicate print setting child {%s}%s", ErrInvalid, parsed.Name.Space, parsed.Name.Local)
+			}
+			seen[key] = true
+		}
+		if parsed.Kind == PrintSettingValue || parsed.Kind == PrintSettingParameterRef {
+			values++
+		}
+		if parsed.Kind == PrintSettingFeature || parsed.Kind == PrintSettingOption {
+			choices++
+		}
+		out.Children = append(out.Children, parsed)
+	}
+	valid := true
+	switch out.Kind {
+	case PrintSettingFeature:
+		valid = choices > 0
+	case PrintSettingProperty:
+		valid = len(out.Children) > 0 && values <= 1
+	case PrintSettingScoredProperty, PrintSettingParameterInit:
+		valid = values == 1
+	case PrintSettingParameterRef:
+		valid = len(out.Children) == 0
+	case PrintSettingParameterDef:
+		valid = v.capabilities
+	}
+	if !valid {
+		return PrintSetting{}, fmt.Errorf("%w: print settings %s child count", ErrInvalid, out.Kind.String())
+	}
+	if out.Kind == PrintSettingParameterDef {
+		if err := validatePrintParameterDefaultQName(&out, v.strictURI); err != nil {
+			return PrintSetting{}, err
+		}
+	}
+	return out, nil
+}
+
+// settingV2 按Print Schema v2语法规则纯内存校验直接关键字节点、内联值、内联ParameterRef与属性约束
+// 入参: value 待校验设置元素, depth 当前XML深度, nesting 各类型祖先嵌套层数
+// 返回: PrintSetting 校验并深拷贝后的元素, error 结构、预算或取消错误
+func (v *printModelValidator) settingV2(value PrintSetting, depth int, nesting [len(printSettingNames)]uint8) (PrintSetting, error) {
+	if err := checkContext(v.options.context); err != nil {
+		return PrintSetting{}, err
+	}
+	v.nodes++
+	if v.nodes > v.options.Limits.MaxXMLNodes || depth > v.options.Limits.MaxXMLDepth {
+		return PrintSetting{}, fmt.Errorf("%w: print settings XML complexity", ErrLimit)
+	}
+	if value.Kind == PrintSettingUnknown || int(value.Kind) >= len(printSettingNames) || value.Kind == PrintSettingValue {
+		return PrintSetting{}, fmt.Errorf("%w: print settings v2 element kind", ErrInvalid)
+	}
+	if value.Value != nil {
+		return PrintSetting{}, fmt.Errorf("%w: value on print settings container", ErrInvalid)
+	}
+	if (value.HasDefault || value.Default) && (!v.capabilities || value.Kind != PrintSettingOption) {
+		return PrintSetting{}, fmt.Errorf("%w: print settings default requires capability Option", ErrInvalid)
+	}
+	if value.Constraint != PrintConstraintUnknown && (!v.capabilities || value.Kind != PrintSettingOption || int(value.Constraint) >= len(printConstraintNames)) {
+		return PrintSetting{}, fmt.Errorf("%w: print settings Option constraint", ErrInvalid)
+	}
+	if value.Name.Space == "" {
+		return PrintSetting{}, fmt.Errorf("%w: missing print settings v2 keyword name", ErrInvalid)
+	}
+	if printFrameworkSpace(value.Name.Space) && (printSettingKind(xml.Name{Space: printFrameworkNS, Local: value.Name.Local}) != PrintSettingUnknown || value.Name.Local == "PrintTicket" || value.Name.Local == "PrintCapabilities" || value.Name.Local == "PrintDeviceCapabilities") {
+		return PrintSetting{}, fmt.Errorf("%w: print settings v2 framework wrapper element", ErrInvalid)
+	}
+	if err := v.validateName(value.Name); err != nil {
+		return PrintSetting{}, err
+	}
+	nesting[value.Kind]++
+	if (v.capabilities || value.Kind == PrintSettingFeature) && nesting[value.Kind] > 10 {
+		return PrintSetting{}, fmt.Errorf("%w: print settings element nesting", ErrInvalid)
+	}
+	local := printSettingNames[value.Kind]
+	cost := int64(2*len(value.Name.Local) + len(local) + 22)
+	out := PrintSetting{Kind: value.Kind, Name: value.Name, Constraint: value.Constraint}
+	if value.Kind == PrintSettingOption {
+		if value.HasDefault || value.Default {
+			out.HasDefault = true
+			out.Default = value.Default
+			cost += 20
+		}
+		if value.Constraint != PrintConstraintUnknown {
+			cost += int64(len(printConstraintNames[value.Constraint])) + 24
+		}
+	}
+	selectionIndex, valueIndex, refIndex := -1, -1, -1
+	var selectionProp *PrintSetting
+	for index, child := range value.Children {
+		if v.capabilities && value.Kind == PrintSettingFeature && child.Kind == PrintSettingProperty && printFrameworkSpace(child.Name.Space) && child.Name.Local == "SelectionType" {
+			if selectionIndex >= 0 {
+				return PrintSetting{}, fmt.Errorf("%w: duplicate print settings SelectionType", ErrInvalid)
+			}
+			if child.Value != nil || child.Constraint != PrintConstraintUnknown || child.HasDefault || child.Default || len(child.Children) != 1 {
+				return PrintSetting{}, fmt.Errorf("%w: print settings SelectionType structure", ErrInvalid)
+			}
+			if err := v.validateName(child.Name); err != nil {
+				return PrintSetting{}, err
+			}
+			valChild := child.Children[0]
+			if valChild.Kind != PrintSettingValue || valChild.Value == nil || valChild.Name != (xml.Name{}) || len(valChild.Children) != 0 || valChild.Constraint != PrintConstraintUnknown || valChild.HasDefault || valChild.Default {
+				return PrintSetting{}, fmt.Errorf("%w: print settings SelectionType value structure", ErrInvalid)
+			}
+			validatedSel, err := validatePrintValueModel(valChild.Value, false, v.options)
+			if err != nil {
+				return PrintSetting{}, err
+			}
+			if validatedSel.Type != (xml.Name{Space: printValueNS, Local: "QName"}) || !printPublicKeywordSpace(validatedSel.QName.Space) || (validatedSel.QName.Local != "PickOne" && validatedSel.QName.Local != "PickMany") {
+				return PrintSetting{}, fmt.Errorf("%w: print settings SelectionType value", ErrInvalid)
+			}
+			prop := PrintSetting{
+				Kind: PrintSettingProperty,
+				Name: xml.Name{Space: printFrameworkNS, Local: "SelectionType"},
+				Children: []PrintSetting{{
+					Kind:  PrintSettingValue,
+					Value: validatedSel,
+				}},
+			}
+			selectionProp = &prop
+			cost += int64(len(valChild.Value.Text)) + int64(len(validatedSel.QName.Local)) + 26
+			selectionIndex = index
+			continue
+		}
+		if child.Kind == PrintSettingValue {
+			if value.Kind != PrintSettingProperty && value.Kind != PrintSettingScoredProperty && value.Kind != PrintSettingParameterInit {
+				return PrintSetting{}, fmt.Errorf("%w: print settings v2 Value child", ErrInvalid)
+			}
+			if valueIndex >= 0 || refIndex >= 0 {
+				return PrintSetting{}, fmt.Errorf("%w: multiple print settings values", ErrInvalid)
+			}
+			valueIndex = index
+		}
+		if child.Kind == PrintSettingParameterRef {
+			if value.Kind != PrintSettingScoredProperty {
+				return PrintSetting{}, fmt.Errorf("%w: print settings v2 ParameterRef child", ErrInvalid)
+			}
+			if valueIndex >= 0 || refIndex >= 0 {
+				return PrintSetting{}, fmt.Errorf("%w: multiple print settings values", ErrInvalid)
+			}
+			refIndex = index
+		}
+	}
+	if err := v.reserve(cost); err != nil {
+		return PrintSetting{}, err
+	}
+	seen := make(map[xml.Name]bool, len(value.Children))
+	values, choices := 0, 0
+	if selectionProp != nil {
+		seen[printCanonicalKey(selectionProp.Name)] = true
+		out.Children = append(out.Children, *selectionProp)
+	}
+	if refIndex >= 0 {
+		refChild := value.Children[refIndex]
+		if refChild.Name.Space == "" || len(refChild.Children) != 0 || refChild.Value != nil || refChild.Constraint != PrintConstraintUnknown || refChild.HasDefault || refChild.Default {
+			return PrintSetting{}, fmt.Errorf("%w: print settings ParameterRef structure", ErrInvalid)
+		}
+		if err := v.validateName(refChild.Name); err != nil {
+			return PrintSetting{}, err
+		}
+		if err := v.reserve(int64(len(refChild.Name.Local)) + 26); err != nil {
+			return PrintSetting{}, err
+		}
+		values++
+		out.Children = append(out.Children, PrintSetting{Kind: PrintSettingParameterRef, Name: refChild.Name})
+	}
+	if valueIndex >= 0 {
+		valChild := value.Children[valueIndex]
+		if valChild.Value == nil || valChild.Name != (xml.Name{}) || len(valChild.Children) != 0 || valChild.Constraint != PrintConstraintUnknown || valChild.HasDefault || valChild.Default {
+			return PrintSetting{}, fmt.Errorf("%w: print settings Value structure", ErrInvalid)
+		}
+		validatedVal, err := validatePrintValueModelMode(valChild.Value, v.capabilities, v.strictURI, v.options)
+		if err != nil {
+			return PrintSetting{}, err
+		}
+		if err := v.reserve(int64(len(validatedVal.Text)) + int64(len(validatedVal.Type.Local)) + 12); err != nil {
+			return PrintSetting{}, err
+		}
+		values++
+		out.Children = append(out.Children, PrintSetting{Kind: PrintSettingValue, Value: validatedVal})
+	}
+	for index, child := range value.Children {
+		if index == selectionIndex || index == valueIndex || index == refIndex {
+			continue
+		}
+		allowed := false
+		switch value.Kind {
+		case PrintSettingFeature:
+			allowed = child.Kind == PrintSettingProperty || child.Kind == PrintSettingFeature || child.Kind == PrintSettingOption
+		case PrintSettingOption:
+			allowed = child.Kind == PrintSettingProperty || child.Kind == PrintSettingScoredProperty
+		case PrintSettingProperty:
+			allowed = child.Kind == PrintSettingProperty
+		case PrintSettingScoredProperty:
+			allowed = child.Kind == PrintSettingProperty || child.Kind == PrintSettingScoredProperty
+		case PrintSettingParameterDef:
+			allowed = v.capabilities && child.Kind == PrintSettingProperty
+		}
+		if !allowed {
+			return PrintSetting{}, fmt.Errorf("%w: %s child in print settings %s", ErrInvalid, child.Kind.String(), value.Kind.String())
+		}
+		parsed, err := v.settingV2(child, depth+1, nesting)
+		if err != nil {
+			return PrintSetting{}, err
+		}
+		if parsed.Kind != PrintSettingOption && parsed.Name != (xml.Name{}) {
+			key := printCanonicalKey(parsed.Name)
+			if seen[key] {
+				return PrintSetting{}, fmt.Errorf("%w: duplicate print setting child {%s}%s", ErrInvalid, parsed.Name.Space, parsed.Name.Local)
+			}
+			seen[key] = true
+		}
+		if parsed.Kind == PrintSettingFeature || parsed.Kind == PrintSettingOption {
+			choices++
+		}
+		out.Children = append(out.Children, parsed)
+	}
+	valid := true
+	switch out.Kind {
+	case PrintSettingFeature:
+		valid = choices > 0
+	case PrintSettingProperty:
+		valid = len(out.Children) > 0 && values <= 1
+	case PrintSettingScoredProperty, PrintSettingParameterInit:
+		valid = values == 1
+	case PrintSettingParameterRef:
+		valid = len(out.Children) == 0
+	case PrintSettingParameterDef:
+		valid = v.capabilities
+	}
+	if !valid {
+		return PrintSetting{}, fmt.Errorf("%w: print settings %s child count", ErrInvalid, out.Kind.String())
+	}
+	if out.Kind == PrintSettingParameterDef {
+		if err := validatePrintParameterDefaultQName(&out, v.strictURI); err != nil {
+			return PrintSetting{}, err
+		}
+	}
+	return out, nil
+}
+
 // resolveRootMutexGroups 在根级规范化前按完整异名互斥表与printPrefixFamily同族规则消解多作用域Feature冲突，避免同时产出互斥或前缀冲突设置
 // 入参: requestedElements 票据根元素, capElements 能力根元素, paramValues 票据参数初值映射
 // 返回: map[xml.Name]bool 需跳过规范化与默认补全的能力Feature规范键集合
@@ -5370,105 +5665,6 @@ func (n *printNormalizer) preferMutexFeature(candidate, current xml.Name, reqFea
 		return candScope > currScope
 	}
 	return capOrder[candidate] < capOrder[current]
-}
-
-// printBuildMutexKeyGroups 合并公共异名互斥表与printPrefixFamily同族规则，为同层级元素构造无重互斥键组列表
-// 入参: keys 按出现顺序排列的规范键列表, settings 键到元素映射, explicitGroups 显式公共异名互斥本地名组列表
-// 返回: [][]xml.Name 合并后的互斥键组列表
-func printBuildMutexKeyGroups(keys []xml.Name, settings map[xml.Name]PrintSetting, explicitGroups [][]string) [][]xml.Name {
-	parent := make(map[xml.Name]xml.Name, len(keys))
-	for _, key := range keys {
-		parent[key] = key
-	}
-	var find func(xml.Name) xml.Name
-	find = func(k xml.Name) xml.Name {
-		for parent[k] != k {
-			parent[k] = parent[parent[k]]
-			k = parent[k]
-		}
-		return k
-	}
-	unite := func(a, b xml.Name) {
-		ra, rb := find(a), find(b)
-		if ra != rb {
-			parent[rb] = ra
-		}
-	}
-	for _, names := range explicitGroups {
-		var matched []xml.Name
-		for _, key := range keys {
-			if !printPublicKeywordSpace(key.Space) {
-				continue
-			}
-			for _, local := range names {
-				if key.Local == local {
-					matched = append(matched, key)
-					break
-				}
-			}
-		}
-		for i := 1; i < len(matched); i++ {
-			unite(matched[0], matched[i])
-		}
-	}
-	byFamily := make(map[printPrefixKey][]xml.Name)
-	for _, key := range keys {
-		if familyKey, _, ok := printPrefixFamily(settings[key]); ok {
-			byFamily[familyKey] = append(byFamily[familyKey], key)
-		}
-	}
-	for _, members := range byFamily {
-		for i := 1; i < len(members); i++ {
-			unite(members[0], members[i])
-		}
-	}
-	grouped := make(map[xml.Name][]xml.Name)
-	var roots []xml.Name
-	for _, key := range keys {
-		root := find(key)
-		if _, exists := grouped[root]; !exists {
-			roots = append(roots, root)
-		}
-		grouped[root] = append(grouped[root], key)
-	}
-	var result [][]xml.Name
-	for _, root := range roots {
-		if len(grouped[root]) >= 2 {
-			result = append(result, grouped[root])
-		}
-	}
-	return result
-}
-
-// printMutexFeatureNoOp 判断互斥装订、双面、拼版、钉装或打孔Feature在请求中是否为无效果恒等项
-// 入参: feature 请求的Feature节点, paramValues 票据参数初值映射
-// 返回: bool 是否为无效果恒等项
-func printMutexFeatureNoOp(feature PrintSetting, paramValues map[xml.Name]*PrintValue) bool {
-	for _, child := range feature.Children {
-		if child.Kind != PrintSettingOption {
-			continue
-		}
-		switch feature.Name.Local {
-		case "JobBindAllDocuments", "DocumentBinding", "JobStapleAllDocuments", "DocumentStaple", "JobHolePunch", "DocumentHolePunch":
-			return printPublicKeywordSpace(child.Name.Space) && child.Name.Local == "None"
-		case "JobDuplexAllDocumentsContiguously", "DocumentDuplex":
-			return printPublicKeywordSpace(child.Name.Space) && child.Name.Local == "OneSided"
-		case "JobNUpAllDocumentsContiguously", "DocumentNUp":
-			for _, prop := range child.Children {
-				if prop.Kind == PrintSettingScoredProperty && printPublicKeywordSpace(prop.Name.Space) && prop.Name.Local == "PagesPerSheet" {
-					val, ref := printScoredValue(prop.Children)
-					if ref != (xml.Name{}) {
-						val = paramValues[printCanonicalKey(ref)]
-					}
-					return val != nil && strings.Trim(val.Text, " \t\r\n") == "1"
-				}
-			}
-			return false
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 // addDiagnostic 记录一条规范化过程中的非致命修正诊断
@@ -5827,32 +6023,6 @@ func (n *printNormalizer) normalizeFeatureList(requestedElements, capElements []
 	return result, nil
 }
 
-// printFeatureSuppressesSubFeatures 判断指定Feature在当前选中项下是否应跳过子Feature默认补全及丢弃冲突子Feature
-// 入参: featureName Feature名称, selectedOptions 最终选中的Option切片, hasRequestedSub 请求中是否显式声明了子Feature
-// 返回: bool 是否跳过子Feature补全, bool 是否必须移除请求中携带的子Feature
-func printFeatureSuppressesSubFeatures(featureName xml.Name, selectedOptions []PrintSetting, hasRequestedSub bool) (bool, bool) {
-	if !printPublicKeywordSpace(featureName.Space) || len(selectedOptions) == 0 {
-		return false, false
-	}
-	onlyNone := true
-	for _, opt := range selectedOptions {
-		if !printPublicKeywordSpace(opt.Name.Space) || opt.Name.Local != "None" {
-			onlyNone = false
-			break
-		}
-	}
-	if !onlyNone {
-		return false, false
-	}
-	if featureName.Local == "PageWatermark" {
-		return true, true
-	}
-	if featureName.Local == "PageScaling" && !hasRequestedSub {
-		return true, false
-	}
-	return false, false
-}
-
 // normalizeFeature 规范化单个Feature及其直接Option和子Feature，支持参数化补全、内联参数裁剪、约束就近评分与PickMany恒等消解
 // 入参: requested 票据中的Feature指针，缺失时为nil, capability 设备能力中的Feature, paramInits 票据参数初值节点映射, paramValues 票据参数初值映射
 // 返回: PrintSetting 规范化Feature, bool 是否生成有效Feature, error 预算或取消错误
@@ -6147,43 +6317,6 @@ func (n *printNormalizer) backfillParameterRefs(sourceChildren, targetChildren [
 		}
 		n.backfillParameterRefs(source.Children, target.Children, paramInits, paramValues)
 	}
-}
-
-// printCompleteOptionFromCapability 将匹配能力的请求Option转为合法票据Option，优先采用能力声明的规范Name并补齐缺失ScoredProperty与ParameterRef
-// 入参: reqOpt 请求Option节点, capOpt 匹配的能力Option节点
-// 返回: PrintSetting 补齐后的独立票据Option节点
-func printCompleteOptionFromCapability(reqOpt, capOpt PrintSetting) PrintSetting {
-	kept := printTicketOptionFromCapability(reqOpt)
-	if capOpt.Name != (xml.Name{}) {
-		kept.Name = capOpt.Name
-	}
-	kept.Children = printMergeMissingScored(kept.Children, capOpt.Children)
-	return kept
-}
-
-// printMergeMissingScored 递归将能力节点中缺失的ScoredProperty补入目标节点子列表，保持请求既有值不变
-// 入参: dstChildren 请求侧已拷贝子列表, capChildren 能力侧子列表
-// 返回: []PrintSetting 补齐后的子列表
-func printMergeMissingScored(dstChildren, capChildren []PrintSetting) []PrintSetting {
-	existing := make(map[xml.Name]int)
-	for index, child := range dstChildren {
-		if child.Kind == PrintSettingScoredProperty {
-			existing[printCanonicalKey(child.Name)] = index
-		}
-	}
-	for _, capChild := range capChildren {
-		if capChild.Kind != PrintSettingScoredProperty {
-			continue
-		}
-		key := printCanonicalKey(capChild.Name)
-		if idx, ok := existing[key]; ok {
-			dstChildren[idx].Children = printMergeMissingScored(dstChildren[idx].Children, capChild.Children)
-			continue
-		}
-		dstChildren = append(dstChildren, printTicketOptionFromCapability(capChild))
-		existing[key] = len(dstChildren) - 1
-	}
-	return dstChildren
 }
 
 // normalizeParameterizedOption 尝试将请求Option内联超界或未对齐的参数化ScoredProperty按对应ParameterDef裁剪量化以匹配未受约束候选
@@ -6770,137 +6903,4 @@ func (n *printNormalizer) normalizeParameterInit(existing PrintSetting, capName 
 		}
 	}
 	return PrintSetting{Kind: PrintSettingParameterInit, Name: capName, Children: []PrintSetting{{Kind: PrintSettingValue, Value: &normalized}}}, nil
-}
-
-// printFormatDecimalRat 将有限十进制有理数精确格式化为XML Schema十进制词法字符串
-// 入参: value 精确有理数, maxDigits 最大允许小数位数上限
-// 返回: string 无多余尾随零的十进制字符串
-func printFormatDecimalRat(value *big.Rat, maxDigits int) string {
-	if value.IsInt() {
-		return value.Num().String()
-	}
-	denom := new(big.Int).Set(value.Denom())
-	two, five, zero := big.NewInt(2), big.NewInt(5), big.NewInt(0)
-	rem := new(big.Int)
-	c2, c5 := 0, 0
-	for {
-		q, _ := new(big.Int).QuoRem(denom, two, rem)
-		if rem.Cmp(zero) != 0 {
-			break
-		}
-		denom = q
-		c2++
-	}
-	for {
-		q, _ := new(big.Int).QuoRem(denom, five, rem)
-		if rem.Cmp(zero) != 0 {
-			break
-		}
-		denom = q
-		c5++
-	}
-	prec := max(c2, c5)
-	if denom.Cmp(big.NewInt(1)) != 0 || prec > maxDigits {
-		prec = min(maxDigits, 32)
-	}
-	text := value.FloatString(prec)
-	if strings.Contains(text, ".") {
-		text = strings.TrimRight(text, "0")
-		text = strings.TrimRight(text, ".")
-	}
-	return text
-}
-
-// printTruncateRunes 按Unicode码点数量截断字符串至指定上限
-// 入参: text 原字符串, limit 最大Unicode码点数
-// 返回: string 截断后的字符串
-func printTruncateRunes(text string, limit int) string {
-	if limit <= 0 {
-		return ""
-	}
-	count := 0
-	for index := range text {
-		if count == limit {
-			return text[:index]
-		}
-		count++
-	}
-	return text
-}
-
-// printCollectParameterRefs 递归收集设置树中全部ParameterRef的规范化名称
-// 入参: settings 设置树元素列表, target 输出引用集合
-func printCollectParameterRefs(settings []PrintSetting, target map[xml.Name]bool) {
-	for _, setting := range settings {
-		if setting.Kind == PrintSettingParameterRef {
-			target[printCanonicalKey(setting.Name)] = true
-			continue
-		}
-		printCollectParameterRefs(setting.Children, target)
-	}
-}
-
-// printTicketOptionFromCapability 将能力或候选Option深拷贝为不含能力专属元数据的票据Option
-// 入参: option 源Option节点
-// 返回: PrintSetting 独立票据Option节点
-func printTicketOptionFromCapability(option PrintSetting) PrintSetting {
-	result := PrintSetting{Kind: option.Kind, Name: option.Name}
-	if option.Value != nil {
-		val := *option.Value
-		result.Value = &val
-	}
-	for _, child := range option.Children {
-		if child.Kind == PrintSettingProperty && (printFrameworkSpace(child.Name.Space) && (child.Name.Local == "SelectionType" || child.Name.Local == "IdentityOption") || printPublicKeywordSpace(child.Name.Space) && (child.Name.Local == "DisplayName" || child.Name.Local == "DisplayUI") || printSettingHasImageableAreaType(child)) {
-			continue
-		}
-		result.Children = append(result.Children, printTicketOptionFromCapability(child))
-	}
-	return result
-}
-
-// printSettingHasImageableAreaType 检查Property节点或其子节点是否包含psf2:ImageableAreaType值
-// 入参: setting 待检查设置节点
-// 返回: bool 是否含PSF2可打印区域类型值
-func printSettingHasImageableAreaType(setting PrintSetting) bool {
-	if setting.Kind == PrintSettingValue && setting.Value != nil && setting.Value.Type == (xml.Name{Space: printFramework2NS, Local: "ImageableAreaType"}) {
-		return true
-	}
-	for _, child := range setting.Children {
-		if printSettingHasImageableAreaType(child) {
-			return true
-		}
-	}
-	return false
-}
-
-// printCloneSetting 深拷贝单个PrintSetting及其全部子元素和值指针
-// 入参: setting 源设置节点
-// 返回: PrintSetting 独立副本
-func printCloneSetting(setting PrintSetting) PrintSetting {
-	result := setting
-	if setting.Value != nil {
-		val := *setting.Value
-		result.Value = &val
-	}
-	if len(setting.Children) > 0 {
-		result.Children = make([]PrintSetting, len(setting.Children))
-		for index, child := range setting.Children {
-			result.Children[index] = printCloneSetting(child)
-		}
-	}
-	return result
-}
-
-// printCloneSettings 深拷贝PrintSettings结构及其全部节点树与PDC变更标识
-// 入参: src 源打印设置
-// 返回: *PrintSettings 独立深拷贝
-func printCloneSettings(src *PrintSettings) *PrintSettings {
-	dst := &PrintSettings{Version: src.Version, CapabilitiesChangeID: src.CapabilitiesChangeID}
-	if len(src.Elements) != 0 {
-		dst.Elements = make([]PrintSetting, len(src.Elements))
-		for index, element := range src.Elements {
-			dst.Elements[index] = printCloneSetting(element)
-		}
-	}
-	return dst
 }

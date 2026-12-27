@@ -287,228 +287,10 @@ func EncodePage(ctx context.Context, output io.Writer, page *Page, options *Enco
 	return counted.count, checkContext(ctx)
 }
 
-// String 返回压缩方式的可读名称
-// 返回: string 压缩方式名称
-func (c Compression) String() string {
-	switch c {
-	case CompressionOriginal:
-		return "original"
-	case CompressionStore:
-		return "store"
-	case CompressionDeflate:
-		return "deflate"
-	case CompressionOptimize:
-		return "optimize"
-	default:
-		return "unknown"
-	}
-}
-
 // DefaultWriteOptions 返回默认整包写出选项
 // 返回: WriteOptions 写出选项
 func DefaultWriteOptions() WriteOptions {
 	return WriteOptions{Compression: CompressionOriginal, MaxBytes: DefaultLimits().MaxPackageBytes}
-}
-
-// WriteTo 将已打开文档写入输出流，保留原压缩数据与部件内容，不验证签名且不关闭输出流
-// 入参: output 输出流
-// 返回: int64 已写字节数, error 校验、读取或写出错误
-func (r *Reader) WriteTo(output io.Writer) (int64, error) {
-	return r.Write(context.Background(), output, nil)
-}
-
-// Write 校验全部物理条目的解压尺寸与CRC后写出整包，默认保留原顺序与未知部件，不验证内容或签名
-// 指定InterleaveBytes时重新分片并移除目录条目，按OPC规则重建ZIP64记录，不关闭输出流
-// 入参: ctx 取消Context，nil采用Background, output 输出流, options 写出参数，nil采用默认值
-// 返回: int64 已写字节数，失败时可能已写入部分容器, error 校验、读取、资源、取消或写出错误
-func (r *Reader) Write(ctx context.Context, output io.Writer, options *WriteOptions) (int64, error) {
-	ctx = normalizeContext(ctx)
-	if err := r.readLock(); err != nil {
-		return 0, err
-	}
-	defer r.mu.RUnlock()
-	configuration := WriteOptions{Compression: CompressionOriginal, MaxBytes: r.limits.MaxPackageBytes}
-	if options != nil {
-		configuration.Compression = options.Compression
-		configuration.InterleaveBytes, configuration.PartOrder = options.InterleaveBytes, options.PartOrder
-		if options.MaxBytes != 0 {
-			configuration.MaxBytes = options.MaxBytes
-		}
-	}
-	if output == nil || configuration.MaxBytes < 1 || configuration.Compression > CompressionOptimize || configuration.InterleaveBytes < 0 || configuration.InterleaveBytes > compressionBufferLimit || configuration.InterleaveBytes == 0 && len(configuration.PartOrder) != 0 {
-		return 0, fmt.Errorf("%w: package write parameters", ErrInvalid)
-	}
-	if err := checkContext(ctx); err != nil {
-		return 0, err
-	}
-	if configuration.InterleaveBytes != 0 {
-		return r.writeInterleaved(ctx, output, configuration)
-	}
-	if r.pkg.data != nil {
-		return r.writeMemory(ctx, output, configuration)
-	}
-	copyBufHolder := acquireWriteCopyBuf()
-	defer releaseWriteCopyBuf(copyBufHolder)
-	buffer := *copyBufHolder
-	for _, file := range r.pkg.files {
-		if _, err := writeEntryHeader(file, configuration.Compression); err != nil {
-			return 0, err
-		}
-		if err := validateWriteEntry(file, buffer, ctx); err != nil {
-			return 0, err
-		}
-	}
-	counted := packageOutput{writer: output, context: ctx, limit: configuration.MaxBytes}
-	archive := newZIPMetadataWriter(&counted, ctx)
-	if err := archive.SetComment(r.pkg.comment); err != nil {
-		return 0, err
-	}
-	var optimizer *gfxgo.FlateWriter
-	var candidate compressionBuffer
-	if configuration.Compression == CompressionOptimize {
-		optimizer = gfxgo.AcquireFlateWriter(io.Discard, gfxgo.FlateBestCompression)
-		defer gfxgo.ReleaseFlateWriter(optimizer)
-	}
-	for _, file := range r.pkg.files {
-		if err := checkContext(ctx); err != nil {
-			return counted.count, err
-		}
-		if file.FileInfo().IsDir() {
-			continue
-		}
-		var err error
-		if configuration.Compression == CompressionOriginal {
-			err = copyWriteEntry(archive, file, buffer)
-		} else if configuration.Compression == CompressionOptimize {
-			err = optimizeWriteEntry(archive, file, buffer, ctx, optimizer, &candidate)
-		} else {
-			err = rewriteEntry(archive, file, configuration.Compression, buffer, ctx)
-		}
-		if err != nil {
-			return counted.count, err
-		}
-	}
-	return counted.count, archive.Close()
-}
-
-// Write 约束一次底层输出，保留短写和原始错误，计数始终反映调用方实际接收的字节
-// 入参: data 待写数据
-// 返回: int 已接收字节数, error 输出、取消或预算错误
-func (w *packageOutput) Write(data []byte) (int, error) {
-	if err := checkContext(w.context); err != nil {
-		return 0, err
-	}
-	if int64(len(data)) > w.limit-w.count {
-		return 0, fmt.Errorf("%w: package output byte budget", ErrLimit)
-	}
-	n, err := w.writer.Write(data)
-	if n < 0 || n > len(data) {
-		return 0, fmt.Errorf("%w: output writer returned invalid byte count", ErrInvalid)
-	}
-	w.count += int64(n)
-	if n < len(data) && err == nil {
-		err = io.ErrShortWrite
-	}
-	return n, err
-}
-
-// Write 将候选载荷写入有界缓冲，超过预算时保持已有数据并拒绝本次写入
-// 入参: data 压缩数据
-// 返回: int 接收字节数, error 缓冲预算错误
-func (b *compressionBuffer) Write(data []byte) (int, error) {
-	if len(data) > b.limit-b.Len() {
-		return 0, errCompressionBuffer
-	}
-	if len(data) > b.Available() {
-		needed := b.Len() + len(data)
-		capacity := b.limit
-		if b.Cap() <= b.limit/2 {
-			capacity = max(needed, b.Cap()*2)
-		}
-		buffer := make([]byte, b.Len(), capacity)
-		copy(buffer, b.Bytes())
-		b.Buffer = *bytes.NewBuffer(buffer)
-	}
-	return b.Buffer.Write(data)
-}
-
-// CreateHeader 检查自动时间戳所占字节，再保留标准库实际创建的头供最终检查
-// 入参: header 标准库接管的条目头，调用后不得修改
-// 返回: io.Writer 未压缩载荷入口, error 元数据、取消或标准库错误
-func (w *zipMetadataWriter) CreateHeader(header *zip.FileHeader) (io.Writer, error) {
-	if err := checkContext(w.context); err != nil {
-		return nil, err
-	}
-	extra := len(header.Extra)
-	if !header.Modified.IsZero() {
-		extra += 9
-	}
-	if err := validateZIPMetadata(len(header.Name), extra, len(header.Comment)); err != nil {
-		return nil, err
-	}
-	output, err := w.Writer.CreateHeader(header)
-	if err != nil {
-		return nil, err
-	}
-	if err := validateZIPMetadata(len(header.Name), len(header.Extra), len(header.Comment)); err != nil {
-		return nil, err
-	}
-	w.headers = append(w.headers, header)
-	return output, nil
-}
-
-// CreateRaw 检查已知尺寸触发的本地和中央ZIP64字段，偏移扩展在关闭后按实际头检查
-// 入参: header 标准库接管的条目头，调用后不得修改
-// 返回: io.Writer 原始压缩载荷入口, error 元数据、取消或标准库错误
-func (w *zipMetadataWriter) CreateRaw(header *zip.FileHeader) (io.Writer, error) {
-	if err := checkContext(w.context); err != nil {
-		return nil, err
-	}
-	extra := len(header.Extra)
-	if header.Flags&8 == 0 && (header.CompressedSize64 >= 1<<32-1 || header.UncompressedSize64 >= 1<<32-1) {
-		extra += 20
-	}
-	if err := validateZIPMetadata(len(header.Name), extra, 0); err != nil {
-		return nil, err
-	}
-	extra = len(header.Extra)
-	for _, size := range [...]uint64{header.UncompressedSize64, header.CompressedSize64} {
-		if size >= 1<<32-1 {
-			if extra == len(header.Extra) {
-				extra += 4
-			}
-			extra += 8
-		}
-	}
-	if err := validateZIPMetadata(len(header.Name), extra, len(header.Comment)); err != nil {
-		return nil, err
-	}
-	output, err := w.Writer.CreateRaw(header)
-	if err != nil {
-		return nil, err
-	}
-	w.headers = append(w.headers, header)
-	return output, nil
-}
-
-// Write 将未压缩字节委托给底层高速DEFLATE压缩器
-// 入参: p 待压缩字节切片
-// 返回: int 已写入字节数, error 写入错误
-func (w *zipFlateWriter) Write(p []byte) (int, error) {
-	return w.fw.Write(p)
-}
-
-// Close 完成当前ZIP条目DEFLATE终结块并幂等归还底层FlateWriter与外壳至复用池
-// 返回: error 关闭写入错误
-func (w *zipFlateWriter) Close() error {
-	if w.fw == nil {
-		return nil
-	}
-	err := w.fw.Close()
-	gfxgo.ReleaseFlateWriter(w.fw)
-	w.fw = nil
-	zipFlateWriterPool.Put(w)
-	return err
 }
 
 // acquireZIPFlateWriter 从复用池借用ZIP条目高速无损DEFLATE压缩器（级别6）
@@ -518,26 +300,6 @@ func acquireZIPFlateWriter(out io.Writer) *zipFlateWriter {
 	w := zipFlateWriterPool.Get().(*zipFlateWriter)
 	w.fw = gfxgo.AcquireFlateWriter(out, zipFlateDefaultLevel)
 	return w
-}
-
-// Close 完成标准库目录写出并复核最终条目头元数据长度，越界时返回错误
-// 返回: error 标准库、取消或最终元数据长度错误
-func (w *zipMetadataWriter) Close() error {
-	if err := checkContext(w.context); err != nil {
-		return err
-	}
-	if err := w.Writer.Close(); err != nil {
-		return err
-	}
-	for _, header := range w.headers {
-		if err := checkContext(w.context); err != nil {
-			return err
-		}
-		if err := validateZIPMetadata(len(header.Name), len(header.Extra), len(header.Comment)); err != nil {
-			return err
-		}
-	}
-	return checkContext(w.context)
 }
 
 // acquireDirectPageEncoder 从对象池借用并初始化单遍页面直写编码器
@@ -1144,6 +906,1355 @@ func writeXMLEscapedBytes(buf *bytes.Buffer, src []byte, escapeAttr bool) {
 // 返回: bool 是否可能递归引用绘制元素
 func brushMayCycle(b *Brush) bool {
 	return b != nil && b.Kind == BrushVisual && b.Visual != nil
+}
+
+// appendNumber 将标准实数零分配追加至目标缓冲，并将负零规范为零，与strconv.AppendFloat('g',-1,64)逐字节等价
+// 入参: dst 目标缓冲, value 有限数值
+// 返回: []byte 追加后的缓冲
+func appendNumber(dst []byte, value float64) []byte {
+	if out, ok := appendFixed6(dst, value, 0.0001); ok {
+		return out
+	}
+	return strconv.AppendFloat(dst, value, 'g', -1, 64)
+}
+
+// appendDecimal 将不含指数的十进制实数零分配追加至目标缓冲，满足颜色词法要求，与strconv.AppendFloat('f',-1,64)逐字节等价
+// 入参: dst 目标缓冲, value 有限数值
+// 返回: []byte 追加后的缓冲
+func appendDecimal(dst []byte, value float64) []byte {
+	if out, ok := appendFixed6(dst, value, 0); ok {
+		return out
+	}
+	if value >= -9007199254740991 && value <= 9007199254740991 {
+		iv := int64(value)
+		if float64(iv) == value {
+			return strconv.AppendInt(dst, iv, 10)
+		}
+	}
+	return strconv.AppendFloat(dst, value, 'f', -1, 64)
+}
+
+// appendFixed6 尝试将(-1000000,1000000)内的有限实数按整数或最多6位小数零分配追加至目标缓冲，并将负零规范为零
+// 入参: dst 目标缓冲, value 有限数值, minFrac 允许6位小数快路的最小绝对值下界
+// 返回: []byte 追加后的缓冲, bool 是否命中快速路径
+func appendFixed6(dst []byte, value, minFrac float64) ([]byte, bool) {
+	neg := value < 0
+	abs := value
+	if neg {
+		abs = -value
+	}
+	if !(abs < 1000000) {
+		return dst, false
+	}
+	iv := uint32(abs)
+	if float64(iv) == abs {
+		if neg {
+			dst = append(dst, '-')
+		}
+		return appendUint6(dst, iv), true
+	}
+	if abs >= minFrac {
+		if n := uint64(abs*1000000 + 0.5); n != 0 && float64(n)/1000000 == abs {
+			if neg {
+				dst = append(dst, '-')
+			}
+			ip := uint32(n / 1000000)
+			dst = appendUint6(dst, ip)
+			if frac := uint32(n - uint64(ip)*1000000); frac != 0 {
+				dst = appendFrac6(dst, frac)
+			}
+			return dst, true
+		}
+	}
+	return dst, false
+}
+
+// appendUint6 将小于1000000的非负整数以两字符查表零分配追加至目标缓冲
+// 入参: dst 目标缓冲, v 小于1000000的无符号整数
+// 返回: []byte 追加后的缓冲
+func appendUint6(dst []byte, v uint32) []byte {
+	if v < 10 {
+		return append(dst, byte('0'+v))
+	}
+	if v < 100 {
+		o := v * 2
+		return append(dst, numberDigitPairs[o], numberDigitPairs[o+1])
+	}
+	if v < 1000 {
+		q := v / 100
+		o := (v - q*100) * 2
+		return append(dst, byte('0'+q), numberDigitPairs[o], numberDigitPairs[o+1])
+	}
+	if v < 10000 {
+		q := v / 100
+		o1 := q * 2
+		o2 := (v - q*100) * 2
+		return append(dst, numberDigitPairs[o1], numberDigitPairs[o1+1], numberDigitPairs[o2], numberDigitPairs[o2+1])
+	}
+	if v < 100000 {
+		q := v / 10000
+		rem := v - q*10000
+		m := rem / 100
+		o1 := m * 2
+		o2 := (rem - m*100) * 2
+		return append(dst, byte('0'+q), numberDigitPairs[o1], numberDigitPairs[o1+1], numberDigitPairs[o2], numberDigitPairs[o2+1])
+	}
+	q := v / 10000
+	rem := v - q*10000
+	m := rem / 100
+	o0 := q * 2
+	o1 := m * 2
+	o2 := (rem - m*100) * 2
+	return append(dst, numberDigitPairs[o0], numberDigitPairs[o0+1], numberDigitPairs[o1], numberDigitPairs[o1+1], numberDigitPairs[o2], numberDigitPairs[o2+1])
+}
+
+// appendFrac6 将百万分位小数部分按去尾零十进制格式零分配追加至目标缓冲
+// 入参: dst 目标缓冲, frac 取值[1,999999]的小数部分
+// 返回: []byte 追加后的缓冲
+func appendFrac6(dst []byte, frac uint32) []byte {
+	var buf [7]byte
+	buf[0] = '.'
+	hi := frac / 10000
+	rem := frac - hi*10000
+	mid := rem / 100
+	lo := rem - mid*100
+	o0, o1, o2 := hi*2, mid*2, lo*2
+	buf[1], buf[2] = numberDigitPairs[o0], numberDigitPairs[o0+1]
+	buf[3], buf[4] = numberDigitPairs[o1], numberDigitPairs[o1+1]
+	buf[5], buf[6] = numberDigitPairs[o2], numberDigitPairs[o2+1]
+	end := 7
+	for end > 2 && buf[end-1] == '0' {
+		end--
+	}
+	return append(dst, buf[:end]...)
+}
+
+// appendPoint 将标准二维点坐标零分配追加至目标缓冲
+// 入参: dst 目标缓冲, value 二维点
+// 返回: []byte 追加后的缓冲
+func appendPoint(dst []byte, value Point) []byte {
+	dst = appendNumber(dst, value.X)
+	dst = append(dst, ',')
+	return appendNumber(dst, value.Y)
+}
+
+// appendRect 将标准矩形四元组零分配追加至目标缓冲
+// 入参: dst 目标缓冲, value 矩形
+// 返回: []byte 追加后的缓冲
+func appendRect(dst []byte, value Rect) []byte {
+	dst = appendNumber(dst, value.X)
+	dst = append(dst, ',')
+	dst = appendNumber(dst, value.Y)
+	dst = append(dst, ',')
+	dst = appendNumber(dst, value.Width)
+	dst = append(dst, ',')
+	return appendNumber(dst, value.Height)
+}
+
+// appendMatrix 将标准仿射矩阵六系数零分配追加至目标缓冲
+// 入参: dst 目标缓冲, value 仿射矩阵
+// 返回: []byte 追加后的缓冲
+func appendMatrix(dst []byte, value Matrix) []byte {
+	dst = appendNumber(dst, value.A)
+	dst = append(dst, ',')
+	dst = appendNumber(dst, value.B)
+	dst = append(dst, ',')
+	dst = appendNumber(dst, value.C)
+	dst = append(dst, ',')
+	dst = appendNumber(dst, value.D)
+	dst = append(dst, ',')
+	dst = appendNumber(dst, value.E)
+	dst = append(dst, ',')
+	return appendNumber(dst, value.F)
+}
+
+// appendColorFormatted 按源色彩空间校验分量并将标准颜色表达式零分配追加至目标缓冲
+// 入参: dst 目标缓冲, value 颜色模型, part 颜色定义部件, format 文档方言, resolveRef 解析ICC相对URI的回调
+// 返回: []byte 追加后的缓冲, error 颜色、通道数、范围或URI错误
+func appendColorFormatted(dst []byte, value Color, part string, format Format, resolveRef func(string, string) (string, error)) ([]byte, error) {
+	if !finite1(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
+		return nil, fmt.Errorf("%w: color alpha", ErrInvalid)
+	}
+	switch value.Space {
+	case ColorSRGB, ColorScRGB:
+		if len(value.Components) != 3 {
+			return nil, fmt.Errorf("%w: RGB channel count", ErrInvalid)
+		}
+	case ColorContext:
+		minimum := 1
+		if format == FormatXPS {
+			minimum = 3
+		}
+		if len(value.Components) < minimum || len(value.Components) > 8 {
+			return nil, fmt.Errorf("%w: ICC color channel count", ErrInvalid)
+		}
+	default:
+		return nil, fmt.Errorf("%w: unknown color space", ErrInvalid)
+	}
+	for _, component := range value.Components {
+		if !finite1(component) {
+			return nil, fmt.Errorf("%w: non-finite color component", ErrInvalid)
+		}
+	}
+	if value.Space == ColorSRGB {
+		var channels [4]uint8
+		channels[0] = uint8(math.Round(value.Alpha * 255))
+		for i, component := range value.Components {
+			if component < 0 || component > 1 {
+				return nil, fmt.Errorf("%w: sRGB component range", ErrInvalid)
+			}
+			channels[i+1] = uint8(math.Round(component * 255))
+		}
+		dst = append(dst, '#')
+		if channels[0] != 0xff {
+			dst = append(dst, hexUpperDigits[channels[0]>>4], hexUpperDigits[channels[0]&15])
+		}
+		dst = append(dst,
+			hexUpperDigits[channels[1]>>4], hexUpperDigits[channels[1]&15],
+			hexUpperDigits[channels[2]>>4], hexUpperDigits[channels[2]&15],
+			hexUpperDigits[channels[3]>>4], hexUpperDigits[channels[3]&15],
+		)
+		return dst, nil
+	}
+	if value.Space == ColorContext {
+		for _, component := range value.Components {
+			if component < 0 || component > 1 {
+				return nil, fmt.Errorf("%w: ICC color component range", ErrInvalid)
+			}
+		}
+		profile, err := resolveRef(part, value.ProfileURI)
+		if err != nil {
+			return nil, err
+		}
+		if !xmlTextValid(profile) {
+			return nil, fmt.Errorf("%w: invalid XML text in Color", ErrInvalid)
+		}
+		dst = append(dst, "ContextColor "...)
+		dst = append(dst, profile...)
+		dst = append(dst, ' ')
+	} else {
+		dst = append(dst, "sc#"...)
+	}
+	dst = appendDecimal(dst, value.Alpha)
+	for _, component := range value.Components {
+		dst = append(dst, ',')
+		dst = appendDecimal(dst, component)
+	}
+	return dst, nil
+}
+
+// validateGlyphTextForWrite 单遍校验已去转义字形文本属性的UTF-8、XML字符及XPS换行约束，并返回是否需前导{}转义
+// 入参: text 纯文本, format 输出方言
+// 返回: bool 是否以左花括号开头需前导{}转义, error 编码、XML字符或换行约束错误
+func validateGlyphTextForWrite(text string, format Format) (bool, error) {
+	if text == "" {
+		return false, nil
+	}
+	needsEscape := text[0] == '{'
+	isXPS := format == FormatXPS
+	for i := 0; i < len(text); {
+		b := text[i]
+		if b < utf8.RuneSelf {
+			if b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
+				return false, fmt.Errorf("%w: invalid XML text", ErrInvalid)
+			}
+			if isXPS && (b == '\r' || b == '\n') && (needsEscape || i > 0) {
+				return false, fmt.Errorf("%w: XPS UnicodeString cannot contain line breaks after its initial character", ErrInvalid)
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r == utf8.RuneError && size == 1 {
+			return false, fmt.Errorf("%w: invalid UnicodeString encoding", ErrInvalid)
+		}
+		if r == 0xfffe || r == 0xffff {
+			return false, fmt.Errorf("%w: invalid XML text", ErrInvalid)
+		}
+		i += size
+	}
+	return needsEscape, nil
+}
+
+// validateUnmappedBMPText 校验无显式簇覆盖的合法UTF-8尾部文本不包含需显式簇映射的补充平面码点
+// 入参: text 已校验合法UTF-8的剩余文本
+// 返回: error 含补充平面码点时返回ErrInvalid
+func validateUnmappedBMPText(text string) error {
+	for i := 0; i < len(text); {
+		if text[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if r > 0xffff {
+			return fmt.Errorf("%w: supplementary Unicode character requires an explicit cluster mapping", ErrInvalid)
+		}
+		i += size
+	}
+	return nil
+}
+
+// appendValidatedGlyphIndices 单遍融合校验字形簇与已去转义文本的UTF-16映射并直写Indices属性字节
+// 入参: dst 目标缓冲, values 非空字形簇切片, text 已去转义合法UTF-8文本, depth 所属节点深度, step 工作量计费回调, maxLen 本属性允许最大字节数
+// 返回: []byte 追加后的缓冲, bool 是否包含除分号外的有效内容, error 簇结构、映射、数值或预算错误
+func appendValidatedGlyphIndices(dst []byte, values []GlyphCluster, text string, depth int, step func(int) error, maxLen int64) ([]byte, bool, error) {
+	start := len(dst)
+	remaining := text
+	hasText := text != ""
+	entries := 0
+	hasNonSemicolon := false
+	for i, cluster := range values {
+		if cluster.CodeUnitCount < 1 || len(cluster.Glyphs) == 0 {
+			return nil, false, fmt.Errorf("%w: cluster %d: counts must be positive", ErrInvalid, i)
+		}
+		if !cluster.HasMapping && (cluster.CodeUnitCount != 1 || len(cluster.Glyphs) != 1 || cluster.HasGlyphCount) {
+			return nil, false, fmt.Errorf("%w: cluster %d: missing cluster mapping", ErrInvalid, i)
+		}
+		if !cluster.HasGlyphCount && len(cluster.Glyphs) != 1 {
+			return nil, false, fmt.Errorf("%w: cluster %d: missing explicit glyph count", ErrInvalid, i)
+		}
+		if hasText {
+			scalars := 0
+			for units := cluster.CodeUnitCount; units > 0; {
+				if remaining == "" {
+					return nil, false, fmt.Errorf("%w: cluster %d: exceeds UnicodeString UTF-16 length", ErrInvalid, i)
+				}
+				if remaining[0] < utf8.RuneSelf {
+					units--
+					remaining = remaining[1:]
+					scalars++
+					continue
+				}
+				r, size := utf8.DecodeRuneInString(remaining)
+				width := 1
+				if r > 0xffff {
+					width = 2
+					if !cluster.HasMapping || units < width {
+						return nil, false, fmt.Errorf("%w: cluster %d: surrogate pair requires an unsplit explicit mapping", ErrInvalid, i)
+					}
+				}
+				units -= width
+				remaining = remaining[size:]
+				scalars++
+			}
+			if len(cluster.Glyphs) == 1 && !cluster.Glyphs[0].HasIndex && scalars != 1 {
+				return nil, false, fmt.Errorf("%w: cluster %d: glyph index cannot be inferred", ErrInvalid, i)
+			}
+		}
+		for index, glyph := range cluster.Glyphs {
+			if err := step(depth); err != nil {
+				return nil, false, err
+			}
+			if !glyph.HasIndex && (!hasText || len(cluster.Glyphs) != 1) {
+				return nil, false, fmt.Errorf("%w: cluster %d: glyph index cannot be inferred", ErrInvalid, i)
+			}
+			if glyph.HasAdvanceWidth && (!finite1(glyph.AdvanceWidth) || glyph.AdvanceWidth < 0) || glyph.HasUOffset && !finite1(glyph.UOffset) || glyph.HasVOffset && !finite1(glyph.VOffset) {
+				return nil, false, fmt.Errorf("%w: invalid glyph index metrics", ErrInvalid)
+			}
+			if entries != 0 {
+				dst = append(dst, ';')
+			}
+			entries++
+			if index == 0 && cluster.HasMapping {
+				hasNonSemicolon = true
+				dst = append(dst, '(')
+				dst = strconv.AppendInt(dst, int64(cluster.CodeUnitCount), 10)
+				if cluster.HasGlyphCount {
+					dst = append(dst, ':')
+					dst = strconv.AppendInt(dst, int64(len(cluster.Glyphs)), 10)
+				}
+				dst = append(dst, ')')
+			}
+			if glyph.HasIndex {
+				hasNonSemicolon = true
+				dst = strconv.AppendUint(dst, uint64(glyph.Index), 10)
+			}
+			last := -1
+			if glyph.HasVOffset {
+				last = 2
+			} else if glyph.HasUOffset {
+				last = 1
+			} else if glyph.HasAdvanceWidth {
+				last = 0
+			}
+			if last >= 0 {
+				hasNonSemicolon = true
+				dst = append(dst, ',')
+				if glyph.HasAdvanceWidth {
+					dst = appendNumber(dst, glyph.AdvanceWidth)
+				}
+			}
+			if last >= 1 {
+				dst = append(dst, ',')
+				if glyph.HasUOffset {
+					dst = appendNumber(dst, glyph.UOffset)
+				}
+			}
+			if last >= 2 {
+				dst = append(dst, ',')
+				if glyph.HasVOffset {
+					dst = appendNumber(dst, glyph.VOffset)
+				}
+			}
+			if int64(len(dst)-start) > maxLen {
+				return nil, false, fmt.Errorf("%w: glyph encoding bytes", ErrLimit)
+			}
+		}
+	}
+	if err := validateUnmappedBMPText(remaining); err != nil {
+		return nil, false, err
+	}
+	return dst, hasNonSemicolon, nil
+}
+
+// appendGlyphIndices 将字形簇列表按标准Indices词法零分配追加至目标缓冲
+// 入参: dst 目标缓冲, values 字形簇切片, depth 所属节点深度, step 工作量计费回调, maxLen 本属性允许最大字节数
+// 返回: []byte 追加后的缓冲, error 簇结构、数值或预算错误
+func appendGlyphIndices(dst []byte, values []GlyphCluster, depth int, step func(int) error, maxLen int64) ([]byte, error) {
+	start := len(dst)
+	entries := 0
+	for _, cluster := range values {
+		if cluster.CodeUnitCount < 1 || len(cluster.Glyphs) == 0 || !cluster.HasMapping && (cluster.CodeUnitCount != 1 || len(cluster.Glyphs) != 1 || cluster.HasGlyphCount) || !cluster.HasGlyphCount && len(cluster.Glyphs) != 1 {
+			return nil, fmt.Errorf("%w: glyph cluster structure", ErrInvalid)
+		}
+		for index, glyph := range cluster.Glyphs {
+			if err := step(depth); err != nil {
+				return nil, err
+			}
+			if glyph.HasAdvanceWidth && (!finite1(glyph.AdvanceWidth) || glyph.AdvanceWidth < 0) || glyph.HasUOffset && !finite1(glyph.UOffset) || glyph.HasVOffset && !finite1(glyph.VOffset) {
+				return nil, fmt.Errorf("%w: invalid glyph index metrics", ErrInvalid)
+			}
+			if entries != 0 {
+				dst = append(dst, ';')
+			}
+			entries++
+			if index == 0 && cluster.HasMapping {
+				dst = append(dst, '(')
+				dst = strconv.AppendInt(dst, int64(cluster.CodeUnitCount), 10)
+				if cluster.HasGlyphCount {
+					dst = append(dst, ':')
+					dst = strconv.AppendInt(dst, int64(len(cluster.Glyphs)), 10)
+				}
+				dst = append(dst, ')')
+			}
+			if glyph.HasIndex {
+				dst = strconv.AppendUint(dst, uint64(glyph.Index), 10)
+			}
+			last := -1
+			if glyph.HasVOffset {
+				last = 2
+			} else if glyph.HasUOffset {
+				last = 1
+			} else if glyph.HasAdvanceWidth {
+				last = 0
+			}
+			if last >= 0 {
+				dst = append(dst, ',')
+				if glyph.HasAdvanceWidth {
+					dst = appendNumber(dst, glyph.AdvanceWidth)
+				}
+			}
+			if last >= 1 {
+				dst = append(dst, ',')
+				if glyph.HasUOffset {
+					dst = appendNumber(dst, glyph.UOffset)
+				}
+			}
+			if last >= 2 {
+				dst = append(dst, ',')
+				if glyph.HasVOffset {
+					dst = appendNumber(dst, glyph.VOffset)
+				}
+			}
+			if int64(len(dst)-start) > maxLen {
+				return nil, fmt.Errorf("%w: glyph encoding bytes", ErrLimit)
+			}
+		}
+	}
+	return dst, nil
+}
+
+// appendGeometryFigures 将紧凑绝对几何路径零分配追加至目标缓冲
+// 入参: dst 目标缓冲, values 子路径列表, depth 所属节点深度, step 工作量计费回调, maxLen 本属性允许最大字节数
+// 返回: []byte 追加后的缓冲, error 路径结构、数值或预算错误
+func appendGeometryFigures(dst []byte, values []GeometryFigure, depth int, step func(int) error, maxLen int64) ([]byte, error) {
+	start := len(dst)
+	for figIdx, figure := range values {
+		if err := step(depth); err != nil {
+			return nil, err
+		}
+		if len(figure.Segments) == 0 {
+			return nil, fmt.Errorf("%w: geometry figure requires a segment", ErrInvalid)
+		}
+		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
+			return nil, fmt.Errorf("%w: non-finite geometry StartPoint", ErrInvalid)
+		}
+		if figIdx != 0 {
+			dst = append(dst, ' ')
+		}
+		dst = append(dst, 'M')
+		dst = appendPoint(dst, figure.StartPoint)
+		for _, segment := range figure.Segments {
+			if err := step(depth); err != nil {
+				return nil, err
+			}
+			if !finite2(segment.Point.X, segment.Point.Y) {
+				return nil, fmt.Errorf("%w: non-finite geometry point", ErrInvalid)
+			}
+			switch segment.Kind {
+			case GeometryLine:
+				dst = append(dst, " L"...)
+			case GeometryCubic:
+				if !finite4(segment.Control1.X, segment.Control1.Y, segment.Control2.X, segment.Control2.Y) {
+					return nil, fmt.Errorf("%w: non-finite geometry control point", ErrInvalid)
+				}
+				dst = append(dst, " C"...)
+				dst = appendPoint(dst, segment.Control1)
+				dst = append(dst, ' ')
+				dst = appendPoint(dst, segment.Control2)
+				dst = append(dst, ' ')
+			case GeometryQuadratic:
+				if !finite2(segment.Control1.X, segment.Control1.Y) {
+					return nil, fmt.Errorf("%w: non-finite geometry control point", ErrInvalid)
+				}
+				dst = append(dst, " Q"...)
+				dst = appendPoint(dst, segment.Control1)
+				dst = append(dst, ' ')
+			case GeometryArc:
+				if !finite3(segment.RadiusX, segment.RadiusY, segment.RotationAngle) || segment.RadiusX < 0 || segment.RadiusY < 0 {
+					return nil, fmt.Errorf("%w: invalid geometry arc parameters", ErrInvalid)
+				}
+				dst = append(dst, " A"...)
+				dst = appendNumber(dst, segment.RadiusX)
+				dst = append(dst, ',')
+				dst = appendNumber(dst, segment.RadiusY)
+				dst = append(dst, ' ')
+				dst = appendNumber(dst, segment.RotationAngle)
+				dst = append(dst, ' ')
+				if segment.IsLargeArc {
+					dst = append(dst, '1')
+				} else {
+					dst = append(dst, '0')
+				}
+				dst = append(dst, ' ')
+				if segment.SweepClockwise {
+					dst = append(dst, '1')
+				} else {
+					dst = append(dst, '0')
+				}
+				dst = append(dst, ' ')
+			default:
+				return nil, fmt.Errorf("%w: unknown geometry segment", ErrInvalid)
+			}
+			dst = appendPoint(dst, segment.Point)
+			if int64(len(dst)-start) > maxLen {
+				return nil, fmt.Errorf("%w: geometry encoding bytes", ErrLimit)
+			}
+		}
+		if figure.IsClosed {
+			dst = append(dst, " Z"...)
+		}
+	}
+	return dst, nil
+}
+
+// bytesAllSemicolon 判断字节切片是否全部由分号组成（包含空切片）
+// 入参: data 待检查字节切片
+// 返回: bool 是否全为分号
+func bytesAllSemicolon(data []byte) bool {
+	for _, b := range data {
+		if b != ';' {
+			return false
+		}
+	}
+	return true
+}
+
+// encodeNumber 输出无多余精度损失的标准实数，将负零规范为零以适配无符号类型
+// 入参: value 有限数值
+// 返回: string 十进制实数
+func encodeNumber(value float64) string {
+	if value == 0 {
+		return "0"
+	}
+	return strconv.FormatFloat(value, 'g', -1, 64)
+}
+
+// encodePoint 输出标准点坐标
+// 入参: value 二维点
+// 返回: string 逗号分隔坐标
+func encodePoint(value Point) string {
+	var buf [64]byte
+	return string(appendPoint(buf[:0], value))
+}
+
+// encodeRect 输出标准矩形坐标
+// 入参: value 矩形
+// 返回: string 逗号分隔矩形
+func encodeRect(value Rect) string {
+	var buf [128]byte
+	return string(appendRect(buf[:0], value))
+}
+
+// encodeMatrix 输出标准仿射矩阵
+// 入参: value 矩阵
+// 返回: string 逗号分隔六个系数
+func encodeMatrix(value Matrix) string {
+	var buf [192]byte
+	return string(appendMatrix(buf[:0], value))
+}
+
+// writeEntryHeader 保留可传递的条目元数据，移除旧ZIP64字段，重压缩时不追加时间戳或沿用压缩级别标志
+// 入参: file 原始条目, compression 输出压缩方式
+// 返回: zip.FileHeader 独立条目头, error 扩展字段结构错误
+func writeEntryHeader(file *zip.File, compression Compression) (zip.FileHeader, error) {
+	header := file.FileHeader
+	if err := validateZIPMetadata(len(header.Name), len(header.Extra), len(header.Comment)); err != nil {
+		return zip.FileHeader{}, &PartError{Part: file.Name, Err: err}
+	}
+	header.Extra = nil
+	hasTimestamp := false
+	for extra := file.Extra; len(extra) != 0; {
+		if len(extra) < 4 {
+			return zip.FileHeader{}, fmt.Errorf("%w: ZIP entry %s has truncated extra field", ErrInvalid, file.Name)
+		}
+		length := 4 + int(binary.LittleEndian.Uint16(extra[2:4]))
+		if length > len(extra) {
+			return zip.FileHeader{}, fmt.Errorf("%w: ZIP entry %s has truncated extra data", ErrInvalid, file.Name)
+		}
+		tag := binary.LittleEndian.Uint16(extra[:2])
+		if tag == 0x5455 {
+			hasTimestamp = true
+		}
+		if tag != 1 {
+			header.Extra = append(header.Extra, extra[:length]...)
+		}
+		extra = extra[length:]
+	}
+	if compression == CompressionStore || compression == CompressionDeflate {
+		header.Modified = time.Time{}
+		header.Flags &^= 6
+	} else if hasTimestamp {
+		header.Modified = time.Time{}
+	}
+	return header, nil
+}
+
+// copyWriteEntry 保留原始压缩载荷，同时使ZIP64记录适应新的容器偏移
+// 入参: archive 输出ZIP, file 输入条目, buffer 复用缓冲区
+// 返回: error 读取或输出错误
+func copyWriteEntry(archive zipEntryWriter, file *zip.File, buffer []byte) error {
+	header, err := writeEntryHeader(file, CompressionOriginal)
+	if err != nil {
+		return err
+	}
+	input, err := file.OpenRaw()
+	if err != nil {
+		return err
+	}
+	output, err := archive.CreateRaw(&header)
+	if err != nil {
+		return err
+	}
+	_, err = io.CopyBuffer(output, input, buffer)
+	return err
+}
+
+// validateWriteEntry 在任何输出前完整检查物理条目，不依赖曾读取的固定布局页面或中央目录声明尺寸
+// 入参: file ZIP条目, buffer 复用缓冲区, ctx 取消Context
+// 返回: error 解压、CRC、尺寸或取消错误
+func validateWriteEntry(file *zip.File, buffer []byte, ctx context.Context) error {
+	reader, err := file.Open()
+	if err != nil {
+		return fmt.Errorf("%w: ZIP entry %s: %w", ErrInvalid, file.Name, err)
+	}
+	var count uint64
+	for {
+		if err := checkContext(ctx); err != nil {
+			_ = reader.Close()
+			return err
+		}
+		n, err := reader.Read(buffer)
+		if uint64(n) > file.UncompressedSize64-count {
+			_ = reader.Close()
+			return fmt.Errorf("%w: ZIP entry %s exceeds declared size", ErrInvalid, file.Name)
+		}
+		count += uint64(n)
+		if err != nil {
+			closeErr := reader.Close()
+			if err != io.EOF {
+				return fmt.Errorf("%w: ZIP entry %s: %w", ErrInvalid, file.Name, err)
+			}
+			if closeErr != nil || count != file.UncompressedSize64 {
+				return fmt.Errorf("%w: ZIP entry %s size or close", ErrInvalid, file.Name)
+			}
+			return nil
+		}
+		if n == 0 {
+			_ = reader.Close()
+			return fmt.Errorf("%w: ZIP entry %s: %w", ErrInvalid, file.Name, io.ErrNoProgress)
+		}
+	}
+}
+
+// isPrecompressedMediaExt 判断文件扩展名是否属于不可再压缩的已压缩图像媒体格式
+// 入参: ext 不含前导点的扩展名
+// 返回: bool 是否为已压缩媒体扩展名
+func isPrecompressedMediaExt(ext string) bool {
+	return strings.EqualFold(ext, "jpg") || strings.EqualFold(ext, "jpeg") || strings.EqualFold(ext, "png") || strings.EqualFold(ext, "wdp") || strings.EqualFold(ext, "jxr") || strings.EqualFold(ext, "hdp") || strings.EqualFold(ext, "hdphoto")
+}
+
+// isPrecompressedMediaEntry 判断ZIP条目名称（含OPC交错分片路径）是否对应已压缩图像媒体
+// 入参: name ZIP物理条目路径
+// 返回: bool 是否应直接采用Store存储
+func isPrecompressedMediaEntry(name string) bool {
+	if strings.HasSuffix(name, ".piece") {
+		if idx := strings.LastIndex(name, "/["); idx > 0 {
+			tail := name[idx+2 : len(name)-len(".piece")]
+			tail = strings.TrimSuffix(tail, ".last")
+			if len(tail) > 1 && tail[len(tail)-1] == ']' {
+				digits := tail[:len(tail)-1]
+				allDigit := true
+				for i := range len(digits) {
+					if digits[i] < '0' || digits[i] > '9' {
+						allDigit = false
+						break
+					}
+				}
+				if allDigit {
+					name = name[:idx]
+				}
+			}
+		}
+	}
+	if slash := strings.LastIndexByte(name, '/'); slash >= 0 {
+		name = name[slash+1:]
+	}
+	dot := strings.LastIndexByte(name, '.')
+	if dot < 0 || dot == len(name)-1 {
+		return false
+	}
+	return isPrecompressedMediaExt(name[dot+1:])
+}
+
+// rewriteEntry 重写单个物理条目的压缩封装，不拼接交错部件或修改内容字节
+// 入参: archive 输出ZIP, file 输入条目, compression 压缩方式, buffer 复用缓冲区, ctx 取消Context
+// 返回: error 读取、取消或输出错误
+func rewriteEntry(archive zipEntryWriter, file *zip.File, compression Compression, buffer []byte, ctx context.Context) error {
+	header, err := writeEntryHeader(file, compression)
+	if err != nil {
+		return err
+	}
+	header.Method = zip.Store
+	if compression == CompressionDeflate && !isPrecompressedMediaEntry(file.Name) {
+		header.Method = zip.Deflate
+	}
+	writer, err := archive.CreateHeader(&header)
+	if err != nil {
+		return err
+	}
+	reader, err := file.Open()
+	if err != nil {
+		return err
+	}
+	readErr := writeCompressionInput(writer, reader, buffer, ctx)
+	closeErr := reader.Close()
+	if readErr != nil {
+		return readErr
+	}
+	return closeErr
+}
+
+// optimizeWriteEntry 尝试最佳级别Deflate，仅在压缩载荷更小且未超缓冲上限时替换原载荷，已压缩媒体直接Store存储
+// 入参: archive 输出ZIP, file 输入条目, buffer 读取缓冲区, ctx 取消Context, compressor 本次写出独占的压缩器, candidate 本次写出复用的候选缓冲
+// 返回: error 读取、取消或写出错误
+func optimizeWriteEntry(archive zipEntryWriter, file *zip.File, buffer []byte, ctx context.Context, compressor *gfxgo.FlateWriter, candidate *compressionBuffer) error {
+	if isPrecompressedMediaEntry(file.Name) {
+		if file.Method == zip.Store {
+			return copyWriteEntry(archive, file, buffer)
+		}
+		return rewriteEntry(archive, file, CompressionStore, buffer, ctx)
+	}
+	limit := compressionBufferLimit
+	if file.CompressedSize64 < uint64(limit) {
+		limit = int(file.CompressedSize64)
+	}
+	if limit == 0 {
+		return copyWriteEntry(archive, file, buffer)
+	}
+	candidate.reset(limit)
+	compressor.Reset(candidate)
+	input, err := file.Open()
+	if err != nil {
+		_ = compressor.Close()
+		return err
+	}
+	copyErr := writeCompressionInput(compressor, input, buffer, ctx)
+	closeInputErr := input.Close()
+	closeOutputErr := compressor.Close()
+	if closeInputErr != nil {
+		return closeInputErr
+	}
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if copyErr != nil && !errors.Is(copyErr, errCompressionBuffer) {
+		return copyErr
+	}
+	if closeOutputErr != nil && !errors.Is(closeOutputErr, errCompressionBuffer) {
+		return closeOutputErr
+	}
+	if copyErr != nil || closeOutputErr != nil || uint64(candidate.Len()) >= file.CompressedSize64 {
+		return copyWriteEntry(archive, file, buffer)
+	}
+	header, err := writeEntryHeader(file, CompressionOriginal)
+	if err != nil {
+		return err
+	}
+	header.Method = zip.Deflate
+	header.Flags &^= 0xe
+	header.ReaderVersion = 20
+	header.CreatorVersion = header.CreatorVersion&0xff00 | 20
+	header.CompressedSize, header.CompressedSize64 = uint32(candidate.Len()), uint64(candidate.Len())
+	output, err := archive.CreateRaw(&header)
+	if err != nil {
+		return err
+	}
+	_, err = io.CopyBuffer(output, bytes.NewReader(candidate.Bytes()), buffer)
+	return err
+}
+
+// writeCompressionInput 逐块读取部件并检查取消，不让压缩器接管输入或输出的生命周期
+// 入参: output 压缩器, input 部件流, buffer 复用缓冲区, ctx 取消Context
+// 返回: error 读取、短写、取消或压缩错误
+func writeCompressionInput(output io.Writer, input io.Reader, buffer []byte, ctx context.Context) error {
+	for {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		n, readErr := input.Read(buffer)
+		if n != 0 {
+			written, err := output.Write(buffer[:n])
+			if err != nil {
+				return err
+			}
+			if written != n {
+				return io.ErrShortWrite
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				return nil
+			}
+			return readErr
+		}
+		if n == 0 {
+			return io.ErrNoProgress
+		}
+	}
+}
+
+// writeCompressionBytes 分块直写内存字节切片并检查取消，免去bytes.Reader与拷贝缓冲中转
+// 入参: output 目标写入器, data 待写字节切片, chunk 分块检查取消的字节步长, ctx 取消Context
+// 返回: error 短写、取消或写入错误
+func writeCompressionBytes(output io.Writer, data []byte, chunk int, ctx context.Context) error {
+	if chunk <= 0 {
+		chunk = 32 << 10
+	}
+	for start := 0; start < len(data); start += chunk {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		part := data[start:min(start+chunk, len(data))]
+		written, err := output.Write(part)
+		if err != nil {
+			return err
+		}
+		if written != len(part) {
+			return io.ErrShortWrite
+		}
+	}
+	return nil
+}
+
+// interleavePieceHeader 为新分片构造名称，增长提示只保留在首片，不沿用旧尺寸和压缩标志
+// 入参: part 部件状态, index 分片编号, last 是否末片
+// 返回: zip.FileHeader 独立分片头
+func interleavePieceHeader(part *interleavePart, index int, last bool) zip.FileHeader {
+	header := part.header
+	header.Name += "/[" + strconv.Itoa(index) + "]"
+	if last {
+		header.Name += ".last"
+	}
+	header.Name += ".piece"
+	if index != 0 {
+		header.Extra = nil
+		for extra := part.header.Extra; len(extra) != 0; {
+			size := int(binary.LittleEndian.Uint16(extra[2:4])) + 4
+			if binary.LittleEndian.Uint16(extra) != 0xa220 {
+				header.Extra = append(header.Extra, extra[:size]...)
+			}
+			extra = extra[size:]
+		}
+	}
+	header.Flags &^= 0xe
+	header.ReaderVersion = 20
+	header.CreatorVersion = header.CreatorVersion&0xff00 | 20
+	header.CompressedSize, header.UncompressedSize = 0, 0
+	header.CompressedSize64, header.UncompressedSize64, header.CRC32 = 0, 0, 0
+	return header
+}
+
+// acquireWriteCopyBuf 从对象池借用32KiB写入拷贝缓冲区句柄
+// 返回: *[]byte 长度为32KiB的字节切片句柄
+func acquireWriteCopyBuf() *[]byte {
+	if pooled := writeCopyBufPool.Get(); pooled != nil {
+		return pooled.(*[]byte)
+	}
+	buf := make([]byte, 32<<10)
+	return &buf
+}
+
+// releaseWriteCopyBuf 将32KiB写入拷贝缓冲区安全归还对象池
+// 入参: holder 缓冲区句柄，nil时忽略
+func releaseWriteCopyBuf(holder *[]byte) {
+	if holder == nil || len(*holder) != 32<<10 {
+		return
+	}
+	writeCopyBufPool.Put(holder)
+}
+
+// newZIPMetadataWriter 为包输出建立元数据校验入口并注册池化高速DEFLATE压缩器，不接管输出流生命周期
+// 入参: output 输出流, ctx 取消Context
+// 返回: *zipMetadataWriter 使用池化高速压缩和标准库目录生成的写出器
+func newZIPMetadataWriter(output io.Writer, ctx context.Context) *zipMetadataWriter {
+	zw := zip.NewWriter(output)
+	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
+		return acquireZIPFlateWriter(out), nil
+	})
+	return &zipMetadataWriter{Writer: zw, context: ctx}
+}
+
+// writeZIPStoreRawEntry 使用已知IEEE CRC32以无压缩Store方式通过CreateRaw写入ZIP条目，保持时间戳和UTF-8标志一致
+// 入参: ctx 已规范化取消Context, archive 输出ZIP写入器, header 目标条目头, data 载荷字节, crc 已计算的IEEE CRC32, buffer 复制缓冲区
+// 返回: error 取消或ZIP写出错误
+func writeZIPStoreRawEntry(ctx context.Context, archive zipEntryWriter, header zip.FileHeader, data []byte, crc uint32, buffer []byte) error {
+	header.Method = zip.Store
+	header.CRC32 = crc
+	header.UncompressedSize64, header.CompressedSize64 = uint64(len(data)), uint64(len(data))
+	header.UncompressedSize, header.CompressedSize = 0, 0
+	if header.UncompressedSize64 < uint64(^uint32(0)) {
+		header.UncompressedSize, header.CompressedSize = uint32(len(data)), uint32(len(data))
+	}
+	header.Flags &^= 0xe
+	header.ReaderVersion, header.CreatorVersion = 20, header.CreatorVersion&0xff00|20
+	prepareRawZIPHeader(&header)
+	writer, err := archive.CreateRaw(&header)
+	if err != nil {
+		return err
+	}
+	return writeCompressionBytes(writer, data, len(buffer), ctx)
+}
+
+// writeZIPBufferEntry 将内存载荷按指定压缩策略写入单个ZIP条目，支持Store、Deflate与无损Optimize模式，已压缩媒体直接Store存储
+// 入参: ctx 已规范化取消Context, archive 输出ZIP写入器, header 目标条目头, data 未压缩载荷字节, compression 压缩策略, optimizer Optimize模式复用压缩器, candidate Optimize模式复用候选缓冲, buffer 复制缓冲区
+// 返回: error 压缩、取消或ZIP写出错误
+func writeZIPBufferEntry(ctx context.Context, archive zipEntryWriter, header zip.FileHeader, data []byte, compression Compression, optimizer *gfxgo.FlateWriter, candidate *compressionBuffer, buffer []byte) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	if (compression == CompressionDeflate || compression == CompressionOptimize) && isPrecompressedMediaEntry(header.Name) {
+		compression = CompressionStore
+	}
+	if compression == CompressionStore {
+		header.Method = zip.Store
+	} else if compression == CompressionDeflate {
+		header.Method = zip.Deflate
+	}
+	if compression == CompressionOptimize {
+		limit := min(len(data), compressionBufferLimit)
+		candidate.reset(limit)
+		optimizer.Reset(candidate)
+		copyErr := writeCompressionBytes(optimizer, data, len(buffer), ctx)
+		closeErr := optimizer.Close()
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		if copyErr != nil && !errors.Is(copyErr, errCompressionBuffer) {
+			return copyErr
+		}
+		if closeErr != nil && !errors.Is(closeErr, errCompressionBuffer) {
+			return closeErr
+		}
+		crc, err := zipChunkedCRC32(ctx, data, len(buffer))
+		if err != nil {
+			return err
+		}
+		header.Method = zip.Store
+		payload := data
+		if copyErr == nil && closeErr == nil && candidate.Len() < len(data) {
+			header.Method = zip.Deflate
+			payload = candidate.Bytes()
+		}
+		header.CRC32 = crc
+		header.UncompressedSize64 = uint64(len(data))
+		header.CompressedSize64 = uint64(len(payload))
+		header.UncompressedSize, header.CompressedSize = 0, 0
+		if header.UncompressedSize64 < uint64(^uint32(0)) && header.CompressedSize64 < uint64(^uint32(0)) {
+			header.UncompressedSize = uint32(len(data))
+			header.CompressedSize = uint32(len(payload))
+		}
+		header.Flags &^= 0xe
+		header.ReaderVersion, header.CreatorVersion = 20, header.CreatorVersion&0xff00|20
+		prepareRawZIPHeader(&header)
+		writer, err := archive.CreateRaw(&header)
+		if err != nil {
+			return err
+		}
+		return writeCompressionBytes(writer, payload, len(buffer), ctx)
+	}
+	if header.Method == zip.Store && (compression == CompressionStore || header.Modified.IsZero()) {
+		crc, err := zipChunkedCRC32(ctx, data, len(buffer))
+		if err != nil {
+			return err
+		}
+		return writeZIPStoreRawEntry(ctx, archive, header, data, crc, buffer)
+	}
+	writer, err := archive.CreateHeader(&header)
+	if err != nil {
+		return err
+	}
+	return writeCompressionBytes(writer, data, len(buffer), ctx)
+}
+
+// prepareRawZIPHeader 在CreateRaw前按PKWARE与Go archive/zip规则补齐DOS时间、0x5455扩展时间戳及UTF-8标志位
+// 入参: header 待写出的ZIP条目头指针
+func prepareRawZIPHeader(header *zip.FileHeader) {
+	if !header.NonUTF8 && (zipNeedsUTF8(header.Name) || zipNeedsUTF8(header.Comment)) {
+		header.Flags |= 0x800
+	}
+	if header.Modified.IsZero() {
+		return
+	}
+	if header.ModifiedDate == 0 && header.ModifiedTime == 0 {
+		t := header.Modified
+		year := t.Year()
+		if year < 1980 {
+			header.ModifiedDate = uint16(1<<5 | 1)
+			header.ModifiedTime = 0
+		} else if year > 2107 {
+			header.ModifiedDate = uint16((2107-1980)<<9 | 12<<5 | 31)
+			header.ModifiedTime = uint16(23<<11 | 59<<5 | 29)
+		} else {
+			header.ModifiedDate = uint16((year-1980)<<9 | int(t.Month())<<5 | t.Day())
+			header.ModifiedTime = uint16(t.Hour()<<11 | t.Minute()<<5 | t.Second()/2)
+		}
+	}
+	if zipExtraHasTag(header.Extra, 0x5455) {
+		return
+	}
+	unix := header.Modified.Unix()
+	if unix < math.MinInt32 || unix > math.MaxInt32 {
+		return
+	}
+	extra := make([]byte, len(header.Extra), len(header.Extra)+9)
+	copy(extra, header.Extra)
+	extra = binary.LittleEndian.AppendUint16(extra, 0x5455)
+	extra = binary.LittleEndian.AppendUint16(extra, 5)
+	extra = append(extra, 1)
+	extra = binary.LittleEndian.AppendUint32(extra, uint32(int32(unix)))
+	header.Extra = extra
+}
+
+// zipNeedsUTF8 判断字符串是否为包含非ASCII字节的合法UTF-8序列，用于设置ZIP通用标志位Bit 11
+// 入参: text 待检查文件名或注释
+// 返回: bool 是否需要置位UTF-8标志
+func zipNeedsUTF8(text string) bool {
+	if !utf8.ValidString(text) {
+		return false
+	}
+	for i := range len(text) {
+		if text[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
+}
+
+// zipExtraHasTag 检查ZIP扩展字段缓冲区中是否已存在指定标识块，避免重复追加时间戳等扩展记录
+// 入参: extra 原始扩展字段字节, target 目标两字节扩展块标识
+// 返回: bool 是否已包含目标标识块
+func zipExtraHasTag(extra []byte, target uint16) bool {
+	for len(extra) >= 4 {
+		tag := binary.LittleEndian.Uint16(extra[:2])
+		size := int(binary.LittleEndian.Uint16(extra[2:4]))
+		if 4+size > len(extra) {
+			return false
+		}
+		if tag == target {
+			return true
+		}
+		extra = extra[4+size:]
+	}
+	return false
+}
+
+// zipChunkedCRC32 分块计算内存载荷的IEEE CRC32并在块间响应取消信号
+// 入参: ctx 取消Context, data 待校验字节, chunk 单块大小
+// 返回: uint32 CRC32校验值, error 取消错误
+func zipChunkedCRC32(ctx context.Context, data []byte, chunk int) (uint32, error) {
+	checksum := crc32.NewIEEE()
+	for start := 0; start < len(data); start += chunk {
+		if err := checkContext(ctx); err != nil {
+			return 0, err
+		}
+		_, _ = checksum.Write(data[start:min(start+chunk, len(data))])
+	}
+	return checksum.Sum32(), nil
+}
+
+// newPartNameRegistry 创建空OPC部件名称与派生路径冲突登记表
+// 返回: partNameRegistry 初始化完成的登记表
+func newPartNameRegistry() partNameRegistry {
+	return partNameRegistry{names: make(map[string]bool), parents: make(map[string]int)}
+}
+
+// String 返回压缩方式的可读名称
+// 返回: string 压缩方式名称
+func (c Compression) String() string {
+	switch c {
+	case CompressionOriginal:
+		return "original"
+	case CompressionStore:
+		return "store"
+	case CompressionDeflate:
+		return "deflate"
+	case CompressionOptimize:
+		return "optimize"
+	default:
+		return "unknown"
+	}
+}
+
+// WriteTo 将已打开文档写入输出流，保留原压缩数据与部件内容，不验证签名且不关闭输出流
+// 入参: output 输出流
+// 返回: int64 已写字节数, error 校验、读取或写出错误
+func (r *Reader) WriteTo(output io.Writer) (int64, error) {
+	return r.Write(context.Background(), output, nil)
+}
+
+// Write 校验全部物理条目的解压尺寸与CRC后写出整包，默认保留原顺序与未知部件，不验证内容或签名
+// 指定InterleaveBytes时重新分片并移除目录条目，按OPC规则重建ZIP64记录，不关闭输出流
+// 入参: ctx 取消Context，nil采用Background, output 输出流, options 写出参数，nil采用默认值
+// 返回: int64 已写字节数，失败时可能已写入部分容器, error 校验、读取、资源、取消或写出错误
+func (r *Reader) Write(ctx context.Context, output io.Writer, options *WriteOptions) (int64, error) {
+	ctx = normalizeContext(ctx)
+	if err := r.readLock(); err != nil {
+		return 0, err
+	}
+	defer r.mu.RUnlock()
+	configuration := WriteOptions{Compression: CompressionOriginal, MaxBytes: r.limits.MaxPackageBytes}
+	if options != nil {
+		configuration.Compression = options.Compression
+		configuration.InterleaveBytes, configuration.PartOrder = options.InterleaveBytes, options.PartOrder
+		if options.MaxBytes != 0 {
+			configuration.MaxBytes = options.MaxBytes
+		}
+	}
+	if output == nil || configuration.MaxBytes < 1 || configuration.Compression > CompressionOptimize || configuration.InterleaveBytes < 0 || configuration.InterleaveBytes > compressionBufferLimit || configuration.InterleaveBytes == 0 && len(configuration.PartOrder) != 0 {
+		return 0, fmt.Errorf("%w: package write parameters", ErrInvalid)
+	}
+	if err := checkContext(ctx); err != nil {
+		return 0, err
+	}
+	if configuration.InterleaveBytes != 0 {
+		return r.writeInterleaved(ctx, output, configuration)
+	}
+	if r.pkg.data != nil {
+		return r.writeMemory(ctx, output, configuration)
+	}
+	copyBufHolder := acquireWriteCopyBuf()
+	defer releaseWriteCopyBuf(copyBufHolder)
+	buffer := *copyBufHolder
+	for _, file := range r.pkg.files {
+		if _, err := writeEntryHeader(file, configuration.Compression); err != nil {
+			return 0, err
+		}
+		if err := validateWriteEntry(file, buffer, ctx); err != nil {
+			return 0, err
+		}
+	}
+	counted := packageOutput{writer: output, context: ctx, limit: configuration.MaxBytes}
+	archive := newZIPMetadataWriter(&counted, ctx)
+	if err := archive.SetComment(r.pkg.comment); err != nil {
+		return 0, err
+	}
+	var optimizer *gfxgo.FlateWriter
+	var candidate compressionBuffer
+	if configuration.Compression == CompressionOptimize {
+		optimizer = gfxgo.AcquireFlateWriter(io.Discard, gfxgo.FlateBestCompression)
+		defer gfxgo.ReleaseFlateWriter(optimizer)
+	}
+	for _, file := range r.pkg.files {
+		if err := checkContext(ctx); err != nil {
+			return counted.count, err
+		}
+		if file.FileInfo().IsDir() {
+			continue
+		}
+		var err error
+		if configuration.Compression == CompressionOriginal {
+			err = copyWriteEntry(archive, file, buffer)
+		} else if configuration.Compression == CompressionOptimize {
+			err = optimizeWriteEntry(archive, file, buffer, ctx, optimizer, &candidate)
+		} else {
+			err = rewriteEntry(archive, file, configuration.Compression, buffer, ctx)
+		}
+		if err != nil {
+			return counted.count, err
+		}
+	}
+	return counted.count, archive.Close()
+}
+
+// Write 约束一次底层输出，保留短写和原始错误，计数始终反映调用方实际接收的字节
+// 入参: data 待写数据
+// 返回: int 已接收字节数, error 输出、取消或预算错误
+func (w *packageOutput) Write(data []byte) (int, error) {
+	if err := checkContext(w.context); err != nil {
+		return 0, err
+	}
+	if int64(len(data)) > w.limit-w.count {
+		return 0, fmt.Errorf("%w: package output byte budget", ErrLimit)
+	}
+	n, err := w.writer.Write(data)
+	if n < 0 || n > len(data) {
+		return 0, fmt.Errorf("%w: output writer returned invalid byte count", ErrInvalid)
+	}
+	w.count += int64(n)
+	if n < len(data) && err == nil {
+		err = io.ErrShortWrite
+	}
+	return n, err
+}
+
+// Write 将候选载荷写入有界缓冲，超过预算时保持已有数据并拒绝本次写入
+// 入参: data 压缩数据
+// 返回: int 接收字节数, error 缓冲预算错误
+func (b *compressionBuffer) Write(data []byte) (int, error) {
+	if len(data) > b.limit-b.Len() {
+		return 0, errCompressionBuffer
+	}
+	if len(data) > b.Available() {
+		needed := b.Len() + len(data)
+		capacity := b.limit
+		if b.Cap() <= b.limit/2 {
+			capacity = max(needed, b.Cap()*2)
+		}
+		buffer := make([]byte, b.Len(), capacity)
+		copy(buffer, b.Bytes())
+		b.Buffer = *bytes.NewBuffer(buffer)
+	}
+	return b.Buffer.Write(data)
+}
+
+// CreateHeader 检查自动时间戳所占字节，再保留标准库实际创建的头供最终检查
+// 入参: header 标准库接管的条目头，调用后不得修改
+// 返回: io.Writer 未压缩载荷入口, error 元数据、取消或标准库错误
+func (w *zipMetadataWriter) CreateHeader(header *zip.FileHeader) (io.Writer, error) {
+	if err := checkContext(w.context); err != nil {
+		return nil, err
+	}
+	extra := len(header.Extra)
+	if !header.Modified.IsZero() {
+		extra += 9
+	}
+	if err := validateZIPMetadata(len(header.Name), extra, len(header.Comment)); err != nil {
+		return nil, err
+	}
+	output, err := w.Writer.CreateHeader(header)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateZIPMetadata(len(header.Name), len(header.Extra), len(header.Comment)); err != nil {
+		return nil, err
+	}
+	w.headers = append(w.headers, header)
+	return output, nil
+}
+
+// CreateRaw 检查已知尺寸触发的本地和中央ZIP64字段，偏移扩展在关闭后按实际头检查
+// 入参: header 标准库接管的条目头，调用后不得修改
+// 返回: io.Writer 原始压缩载荷入口, error 元数据、取消或标准库错误
+func (w *zipMetadataWriter) CreateRaw(header *zip.FileHeader) (io.Writer, error) {
+	if err := checkContext(w.context); err != nil {
+		return nil, err
+	}
+	extra := len(header.Extra)
+	if header.Flags&8 == 0 && (header.CompressedSize64 >= 1<<32-1 || header.UncompressedSize64 >= 1<<32-1) {
+		extra += 20
+	}
+	if err := validateZIPMetadata(len(header.Name), extra, 0); err != nil {
+		return nil, err
+	}
+	extra = len(header.Extra)
+	for _, size := range [...]uint64{header.UncompressedSize64, header.CompressedSize64} {
+		if size >= 1<<32-1 {
+			if extra == len(header.Extra) {
+				extra += 4
+			}
+			extra += 8
+		}
+	}
+	if err := validateZIPMetadata(len(header.Name), extra, len(header.Comment)); err != nil {
+		return nil, err
+	}
+	output, err := w.Writer.CreateRaw(header)
+	if err != nil {
+		return nil, err
+	}
+	w.headers = append(w.headers, header)
+	return output, nil
+}
+
+// Write 将未压缩字节委托给底层高速DEFLATE压缩器
+// 入参: p 待压缩字节切片
+// 返回: int 已写入字节数, error 写入错误
+func (w *zipFlateWriter) Write(p []byte) (int, error) {
+	return w.fw.Write(p)
+}
+
+// Close 完成当前ZIP条目DEFLATE终结块并幂等归还底层FlateWriter与外壳至复用池
+// 返回: error 关闭写入错误
+func (w *zipFlateWriter) Close() error {
+	if w.fw == nil {
+		return nil
+	}
+	err := w.fw.Close()
+	gfxgo.ReleaseFlateWriter(w.fw)
+	w.fw = nil
+	zipFlateWriterPool.Put(w)
+	return err
+}
+
+// Close 完成标准库目录写出并复核最终条目头元数据长度，越界时返回错误
+// 返回: error 标准库、取消或最终元数据长度错误
+func (w *zipMetadataWriter) Close() error {
+	if err := checkContext(w.context); err != nil {
+		return err
+	}
+	if err := w.Writer.Close(); err != nil {
+		return err
+	}
+	for _, header := range w.headers {
+		if err := checkContext(w.context); err != nil {
+			return err
+		}
+		if err := validateZIPMetadata(len(header.Name), len(header.Extra), len(header.Comment)); err != nil {
+			return err
+		}
+	}
+	return checkContext(w.context)
 }
 
 // lookup 从内到外按字符精确匹配已加入作用域的资源定义类别
@@ -3617,602 +4728,6 @@ func (p *pageEncoder) relative(target string) (string, error) {
 	return rel, nil
 }
 
-// appendNumber 将标准实数零分配追加至目标缓冲，并将负零规范为零，与strconv.AppendFloat('g',-1,64)逐字节等价
-// 入参: dst 目标缓冲, value 有限数值
-// 返回: []byte 追加后的缓冲
-func appendNumber(dst []byte, value float64) []byte {
-	if out, ok := appendFixed6(dst, value, 0.0001); ok {
-		return out
-	}
-	return strconv.AppendFloat(dst, value, 'g', -1, 64)
-}
-
-// appendDecimal 将不含指数的十进制实数零分配追加至目标缓冲，满足颜色词法要求，与strconv.AppendFloat('f',-1,64)逐字节等价
-// 入参: dst 目标缓冲, value 有限数值
-// 返回: []byte 追加后的缓冲
-func appendDecimal(dst []byte, value float64) []byte {
-	if out, ok := appendFixed6(dst, value, 0); ok {
-		return out
-	}
-	if value >= -9007199254740991 && value <= 9007199254740991 {
-		iv := int64(value)
-		if float64(iv) == value {
-			return strconv.AppendInt(dst, iv, 10)
-		}
-	}
-	return strconv.AppendFloat(dst, value, 'f', -1, 64)
-}
-
-// appendFixed6 尝试将(-1000000,1000000)内的有限实数按整数或最多6位小数零分配追加至目标缓冲，并将负零规范为零
-// 入参: dst 目标缓冲, value 有限数值, minFrac 允许6位小数快路的最小绝对值下界
-// 返回: []byte 追加后的缓冲, bool 是否命中快速路径
-func appendFixed6(dst []byte, value, minFrac float64) ([]byte, bool) {
-	neg := value < 0
-	abs := value
-	if neg {
-		abs = -value
-	}
-	if !(abs < 1000000) {
-		return dst, false
-	}
-	iv := uint32(abs)
-	if float64(iv) == abs {
-		if neg {
-			dst = append(dst, '-')
-		}
-		return appendUint6(dst, iv), true
-	}
-	if abs >= minFrac {
-		if n := uint64(abs*1000000 + 0.5); n != 0 && float64(n)/1000000 == abs {
-			if neg {
-				dst = append(dst, '-')
-			}
-			ip := uint32(n / 1000000)
-			dst = appendUint6(dst, ip)
-			if frac := uint32(n - uint64(ip)*1000000); frac != 0 {
-				dst = appendFrac6(dst, frac)
-			}
-			return dst, true
-		}
-	}
-	return dst, false
-}
-
-// appendUint6 将小于1000000的非负整数以两字符查表零分配追加至目标缓冲
-// 入参: dst 目标缓冲, v 小于1000000的无符号整数
-// 返回: []byte 追加后的缓冲
-func appendUint6(dst []byte, v uint32) []byte {
-	if v < 10 {
-		return append(dst, byte('0'+v))
-	}
-	if v < 100 {
-		o := v * 2
-		return append(dst, numberDigitPairs[o], numberDigitPairs[o+1])
-	}
-	if v < 1000 {
-		q := v / 100
-		o := (v - q*100) * 2
-		return append(dst, byte('0'+q), numberDigitPairs[o], numberDigitPairs[o+1])
-	}
-	if v < 10000 {
-		q := v / 100
-		o1 := q * 2
-		o2 := (v - q*100) * 2
-		return append(dst, numberDigitPairs[o1], numberDigitPairs[o1+1], numberDigitPairs[o2], numberDigitPairs[o2+1])
-	}
-	if v < 100000 {
-		q := v / 10000
-		rem := v - q*10000
-		m := rem / 100
-		o1 := m * 2
-		o2 := (rem - m*100) * 2
-		return append(dst, byte('0'+q), numberDigitPairs[o1], numberDigitPairs[o1+1], numberDigitPairs[o2], numberDigitPairs[o2+1])
-	}
-	q := v / 10000
-	rem := v - q*10000
-	m := rem / 100
-	o0 := q * 2
-	o1 := m * 2
-	o2 := (rem - m*100) * 2
-	return append(dst, numberDigitPairs[o0], numberDigitPairs[o0+1], numberDigitPairs[o1], numberDigitPairs[o1+1], numberDigitPairs[o2], numberDigitPairs[o2+1])
-}
-
-// appendFrac6 将百万分位小数部分按去尾零十进制格式零分配追加至目标缓冲
-// 入参: dst 目标缓冲, frac 取值[1,999999]的小数部分
-// 返回: []byte 追加后的缓冲
-func appendFrac6(dst []byte, frac uint32) []byte {
-	var buf [7]byte
-	buf[0] = '.'
-	hi := frac / 10000
-	rem := frac - hi*10000
-	mid := rem / 100
-	lo := rem - mid*100
-	o0, o1, o2 := hi*2, mid*2, lo*2
-	buf[1], buf[2] = numberDigitPairs[o0], numberDigitPairs[o0+1]
-	buf[3], buf[4] = numberDigitPairs[o1], numberDigitPairs[o1+1]
-	buf[5], buf[6] = numberDigitPairs[o2], numberDigitPairs[o2+1]
-	end := 7
-	for end > 2 && buf[end-1] == '0' {
-		end--
-	}
-	return append(dst, buf[:end]...)
-}
-
-// appendPoint 将标准二维点坐标零分配追加至目标缓冲
-// 入参: dst 目标缓冲, value 二维点
-// 返回: []byte 追加后的缓冲
-func appendPoint(dst []byte, value Point) []byte {
-	dst = appendNumber(dst, value.X)
-	dst = append(dst, ',')
-	return appendNumber(dst, value.Y)
-}
-
-// appendRect 将标准矩形四元组零分配追加至目标缓冲
-// 入参: dst 目标缓冲, value 矩形
-// 返回: []byte 追加后的缓冲
-func appendRect(dst []byte, value Rect) []byte {
-	dst = appendNumber(dst, value.X)
-	dst = append(dst, ',')
-	dst = appendNumber(dst, value.Y)
-	dst = append(dst, ',')
-	dst = appendNumber(dst, value.Width)
-	dst = append(dst, ',')
-	return appendNumber(dst, value.Height)
-}
-
-// appendMatrix 将标准仿射矩阵六系数零分配追加至目标缓冲
-// 入参: dst 目标缓冲, value 仿射矩阵
-// 返回: []byte 追加后的缓冲
-func appendMatrix(dst []byte, value Matrix) []byte {
-	dst = appendNumber(dst, value.A)
-	dst = append(dst, ',')
-	dst = appendNumber(dst, value.B)
-	dst = append(dst, ',')
-	dst = appendNumber(dst, value.C)
-	dst = append(dst, ',')
-	dst = appendNumber(dst, value.D)
-	dst = append(dst, ',')
-	dst = appendNumber(dst, value.E)
-	dst = append(dst, ',')
-	return appendNumber(dst, value.F)
-}
-
-// appendColorFormatted 按源色彩空间校验分量并将标准颜色表达式零分配追加至目标缓冲
-// 入参: dst 目标缓冲, value 颜色模型, part 颜色定义部件, format 文档方言, resolveRef 解析ICC相对URI的回调
-// 返回: []byte 追加后的缓冲, error 颜色、通道数、范围或URI错误
-func appendColorFormatted(dst []byte, value Color, part string, format Format, resolveRef func(string, string) (string, error)) ([]byte, error) {
-	if !finite1(value.Alpha) || value.Alpha < 0 || value.Alpha > 1 {
-		return nil, fmt.Errorf("%w: color alpha", ErrInvalid)
-	}
-	switch value.Space {
-	case ColorSRGB, ColorScRGB:
-		if len(value.Components) != 3 {
-			return nil, fmt.Errorf("%w: RGB channel count", ErrInvalid)
-		}
-	case ColorContext:
-		minimum := 1
-		if format == FormatXPS {
-			minimum = 3
-		}
-		if len(value.Components) < minimum || len(value.Components) > 8 {
-			return nil, fmt.Errorf("%w: ICC color channel count", ErrInvalid)
-		}
-	default:
-		return nil, fmt.Errorf("%w: unknown color space", ErrInvalid)
-	}
-	for _, component := range value.Components {
-		if !finite1(component) {
-			return nil, fmt.Errorf("%w: non-finite color component", ErrInvalid)
-		}
-	}
-	if value.Space == ColorSRGB {
-		var channels [4]uint8
-		channels[0] = uint8(math.Round(value.Alpha * 255))
-		for i, component := range value.Components {
-			if component < 0 || component > 1 {
-				return nil, fmt.Errorf("%w: sRGB component range", ErrInvalid)
-			}
-			channels[i+1] = uint8(math.Round(component * 255))
-		}
-		dst = append(dst, '#')
-		if channels[0] != 0xff {
-			dst = append(dst, hexUpperDigits[channels[0]>>4], hexUpperDigits[channels[0]&15])
-		}
-		dst = append(dst,
-			hexUpperDigits[channels[1]>>4], hexUpperDigits[channels[1]&15],
-			hexUpperDigits[channels[2]>>4], hexUpperDigits[channels[2]&15],
-			hexUpperDigits[channels[3]>>4], hexUpperDigits[channels[3]&15],
-		)
-		return dst, nil
-	}
-	if value.Space == ColorContext {
-		for _, component := range value.Components {
-			if component < 0 || component > 1 {
-				return nil, fmt.Errorf("%w: ICC color component range", ErrInvalid)
-			}
-		}
-		profile, err := resolveRef(part, value.ProfileURI)
-		if err != nil {
-			return nil, err
-		}
-		if !xmlTextValid(profile) {
-			return nil, fmt.Errorf("%w: invalid XML text in Color", ErrInvalid)
-		}
-		dst = append(dst, "ContextColor "...)
-		dst = append(dst, profile...)
-		dst = append(dst, ' ')
-	} else {
-		dst = append(dst, "sc#"...)
-	}
-	dst = appendDecimal(dst, value.Alpha)
-	for _, component := range value.Components {
-		dst = append(dst, ',')
-		dst = appendDecimal(dst, component)
-	}
-	return dst, nil
-}
-
-// validateGlyphTextForWrite 单遍校验已去转义字形文本属性的UTF-8、XML字符及XPS换行约束，并返回是否需前导{}转义
-// 入参: text 纯文本, format 输出方言
-// 返回: bool 是否以左花括号开头需前导{}转义, error 编码、XML字符或换行约束错误
-func validateGlyphTextForWrite(text string, format Format) (bool, error) {
-	if text == "" {
-		return false, nil
-	}
-	needsEscape := text[0] == '{'
-	isXPS := format == FormatXPS
-	for i := 0; i < len(text); {
-		b := text[i]
-		if b < utf8.RuneSelf {
-			if b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
-				return false, fmt.Errorf("%w: invalid XML text", ErrInvalid)
-			}
-			if isXPS && (b == '\r' || b == '\n') && (needsEscape || i > 0) {
-				return false, fmt.Errorf("%w: XPS UnicodeString cannot contain line breaks after its initial character", ErrInvalid)
-			}
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(text[i:])
-		if r == utf8.RuneError && size == 1 {
-			return false, fmt.Errorf("%w: invalid UnicodeString encoding", ErrInvalid)
-		}
-		if r == 0xfffe || r == 0xffff {
-			return false, fmt.Errorf("%w: invalid XML text", ErrInvalid)
-		}
-		i += size
-	}
-	return needsEscape, nil
-}
-
-// validateUnmappedBMPText 校验无显式簇覆盖的合法UTF-8尾部文本不包含需显式簇映射的补充平面码点
-// 入参: text 已校验合法UTF-8的剩余文本
-// 返回: error 含补充平面码点时返回ErrInvalid
-func validateUnmappedBMPText(text string) error {
-	for i := 0; i < len(text); {
-		if text[i] < utf8.RuneSelf {
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(text[i:])
-		if r > 0xffff {
-			return fmt.Errorf("%w: supplementary Unicode character requires an explicit cluster mapping", ErrInvalid)
-		}
-		i += size
-	}
-	return nil
-}
-
-// appendValidatedGlyphIndices 单遍融合校验字形簇与已去转义文本的UTF-16映射并直写Indices属性字节
-// 入参: dst 目标缓冲, values 非空字形簇切片, text 已去转义合法UTF-8文本, depth 所属节点深度, step 工作量计费回调, maxLen 本属性允许最大字节数
-// 返回: []byte 追加后的缓冲, bool 是否包含除分号外的有效内容, error 簇结构、映射、数值或预算错误
-func appendValidatedGlyphIndices(dst []byte, values []GlyphCluster, text string, depth int, step func(int) error, maxLen int64) ([]byte, bool, error) {
-	start := len(dst)
-	remaining := text
-	hasText := text != ""
-	entries := 0
-	hasNonSemicolon := false
-	for i, cluster := range values {
-		if cluster.CodeUnitCount < 1 || len(cluster.Glyphs) == 0 {
-			return nil, false, fmt.Errorf("%w: cluster %d: counts must be positive", ErrInvalid, i)
-		}
-		if !cluster.HasMapping && (cluster.CodeUnitCount != 1 || len(cluster.Glyphs) != 1 || cluster.HasGlyphCount) {
-			return nil, false, fmt.Errorf("%w: cluster %d: missing cluster mapping", ErrInvalid, i)
-		}
-		if !cluster.HasGlyphCount && len(cluster.Glyphs) != 1 {
-			return nil, false, fmt.Errorf("%w: cluster %d: missing explicit glyph count", ErrInvalid, i)
-		}
-		if hasText {
-			scalars := 0
-			for units := cluster.CodeUnitCount; units > 0; {
-				if remaining == "" {
-					return nil, false, fmt.Errorf("%w: cluster %d: exceeds UnicodeString UTF-16 length", ErrInvalid, i)
-				}
-				if remaining[0] < utf8.RuneSelf {
-					units--
-					remaining = remaining[1:]
-					scalars++
-					continue
-				}
-				r, size := utf8.DecodeRuneInString(remaining)
-				width := 1
-				if r > 0xffff {
-					width = 2
-					if !cluster.HasMapping || units < width {
-						return nil, false, fmt.Errorf("%w: cluster %d: surrogate pair requires an unsplit explicit mapping", ErrInvalid, i)
-					}
-				}
-				units -= width
-				remaining = remaining[size:]
-				scalars++
-			}
-			if len(cluster.Glyphs) == 1 && !cluster.Glyphs[0].HasIndex && scalars != 1 {
-				return nil, false, fmt.Errorf("%w: cluster %d: glyph index cannot be inferred", ErrInvalid, i)
-			}
-		}
-		for index, glyph := range cluster.Glyphs {
-			if err := step(depth); err != nil {
-				return nil, false, err
-			}
-			if !glyph.HasIndex && (!hasText || len(cluster.Glyphs) != 1) {
-				return nil, false, fmt.Errorf("%w: cluster %d: glyph index cannot be inferred", ErrInvalid, i)
-			}
-			if glyph.HasAdvanceWidth && (!finite1(glyph.AdvanceWidth) || glyph.AdvanceWidth < 0) || glyph.HasUOffset && !finite1(glyph.UOffset) || glyph.HasVOffset && !finite1(glyph.VOffset) {
-				return nil, false, fmt.Errorf("%w: invalid glyph index metrics", ErrInvalid)
-			}
-			if entries != 0 {
-				dst = append(dst, ';')
-			}
-			entries++
-			if index == 0 && cluster.HasMapping {
-				hasNonSemicolon = true
-				dst = append(dst, '(')
-				dst = strconv.AppendInt(dst, int64(cluster.CodeUnitCount), 10)
-				if cluster.HasGlyphCount {
-					dst = append(dst, ':')
-					dst = strconv.AppendInt(dst, int64(len(cluster.Glyphs)), 10)
-				}
-				dst = append(dst, ')')
-			}
-			if glyph.HasIndex {
-				hasNonSemicolon = true
-				dst = strconv.AppendUint(dst, uint64(glyph.Index), 10)
-			}
-			last := -1
-			if glyph.HasVOffset {
-				last = 2
-			} else if glyph.HasUOffset {
-				last = 1
-			} else if glyph.HasAdvanceWidth {
-				last = 0
-			}
-			if last >= 0 {
-				hasNonSemicolon = true
-				dst = append(dst, ',')
-				if glyph.HasAdvanceWidth {
-					dst = appendNumber(dst, glyph.AdvanceWidth)
-				}
-			}
-			if last >= 1 {
-				dst = append(dst, ',')
-				if glyph.HasUOffset {
-					dst = appendNumber(dst, glyph.UOffset)
-				}
-			}
-			if last >= 2 {
-				dst = append(dst, ',')
-				if glyph.HasVOffset {
-					dst = appendNumber(dst, glyph.VOffset)
-				}
-			}
-			if int64(len(dst)-start) > maxLen {
-				return nil, false, fmt.Errorf("%w: glyph encoding bytes", ErrLimit)
-			}
-		}
-	}
-	if err := validateUnmappedBMPText(remaining); err != nil {
-		return nil, false, err
-	}
-	return dst, hasNonSemicolon, nil
-}
-
-// appendGlyphIndices 将字形簇列表按标准Indices词法零分配追加至目标缓冲
-// 入参: dst 目标缓冲, values 字形簇切片, depth 所属节点深度, step 工作量计费回调, maxLen 本属性允许最大字节数
-// 返回: []byte 追加后的缓冲, error 簇结构、数值或预算错误
-func appendGlyphIndices(dst []byte, values []GlyphCluster, depth int, step func(int) error, maxLen int64) ([]byte, error) {
-	start := len(dst)
-	entries := 0
-	for _, cluster := range values {
-		if cluster.CodeUnitCount < 1 || len(cluster.Glyphs) == 0 || !cluster.HasMapping && (cluster.CodeUnitCount != 1 || len(cluster.Glyphs) != 1 || cluster.HasGlyphCount) || !cluster.HasGlyphCount && len(cluster.Glyphs) != 1 {
-			return nil, fmt.Errorf("%w: glyph cluster structure", ErrInvalid)
-		}
-		for index, glyph := range cluster.Glyphs {
-			if err := step(depth); err != nil {
-				return nil, err
-			}
-			if glyph.HasAdvanceWidth && (!finite1(glyph.AdvanceWidth) || glyph.AdvanceWidth < 0) || glyph.HasUOffset && !finite1(glyph.UOffset) || glyph.HasVOffset && !finite1(glyph.VOffset) {
-				return nil, fmt.Errorf("%w: invalid glyph index metrics", ErrInvalid)
-			}
-			if entries != 0 {
-				dst = append(dst, ';')
-			}
-			entries++
-			if index == 0 && cluster.HasMapping {
-				dst = append(dst, '(')
-				dst = strconv.AppendInt(dst, int64(cluster.CodeUnitCount), 10)
-				if cluster.HasGlyphCount {
-					dst = append(dst, ':')
-					dst = strconv.AppendInt(dst, int64(len(cluster.Glyphs)), 10)
-				}
-				dst = append(dst, ')')
-			}
-			if glyph.HasIndex {
-				dst = strconv.AppendUint(dst, uint64(glyph.Index), 10)
-			}
-			last := -1
-			if glyph.HasVOffset {
-				last = 2
-			} else if glyph.HasUOffset {
-				last = 1
-			} else if glyph.HasAdvanceWidth {
-				last = 0
-			}
-			if last >= 0 {
-				dst = append(dst, ',')
-				if glyph.HasAdvanceWidth {
-					dst = appendNumber(dst, glyph.AdvanceWidth)
-				}
-			}
-			if last >= 1 {
-				dst = append(dst, ',')
-				if glyph.HasUOffset {
-					dst = appendNumber(dst, glyph.UOffset)
-				}
-			}
-			if last >= 2 {
-				dst = append(dst, ',')
-				if glyph.HasVOffset {
-					dst = appendNumber(dst, glyph.VOffset)
-				}
-			}
-			if int64(len(dst)-start) > maxLen {
-				return nil, fmt.Errorf("%w: glyph encoding bytes", ErrLimit)
-			}
-		}
-	}
-	return dst, nil
-}
-
-// appendGeometryFigures 将紧凑绝对几何路径零分配追加至目标缓冲
-// 入参: dst 目标缓冲, values 子路径列表, depth 所属节点深度, step 工作量计费回调, maxLen 本属性允许最大字节数
-// 返回: []byte 追加后的缓冲, error 路径结构、数值或预算错误
-func appendGeometryFigures(dst []byte, values []GeometryFigure, depth int, step func(int) error, maxLen int64) ([]byte, error) {
-	start := len(dst)
-	for figIdx, figure := range values {
-		if err := step(depth); err != nil {
-			return nil, err
-		}
-		if len(figure.Segments) == 0 {
-			return nil, fmt.Errorf("%w: geometry figure requires a segment", ErrInvalid)
-		}
-		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
-			return nil, fmt.Errorf("%w: non-finite geometry StartPoint", ErrInvalid)
-		}
-		if figIdx != 0 {
-			dst = append(dst, ' ')
-		}
-		dst = append(dst, 'M')
-		dst = appendPoint(dst, figure.StartPoint)
-		for _, segment := range figure.Segments {
-			if err := step(depth); err != nil {
-				return nil, err
-			}
-			if !finite2(segment.Point.X, segment.Point.Y) {
-				return nil, fmt.Errorf("%w: non-finite geometry point", ErrInvalid)
-			}
-			switch segment.Kind {
-			case GeometryLine:
-				dst = append(dst, " L"...)
-			case GeometryCubic:
-				if !finite4(segment.Control1.X, segment.Control1.Y, segment.Control2.X, segment.Control2.Y) {
-					return nil, fmt.Errorf("%w: non-finite geometry control point", ErrInvalid)
-				}
-				dst = append(dst, " C"...)
-				dst = appendPoint(dst, segment.Control1)
-				dst = append(dst, ' ')
-				dst = appendPoint(dst, segment.Control2)
-				dst = append(dst, ' ')
-			case GeometryQuadratic:
-				if !finite2(segment.Control1.X, segment.Control1.Y) {
-					return nil, fmt.Errorf("%w: non-finite geometry control point", ErrInvalid)
-				}
-				dst = append(dst, " Q"...)
-				dst = appendPoint(dst, segment.Control1)
-				dst = append(dst, ' ')
-			case GeometryArc:
-				if !finite3(segment.RadiusX, segment.RadiusY, segment.RotationAngle) || segment.RadiusX < 0 || segment.RadiusY < 0 {
-					return nil, fmt.Errorf("%w: invalid geometry arc parameters", ErrInvalid)
-				}
-				dst = append(dst, " A"...)
-				dst = appendNumber(dst, segment.RadiusX)
-				dst = append(dst, ',')
-				dst = appendNumber(dst, segment.RadiusY)
-				dst = append(dst, ' ')
-				dst = appendNumber(dst, segment.RotationAngle)
-				dst = append(dst, ' ')
-				if segment.IsLargeArc {
-					dst = append(dst, '1')
-				} else {
-					dst = append(dst, '0')
-				}
-				dst = append(dst, ' ')
-				if segment.SweepClockwise {
-					dst = append(dst, '1')
-				} else {
-					dst = append(dst, '0')
-				}
-				dst = append(dst, ' ')
-			default:
-				return nil, fmt.Errorf("%w: unknown geometry segment", ErrInvalid)
-			}
-			dst = appendPoint(dst, segment.Point)
-			if int64(len(dst)-start) > maxLen {
-				return nil, fmt.Errorf("%w: geometry encoding bytes", ErrLimit)
-			}
-		}
-		if figure.IsClosed {
-			dst = append(dst, " Z"...)
-		}
-	}
-	return dst, nil
-}
-
-// bytesAllSemicolon 判断字节切片是否全部由分号组成（包含空切片）
-// 入参: data 待检查字节切片
-// 返回: bool 是否全为分号
-func bytesAllSemicolon(data []byte) bool {
-	for _, b := range data {
-		if b != ';' {
-			return false
-		}
-	}
-	return true
-}
-
-// encodeNumber 输出无多余精度损失的标准实数，将负零规范为零以适配无符号类型
-// 入参: value 有限数值
-// 返回: string 十进制实数
-func encodeNumber(value float64) string {
-	if value == 0 {
-		return "0"
-	}
-	return strconv.FormatFloat(value, 'g', -1, 64)
-}
-
-// encodePoint 输出标准点坐标
-// 入参: value 二维点
-// 返回: string 逗号分隔坐标
-func encodePoint(value Point) string {
-	var buf [64]byte
-	return string(appendPoint(buf[:0], value))
-}
-
-// encodeRect 输出标准矩形坐标
-// 入参: value 矩形
-// 返回: string 逗号分隔矩形
-func encodeRect(value Rect) string {
-	var buf [128]byte
-	return string(appendRect(buf[:0], value))
-}
-
-// encodeMatrix 输出标准仿射矩阵
-// 入参: value 矩阵
-// 返回: string 逗号分隔六个系数
-func encodeMatrix(value Matrix) string {
-	var buf [192]byte
-	return string(appendMatrix(buf[:0], value))
-}
-
 // color 按源色彩空间编码颜色分量，sRGB分量校验[0,1]后四舍五入量化为8位，其余保留浮点精度
 // 入参: value 源颜色, part 颜色的定义部件
 // 返回: string 标准颜色表达式, error 颜色、URI或表示范围错误
@@ -5086,167 +5601,6 @@ func (p *pageEncoder) geometrySegment(value GeometrySegment, depth int) (*xmlEle
 	return node, nil
 }
 
-// writeEntryHeader 保留可传递的条目元数据，移除旧ZIP64字段，重压缩时不追加时间戳或沿用压缩级别标志
-// 入参: file 原始条目, compression 输出压缩方式
-// 返回: zip.FileHeader 独立条目头, error 扩展字段结构错误
-func writeEntryHeader(file *zip.File, compression Compression) (zip.FileHeader, error) {
-	header := file.FileHeader
-	if err := validateZIPMetadata(len(header.Name), len(header.Extra), len(header.Comment)); err != nil {
-		return zip.FileHeader{}, &PartError{Part: file.Name, Err: err}
-	}
-	header.Extra = nil
-	hasTimestamp := false
-	for extra := file.Extra; len(extra) != 0; {
-		if len(extra) < 4 {
-			return zip.FileHeader{}, fmt.Errorf("%w: ZIP entry %s has truncated extra field", ErrInvalid, file.Name)
-		}
-		length := 4 + int(binary.LittleEndian.Uint16(extra[2:4]))
-		if length > len(extra) {
-			return zip.FileHeader{}, fmt.Errorf("%w: ZIP entry %s has truncated extra data", ErrInvalid, file.Name)
-		}
-		tag := binary.LittleEndian.Uint16(extra[:2])
-		if tag == 0x5455 {
-			hasTimestamp = true
-		}
-		if tag != 1 {
-			header.Extra = append(header.Extra, extra[:length]...)
-		}
-		extra = extra[length:]
-	}
-	if compression == CompressionStore || compression == CompressionDeflate {
-		header.Modified = time.Time{}
-		header.Flags &^= 6
-	} else if hasTimestamp {
-		header.Modified = time.Time{}
-	}
-	return header, nil
-}
-
-// copyWriteEntry 保留原始压缩载荷，同时使ZIP64记录适应新的容器偏移
-// 入参: archive 输出ZIP, file 输入条目, buffer 复用缓冲区
-// 返回: error 读取或输出错误
-func copyWriteEntry(archive zipEntryWriter, file *zip.File, buffer []byte) error {
-	header, err := writeEntryHeader(file, CompressionOriginal)
-	if err != nil {
-		return err
-	}
-	input, err := file.OpenRaw()
-	if err != nil {
-		return err
-	}
-	output, err := archive.CreateRaw(&header)
-	if err != nil {
-		return err
-	}
-	_, err = io.CopyBuffer(output, input, buffer)
-	return err
-}
-
-// validateWriteEntry 在任何输出前完整检查物理条目，不依赖曾读取的固定布局页面或中央目录声明尺寸
-// 入参: file ZIP条目, buffer 复用缓冲区, ctx 取消Context
-// 返回: error 解压、CRC、尺寸或取消错误
-func validateWriteEntry(file *zip.File, buffer []byte, ctx context.Context) error {
-	reader, err := file.Open()
-	if err != nil {
-		return fmt.Errorf("%w: ZIP entry %s: %w", ErrInvalid, file.Name, err)
-	}
-	var count uint64
-	for {
-		if err := checkContext(ctx); err != nil {
-			_ = reader.Close()
-			return err
-		}
-		n, err := reader.Read(buffer)
-		if uint64(n) > file.UncompressedSize64-count {
-			_ = reader.Close()
-			return fmt.Errorf("%w: ZIP entry %s exceeds declared size", ErrInvalid, file.Name)
-		}
-		count += uint64(n)
-		if err != nil {
-			closeErr := reader.Close()
-			if err != io.EOF {
-				return fmt.Errorf("%w: ZIP entry %s: %w", ErrInvalid, file.Name, err)
-			}
-			if closeErr != nil || count != file.UncompressedSize64 {
-				return fmt.Errorf("%w: ZIP entry %s size or close", ErrInvalid, file.Name)
-			}
-			return nil
-		}
-		if n == 0 {
-			_ = reader.Close()
-			return fmt.Errorf("%w: ZIP entry %s: %w", ErrInvalid, file.Name, io.ErrNoProgress)
-		}
-	}
-}
-
-// isPrecompressedMediaExt 判断文件扩展名是否属于不可再压缩的已压缩图像媒体格式
-// 入参: ext 不含前导点的扩展名
-// 返回: bool 是否为已压缩媒体扩展名
-func isPrecompressedMediaExt(ext string) bool {
-	return strings.EqualFold(ext, "jpg") || strings.EqualFold(ext, "jpeg") || strings.EqualFold(ext, "png") || strings.EqualFold(ext, "wdp") || strings.EqualFold(ext, "jxr") || strings.EqualFold(ext, "hdp") || strings.EqualFold(ext, "hdphoto")
-}
-
-// isPrecompressedMediaEntry 判断ZIP条目名称（含OPC交错分片路径）是否对应已压缩图像媒体
-// 入参: name ZIP物理条目路径
-// 返回: bool 是否应直接采用Store存储
-func isPrecompressedMediaEntry(name string) bool {
-	if strings.HasSuffix(name, ".piece") {
-		if idx := strings.LastIndex(name, "/["); idx > 0 {
-			tail := name[idx+2 : len(name)-len(".piece")]
-			tail = strings.TrimSuffix(tail, ".last")
-			if len(tail) > 1 && tail[len(tail)-1] == ']' {
-				digits := tail[:len(tail)-1]
-				allDigit := true
-				for i := range len(digits) {
-					if digits[i] < '0' || digits[i] > '9' {
-						allDigit = false
-						break
-					}
-				}
-				if allDigit {
-					name = name[:idx]
-				}
-			}
-		}
-	}
-	if slash := strings.LastIndexByte(name, '/'); slash >= 0 {
-		name = name[slash+1:]
-	}
-	dot := strings.LastIndexByte(name, '.')
-	if dot < 0 || dot == len(name)-1 {
-		return false
-	}
-	return isPrecompressedMediaExt(name[dot+1:])
-}
-
-// rewriteEntry 重写单个物理条目的压缩封装，不拼接交错部件或修改内容字节
-// 入参: archive 输出ZIP, file 输入条目, compression 压缩方式, buffer 复用缓冲区, ctx 取消Context
-// 返回: error 读取、取消或输出错误
-func rewriteEntry(archive zipEntryWriter, file *zip.File, compression Compression, buffer []byte, ctx context.Context) error {
-	header, err := writeEntryHeader(file, compression)
-	if err != nil {
-		return err
-	}
-	header.Method = zip.Store
-	if compression == CompressionDeflate && !isPrecompressedMediaEntry(file.Name) {
-		header.Method = zip.Deflate
-	}
-	writer, err := archive.CreateHeader(&header)
-	if err != nil {
-		return err
-	}
-	reader, err := file.Open()
-	if err != nil {
-		return err
-	}
-	readErr := writeCompressionInput(writer, reader, buffer, ctx)
-	closeErr := reader.Close()
-	if readErr != nil {
-		return readErr
-	}
-	return closeErr
-}
-
 // interleavePriorities 计算交错写出优先级，将流式前置元数据、签名、票据及文档目录部件置于普通部件之前
 // 入参: ctx 取消Context
 // 返回: map[string]int 优先级, error 部件类型、票据引用或取消错误
@@ -5343,118 +5697,6 @@ func (r *Reader) interleavePriorities(ctx context.Context) (map[string]int, erro
 func (b *compressionBuffer) reset(limit int) {
 	b.Buffer.Reset()
 	b.limit = limit
-}
-
-// optimizeWriteEntry 尝试最佳级别Deflate，仅在压缩载荷更小且未超缓冲上限时替换原载荷，已压缩媒体直接Store存储
-// 入参: archive 输出ZIP, file 输入条目, buffer 读取缓冲区, ctx 取消Context, compressor 本次写出独占的压缩器, candidate 本次写出复用的候选缓冲
-// 返回: error 读取、取消或写出错误
-func optimizeWriteEntry(archive zipEntryWriter, file *zip.File, buffer []byte, ctx context.Context, compressor *gfxgo.FlateWriter, candidate *compressionBuffer) error {
-	if isPrecompressedMediaEntry(file.Name) {
-		if file.Method == zip.Store {
-			return copyWriteEntry(archive, file, buffer)
-		}
-		return rewriteEntry(archive, file, CompressionStore, buffer, ctx)
-	}
-	limit := compressionBufferLimit
-	if file.CompressedSize64 < uint64(limit) {
-		limit = int(file.CompressedSize64)
-	}
-	if limit == 0 {
-		return copyWriteEntry(archive, file, buffer)
-	}
-	candidate.reset(limit)
-	compressor.Reset(candidate)
-	input, err := file.Open()
-	if err != nil {
-		_ = compressor.Close()
-		return err
-	}
-	copyErr := writeCompressionInput(compressor, input, buffer, ctx)
-	closeInputErr := input.Close()
-	closeOutputErr := compressor.Close()
-	if closeInputErr != nil {
-		return closeInputErr
-	}
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	if copyErr != nil && !errors.Is(copyErr, errCompressionBuffer) {
-		return copyErr
-	}
-	if closeOutputErr != nil && !errors.Is(closeOutputErr, errCompressionBuffer) {
-		return closeOutputErr
-	}
-	if copyErr != nil || closeOutputErr != nil || uint64(candidate.Len()) >= file.CompressedSize64 {
-		return copyWriteEntry(archive, file, buffer)
-	}
-	header, err := writeEntryHeader(file, CompressionOriginal)
-	if err != nil {
-		return err
-	}
-	header.Method = zip.Deflate
-	header.Flags &^= 0xe
-	header.ReaderVersion = 20
-	header.CreatorVersion = header.CreatorVersion&0xff00 | 20
-	header.CompressedSize, header.CompressedSize64 = uint32(candidate.Len()), uint64(candidate.Len())
-	output, err := archive.CreateRaw(&header)
-	if err != nil {
-		return err
-	}
-	_, err = io.CopyBuffer(output, bytes.NewReader(candidate.Bytes()), buffer)
-	return err
-}
-
-// writeCompressionInput 逐块读取部件并检查取消，不让压缩器接管输入或输出的生命周期
-// 入参: output 压缩器, input 部件流, buffer 复用缓冲区, ctx 取消Context
-// 返回: error 读取、短写、取消或压缩错误
-func writeCompressionInput(output io.Writer, input io.Reader, buffer []byte, ctx context.Context) error {
-	for {
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
-		n, readErr := input.Read(buffer)
-		if n != 0 {
-			written, err := output.Write(buffer[:n])
-			if err != nil {
-				return err
-			}
-			if written != n {
-				return io.ErrShortWrite
-			}
-		}
-		if readErr != nil {
-			if readErr == io.EOF {
-				return nil
-			}
-			return readErr
-		}
-		if n == 0 {
-			return io.ErrNoProgress
-		}
-	}
-}
-
-// writeCompressionBytes 分块直写内存字节切片并检查取消，免去bytes.Reader与拷贝缓冲中转
-// 入参: output 目标写入器, data 待写字节切片, chunk 分块检查取消的字节步长, ctx 取消Context
-// 返回: error 短写、取消或写入错误
-func writeCompressionBytes(output io.Writer, data []byte, chunk int, ctx context.Context) error {
-	if chunk <= 0 {
-		chunk = 32 << 10
-	}
-	for start := 0; start < len(data); start += chunk {
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
-		part := data[start:min(start+chunk, len(data))]
-		written, err := output.Write(part)
-		if err != nil {
-			return err
-		}
-		if written != len(part) {
-			return io.ErrShortWrite
-		}
-	}
-	return nil
 }
 
 // writeInterleaved 校验输入与分片计划后按有界窗口交错写出分片，复用首条目元数据与首片增长提示
@@ -5659,34 +5901,6 @@ func (r *Reader) interleavePlan(ctx context.Context, options WriteOptions) ([]*i
 	return plan, checkContext(ctx)
 }
 
-// interleavePieceHeader 为新分片构造名称，增长提示只保留在首片，不沿用旧尺寸和压缩标志
-// 入参: part 部件状态, index 分片编号, last 是否末片
-// 返回: zip.FileHeader 独立分片头
-func interleavePieceHeader(part *interleavePart, index int, last bool) zip.FileHeader {
-	header := part.header
-	header.Name += "/[" + strconv.Itoa(index) + "]"
-	if last {
-		header.Name += ".last"
-	}
-	header.Name += ".piece"
-	if index != 0 {
-		header.Extra = nil
-		for extra := part.header.Extra; len(extra) != 0; {
-			size := int(binary.LittleEndian.Uint16(extra[2:4])) + 4
-			if binary.LittleEndian.Uint16(extra) != 0xa220 {
-				header.Extra = append(header.Extra, extra[:size]...)
-			}
-			extra = extra[size:]
-		}
-	}
-	header.Flags &^= 0xe
-	header.ReaderVersion = 20
-	header.CreatorVersion = header.CreatorVersion&0xff00 | 20
-	header.CompressedSize, header.UncompressedSize = 0, 0
-	header.CompressedSize64, header.UncompressedSize64, header.CRC32 = 0, 0, 0
-	return header
-}
-
 // writeMemory 写出内存包，保留未修改条目的元数据与分片，Original沿用导入压缩方法且新条目采用Deflate
 // 入参: ctx 取消Context, output 输出流, options 已校验的写出选项
 // 返回: int64 实际写出字节数, error 取消、压缩或输出错误
@@ -5762,220 +5976,6 @@ func (p *packageReader) memoryItems(key string) []packageItem {
 		header.Name = strings.TrimPrefix(p.names[key], "/")
 	}
 	return []packageItem{{header: header, end: len(data)}}
-}
-
-// acquireWriteCopyBuf 从对象池借用32KiB写入拷贝缓冲区句柄
-// 返回: *[]byte 长度为32KiB的字节切片句柄
-func acquireWriteCopyBuf() *[]byte {
-	if pooled := writeCopyBufPool.Get(); pooled != nil {
-		return pooled.(*[]byte)
-	}
-	buf := make([]byte, 32<<10)
-	return &buf
-}
-
-// releaseWriteCopyBuf 将32KiB写入拷贝缓冲区安全归还对象池
-// 入参: holder 缓冲区句柄，nil时忽略
-func releaseWriteCopyBuf(holder *[]byte) {
-	if holder == nil || len(*holder) != 32<<10 {
-		return
-	}
-	writeCopyBufPool.Put(holder)
-}
-
-// newZIPMetadataWriter 为包输出建立元数据校验入口并注册池化高速DEFLATE压缩器，不接管输出流生命周期
-// 入参: output 输出流, ctx 取消Context
-// 返回: *zipMetadataWriter 使用池化高速压缩和标准库目录生成的写出器
-func newZIPMetadataWriter(output io.Writer, ctx context.Context) *zipMetadataWriter {
-	zw := zip.NewWriter(output)
-	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
-		return acquireZIPFlateWriter(out), nil
-	})
-	return &zipMetadataWriter{Writer: zw, context: ctx}
-}
-
-// writeZIPStoreRawEntry 使用已知IEEE CRC32以无压缩Store方式通过CreateRaw写入ZIP条目，保持时间戳和UTF-8标志一致
-// 入参: ctx 已规范化取消Context, archive 输出ZIP写入器, header 目标条目头, data 载荷字节, crc 已计算的IEEE CRC32, buffer 复制缓冲区
-// 返回: error 取消或ZIP写出错误
-func writeZIPStoreRawEntry(ctx context.Context, archive zipEntryWriter, header zip.FileHeader, data []byte, crc uint32, buffer []byte) error {
-	header.Method = zip.Store
-	header.CRC32 = crc
-	header.UncompressedSize64, header.CompressedSize64 = uint64(len(data)), uint64(len(data))
-	header.UncompressedSize, header.CompressedSize = 0, 0
-	if header.UncompressedSize64 < uint64(^uint32(0)) {
-		header.UncompressedSize, header.CompressedSize = uint32(len(data)), uint32(len(data))
-	}
-	header.Flags &^= 0xe
-	header.ReaderVersion, header.CreatorVersion = 20, header.CreatorVersion&0xff00|20
-	prepareRawZIPHeader(&header)
-	writer, err := archive.CreateRaw(&header)
-	if err != nil {
-		return err
-	}
-	return writeCompressionBytes(writer, data, len(buffer), ctx)
-}
-
-// writeZIPBufferEntry 将内存载荷按指定压缩策略写入单个ZIP条目，支持Store、Deflate与无损Optimize模式，已压缩媒体直接Store存储
-// 入参: ctx 已规范化取消Context, archive 输出ZIP写入器, header 目标条目头, data 未压缩载荷字节, compression 压缩策略, optimizer Optimize模式复用压缩器, candidate Optimize模式复用候选缓冲, buffer 复制缓冲区
-// 返回: error 压缩、取消或ZIP写出错误
-func writeZIPBufferEntry(ctx context.Context, archive zipEntryWriter, header zip.FileHeader, data []byte, compression Compression, optimizer *gfxgo.FlateWriter, candidate *compressionBuffer, buffer []byte) error {
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	if (compression == CompressionDeflate || compression == CompressionOptimize) && isPrecompressedMediaEntry(header.Name) {
-		compression = CompressionStore
-	}
-	if compression == CompressionStore {
-		header.Method = zip.Store
-	} else if compression == CompressionDeflate {
-		header.Method = zip.Deflate
-	}
-	if compression == CompressionOptimize {
-		limit := min(len(data), compressionBufferLimit)
-		candidate.reset(limit)
-		optimizer.Reset(candidate)
-		copyErr := writeCompressionBytes(optimizer, data, len(buffer), ctx)
-		closeErr := optimizer.Close()
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
-		if copyErr != nil && !errors.Is(copyErr, errCompressionBuffer) {
-			return copyErr
-		}
-		if closeErr != nil && !errors.Is(closeErr, errCompressionBuffer) {
-			return closeErr
-		}
-		crc, err := zipChunkedCRC32(ctx, data, len(buffer))
-		if err != nil {
-			return err
-		}
-		header.Method = zip.Store
-		payload := data
-		if copyErr == nil && closeErr == nil && candidate.Len() < len(data) {
-			header.Method = zip.Deflate
-			payload = candidate.Bytes()
-		}
-		header.CRC32 = crc
-		header.UncompressedSize64 = uint64(len(data))
-		header.CompressedSize64 = uint64(len(payload))
-		header.UncompressedSize, header.CompressedSize = 0, 0
-		if header.UncompressedSize64 < uint64(^uint32(0)) && header.CompressedSize64 < uint64(^uint32(0)) {
-			header.UncompressedSize = uint32(len(data))
-			header.CompressedSize = uint32(len(payload))
-		}
-		header.Flags &^= 0xe
-		header.ReaderVersion, header.CreatorVersion = 20, header.CreatorVersion&0xff00|20
-		prepareRawZIPHeader(&header)
-		writer, err := archive.CreateRaw(&header)
-		if err != nil {
-			return err
-		}
-		return writeCompressionBytes(writer, payload, len(buffer), ctx)
-	}
-	if header.Method == zip.Store && (compression == CompressionStore || header.Modified.IsZero()) {
-		crc, err := zipChunkedCRC32(ctx, data, len(buffer))
-		if err != nil {
-			return err
-		}
-		return writeZIPStoreRawEntry(ctx, archive, header, data, crc, buffer)
-	}
-	writer, err := archive.CreateHeader(&header)
-	if err != nil {
-		return err
-	}
-	return writeCompressionBytes(writer, data, len(buffer), ctx)
-}
-
-// prepareRawZIPHeader 在CreateRaw前按PKWARE与Go archive/zip规则补齐DOS时间、0x5455扩展时间戳及UTF-8标志位
-// 入参: header 待写出的ZIP条目头指针
-func prepareRawZIPHeader(header *zip.FileHeader) {
-	if !header.NonUTF8 && (zipNeedsUTF8(header.Name) || zipNeedsUTF8(header.Comment)) {
-		header.Flags |= 0x800
-	}
-	if header.Modified.IsZero() {
-		return
-	}
-	if header.ModifiedDate == 0 && header.ModifiedTime == 0 {
-		t := header.Modified
-		year := t.Year()
-		if year < 1980 {
-			header.ModifiedDate = uint16(1<<5 | 1)
-			header.ModifiedTime = 0
-		} else if year > 2107 {
-			header.ModifiedDate = uint16((2107-1980)<<9 | 12<<5 | 31)
-			header.ModifiedTime = uint16(23<<11 | 59<<5 | 29)
-		} else {
-			header.ModifiedDate = uint16((year-1980)<<9 | int(t.Month())<<5 | t.Day())
-			header.ModifiedTime = uint16(t.Hour()<<11 | t.Minute()<<5 | t.Second()/2)
-		}
-	}
-	if zipExtraHasTag(header.Extra, 0x5455) {
-		return
-	}
-	unix := header.Modified.Unix()
-	if unix < math.MinInt32 || unix > math.MaxInt32 {
-		return
-	}
-	extra := make([]byte, len(header.Extra), len(header.Extra)+9)
-	copy(extra, header.Extra)
-	extra = binary.LittleEndian.AppendUint16(extra, 0x5455)
-	extra = binary.LittleEndian.AppendUint16(extra, 5)
-	extra = append(extra, 1)
-	extra = binary.LittleEndian.AppendUint32(extra, uint32(int32(unix)))
-	header.Extra = extra
-}
-
-// zipNeedsUTF8 判断字符串是否为包含非ASCII字节的合法UTF-8序列，用于设置ZIP通用标志位Bit 11
-// 入参: text 待检查文件名或注释
-// 返回: bool 是否需要置位UTF-8标志
-func zipNeedsUTF8(text string) bool {
-	if !utf8.ValidString(text) {
-		return false
-	}
-	for i := range len(text) {
-		if text[i] >= 0x80 {
-			return true
-		}
-	}
-	return false
-}
-
-// zipExtraHasTag 检查ZIP扩展字段缓冲区中是否已存在指定标识块，避免重复追加时间戳等扩展记录
-// 入参: extra 原始扩展字段字节, target 目标两字节扩展块标识
-// 返回: bool 是否已包含目标标识块
-func zipExtraHasTag(extra []byte, target uint16) bool {
-	for len(extra) >= 4 {
-		tag := binary.LittleEndian.Uint16(extra[:2])
-		size := int(binary.LittleEndian.Uint16(extra[2:4]))
-		if 4+size > len(extra) {
-			return false
-		}
-		if tag == target {
-			return true
-		}
-		extra = extra[4+size:]
-	}
-	return false
-}
-
-// zipChunkedCRC32 分块计算内存载荷的IEEE CRC32并在块间响应取消信号
-// 入参: ctx 取消Context, data 待校验字节, chunk 单块大小
-// 返回: uint32 CRC32校验值, error 取消错误
-func zipChunkedCRC32(ctx context.Context, data []byte, chunk int) (uint32, error) {
-	checksum := crc32.NewIEEE()
-	for start := 0; start < len(data); start += chunk {
-		if err := checkContext(ctx); err != nil {
-			return 0, err
-		}
-		_, _ = checksum.Write(data[start:min(start+chunk, len(data))])
-	}
-	return checksum.Sum32(), nil
-}
-
-// newPartNameRegistry 创建空OPC部件名称与派生路径冲突登记表
-// 返回: partNameRegistry 初始化完成的登记表
-func newPartNameRegistry() partNameRegistry {
-	return partNameRegistry{names: make(map[string]bool), parents: make(map[string]int)}
 }
 
 // init 惰性初始化零值登记表的底层映射

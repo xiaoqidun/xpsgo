@@ -181,505 +181,6 @@ func NewPackage(format Format, options *PackageOptions) (*Package, error) {
 	return p, nil
 }
 
-// Format 返回可编辑包的方言
-// 返回: Format 文档方言
-func (p *Package) Format() Format {
-	if p == nil {
-		return FormatUnknown
-	}
-	return p.format
-}
-
-// DocumentCount 返回当前文档数量
-// 返回: int 文档数量
-func (p *Package) DocumentCount() int {
-	if p == nil {
-		return 0
-	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return len(p.documents)
-}
-
-// PageCount 返回当前页面总数
-// 返回: int 页面数量
-func (p *Package) PageCount() int {
-	if p == nil {
-		return 0
-	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.pageCount
-}
-
-// Document 返回独立的文档和页面索引
-// 入参: docIndex 从零开始的文档序号
-// 返回: Document 索引副本, error 序号错误
-func (p *Package) Document(docIndex int) (Document, error) {
-	if err := p.lock(); err != nil {
-		return Document{}, err
-	}
-	defer p.mu.Unlock()
-	if docIndex < 0 || docIndex >= len(p.documents) {
-		return Document{}, fmt.Errorf("%w: document index", ErrInvalid)
-	}
-	value := p.documents[docIndex]
-	value.Pages = slices.Clone(value.Pages)
-	for index := range value.Pages {
-		value.Pages[index].LinkTargets = slices.Clone(value.Pages[index].LinkTargets)
-	}
-	return value, nil
-}
-
-// AddDocument 新增固定文档，部件名为空时分配标准目录中的唯一名称，不创建空白页面
-// 入参: part 文档部件URI，空值自动分配
-// 返回: int 新文档序号, error 名称冲突或资源错误
-func (p *Package) AddDocument(part string) (int, error) {
-	if err := p.lock(); err != nil {
-		return 0, err
-	}
-	defer p.mu.Unlock()
-	return p.addDocumentLocked(part)
-}
-
-// AddPage 将类型化页面加入默认首文档，包尚无文档时自动创建首文档并在失败时回滚
-// 入参: ctx 取消Context，nil采用Background, page 页面模型，Part为空时自动分配
-// 返回: int 新页面在首文档内的序号, error 模型、名称、编码、取消或资源错误
-func (p *Package) AddPage(ctx context.Context, page *Page) (int, error) {
-	ctx = normalizeContext(ctx)
-	if err := p.lock(); err != nil {
-		return 0, err
-	}
-	defer p.mu.Unlock()
-	if err := checkContext(ctx); err != nil {
-		return 0, err
-	}
-	if page == nil {
-		return 0, fmt.Errorf("%w: document index or page", ErrInvalid)
-	}
-	if len(p.documents) != 0 {
-		return p.addPageLocked(ctx, 0, page)
-	}
-	q := p.storyCopy()
-	if _, err := q.addDocumentLocked(""); err != nil {
-		return 0, err
-	}
-	index, err := q.addPageLocked(ctx, 0, page)
-	if err != nil {
-		return 0, err
-	}
-	p.commitStory(q)
-	return index, nil
-}
-
-// AddPageTo 将类型化页面编码后加入指定文档，不修改调用方模型，资源可在写出前补齐
-// 入参: ctx 取消Context，nil采用Background, docIndex 文档序号, page 页面模型，Part为空时自动分配
-// 返回: int 新页面在文档内的序号, error 模型、名称、编码、取消或资源错误
-func (p *Package) AddPageTo(ctx context.Context, docIndex int, page *Page) (int, error) {
-	ctx = normalizeContext(ctx)
-	if err := p.lock(); err != nil {
-		return 0, err
-	}
-	defer p.mu.Unlock()
-	return p.addPageLocked(ctx, docIndex, page)
-}
-
-// AddFont 校验字体嵌入许可后按唯一GUID路径混淆存入包中，禁止嵌入的字体返回ErrRestricted
-// 入参: data 原始OpenType或TrueType字体字节
-// 返回: string 混淆字体的包根URI, error 字体格式、许可、名称或资源错误
-func (p *Package) AddFont(data []byte) (string, error) {
-	return p.AddFontWithOptions(context.Background(), data, nil)
-}
-
-// AddFontWithOptions 按指定选项校验许可、可选单面提取、去重与混淆嵌入字体，整份TTC/OTC集合返回带#index的FontUri
-// 入参: ctx 取消Context，nil采用Background, data 原始OpenType/TrueType或TTC/OTC字体字节, options 嵌入选项，nil默认混淆
-// 返回: string 字体部件URI，保留集合封装时附加#index片段, error 字体格式、许可、索引、取消或资源错误
-func (p *Package) AddFontWithOptions(ctx context.Context, data []byte, options *AddFontOptions) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	obfuscate := true
-	deduplicate := false
-	collectionIndex := 0
-	extractFace := false
-	if options != nil {
-		if options.Obfuscate != nil {
-			obfuscate = *options.Obfuscate
-		}
-		deduplicate = options.Deduplicate
-		collectionIndex = options.CollectionIndex
-		extractFace = options.ExtractCollectionFace
-	}
-	isCollection, isCFF, err := validateEmbeddedFontDataWithPolicy(ctx, data, p.limits.MaxPartBytes, obfuscate, collectionIndex, extractFace)
-	if err != nil {
-		return "", err
-	}
-	if isCollection && extractFace {
-		extracted, faceCFF, extractErr := extractCollectionFaceSFNT(ctx, data, uint32(collectionIndex), p.limits.MaxPartBytes)
-		if extractErr != nil {
-			return "", extractErr
-		}
-		data = extracted
-		isCollection = false
-		isCFF = faceCFF
-	}
-	media, pattern := embeddedFontMediaAndPattern(obfuscate, isCollection, isCFF)
-	if deduplicate {
-		if existing, found := p.findDuplicateFontLocked(data, media, obfuscate); found {
-			if isCollection {
-				return fmt.Sprintf("%s#%d", existing, collectionIndex), nil
-			}
-			return existing, nil
-		}
-	}
-	var part string
-	if obfuscate {
-		part, err = allocateObfuscatedFontPart(p.available)
-	} else {
-		part, err = p.newName(pattern, ctx)
-	}
-	if err != nil {
-		return "", err
-	}
-	payload := data
-	if obfuscate {
-		payload, err = ObfuscateFont(part, data)
-		if err != nil {
-			return "", err
-		}
-	}
-	if err := p.editable(part); err != nil {
-		return "", err
-	}
-	if err := p.storePart(part, media, payload, false); err != nil {
-		return "", err
-	}
-	p.commitName(pattern, part)
-	if isCollection {
-		return fmt.Sprintf("%s#%d", part, collectionIndex), nil
-	}
-	return part, nil
-}
-
-// AddImage 按魔数识别PNG、JPEG、TIFF或JPEG XR图像并分配唯一路径存入包中
-// 入参: data 原始图像字节
-// 返回: string 图像部件的包根URI, error 格式、预算或名称冲突错误
-func (p *Package) AddImage(data []byte) (string, error) {
-	return p.AddImageWithOptions(context.Background(), data, nil)
-}
-
-// AddImageWithOptions 按魔数识别图像并支持内容去重后存入包中
-// 入参: ctx 取消Context，nil采用Background, data 原始图像字节, options 嵌入选项，nil禁用去重
-// 返回: string 图像部件的包根URI, error 格式、预算、取消或名称冲突错误
-func (p *Package) AddImageWithOptions(ctx context.Context, data []byte, options *AddImageOptions) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	if len(data) == 0 {
-		return "", fmt.Errorf("%w: empty image data", ErrInvalid)
-	}
-	media, ext, err := detectImageFormat(data)
-	if err != nil {
-		return "", err
-	}
-	return p.storeDeduplicatedResourceLocked(ctx, "/Resources/Images/%d."+ext, media, data, options != nil && options.Deduplicate)
-}
-
-// AddGoImage 将Go标准图像按指定格式、质量、分辨率与ICC配置编码并嵌入包中，支持内容去重
-// 入参: ctx 取消Context，nil采用Background, img 标准Go图像, options 编码与去重选项，nil自动选择格式
-// 返回: string 图像部件的包根URI, error 编码、许可、预算或取消错误
-func (p *Package) AddGoImage(ctx context.Context, img image.Image, options *ImageEncodeOptions) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	data, media, ext, err := encodeGoImageWithLimits(ctx, img, options, p.limits.MaxPartBytes, p.maxImagePixels)
-	if err != nil {
-		return "", err
-	}
-	return p.storeDeduplicatedResourceLocked(ctx, "/Resources/Images/%d."+ext, media, data, options != nil && options.Deduplicate)
-}
-
-// AddImageFromRows 通过逐行流式回调对接jxrgo.EncodeRows编码为JPEG XR图像并嵌入包中
-// 入参: ctx 取消Context，nil采用Background, info JPEG XR图像头信息, read 按行读取回调, options JPEG XR编码选项，nil采用默认值
-// 返回: string 图像部件的包根URI, error 编码、预算或取消错误
-func (p *Package) AddImageFromRows(ctx context.Context, info jxrgo.Info, read jxrgo.RasterRowReader, options *jxrgo.EncodeOptions) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if read == nil {
-		return "", fmt.Errorf("%w: missing row reader", ErrInvalid)
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	if err := validateImageRowsInfoLimits(info, p.maxImagePixels); err != nil {
-		return "", err
-	}
-	var cfg jxrgo.EncodeOptions
-	if options != nil {
-		cfg = *options
-	}
-	if cfg.MaxOutputBytes == 0 || cfg.MaxOutputBytes > uint64(p.limits.MaxPartBytes) {
-		cfg.MaxOutputBytes = uint64(p.limits.MaxPartBytes)
-	}
-	if cfg.Limits.MaxPixels == 0 || cfg.Limits.MaxPixels > p.maxImagePixels {
-		cfg.Limits.MaxPixels = p.maxImagePixels
-	}
-	var buf bytes.Buffer
-	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
-	if err := jxrgo.EncodeRows(ctx, &counted, info, read, &cfg); err != nil {
-		return "", err
-	}
-	return p.storeAllocatedResourceLocked(ctx, "/Resources/Images/%d.jxr", "image/vnd.ms-photo", buf.Bytes())
-}
-
-// AddPNGFromRows 通过逐行扫描回调流式编码标准PNG图像并嵌入包中
-// 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、分辨率与ICC配置, readRow 按零基行号填充原始扫描行的回调
-// 返回: string 图像部件的包根URI, error 参数、回调、编码、预算或取消错误
-func (p *Package) AddPNGFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if readRow == nil {
-		return "", fmt.Errorf("%w: missing PNG row reader", ErrInvalid)
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	var buf bytes.Buffer
-	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
-	if err := encodePNGFromRowsTo(ctx, &counted, options, p.maxImagePixels, readRow); err != nil {
-		return "", err
-	}
-	return p.storeAllocatedResourceLocked(ctx, "/Resources/Images/%d.png", "image/png", buf.Bytes())
-}
-
-// AddTIFFFromRows 通过逐行扫描回调按多Strip编码Little-Endian Baseline TIFF并嵌入包中
-// 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、压缩方式、分辨率与ICC配置, readRow 按零基行号填充原始像素的回调，16位样本按大端字节序
-// 返回: string 图像部件的包根URI, error 参数、回调、编码、预算或取消错误
-func (p *Package) AddTIFFFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if readRow == nil {
-		return "", fmt.Errorf("%w: missing TIFF row reader", ErrInvalid)
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	var buf bytes.Buffer
-	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
-	if err := encodeTIFFFromRowsTo(ctx, &counted, options, p.limits.MaxPartBytes, p.maxImagePixels, readRow); err != nil {
-		return "", err
-	}
-	return p.storeAllocatedResourceLocked(ctx, "/Resources/Images/%d.tif", "image/tiff", buf.Bytes())
-}
-
-// AddColorProfile 校验ICC颜色配置文件并分配唯一路径存入包中
-// 入参: data 原始ICC颜色配置文件字节
-// 返回: string 配置文件部件的包根URI, error 格式、预算或名称冲突错误
-func (p *Package) AddColorProfile(data []byte) (string, error) {
-	return p.AddColorProfileWithOptions(context.Background(), data, false)
-}
-
-// AddColorProfileWithOptions 校验ICC颜色配置文件并支持按内容去重后存入包中
-// 入参: ctx 取消Context，nil采用Background, data 原始ICC颜色配置文件字节, deduplicate 是否按内容去重复用已有部件
-// 返回: string 配置文件部件的包根URI, error 格式、预算、取消或名称冲突错误
-func (p *Package) AddColorProfileWithOptions(ctx context.Context, data []byte, deduplicate bool) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	if len(data) == 0 {
-		return "", fmt.Errorf("%w: empty color profile data", ErrInvalid)
-	}
-	if int64(len(data)) > p.limits.MaxPartBytes {
-		return "", fmt.Errorf("%w: color profile byte budget", ErrLimit)
-	}
-	if _, err := validateCreatedICCProfile(data, ctx); err != nil {
-		return "", err
-	}
-	return p.storeDeduplicatedResourceLocked(ctx, "/Resources/Profiles/%d.icc", "application/vnd.ms-color.iccprofile", data, deduplicate)
-}
-
-// AddResourceDictionary 编码共享远程资源字典并分配唯一部件路径存入包中
-// 入参: ctx 取消Context，nil采用Background, dict 资源字典模型，Source必须为空
-// 返回: string 资源字典部件的包根URI, error 模型、编码、预算或取消错误
-func (p *Package) AddResourceDictionary(ctx context.Context, dict *ResourceDictionary) (string, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	if dict == nil {
-		return "", fmt.Errorf("%w: nil resource dictionary", ErrInvalid)
-	}
-	if err := p.lock(); err != nil {
-		return "", err
-	}
-	defer p.mu.Unlock()
-	const pattern = "/Resources/Dictionaries/%d.dict"
-	part, err := p.newName(pattern, ctx)
-	if err != nil {
-		return "", err
-	}
-	_, data, err := encodeResourceDictionaryTree(ctx, dict, &EncodeOptions{Format: p.format, Limits: p.limits, Part: part, Compact: p.compact})
-	if err != nil {
-		return "", err
-	}
-	if err := p.editable(part); err != nil {
-		return "", err
-	}
-	if err := p.storePart(part, resourceDictionaryContentType, data, false); err != nil {
-		return "", err
-	}
-	p.commitName(pattern, part)
-	return part, nil
-}
-
-// SetPart 新增或替换资源及扩展部件，名称与数据独立保存，不允许覆盖受文档模型管理的部件
-// 入参: part 部件URI, media 内容类型, data 部件内容
-// 返回: error 名称、媒体类型、冲突或预算错误
-func (p *Package) SetPart(part, media string, data []byte) error {
-	if err := p.lock(); err != nil {
-		return err
-	}
-	defer p.mu.Unlock()
-	canonical, err := opcPartName(part)
-	if err != nil {
-		return err
-	}
-	if p.managed(canonical) || opcRelationshipName(canonical) {
-		return fmt.Errorf("%w: managed package part", ErrInvalid)
-	}
-	if err := p.editable(canonical); err != nil {
-		return err
-	}
-	if err := p.store(canonical, media, data); err != nil {
-		return err
-	}
-	delete(p.deleted, strings.ToLower(canonical))
-	return nil
-}
-
-// ReadPart 返回已经存入模型的页面、资源或扩展部件副本，生成的索引与关系通过Reader读取
-// 入参: part 部件URI
-// 返回: []byte 独立数据, error 名称或部件不存在错误
-func (p *Package) ReadPart(part string) ([]byte, error) {
-	if err := p.lock(); err != nil {
-		return nil, err
-	}
-	defer p.mu.Unlock()
-	canonical, err := opcPartName(part)
-	if err != nil {
-		return nil, err
-	}
-	value, exists := p.parts[strings.ToLower(canonical)]
-	if !exists {
-		return nil, fmt.Errorf("%w: missing package part %s", ErrInvalid, canonical)
-	}
-	return bytes.Clone(value.data), nil
-}
-
-// Reader 生成独立只读快照并校验固定布局与资源关系，不压缩生成中间ZIP，不接管原模型生命周期
-// 入参: ctx 取消Context，nil采用Background
-// 返回: *Reader 独立快照, error 标准结构、资源或取消错误
-func (p *Package) Reader(ctx context.Context) (*Reader, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if err := p.lock(); err != nil {
-		return nil, err
-	}
-	snapshot := p.snapshot()
-	p.mu.Unlock()
-	return snapshot.reader(ctx)
-}
-
-// Write 校验完整只读快照后写出包，启用SubsetFonts时仅对临时副本子集化而不修改原包
-// 入参: ctx 取消Context，nil采用Background, output 输出流, options 写出选项，nil采用默认值
-// 返回: int64 已写字节数, error 校验、子集化、取消、压缩或输出错误
-func (p *Package) Write(ctx context.Context, output io.Writer, options *WriteOptions) (int64, error) {
-	ctx = normalizeContext(ctx)
-	if output == nil || !validPackageWriteOptions(options) {
-		return 0, fmt.Errorf("%w: package write parameters", ErrInvalid)
-	}
-	r, flush, err := p.writeReader(ctx, options)
-	if err != nil {
-		return 0, err
-	}
-	defer r.Close()
-	written, err := r.Write(ctx, output, options)
-	if err != nil {
-		return written, err
-	}
-	flush()
-	return written, nil
-}
-
-// WriteFile 校验完整只读快照后写出到目标文件，写出或关闭失败时清理新建残缺文件
-// 入参: ctx 取消Context，nil采用Background, path 目标文件路径, options 写出选项，nil采用默认值
-// 返回: error 参数、校验、子集化、取消或文件写入错误
-func (p *Package) WriteFile(ctx context.Context, path string, options *WriteOptions) error {
-	ctx = normalizeContext(ctx)
-	if path == "" || !validPackageWriteOptions(options) {
-		return fmt.Errorf("%w: package write parameters", ErrInvalid)
-	}
-	r, flush, err := p.writeReader(ctx, options)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	file, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	_, writeErr := r.Write(ctx, file, options)
-	closeErr := file.Close()
-	if writeErr != nil {
-		_ = os.Remove(path)
-		return writeErr
-	}
-	if closeErr != nil {
-		_ = os.Remove(path)
-		return closeErr
-	}
-	flush()
-	return nil
-}
-
-// WriteTo 将当前模型写入输出流，不关闭调用方输出流
-// 入参: output 输出流
-// 返回: int64 已写字节数, error 校验或写出错误
-func (p *Package) WriteTo(output io.Writer) (int64, error) {
-	return p.Write(context.Background(), output, nil)
-}
-
 // NewPage 创建页面模型，方言留空以继承目标包格式，尺寸与语言在编码时校验
 // 入参: width 页面宽度, height 页面高度，均以1/96英寸计, language 页面语言
 // 返回: *Page 页面模型
@@ -727,161 +228,6 @@ func SolidBrush(c color.Color) *Brush {
 // 返回: *Brush 图像画刷模型
 func ImageBrush(imageURI string, viewbox, viewport Rect) *Brush {
 	return &Brush{Kind: BrushImage, Opacity: 1, ImageSource: imageURI, Viewbox: viewbox, Viewport: viewport, TileMode: TileNone}
-}
-
-// AddText 向页面追加文字字形元素，fill为nil时默认使用纯黑画刷，页面为nil时返回nil
-// 入参: fontURI 字体部件URI, origin 基线起点坐标, size 字号，以1/96英寸计, text 文字内容, fill 填充颜色
-// 返回: *Glyphs 新建并已追加的字形元素
-func (p *Page) AddText(fontURI string, origin Point, size float64, text string, fill color.Color) *Glyphs {
-	if p == nil {
-		return nil
-	}
-	if fill == nil {
-		fill = color.Black
-	}
-	glyphs := NewGlyphs(fontURI, size, text)
-	glyphs.Origin = origin
-	glyphs.Fill = SolidBrush(fill)
-	p.Elements = append(p.Elements, glyphs)
-	return glyphs
-}
-
-// AddPath 向页面追加路径元素，页面为nil时返回nil
-// 入参: data 路径几何，nil表示未指定, fill 填充画刷, stroke 描边画刷
-// 返回: *Path 新建并已追加的路径元素
-func (p *Page) AddPath(data *Geometry, fill, stroke *Brush) *Path {
-	if p == nil {
-		return nil
-	}
-	path := NewPath(data)
-	path.Fill, path.Stroke = fill, stroke
-	p.Elements = append(p.Elements, path)
-	return path
-}
-
-// AddImage 向页面追加覆盖目标区域的矩形图像路径元素，页面为nil时返回nil
-// 入参: imageURI 图像部件URI, viewbox 源图像裁切区域, viewport 目标页面矩形区域
-// 返回: *Path 新建并已追加的图像路径元素
-func (p *Page) AddImage(imageURI string, viewbox, viewport Rect) *Path {
-	if p == nil {
-		return nil
-	}
-	geometry := &Geometry{
-		FillRule: GeometryEvenOdd,
-		Figures: []GeometryFigure{{
-			StartPoint: Point{X: viewport.X, Y: viewport.Y},
-			IsClosed:   true,
-			IsFilled:   true,
-			Segments: []GeometrySegment{
-				{Kind: GeometryLine, Point: Point{X: viewport.X + viewport.Width, Y: viewport.Y}, IsStroked: true},
-				{Kind: GeometryLine, Point: Point{X: viewport.X + viewport.Width, Y: viewport.Y + viewport.Height}, IsStroked: true},
-				{Kind: GeometryLine, Point: Point{X: viewport.X, Y: viewport.Y + viewport.Height}, IsStroked: true},
-			},
-		}},
-	}
-	return p.AddPath(geometry, ImageBrush(imageURI, viewbox, viewport), nil)
-}
-
-// AddCanvas 向页面追加不透明画布容器元素，页面为nil时返回nil
-// 返回: *Canvas 新建并已追加的画布元素
-func (p *Page) AddCanvas() *Canvas {
-	if p == nil {
-		return nil
-	}
-	canvas := NewCanvas()
-	p.Elements = append(p.Elements, canvas)
-	return canvas
-}
-
-// addDocumentLocked 在调用方持有包写锁时新增固定文档
-// 入参: part 文档部件URI，空值自动分配
-// 返回: int 新文档序号, error 名称冲突、编辑许可或资源错误
-func (p *Package) addDocumentLocked(part string) (int, error) {
-	pattern := ""
-	if part == "" {
-		pattern = "/Documents/%d/FixedDoc.fdoc"
-		var err error
-		part, err = p.newName(pattern, nil)
-		if err != nil {
-			return 0, err
-		}
-	}
-	canonical, err := opcPartName(part)
-	if err != nil {
-		return 0, err
-	}
-	if err := p.available(canonical); err != nil {
-		return 0, err
-	}
-	if err := p.editable(canonical, p.sequence); err != nil {
-		return 0, err
-	}
-	if len(p.names) >= p.limits.MaxPartCount-1 {
-		return 0, fmt.Errorf("%w: package part count", ErrLimit)
-	}
-	p.documents = append(p.documents, Document{Part: canonical})
-	p.registerName(canonical)
-	p.layout[strings.ToLower(canonical)] = true
-	p.dirty[strings.ToLower(p.sequence)] = true
-	p.commitName(pattern, canonical)
-	return len(p.documents) - 1, nil
-}
-
-// addPageLocked 在调用方持有包写锁时编码并将页面加入指定文档
-// 入参: ctx 取消Context, docIndex 文档序号, page 页面模型
-// 返回: int 新页面在文档内的序号, error 模型、名称、编码、取消或资源错误
-func (p *Package) addPageLocked(ctx context.Context, docIndex int, page *Page) (int, error) {
-	if err := checkContext(ctx); err != nil {
-		return 0, err
-	}
-	if docIndex < 0 || docIndex >= len(p.documents) || page == nil {
-		return 0, fmt.Errorf("%w: document index or page", ErrInvalid)
-	}
-	if err := p.editable(p.documents[docIndex].Part); err != nil {
-		return 0, err
-	}
-	if p.pageCount >= p.limits.MaxPageCount {
-		return 0, fmt.Errorf("%w: page count", ErrLimit)
-	}
-	value := *page
-	pattern := ""
-	if value.Part == "" {
-		base := p.documents[docIndex].Part
-		base = base[:strings.LastIndexByte(base, '/')+1]
-		pattern = base + "Pages/%d.fpage"
-		var err error
-		value.Part, err = p.newName(pattern, ctx)
-		if err != nil {
-			return 0, err
-		}
-	}
-	part, err := opcPartName(value.Part)
-	if err != nil {
-		return 0, err
-	}
-	if err := p.available(part); err != nil {
-		return 0, err
-	}
-	if err := p.editable(part); err != nil {
-		return 0, err
-	}
-	value.Part = part
-	if err := p.mutateWithDiscardSync(func(target *Package) error {
-		targets, err := target.storePage(&value, docIndex, -1, ctx)
-		if err != nil {
-			return err
-		}
-		target.layout[strings.ToLower(part)] = true
-		target.documents[docIndex].Pages = append(target.documents[docIndex].Pages, PageReference{Part: part, Width: value.Width, Height: value.Height, LinkTargets: targets})
-		target.recordDocLinkTargets(docIndex, nil, targets)
-		target.pageCount++
-		target.dirty[strings.ToLower(target.documents[docIndex].Part)] = true
-		target.commitName(pattern, part)
-		return nil
-	}); err != nil {
-		return 0, err
-	}
-	return len(p.documents[docIndex].Pages) - 1, nil
 }
 
 // fontFaceHasVectorOutline 判断OpenType或TrueType字体面是否包含矢量字形轮廓表
@@ -1118,116 +464,6 @@ func layoutPartScope(sequence string, documents []Document, source string) Print
 	return PrintScopeUnknown
 }
 
-// ensurePartHashIndexLocked 按需惰性构建包内普通资源与字体的SHA-256哈希去重索引，须持有写锁
-func (p *Package) ensurePartHashIndexLocked() {
-	if p.partHashes != nil && p.fontHashes != nil && p.hashPartsCount == len(p.parts) {
-		return
-	}
-	p.partHashes = make(map[[32]byte][]string, len(p.parts))
-	p.fontHashes = make(map[[32]byte][]string)
-	for _, key := range slices.Sorted(maps.Keys(p.parts)) {
-		p.indexPartHashLocked(key, p.parts[key])
-	}
-	p.hashPartsCount = len(p.parts)
-}
-
-// indexPartHashLocked 将单个部件登记到SHA-256普通索引或字体明文摘要索引，须持有写锁
-// 入参: key 部件小写键, part 部件数据
-func (p *Package) indexPartHashLocked(key string, part packagePart) {
-	digest := sha256.Sum256(part.data)
-	if !slices.Contains(p.partHashes[digest], key) {
-		p.partHashes[digest] = append(p.partHashes[digest], key)
-	}
-	if strings.EqualFold(part.media, "application/vnd.ms-package.obfuscated-opentype") {
-		if len(part.data) >= 32 {
-			if xorKey, err := FontObfuscationKey(part.name); err == nil {
-				var prefix [32]byte
-				copy(prefix[:], part.data[:32])
-				for i := range 32 {
-					prefix[i] ^= xorKey[i%len(xorKey)]
-				}
-				h := sha256.New()
-				_, _ = h.Write(prefix[:])
-				_, _ = h.Write(part.data[32:])
-				var plainDigest [32]byte
-				h.Sum(plainDigest[:0])
-				if !slices.Contains(p.fontHashes[plainDigest], key) {
-					p.fontHashes[plainDigest] = append(p.fontHashes[plainDigest], key)
-				}
-			}
-		}
-		return
-	}
-	if strings.EqualFold(part.media, "application/vnd.ms-opentype") {
-		if !slices.Contains(p.fontHashes[digest], key) {
-			p.fontHashes[digest] = append(p.fontHashes[digest], key)
-		}
-	}
-}
-
-// invalidatePartHashIndexLocked 清空包级哈希去重索引以在下次去重时按最新状态重建，须持有写锁
-func (p *Package) invalidatePartHashIndexLocked() {
-	p.partHashes = nil
-	p.fontHashes = nil
-	p.hashPartsCount = 0
-}
-
-// findDuplicateFontLocked 在已存入部件中按SHA-256索引、媒体类型与完整字节查找可复用的同类型字体部件
-// 入参: raw 原始未混淆字体字节, media 目标媒体类型, obfuscated 是否混淆部件
-// 返回: string 已存在的字体部件URI, bool 是否命中复用
-func (p *Package) findDuplicateFontLocked(raw []byte, media string, obfuscated bool) (string, bool) {
-	p.ensurePartHashIndexLocked()
-	digest := sha256.Sum256(raw)
-	candidates := p.fontHashes[digest]
-	for _, key := range candidates {
-		part, exists := p.parts[key]
-		if !exists || !strings.EqualFold(part.media, media) || len(part.data) != len(raw) {
-			continue
-		}
-		candidate := part.data
-		if obfuscated {
-			if len(candidate) < 32 {
-				continue
-			}
-			xorKey, err := FontObfuscationKey(part.name)
-			if err != nil {
-				continue
-			}
-			var prefix [32]byte
-			copy(prefix[:], candidate[:32])
-			for i := range 32 {
-				prefix[i] ^= xorKey[i%len(xorKey)]
-			}
-			if !bytes.Equal(prefix[:], raw[:32]) || !bytes.Equal(candidate[32:], raw[32:]) {
-				continue
-			}
-			return part.name, true
-		}
-		if bytes.Equal(candidate, raw) {
-			return part.name, true
-		}
-	}
-	return "", false
-}
-
-// findDuplicatePartLocked 在已存入部件中按SHA-256索引、媒体类型与完整字节查找可复用的相同资源部件
-// 入参: media 目标媒体类型, data 原始资源字节
-// 返回: string 已存在的部件URI, bool 是否命中复用
-func (p *Package) findDuplicatePartLocked(media string, data []byte) (string, bool) {
-	p.ensurePartHashIndexLocked()
-	digest := sha256.Sum256(data)
-	for _, key := range p.partHashes[digest] {
-		part, exists := p.parts[key]
-		if !exists || !strings.EqualFold(part.media, media) || len(part.data) != len(data) {
-			continue
-		}
-		if bytes.Equal(part.data, data) {
-			return part.name, true
-		}
-	}
-	return "", false
-}
-
 // validateImageRowsInfoLimits 前置校验逐行流式编码图像头尺寸与像素预算上限
 // 入参: info JPEG XR图像头信息, maxPixels 像素总数上限
 // 返回: error 尺寸非法或像素超限错误
@@ -1243,36 +479,6 @@ func validateImageRowsInfoLimits(info jxrgo.Info, maxPixels uint64) error {
 		return fmt.Errorf("%w: image exceeds MaxImagePixels", ErrLimit)
 	}
 	return nil
-}
-
-// storeDeduplicatedResourceLocked 在持有写锁时按可选字节去重复用已有部件或分配路径原子存储
-// 入参: ctx 已规范化取消Context, pattern 路径模板, media 内容类型, data 资源字节, deduplicate 是否启用内容去重
-// 返回: string 资源部件URI, error 名称、预算、许可或取消错误
-func (p *Package) storeDeduplicatedResourceLocked(ctx context.Context, pattern, media string, data []byte, deduplicate bool) (string, error) {
-	if deduplicate {
-		if existing, found := p.findDuplicatePartLocked(media, data); found {
-			return existing, nil
-		}
-	}
-	return p.storeAllocatedResourceLocked(ctx, pattern, media, data)
-}
-
-// storeAllocatedResourceLocked 在持有写锁时按模板分配资源部件路径并原子存储
-// 入参: ctx 取消Context, pattern 含唯一%d占位符的部件路径模板, media 内容类型, data 部件字节
-// 返回: string 分配后的部件URI, error 分配、许可或预算错误
-func (p *Package) storeAllocatedResourceLocked(ctx context.Context, pattern, media string, data []byte) (string, error) {
-	part, err := p.newName(pattern, ctx)
-	if err != nil {
-		return "", err
-	}
-	if err := p.editable(part); err != nil {
-		return "", err
-	}
-	if err := p.storePart(part, media, data, false); err != nil {
-		return "", err
-	}
-	p.commitName(pattern, part)
-	return part, nil
 }
 
 // detectImageFormat 根据文件头魔数识别XPS支持的栅格图像媒体类型与扩展名
@@ -1302,145 +508,6 @@ func validPackageWriteOptions(options *WriteOptions) bool {
 		return true
 	}
 	return options.Compression <= CompressionOptimize && options.MaxBytes >= 0 && options.InterleaveBytes >= 0 && options.InterleaveBytes <= compressionBufferLimit && (options.InterleaveBytes != 0 || len(options.PartOrder) == 0)
-}
-
-// writeReader 为包写出准备已校验只读快照并暂存阶段警告，启用SubsetFonts时在独立副本上执行子集化并复用快照
-// 入参: ctx 取消Context, options 写出选项
-// 返回: *Reader 独立只读快照, func() 写出成功后统一刷出警告的回调, error 校验、子集化或取消错误
-func (p *Package) writeReader(ctx context.Context, options *WriteOptions) (*Reader, func(), error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, nil, err
-	}
-	if options == nil || !options.SubsetFonts {
-		if err := p.lock(); err != nil {
-			return nil, nil, err
-		}
-		snapshot := p.snapshot()
-		p.mu.Unlock()
-		collect, flush := newWarningBuffer(snapshot.warning)
-		snapshot.warning = collect
-		r, _, err := snapshot.assembleAndValidate(ctx, false)
-		if err != nil {
-			return nil, nil, err
-		}
-		return r, flush, nil
-	}
-	if err := p.lock(); err != nil {
-		return nil, nil, err
-	}
-	clone := p.storyCopy()
-	p.mu.Unlock()
-	collect, flush := newWarningBuffer(clone.warning)
-	clone.warning = collect
-	cfg := FontSubsetOptions{MaxBytes: clone.limits.MaxPartBytes, MaxWork: 1 << 20, CompactGIDs: options.CompactFontGIDs}
-	_, view, err := clone.subsetFontsWithReader(ctx, nil, cfg, true)
-	if err != nil {
-		return nil, nil, err
-	}
-	return view, flush, nil
-}
-
-// lock 校验可编辑包状态并获取写锁，成功后由调用方负责释放写锁
-// 返回: error 空指针或未初始化包错误
-func (p *Package) lock() error {
-	if p == nil {
-		return fmt.Errorf("%w: nil package", ErrInvalid)
-	}
-	p.mu.Lock()
-	if p.parts == nil {
-		p.mu.Unlock()
-		return fmt.Errorf("%w: uninitialized package", ErrInvalid)
-	}
-	return nil
-}
-
-// snapshot 在调用方持有包锁时构造独立的浅拷贝快照，共享不可变部件字节
-// 返回: *Package 独立快照
-func (p *Package) snapshot() *Package {
-	snapshot := &Package{format: p.format, limits: p.limits, warning: p.warning, sequence: p.sequence, maxImagePixels: p.maxImagePixels, compact: p.compact, parts: maps.Clone(p.parts), relations: maps.Clone(p.relations), documents: slices.Clone(p.documents), original: p.original, originalRels: p.originalRels, comment: p.comment, dirty: maps.Clone(p.dirty), dirtyRels: maps.Clone(p.dirtyRels), deleted: maps.Clone(p.deleted)}
-	for index := range snapshot.documents {
-		snapshot.documents[index].Pages = slices.Clone(snapshot.documents[index].Pages)
-	}
-	return snapshot
-}
-
-// managed 通过固定布局索引判断部件是否受模型管理，按OPC等价名称比较
-// 入参: part 部件名称
-// 返回: bool 是否受模型管理
-func (p *Package) managed(part string) bool {
-	return p.layout[strings.ToLower(part)]
-}
-
-// docLinkTargetsFor 在XPS 1.0下惰性构建并返回指定文档的持久化链接目标计数表
-// 入参: docIndex 所属文档序号
-// 返回: map[string]int 文档内各显式链接目标出现次数，非XPS 1.0或序号越界时为nil
-func (p *Package) docLinkTargetsFor(docIndex int) map[string]int {
-	if p.format != FormatXPS || docIndex < 0 || docIndex >= len(p.documents) {
-		return nil
-	}
-	for len(p.docLinkTargets) <= docIndex {
-		p.docLinkTargets = append(p.docLinkTargets, nil)
-	}
-	counts := p.docLinkTargets[docIndex]
-	if counts != nil {
-		return counts
-	}
-	counts = make(map[string]int)
-	for _, ref := range p.documents[docIndex].Pages {
-		for _, name := range ref.LinkTargets {
-			counts[name]++
-		}
-	}
-	p.docLinkTargets[docIndex] = counts
-	return counts
-}
-
-// recordDocLinkTargets 在页面提交后增量更新指定文档的持久化链接目标计数表
-// 入参: docIndex 所属文档序号, oldTargets 被替换页面的旧链接目标, newTargets 新提交页面的链接目标
-func (p *Package) recordDocLinkTargets(docIndex int, oldTargets, newTargets []string) {
-	if p.format != FormatXPS || docIndex < 0 || docIndex >= len(p.docLinkTargets) {
-		return
-	}
-	counts := p.docLinkTargets[docIndex]
-	if counts == nil {
-		return
-	}
-	for _, name := range oldTargets {
-		if n := counts[name]; n <= 1 {
-			delete(counts, name)
-		} else {
-			counts[name] = n - 1
-		}
-	}
-	for _, name := range newTargets {
-		counts[name]++
-	}
-}
-
-// storePage 完成页面编码及显式链接目标校验后原子替换部件，直接复用编码节点树消除写后二次解码
-// 入参: page 带有目标部件名的模型, docIndex 所属文档序号, replacePageIndex 替换页面序号，新增页传-1, ctx 取消Context
-// 返回: []string 经校验的显式页面链接目标, error 编码、链接目标或预算错误
-func (p *Package) storePage(page *Page, docIndex, replacePageIndex int, ctx context.Context) ([]string, error) {
-	root, data, err := encodePageTree(ctx, page, &EncodeOptions{Format: p.format, Limits: p.limits, Compact: p.compact})
-	if err != nil {
-		return nil, err
-	}
-	var counts map[string]int
-	var replaceOld []string
-	if len(page.LinkTargets) != 0 && p.format == FormatXPS && docIndex >= 0 && docIndex < len(p.documents) {
-		counts = p.docLinkTargetsFor(docIndex)
-		if replacePageIndex >= 0 && replacePageIndex < len(p.documents[docIndex].Pages) {
-			replaceOld = p.documents[docIndex].Pages[replacePageIndex].LinkTargets
-		}
-	}
-	targets, err := validateExplicitLinkTargetsForPage(p.format, nil, counts, replaceOld, page.LinkTargets, createdPageTargets(root))
-	if err != nil {
-		return nil, err
-	}
-	if err := p.storePart(page.Part, fixedContentType("fixedpage"), data, false); err != nil {
-		return nil, err
-	}
-	return targets, nil
 }
 
 // validateExplicitLinkTargetsForPage 校验显式LinkTargets名称均存在于当前页内且在XPS 1.0下不与同文档其它页重名
@@ -1513,81 +580,6 @@ func validateExplicitLinkTargetsForPage(format Format, existing map[string]struc
 	return result, nil
 }
 
-// available 检查新名称不与既有部件相同或构成部件路径派生，不接受关系保留名称
-// 入参: part 已规范化名称
-// 返回: error 冲突错误
-func (p *Package) available(part string) error {
-	if opcRelationshipName(part) || p.managed(part) {
-		return fmt.Errorf("%w: managed part name collision", ErrInvalid)
-	}
-	return p.availableName(part)
-}
-
-// availableName 检查部件名称及其祖先、后代是否已被占用，不限制部件用途
-// 入参: part 已规范化名称
-// 返回: error 名称冲突错误
-func (p *Package) availableName(part string) error {
-	registry := partNameRegistry{names: p.names, parents: p.parents}
-	return registry.available(part)
-}
-
-// store 校验资源类型和预算后提交独立字节，失败时保留之前的部件
-// 入参: part 已规范化部件名, media 内容类型, data 部件内容
-// 返回: error 类型或预算错误
-func (p *Package) store(part, media string, data []byte) error {
-	return p.storePart(part, media, data, true)
-}
-
-// storePart 校验媒体类型与预算后提交独立字节，可选跳过调用方已完成的名称冲突检查
-// 入参: part 已规范化部件名, media 内容类型, data 部件内容, checkName 是否检查新部件名称冲突
-// 返回: error 类型、冲突或预算错误
-func (p *Package) storePart(part, media string, data []byte, checkName bool) error {
-	if err := validatePackageMediaForFormat(p.format, media); err != nil {
-		return err
-	}
-	if int64(len(data)) > p.limits.MaxPartBytes {
-		return fmt.Errorf("%w: part byte budget", ErrLimit)
-	}
-	key := strings.ToLower(part)
-	old, exists := p.parts[key]
-	if !exists {
-		if checkName {
-			if err := p.availableName(part); err != nil {
-				return err
-			}
-		}
-		if len(p.names)+1 >= p.limits.MaxPartCount {
-			return fmt.Errorf("%w: package part count", ErrLimit)
-		}
-	}
-	size := p.total - int64(len(old.data))
-	if int64(len(data)) > p.limits.MaxPackageBytes-size {
-		return fmt.Errorf("%w: package byte budget", ErrLimit)
-	}
-	stored := packagePart{name: part, media: media, data: bytes.Clone(data)}
-	p.parts[key] = stored
-	if !exists {
-		p.registerName(part)
-	}
-	p.total = size + int64(len(data))
-	p.dirty[key] = true
-	delete(p.deleted, key)
-	if exists {
-		p.invalidatePartHashIndexLocked()
-	} else if p.partHashes != nil && p.fontHashes != nil {
-		p.indexPartHashLocked(key, stored)
-		p.hashPartsCount = len(p.parts)
-	}
-	return nil
-}
-
-// registerName 累计祖先名称的占用，部件派生冲突检查不反复扫描整个包
-// 入参: part 已规范化的新部件名称
-func (p *Package) registerName(part string) {
-	registry := partNameRegistry{names: p.names, parents: p.parents}
-	registry.register(part)
-}
-
 // createdPageTargets 枚举直接页面内容的命名目标，不把视觉画刷源或字典定义暴露为可点击位置
 // 入参: root 已编码并校验的页面根节点
 // 返回: []string 按声明顺序排列的目标
@@ -1642,70 +634,6 @@ func quantizeSRGB8(value float64) float64 {
 	return math.Round(value*255) / 255
 }
 
-// validateRequiredResourceLinks 校验待写包全部关系分支的必要资源来源、内部目标及存在性，不解码额外资源
-// 入参: ctx 取消Context，nil不取消
-// 返回: error 关系位置、模式、缺失目标、预算或取消错误
-func (r *Reader) validateRequiredResourceLinks(ctx context.Context) error {
-	if err := r.readLock(); err != nil {
-		return err
-	}
-	defer r.mu.RUnlock()
-	remaining, work := r.limits.MaxPackageBytes, r.limits.MaxXMLNodes
-	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
-		if !opcRelationshipName(key) {
-			continue
-		}
-		name := r.pkg.names[key]
-		source := relationshipSource(name)
-		data, err := r.pkg.readItems(key, min(r.limits.MaxPartBytes, r.limits.MaxMetadataBytes, remaining))
-		if err != nil {
-			return &PartError{Part: name, Err: err}
-		}
-		remaining -= int64(len(data))
-		_, err = decodeXMLVisit(data, r.limits, func(token xml.Token, node *xmlElement) error {
-			if err := checkContext(ctx); err != nil {
-				return err
-			}
-			if work == 0 {
-				return fmt.Errorf("%w: required resource relationship work budget", ErrLimit)
-			}
-			work--
-			if _, start := token.(xml.StartElement); !start || node.Name != (xml.Name{Space: opcRelsNS, Local: "Relationship"}) {
-				return nil
-			}
-			kind, _ := node.attribute("Type")
-			if kind != formatNamespace(r.format)+"/required-resource" {
-				return nil
-			}
-			media, err := r.pkg.contentType(source)
-			if source == "/" || err != nil || !strings.EqualFold(media, fixedContentType("fixedpage")) {
-				return fmt.Errorf("%w: Required Resource relationship must originate from FixedPage", ErrInvalid)
-			}
-			mode, present := node.attribute("TargetMode")
-			if present && TargetMode(mode) != TargetModeInternal {
-				return fmt.Errorf("%w: external Required Resource relationship", ErrInvalid)
-			}
-			uri, present := node.attribute("Target")
-			if !present {
-				return fmt.Errorf("%w: missing Required Resource relationship target", ErrInvalid)
-			}
-			target, err := resolvePart(source, uri)
-			if err != nil {
-				return err
-			}
-			_, err = r.pkg.contentType(target)
-			return err
-		})
-		if err != nil {
-			return &PartError{Part: name, Err: err}
-		}
-	}
-	return checkContext(ctx)
-}
-
 // newCreatedNavigation 按已校验的序列、文档、链接目标与现存部件建立导航索引，不读取页面内容
 // 入参: r 当前包快照, ctx 取消Context
 // 返回: *createdNavigation 只读角色与目标索引, error 取消错误
@@ -1745,201 +673,6 @@ func newCreatedNavigation(r *Reader, ctx context.Context) (*createdNavigation, e
 		n.parts[strings.ToLower(page.Part)] = createdNavigationPage
 	}
 	return n, nil
-}
-
-// validateCollect 检查页面及资源定义中的内部链接，onErr非nil时按节点非短路收集诊断
-// 入参: page 页面部件URI, graph 完整资源图, ctx 取消Context, onErr 非短路错误收集回调，nil时遇错即返回
-// 返回: error 导航地址、URI或取消错误
-func (n *createdNavigation) validateCollect(page string, graph *resourceGraph, ctx context.Context, onErr func(part, element, attr string, err error) error) error {
-	for _, node := range graph.Nodes {
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
-		if node.Name.Local != "Canvas" && node.Name.Local != "Path" && node.Name.Local != "Glyphs" {
-			continue
-		}
-		if target, present := node.attribute("FixedPage.NavigateUri"); present {
-			if err := n.target(page, target); err != nil {
-				wrapped := &PartError{Part: graph.partOf(node), Element: node.Name.Local, Err: fmt.Errorf("FixedPage.NavigateUri: %w", err)}
-				if onErr == nil {
-					return wrapped
-				}
-				if cancelErr := onErr(graph.partOf(node), node.Name.Local, "FixedPage.NavigateUri", wrapped); cancelErr != nil {
-					return cancelErr
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// target 校验内部导航链接的布局地址约束，不访问外部资源
-// 入参: source 所属页面部件URI, value 原始链接声明
-// 返回: error 导航地址或URI错误
-func (n *createdNavigation) target(source, value string) error {
-	value = structureURI(value)
-	if linkExternal(value) {
-		return nil
-	}
-	escapedPath, fragment, _, err := parseInternalURI(value)
-	if err != nil {
-		return fmt.Errorf("%w: navigation URI: %w", ErrInvalid, err)
-	}
-	if fragment == "" {
-		return nil
-	}
-	part := source
-	if escapedPath != "" {
-		part, err = resolvePart(source, escapedPath)
-		if err != nil {
-			return err
-		}
-	}
-	kind := n.parts[strings.ToLower(part)]
-	if kind == createdNavigationOther {
-		return nil
-	}
-	if linkPageNumber(fragment) {
-		if kind != createdNavigationSequence {
-			return fmt.Errorf("%w: M9.8 page address must target the fixed document sequence", ErrInvalid)
-		}
-	} else if kind == createdNavigationPage {
-		return fmt.Errorf("%w: M9.4 named address must target a fixed document or sequence", ErrInvalid)
-	}
-	return nil
-}
-
-// outlineTarget 校验大纲书签OutlineEntry.Target的目标部件存在性、页码边界与LinkTarget锚点存在性
-// 入参: source 文档结构部件URI, value 原始OutlineTarget声明
-// 返回: error 空地址、URI语法、部件缺失、页码越界或锚点缺失错误
-func (n *createdNavigation) outlineTarget(source, value string) error {
-	value = structureURI(value)
-	if value == "" {
-		return fmt.Errorf("%w: empty outline target URI on %s", ErrInvalid, source)
-	}
-	if linkExternal(value) {
-		return nil
-	}
-	escapedPath, fragment, _, err := parseInternalURI(value)
-	if err != nil {
-		return fmt.Errorf("%w: outline target URI: %w", ErrInvalid, err)
-	}
-	part := source
-	if escapedPath != "" {
-		part, err = resolvePart(source, escapedPath)
-		if err != nil {
-			return err
-		}
-	}
-	partKey := strings.ToLower(part)
-	kind := n.parts[partKey]
-	if kind == createdNavigationOther {
-		if n.existingParts != nil && !n.existingParts[partKey] {
-			return fmt.Errorf("%w: outline target part %s does not exist", ErrInvalid, part)
-		}
-		return nil
-	}
-	if fragment == "" {
-		return nil
-	}
-	if linkPageNumber(fragment) {
-		if kind != createdNavigationSequence {
-			return fmt.Errorf("%w: M9.8 page address must target the fixed document sequence", ErrInvalid)
-		}
-		number, parseErr := strconv.ParseUint(fragment, 10, 64)
-		if parseErr != nil || number < 1 || number > uint64(n.pageCount) {
-			return fmt.Errorf("%w: outline page number #%s out of range (1..%d)", ErrInvalid, fragment, n.pageCount)
-		}
-		return nil
-	}
-	if kind == createdNavigationPage {
-		return fmt.Errorf("%w: M9.4 named address must target a fixed document or sequence", ErrInvalid)
-	}
-	if kind == createdNavigationDocument {
-		if !n.docTargets[partKey][fragment] {
-			return fmt.Errorf("%w: outline LinkTarget %q does not exist in %s", ErrInvalid, fragment, part)
-		}
-	} else if kind == createdNavigationSequence {
-		if !n.allTargets[fragment] {
-			return fmt.Errorf("%w: outline LinkTarget %q does not exist in %s", ErrInvalid, fragment, part)
-		}
-	}
-	return nil
-}
-
-// newName 有限查找模板内可用的部件URI，累计限制候选及祖先名称的检查字节，不修改编号或名称索引
-// 入参: pattern 含唯一%d占位的URI模板，百分号转义保持原义, ctx 取消Context
-// 返回: string 已规范化的可用名称, error 模板、冲突、预算、编号耗尽或取消错误
-func (p *Package) newName(pattern string, ctx context.Context) (string, error) {
-	if err := checkContext(ctx); err != nil {
-		return "", err
-	}
-	work := p.limits.MaxMetadataBytes
-	if int64(len(pattern))-1 > min(work, p.limits.MaxPartBytes) || p.limits.MaxPartCount <= 1 || len(p.names) >= p.limits.MaxPartCount-1 {
-		return "", fmt.Errorf("%w: part name allocation budget", ErrLimit)
-	}
-	prefix, suffix, err := packageNamePattern(pattern, ctx)
-	if err != nil {
-		return "", err
-	}
-	key := strings.ToLower(prefix)
-	for slash := strings.LastIndexByte(key, '/'); slash > 0; slash = strings.LastIndexByte(key[:slash], '/') {
-		if err := checkContext(ctx); err != nil {
-			return "", err
-		}
-		if int64(slash) > work {
-			return "", fmt.Errorf("%w: part name ancestor byte budget", ErrLimit)
-		}
-		work -= int64(slash)
-		if p.names[key[:slash]] {
-			return "", fmt.Errorf("%w: occupied part name directory", ErrInvalid)
-		}
-	}
-	index := p.allocated[pattern]
-	if index < 0 || index == math.MaxInt {
-		return "", fmt.Errorf("%w: part name index exhausted", ErrLimit)
-	}
-	for remaining := min(p.limits.MaxPartCount, len(p.names)); remaining >= 0; remaining-- {
-		if err := checkContext(ctx); err != nil {
-			return "", err
-		}
-		if index == math.MaxInt {
-			break
-		}
-		index++
-		number := strconv.Itoa(index)
-		if int64(len(number)) > min(work, p.limits.MaxPartBytes)-int64(len(prefix))-int64(len(suffix)) {
-			return "", fmt.Errorf("%w: part name search byte budget", ErrLimit)
-		}
-		part := prefix + number + suffix
-		work -= int64(len(part))
-		key := strings.ToLower(part)
-		if p.names[key] || p.parents[key] != 0 || p.managed(part) {
-			continue
-		}
-		blocked := false
-		for slash := strings.LastIndexByte(key, '/'); slash > len(prefix); slash = strings.LastIndexByte(key[:slash], '/') {
-			if err := checkContext(ctx); err != nil {
-				return "", err
-			}
-			if int64(slash) > work {
-				return "", fmt.Errorf("%w: part name ancestor byte budget", ErrLimit)
-			}
-			work -= int64(slash)
-			if p.names[key[:slash]] {
-				blocked = true
-				break
-			}
-		}
-		if blocked {
-			continue
-		}
-		if err := checkContext(ctx); err != nil {
-			return "", err
-		}
-		return part, nil
-	}
-	return "", fmt.Errorf("%w: part name search exhausted", ErrLimit)
 }
 
 // packageNamePattern 校验部件名模板并分离规范化后的前后缀，防止百分号规范化引发切片越界
@@ -2015,14 +748,6 @@ func packageNameSlot(pattern string, ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("%w: missing part name placeholder", ErrInvalid)
 	}
 	return slot, nil
-}
-
-// commitName 提交成功操作所用编号，空模板表示调用方指定名称
-// 入参: pattern 已通过newName校验的模板, part 同次查找返回的部件URI
-func (p *Package) commitName(pattern, part string) {
-	if index, ok := extractAllocatedPatternIndex(pattern, part); ok {
-		p.allocated[pattern] = index
-	}
 }
 
 // validateCreatedFontsCollect 校验页面资源图中所有被引用字体面的封装、度量及嵌入许可，onErr非nil时按节点非短路收集诊断
@@ -2196,101 +921,6 @@ func validateCreatedFontsCollect(cache *fontCache, graph *resourceGraph, format 
 	return restricted, nil
 }
 
-// validateCreatedResourcesCollect 复用已提取依赖列表校验页面引用的图像与ICC资源，onErr非nil时按部件非短路收集诊断
-// 入参: pkg 部件快照, graph 完整页面资源图, resources 已收集页面依赖列表, checked 已检查部件, channels 配置文件的输入分量数, failedProfiles 已损坏无法解析的ICC部件小写键集合, ctx 取消Context, onErr 非短路错误收集回调，nil时遇错即返回
-// 返回: error 资源、解码、预算或取消错误
-func (p *Package) validateCreatedResourcesCollect(pkg *packageReader, graph *resourceGraph, resources []requiredResource, checked map[string]bool, channels map[string]uint32, failedProfiles map[string]bool, ctx context.Context, onErr func(part, element, attr string, err error) error) error {
-	report := func(part, element, attr string, err error) (bool, error) {
-		if onErr == nil {
-			return true, err
-		}
-		if cancelErr := onErr(part, element, attr, err); cancelErr != nil {
-			return true, cancelErr
-		}
-		return false, nil
-	}
-	for _, resource := range resources {
-		if resource.Kind != requiredImage && resource.Kind != requiredProfile {
-			continue
-		}
-		key := fmt.Sprintf("%d:%s", resource.Kind, strings.ToLower(resource.Part))
-		if checked[key] {
-			continue
-		}
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
-		checked[key] = true
-		partKey := strings.ToLower(resource.Part)
-		media, mediaErr := pkg.contentType(resource.Part)
-		if mediaErr != nil {
-			if resource.Kind == requiredProfile && failedProfiles != nil {
-				failedProfiles[partKey] = true
-			}
-			if onErr == nil {
-				return &PartError{Part: resource.Part, Err: mediaErr}
-			}
-			continue
-		}
-		if !requiredResourceMedia(resource.Kind, media) {
-			if resource.Kind == requiredProfile && failedProfiles != nil {
-				failedProfiles[partKey] = true
-			}
-			if onErr == nil {
-				return &PartError{Part: resource.Part, Err: fmt.Errorf("%w: unexpected resource content type %q for %s", ErrInvalid, media, resource.Part)}
-			}
-			continue
-		}
-		data, err := pkg.readPart(resource.Part)
-		if err != nil {
-			if resource.Kind == requiredProfile && failedProfiles != nil {
-				failedProfiles[partKey] = true
-			}
-			if stop, retErr := report(resource.Part, resource.Element, resource.Attribute, &PartError{Part: resource.Part, Err: err}); stop {
-				return retErr
-			}
-			continue
-		}
-		if resource.Kind == requiredProfile {
-			profile, err := validateCreatedICCProfile(data, ctx)
-			if err != nil {
-				if failedProfiles != nil {
-					failedProfiles[partKey] = true
-				}
-				if stop, retErr := report(resource.Part, resource.Element, resource.Attribute, &PartError{Part: resource.Part, Err: err}); stop {
-					return retErr
-				}
-				continue
-			}
-			channels[partKey] = uint32(profile.inputChannels())
-		} else {
-			collect, flush := newWarningBuffer(pkg.warning)
-			img, err := decodeRasterImageWithWarning(ctx, data, media, p.maxImagePixels, 0, resource.Part, collect)
-			if err == nil && len(img.profile) != 0 {
-				profile := img.profile
-				if img.profileCompressed {
-					profile, err = inflatePNGProfile(profile, p.limits.MaxMetadataBytes)
-				}
-				if err == nil {
-					var parsed *iccProfile
-					parsed, err = validateCreatedICCProfile(profile, ctx)
-					if err == nil && (parsed.class == "link" || parsed.class == "abst") {
-						err = fmt.Errorf("%w: ICC profile class cannot be embedded in an image", ErrInvalid)
-					}
-				}
-			}
-			if err != nil {
-				if stop, retErr := report(resource.Part, resource.Element, resource.Attribute, &PartError{Part: resource.Part, Err: err}); stop {
-					return retErr
-				}
-			} else {
-				flush()
-			}
-		}
-	}
-	return validateCreatedContextColorsCollect(graph, channels, failedProfiles, ctx, onErr)
-}
-
 // validateCreatedContextColorsCollect 检查颜色分量与ICC输入是否匹配，跳过已损坏ICC并支持非短路收集诊断
 // 入参: graph 包含远程字典的页面资源图, channels 已校验配置文件的输入分量数, failedProfiles 已损坏无法解析的ICC部件小写键集合, ctx 取消Context, onErr 非短路错误收集回调，nil时遇错即返回
 // 返回: error 颜色、引用、分量数量或取消错误
@@ -2352,312 +982,6 @@ func validateCreatedContextColorsCollect(graph *resourceGraph, channels map[stri
 		}
 	}
 	return checkContext(ctx)
-}
-
-// validateStoryLinks 校验实际关联的故事结构，不解析字体、几何或拼装文本，不改动源数据
-// 入参: ctx 取消Context，nil不取消
-// 返回: error 关闭、关联、模式、预算或取消错误
-func (r *Reader) validateStoryLinks(ctx context.Context) error {
-	if err := r.readLock(); err != nil {
-		return err
-	}
-	defer r.mu.RUnlock()
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	g := createdStoryGraph{context: ctx, remaining: r.limits.MaxPackageBytes, work: r.limits.MaxXMLNodes, relations: make(map[string][]Relationship), structures: make(map[string]*DocumentStructure), fragments: make(map[string]*StoryFragments), names: make(map[string]map[string]bool)}
-	backend := *r.pkg
-	previous := backend.beforeRead
-	backend.beforeRead = func(key string, size uint64, limit int64) (int64, error) {
-		if err := g.step(0); err != nil {
-			return 0, err
-		}
-		if size > uint64(g.remaining) {
-			return 0, fmt.Errorf("%w: story part %s exceeds byte budget", ErrLimit, key)
-		}
-		g.remaining -= int64(size)
-		limit = min(limit, int64(size))
-		if previous != nil {
-			return previous(key, size, limit)
-		}
-		return limit, nil
-	}
-	g.backend = &backend
-	pkg := backend
-	pkg.relation = g.relationships
-	g.reader = &Reader{pkg: &pkg, format: r.format, limits: r.limits, warning: r.warning, sequence: r.sequence, documents: r.documents, pages: r.pages}
-	navigation, err := newCreatedNavigation(g.reader, ctx)
-	if err != nil {
-		return err
-	}
-	first := 0
-	for index, document := range r.documents {
-		if err := g.step(1); err != nil {
-			return err
-		}
-		structure, err := g.document(index)
-		if err != nil {
-			return err
-		}
-		known := make(map[string]bool)
-		if structure != nil {
-			if structure.Outline != nil {
-				for _, entry := range structure.Outline.Entries {
-					if err := g.step(1); err != nil {
-						return err
-					}
-					if err := navigation.outlineTarget(structure.Part, entry.Target); err != nil {
-						return &PartError{Part: structure.Part, Element: "OutlineEntry", Err: err}
-					}
-				}
-			}
-			for _, story := range structure.Stories {
-				if err := g.step(1); err != nil {
-					return err
-				}
-				known[story.Name] = true
-			}
-		}
-		locations := make(map[contentFragmentKey]int)
-		fragmentNames := make(map[contentFragmentKey]bool)
-		for local := range document.Pages {
-			if err := g.step(1); err != nil {
-				return err
-			}
-			fragments, err := g.pageFragments(first + local)
-			if err != nil {
-				return err
-			}
-			if fragments == nil {
-				continue
-			}
-			for _, fragment := range fragments.Fragments {
-				if err := g.step(1); err != nil {
-					return err
-				}
-				if fragment.StoryName != nil {
-					if !known[*fragment.StoryName] {
-						return &PartError{Part: fragments.Part, Element: "StoryFragment", Err: fmt.Errorf("%w: story %q is not defined in its fixed document", ErrInvalid, *fragment.StoryName)}
-					}
-					key := contentFragmentKey{page: local, story: *fragment.StoryName}
-					locations[key]++
-					if fragment.FragmentName != nil {
-						key.named, key.name = true, *fragment.FragmentName
-						locations[key]++
-						identity := contentFragmentKey{story: key.story, name: key.name, named: true}
-						if fragmentNames[identity] {
-							return &PartError{Part: fragments.Part, Element: "StoryFragment", Err: fmt.Errorf("%w: duplicate fragment name %q in story %q", ErrInvalid, key.name, key.story)}
-						}
-						fragmentNames[identity] = true
-					}
-				}
-				if err := g.content(first+local, fragment.Content, 0); err != nil {
-					return &PartError{Part: fragments.Part, Element: "StoryFragment", Err: err}
-				}
-			}
-		}
-		if structure != nil {
-			for _, story := range structure.Stories {
-				for _, reference := range story.Fragments {
-					if err := g.step(1); err != nil {
-						return err
-					}
-					key := contentFragmentKey{page: reference.PageNumber - 1, story: story.Name}
-					if reference.FragmentName != nil {
-						key.named, key.name = true, *reference.FragmentName
-					}
-					if reference.PageNumber < 1 || reference.PageNumber > len(document.Pages) || locations[key] != 1 {
-						return &PartError{Part: structure.Part, Element: "StoryFragmentReference", Err: fmt.Errorf("%w: story %q page %d identifies %d fragments", ErrInvalid, story.Name, reference.PageNumber, locations[key])}
-					}
-				}
-			}
-		}
-		first += len(document.Pages)
-	}
-	return g.step(0)
-}
-
-// step 检查取消并限制整次校验的关联和索引工作量
-// 入参: count 本次处理数量
-// 返回: error 取消或预算错误
-func (g *createdStoryGraph) step(count int) error {
-	if err := checkContext(g.context); err != nil {
-		return err
-	}
-	if count > g.work {
-		return fmt.Errorf("%w: story link work budget", ErrLimit)
-	}
-	g.work -= count
-	return nil
-}
-
-// relationships 缓存源部件关系，避免结构解析器重复读取同一关系部件
-// 入参: source 规范化源部件
-// 返回: []Relationship 关系, bool 是否已处理, error 读取或预算错误
-func (g *createdStoryGraph) relationships(source string) ([]Relationship, bool, error) {
-	if err := g.step(0); err != nil {
-		return nil, true, err
-	}
-	key := strings.ToLower(source)
-	if relations, found := g.relations[key]; found {
-		return relations, true, nil
-	}
-	relations, err := g.backend.relationships(source)
-	if err != nil {
-		return nil, true, err
-	}
-	if err := g.step(len(relations)); err != nil {
-		return nil, true, err
-	}
-	g.relations[key] = relations
-	return relations, true, nil
-}
-
-// target 仅按当前方言的明确关系定位结构，不根据内容类型猜测未关联部件
-// 入参: source 源部件, kind 关系种类
-// 返回: string 目标部件，未关联时为空, error 关联或取消错误
-func (g *createdStoryGraph) target(source, kind string) (string, error) {
-	relations, _, err := g.relationships(source)
-	if err != nil {
-		return "", err
-	}
-	part := ""
-	for _, relation := range relations {
-		if err := g.step(1); err != nil {
-			return "", err
-		}
-		if relation.Type != formatNamespace(g.reader.format)+"/"+kind {
-			continue
-		}
-		if relation.TargetMode != TargetModeInternal {
-			return "", &PartError{Part: source, Err: fmt.Errorf("%w: external %s part", ErrInvalid, kind)}
-		}
-		target, err := resolvePart(source, relation.Target)
-		if err != nil {
-			return "", &PartError{Part: source, Err: err}
-		}
-		if part != "" && !strings.EqualFold(part, target) {
-			return "", &PartError{Part: source, Err: fmt.Errorf("%w: multiple distinct %s parts", ErrInvalid, kind)}
-		}
-		part = target
-	}
-	return part, nil
-}
-
-// document 复用标准结构解析，缓存共享部件，页码在每个所属文档中另行检查
-// 入参: index 固定文档序号
-// 返回: *DocumentStructure 结构，未关联时为nil, error 读取或模式错误
-func (g *createdStoryGraph) document(index int) (*DocumentStructure, error) {
-	part, err := g.target(g.reader.documents[index].Part, "documentstructure")
-	if err != nil || part == "" {
-		return nil, err
-	}
-	key := strings.ToLower(part)
-	if structure, found := g.structures[key]; found {
-		return structure, nil
-	}
-	structure, err := g.reader.readDocumentStructure(index)
-	if err != nil {
-		return nil, err
-	}
-	if structure.Outline != nil {
-		if err := g.step(len(structure.Outline.Entries)); err != nil {
-			return nil, err
-		}
-	}
-	g.structures[key] = structure
-	return structure, nil
-}
-
-// pageFragments 复用标准片段解析，共享部件只解码一次但不共享页面绑定结论
-// 入参: index 全局页面序号
-// 返回: *StoryFragments 片段，未关联时为nil, error 读取或模式错误
-func (g *createdStoryGraph) pageFragments(index int) (*StoryFragments, error) {
-	part, err := g.target(g.reader.pages[index].Part, "storyfragments")
-	if err != nil || part == "" {
-		return nil, err
-	}
-	key := strings.ToLower(part)
-	if fragments, found := g.fragments[key]; found {
-		return fragments, nil
-	}
-	fragments, err := g.reader.readStoryFragments(index)
-	if err != nil {
-		return nil, err
-	}
-	g.fragments[key] = fragments
-	return fragments, nil
-}
-
-// content 绑定命名元素与列表标记，不要求LinkTarget声明或限制重复内容引用
-// 入参: index 全局页号, content 语义节点, depth 当前深度
-// 返回: error 名称、深度、预算或取消错误
-func (g *createdStoryGraph) content(index int, content []ContentStructure, depth int) error {
-	if depth >= g.reader.limits.MaxXMLDepth {
-		return fmt.Errorf("%w: story link depth", ErrLimit)
-	}
-	for _, node := range content {
-		if err := g.step(1); err != nil {
-			return err
-		}
-		if node.Kind == StructureNamedElement || node.Marker != nil {
-			names, err := g.pageNames(index)
-			if err != nil {
-				return err
-			}
-			name := node.NameReference
-			if node.Marker != nil {
-				name = *node.Marker
-			}
-			if !names[name] {
-				return fmt.Errorf("%w: named element %q is absent from page %s", ErrInvalid, name, g.reader.pages[index].Part)
-			}
-		}
-		if len(node.Children) != 0 {
-			if err := g.content(index, node.Children, depth+1); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// pageNames 从页内XML建立可供故事结构引用的元素名称索引
-// 入参: index 全局页面序号
-// 返回: map[string]bool 页内名称, error 页面、预算或取消错误
-func (g *createdStoryGraph) pageNames(index int) (map[string]bool, error) {
-	key := strings.ToLower(g.reader.pages[index].Part)
-	if names, found := g.names[key]; found {
-		return names, nil
-	}
-	page, err := g.reader.readPageHeader(index, nil, g.context)
-	if err != nil {
-		return nil, err
-	}
-	names := make(map[string]bool)
-	var visit func(*xmlElement) error
-	visit = func(node *xmlElement) error {
-		if err := g.step(1); err != nil {
-			return err
-		}
-		switch node.Name.Local {
-		case "FixedPage", "Canvas", "Path", "Glyphs":
-			if name, present := node.attribute("Name"); present {
-				names[name] = true
-			}
-		}
-		for _, child := range node.Children {
-			if err := visit(child); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := visit(page.root); err != nil {
-		return nil, err
-	}
-	g.names[key] = names
-	return names, nil
 }
 
 // resolveLayoutPartName 在文档序列与全部固定文档及页面中按小写键查找原始大小写的规范部件名
@@ -2740,527 +1064,6 @@ func buildFixedDocumentSequenceNode(format Format, sequence string, documents []
 		root.Children = append(root.Children, reference)
 	}
 	return root, nil
-}
-
-// relationSourceName 还原关系源部件的原始大小写，依次查找当前快照、文档序列及包内部件
-// 入参: pkg 内存快照索引, source 小写关系键或包根
-// 返回: string 保留原始大小写的源部件名称
-func (p *Package) relationSourceName(pkg *packageReader, source string) string {
-	if source == "/" {
-		return "/"
-	}
-	if name := pkg.names[source]; name != "" {
-		return name
-	}
-	if part, exists := p.parts[source]; exists && part.name != "" {
-		return part.name
-	}
-	if name := resolveLayoutPartName(p.sequence, p.documents, source); name != "" {
-		return name
-	}
-	return source
-}
-
-// validateRequiredResourcesCollect 复用已收集依赖列表校验页面RequiredResource关系及媒体类型匹配，onErr非nil时按条目非短路收集诊断
-// 入参: pagePart 规范页面部件URI, dependencies 已收集页面依赖列表, onErr 非短路错误收集回调，nil时遇错即返回
-// 返回: error 关系、目标、媒体类型或取消错误
-func (r *Reader) validateRequiredResourcesCollect(pagePart string, dependencies []requiredResource, onErr func(part, element, attr string, err error) error) error {
-	report := func(part, element, attr string, err error) (bool, error) {
-		if onErr == nil {
-			return true, err
-		}
-		if cancelErr := onErr(part, element, attr, err); cancelErr != nil {
-			return true, cancelErr
-		}
-		return false, nil
-	}
-	relations, err := r.pkg.relationships(pagePart)
-	if err != nil {
-		if stop, retErr := report(pagePart, "Relationships", "", &PartError{Part: pagePart, Err: err}); stop {
-			return retErr
-		}
-		return nil
-	}
-	typeURI := formatNamespace(r.format) + "/required-resource"
-	targets := make(map[string]string, len(relations))
-	missingTargets := make(map[string]bool)
-	for _, relation := range relations {
-		if relation.Type != typeURI {
-			continue
-		}
-		if relation.TargetMode != TargetModeInternal {
-			if stop, retErr := report(pagePart, "Relationship", "TargetMode", &PartError{Part: pagePart, Err: fmt.Errorf("%w: external Required Resource relationship %q", ErrInvalid, relation.ID)}); stop {
-				return retErr
-			}
-			continue
-		}
-		target, err := resolvePart(pagePart, relation.Target)
-		if err != nil {
-			if stop, retErr := report(pagePart, "Relationship", "Target", &PartError{Part: pagePart, Err: err}); stop {
-				return retErr
-			}
-			continue
-		}
-		targetKey := strings.ToLower(target)
-		media, err := r.pkg.contentType(target)
-		if err != nil {
-			missingTargets[targetKey] = true
-			if stop, retErr := report(target, "Relationship", "Target", &PartError{Part: pagePart, Err: fmt.Errorf("Required Resource relationship %q target %s: %w", relation.ID, target, err)}); stop {
-				return retErr
-			}
-			continue
-		}
-		targets[targetKey] = media
-	}
-	for _, dependency := range dependencies {
-		depKey := strings.ToLower(dependency.Part)
-		media, ok := targets[depKey]
-		if !ok {
-			if missingTargets[depKey] {
-				continue
-			}
-			if stop, retErr := report(dependency.Part, dependency.Element, dependency.Attribute, requiredResourceError(dependency, fmt.Errorf("%w: missing Required Resource relationship from page %s to %s", ErrInvalid, pagePart, dependency.Part))); stop {
-				return retErr
-			}
-			continue
-		}
-		if !requiredResourceMedia(dependency.Kind, media) {
-			if stop, retErr := report(dependency.Part, dependency.Element, dependency.Attribute, requiredResourceError(dependency, fmt.Errorf("%w: unexpected resource content type %q for %s", ErrInvalid, media, dependency.Part))); stop {
-				return retErr
-			}
-		}
-	}
-	checked := make(map[string]bool, len(dependencies))
-	for _, dependency := range dependencies {
-		key := strings.ToLower(dependency.Part)
-		if checked[key] {
-			continue
-		}
-		checked[key] = true
-		depRels, err := r.pkg.relationships(dependency.Part)
-		if err != nil {
-			if stop, retErr := report(dependency.Part, "Relationships", "", &PartError{Part: dependency.Part, Err: err}); stop {
-				return retErr
-			}
-			continue
-		}
-		for _, relation := range depRels {
-			if relation.Type == typeURI {
-				if stop, retErr := report(dependency.Part, "Relationship", "Type", &PartError{Part: dependency.Part, Err: fmt.Errorf("%w: Required Resource relationship %q must originate from FixedPage, not a resource part", ErrInvalid, relation.ID)}); stop {
-					return retErr
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// changedResourcesWithDeps 复用已收集依赖列表判断页面或其任一依赖是否发生修改
-// 入参: pagePart 规范页面部件URI, dependencies 已收集页面依赖列表
-// 返回: bool 是否需要执行生产者资源校验
-func (p *Package) changedResourcesWithDeps(pagePart string, dependencies []requiredResource) bool {
-	if p.original == nil || p.dirty[strings.ToLower(pagePart)] {
-		return true
-	}
-	for _, resource := range dependencies {
-		if p.dirty[strings.ToLower(resource.Part)] {
-			return true
-		}
-	}
-	return false
-}
-
-// reader 构造独立部件索引，单遍完成全部页面解析、依赖关系合成与资源校验，不创建中间ZIP
-// 入参: ctx 取消Context
-// 返回: *Reader 已校验快照, error 结构、资源或取消错误
-func (p *Package) reader(ctx context.Context) (*Reader, error) {
-	r, _, err := p.assembleAndValidate(ctx, false)
-	return r, err
-}
-
-// assembleAndValidate 统一执行包编排、关系合成与全链路校验，collect为false时短路报错返回只读快照，collect为true时非短路收集全部诊断
-// 入参: ctx 已规范化取消Context, collect 是否启用非短路诊断收集模式
-// 返回: *Reader 快照读取器，collect模式可能为部分组装视图, []Diagnostic 非短路诊断列表, error 短路模式校验错误或取消错误
-func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reader, []Diagnostic, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, nil, err
-	}
-	var diagnostics []Diagnostic
-	report := func(part, element, attr string, err error) error {
-		if err == nil {
-			return nil
-		}
-		if !collect {
-			return err
-		}
-		return appendValidationError(&diagnostics, part, element, attr, err)
-	}
-	var onErr func(part, element, attr string, err error) error
-	if collect {
-		onErr = report
-	}
-	if len(p.documents) == 0 {
-		if err := report(p.sequence, "FixedDocumentSequence", "", fmt.Errorf("%w: package needs a document", ErrInvalid)); err != nil {
-			return nil, nil, err
-		}
-	}
-	if collect {
-		for _, key := range slices.Sorted(maps.Keys(p.parts)) {
-			if err := checkContext(ctx); err != nil {
-				return nil, nil, err
-			}
-			part := p.parts[key]
-			if err := report(part.name, "", "ContentType", validatePackageMediaForFormat(p.format, part.media)); err != nil {
-				return nil, nil, err
-			}
-		}
-	}
-	pkg := p.partReader()
-	warnCollect, warnFlush := newWarningBuffer(p.warning)
-	pkg.warning = warnCollect
-	var allPages []PageReference
-	for _, document := range p.documents {
-		if err := checkContext(ctx); err != nil {
-			return nil, nil, err
-		}
-		if len(document.Pages) == 0 {
-			if err := report(document.Part, "FixedDocument", "", fmt.Errorf("%w: document %s needs a page", ErrInvalid, document.Part)); err != nil {
-				return nil, nil, err
-			}
-		}
-		docTargets := make(map[string]string)
-		for _, pageRef := range document.Pages {
-			allPages = append(allPages, pageRef)
-			if len(pageRef.LinkTargets) != 0 {
-				pageSeen := make(map[string]bool, len(pageRef.LinkTargets))
-				for _, target := range pageRef.LinkTargets {
-					if pageSeen[target] {
-						if err := report(document.Part, "LinkTarget", "Name", fmt.Errorf("%w: duplicate LinkTarget %q on page %s", ErrInvalid, target, pageRef.Part)); err != nil {
-							return nil, nil, err
-						}
-					}
-					pageSeen[target] = true
-					if p.format == FormatXPS {
-						if prev, exists := docTargets[target]; exists {
-							if err := report(document.Part, "LinkTarget", "Name", fmt.Errorf("%w: duplicate XPS LinkTarget %q on pages %s and %s", ErrInvalid, target, prev, pageRef.Part)); err != nil {
-								return nil, nil, err
-							}
-						} else {
-							docTargets[target] = pageRef.Part
-						}
-					}
-				}
-			}
-		}
-		if _, present := p.original[strings.ToLower(document.Part)]; present && !p.dirty[strings.ToLower(document.Part)] {
-			continue
-		}
-		root, err := buildFixedDocumentNode(p.format, document)
-		if err != nil {
-			if retErr := report(document.Part, "FixedDocument", "Source", err); retErr != nil {
-				return nil, nil, retErr
-			}
-			continue
-		}
-		data, err := createdMarkup(root, p.limits, ctx)
-		if err != nil {
-			if retErr := report(document.Part, "FixedDocument", "", err); retErr != nil {
-				return nil, nil, retErr
-			}
-			continue
-		}
-		createdPut(pkg, document.Part, fixedContentType("fixeddocument"), data)
-	}
-	if _, present := p.original[strings.ToLower(p.sequence)]; !present || p.dirty[strings.ToLower(p.sequence)] {
-		sequence, err := buildFixedDocumentSequenceNode(p.format, p.sequence, p.documents)
-		if err != nil {
-			if retErr := report(p.sequence, "FixedDocumentSequence", "Source", err); retErr != nil {
-				return nil, nil, retErr
-			}
-		} else {
-			data, err := createdMarkup(sequence, p.limits, ctx)
-			if err != nil {
-				if retErr := report(p.sequence, "FixedDocumentSequence", "", err); retErr != nil {
-					return nil, nil, retErr
-				}
-			} else {
-				createdPut(pkg, p.sequence, fixedContentType("fixeddocumentsequence"), data)
-			}
-		}
-	}
-	deferred := make(map[string]bool, len(p.documents)+len(allPages)+1)
-	deferred["/"] = true
-	for _, document := range p.documents {
-		deferred[strings.ToLower(document.Part)] = true
-		for _, page := range document.Pages {
-			deferred[strings.ToLower(page.Part)] = true
-		}
-	}
-	for _, source := range slices.Sorted(maps.Keys(p.relations)) {
-		if err := checkContext(ctx); err != nil {
-			return nil, nil, err
-		}
-		if deferred[source] {
-			continue
-		}
-		sourceName := p.relationSourceName(pkg, source)
-		if err := report(createdRelationshipPart(sourceName), "Relationships", "", p.composeRelationships(pkg, sourceName, nil, ctx)); err != nil {
-			return nil, nil, err
-		}
-	}
-	rootRelations := []Relationship{{Type: formatNamespace(p.format) + "/fixedrepresentation", Target: p.sequence, TargetMode: TargetModeInternal}}
-	if err := report(createdRelationshipPart("/"), "Relationships", "", p.composeRelationships(pkg, "/", rootRelations, ctx)); err != nil {
-		return nil, nil, err
-	}
-	r := &Reader{pkg: pkg, format: p.format, limits: p.limits, warning: warnCollect}
-	if err := r.readSequence(); err != nil {
-		if retErr := report(p.sequence, "FixedDocumentSequence", "", err); retErr != nil {
-			return nil, nil, retErr
-		}
-		r.sequence, r.documents, r.pages = p.sequence, p.documents, allPages
-	}
-	if _, err := r.CoreProperties(ctx); err != nil {
-		if retErr := report("/", "CoreProperties", "", err); retErr != nil {
-			return nil, nil, retErr
-		}
-	}
-	navigation, err := newCreatedNavigation(r, ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	fonts := fontCache{pkg: pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: p.limits.MaxPackageBytes, maxFaces: p.limits.MaxPartCount}
-	restricted := make(map[string][]Relationship)
-	checkedResources := make(map[string]bool)
-	profileChannels := make(map[string]uint32)
-	var failedProfiles map[string]bool
-	if collect {
-		failedProfiles = make(map[string]bool)
-	}
-	ns := formatNamespace(p.format)
-	loadDict := func(part string) (*xmlElement, error) { return r.readResourceDictionaryLoader(part, nil, ctx) }
-	for _, document := range r.documents {
-		docKey := strings.ToLower(document.Part)
-		for _, page := range document.Pages {
-			if err := checkContext(ctx); err != nil {
-				return nil, nil, err
-			}
-			root, err := r.readFixedPartLoader(page.Part, "fixedpage", "FixedPage", nil, ctx)
-			if err != nil {
-				if retErr := report(page.Part, "FixedPage", "", err); retErr != nil {
-					return nil, nil, retErr
-				}
-				continue
-			}
-			if _, err := parsePageHeader(root, page.Part, r.format); err != nil {
-				if retErr := report(page.Part, "FixedPage", "", err); retErr != nil {
-					return nil, nil, retErr
-				}
-			}
-			if collect && len(page.LinkTargets) != 0 {
-				pageNames := make(map[string]bool)
-				for _, name := range createdPageTargets(root) {
-					pageNames[name] = true
-				}
-				for _, target := range page.LinkTargets {
-					if !pageNames[target] {
-						if err := report(page.Part, "LinkTarget", "Name", fmt.Errorf("%w: LinkTarget %q is absent from page", ErrInvalid, target)); err != nil {
-							return nil, nil, err
-						}
-					}
-				}
-			}
-			graph, err := parseResourceGraphContext(page.Part, root, r.format, r.limits, loadDict, ctx)
-			if err != nil {
-				if retErr := report(page.Part, "FixedPage", "", err); retErr != nil {
-					return nil, nil, retErr
-				}
-				continue
-			}
-			parser := newSceneParser(r.format, graph)
-			parser.shareSolid = true
-			if _, err := parser.parse(root); err != nil {
-				if retErr := report(page.Part, "FixedPage", "", err); retErr != nil {
-					return nil, nil, retErr
-				}
-			}
-			if err := navigation.validateCollect(page.Part, graph, ctx, onErr); err != nil {
-				return nil, nil, err
-			}
-			dependencies, err := collectRequiredResources(graph, p.format)
-			if err != nil {
-				if retErr := report(page.Part, "FixedPage", "", err); retErr != nil {
-					return nil, nil, retErr
-				}
-				continue
-			}
-			var relations []Relationship
-			seen := make(map[string]bool, len(dependencies))
-			for _, dependency := range dependencies {
-				depKey := strings.ToLower(dependency.Part)
-				if seen[depKey] {
-					continue
-				}
-				seen[depKey] = true
-				relations = append(relations, Relationship{Type: ns + "/required-resource", Target: dependency.Part, TargetMode: TargetModeInternal})
-			}
-			if err := report(createdRelationshipPart(page.Part), "Relationships", "", p.composeRelationships(pkg, page.Part, relations, ctx)); err != nil {
-				return nil, nil, err
-			}
-			if err := r.validateRequiredResourcesCollect(page.Part, dependencies, onErr); err != nil {
-				return nil, nil, err
-			}
-			if collect || p.changedResourcesWithDeps(page.Part, dependencies) {
-				parts, err := validateCreatedFontsCollect(&fonts, graph, p.format, ctx, onErr)
-				if err != nil {
-					return nil, nil, err
-				}
-				if err := p.validateCreatedResourcesCollect(pkg, graph, dependencies, checkedResources, profileChannels, failedProfiles, ctx, onErr); err != nil {
-					return nil, nil, err
-				}
-				for _, part := range parts {
-					duplicate := false
-					for _, relation := range restricted[docKey] {
-						duplicate = duplicate || strings.EqualFold(relation.Target, part)
-					}
-					if !duplicate {
-						restricted[docKey] = append(restricted[docKey], Relationship{Type: ns + "/restricted-font", Target: part, TargetMode: TargetModeInternal})
-					}
-				}
-			}
-		}
-	}
-	for _, document := range r.documents {
-		if err := report(createdRelationshipPart(document.Part), "Relationships", "", p.composeRelationships(pkg, document.Part, restricted[strings.ToLower(document.Part)], ctx)); err != nil {
-			return nil, nil, err
-		}
-	}
-	types := createdNode(opcTypesNS, "Types")
-	for _, key := range slices.Sorted(maps.Keys(pkg.parts)) {
-		child := createdNode(opcTypesNS, "Override")
-		child.Attr = []xml.Attr{{Name: xml.Name{Local: "PartName"}, Value: pkg.names[key]}, {Name: xml.Name{Local: "ContentType"}, Value: pkg.overrides[key]}}
-		types.Children = append(types.Children, child)
-	}
-	data := p.originalTypes(pkg)
-	if data == nil {
-		var err error
-		data, err = createdMarkup(types, p.limits, ctx)
-		if err != nil {
-			if retErr := report(opcTypesName, "Types", "", err); retErr != nil {
-				return nil, nil, retErr
-			}
-		}
-	}
-	if data != nil {
-		createdPut(pkg, opcTypesName, "", data)
-	}
-	registry := newPartNameRegistry()
-	if _, hasTypes := pkg.parts[strings.ToLower(opcTypesName)]; !hasTypes {
-		registry.register(opcTypesName)
-	}
-	for _, key := range slices.Sorted(maps.Keys(pkg.parts)) {
-		name := pkg.names[key]
-		if name == "" {
-			continue
-		}
-		if err := registry.available(name); err != nil {
-			if !collect {
-				return nil, nil, fmt.Errorf("%w: derived generated part name", ErrInvalid)
-			}
-			diagnostics = append(diagnostics, Diagnostic{Part: name, Message: err.Error()})
-		}
-		registry.register(name)
-	}
-	if registry.count() > p.limits.MaxPartCount {
-		if !collect {
-			return nil, nil, fmt.Errorf("%w: generated package part count", ErrLimit)
-		}
-		diagnostics = append(diagnostics, Diagnostic{Part: "/", Message: "package exceeds MaxPartCount"})
-	}
-	var total int64
-	packageLimitReported := false
-	for _, key := range slices.Sorted(maps.Keys(pkg.data)) {
-		raw := pkg.data[key]
-		if int64(len(raw)) > p.limits.MaxPartBytes {
-			if !collect {
-				return nil, nil, fmt.Errorf("%w: generated package byte budget", ErrLimit)
-			}
-			diagnostics = append(diagnostics, Diagnostic{Part: pkg.names[key], Message: "part exceeds MaxPartBytes"})
-		}
-		if int64(len(raw)) > p.limits.MaxPackageBytes-total {
-			if !collect {
-				return nil, nil, fmt.Errorf("%w: generated package byte budget", ErrLimit)
-			}
-			if !packageLimitReported {
-				diagnostics = append(diagnostics, Diagnostic{Part: "/", Message: "package exceeds MaxPackageBytes"})
-				packageLimitReported = true
-			}
-		} else {
-			total += int64(len(raw))
-		}
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, nil, err
-	}
-	if err := report("/", "RequiredResource", "", r.validateRequiredResourceLinks(ctx)); err != nil {
-		return nil, nil, err
-	}
-	if err := report("/", "PrintTicket", "", r.validatePrintTicketLinks(ctx)); err != nil {
-		return nil, nil, err
-	}
-	if err := report("/", "SignatureDefinitions", "", r.validateSignatureDefinitionLinks(ctx)); err != nil {
-		return nil, nil, err
-	}
-	if err := report("/", "Thumbnail", "", p.validateThumbnailLinks(r, ctx)); err != nil {
-		return nil, nil, err
-	}
-	control, err := r.DiscardControl(ctx)
-	if err != nil {
-		if retErr := report("/", "DiscardControl", "", err); retErr != nil {
-			return nil, nil, retErr
-		}
-	} else if control != nil {
-		if control.Ignored != 0 {
-			if !collect {
-				return nil, nil, fmt.Errorf("%w: invalid produced discard reference", ErrInvalid)
-			}
-			diagnostics = append(diagnostics, Diagnostic{Part: control.Part.Name, Element: "DiscardControl", Message: "invalid discard reference"})
-		}
-		pageSet := make(map[string]bool, len(r.pages))
-		for _, pageRef := range r.pages {
-			pageSet[strings.ToLower(pageRef.Part)] = true
-		}
-		for _, hint := range control.Hints {
-			if _, exists := pkg.parts[strings.ToLower(hint.Target)]; !exists {
-				if !collect {
-					return nil, nil, fmt.Errorf("%w: discard target is absent", ErrInvalid)
-				}
-				diagnostics = append(diagnostics, Diagnostic{Part: control.Part.Name, Element: "Discard", Attribute: "Target", Message: fmt.Sprintf("discard target %s is absent", hint.Target)})
-			}
-			if !pageSet[strings.ToLower(hint.SentinelPage)] {
-				if !collect {
-					return nil, nil, fmt.Errorf("%w: discard sentinel is not a fixed page", ErrInvalid)
-				}
-				diagnostics = append(diagnostics, Diagnostic{Part: control.Part.Name, Element: "Discard", Attribute: "SentinelPage", Message: fmt.Sprintf("discard sentinel %s is not a fixed page", hint.SentinelPage)})
-			}
-		}
-		if len(control.Hints) != 0 {
-			if err := report(control.Part.Name, "DiscardControl", "", r.validateDiscardLifetime(control, ctx)); err != nil {
-				return nil, nil, err
-			}
-		}
-	}
-	if err := report("/", "DocumentStructure", "", r.validateStoryLinks(ctx)); err != nil {
-		return nil, nil, err
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, nil, err
-	}
-	pkg.warning = p.warning
-	r.warning = p.warning
-	if !collect {
-		warnFlush()
-	}
-	return r, diagnostics, nil
 }
 
 // createdNode 创建标准命名空间中的结构节点
@@ -3970,4 +1773,2201 @@ func validatePackageMediaForFormat(format Format, value string) error {
 		}
 	}
 	return nil
+}
+
+// Format 返回可编辑包的方言
+// 返回: Format 文档方言
+func (p *Package) Format() Format {
+	if p == nil {
+		return FormatUnknown
+	}
+	return p.format
+}
+
+// DocumentCount 返回当前文档数量
+// 返回: int 文档数量
+func (p *Package) DocumentCount() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return len(p.documents)
+}
+
+// PageCount 返回当前页面总数
+// 返回: int 页面数量
+func (p *Package) PageCount() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.pageCount
+}
+
+// Document 返回独立的文档和页面索引
+// 入参: docIndex 从零开始的文档序号
+// 返回: Document 索引副本, error 序号错误
+func (p *Package) Document(docIndex int) (Document, error) {
+	if err := p.lock(); err != nil {
+		return Document{}, err
+	}
+	defer p.mu.Unlock()
+	if docIndex < 0 || docIndex >= len(p.documents) {
+		return Document{}, fmt.Errorf("%w: document index", ErrInvalid)
+	}
+	value := p.documents[docIndex]
+	value.Pages = slices.Clone(value.Pages)
+	for index := range value.Pages {
+		value.Pages[index].LinkTargets = slices.Clone(value.Pages[index].LinkTargets)
+	}
+	return value, nil
+}
+
+// AddDocument 新增固定文档，部件名为空时分配标准目录中的唯一名称，不创建空白页面
+// 入参: part 文档部件URI，空值自动分配
+// 返回: int 新文档序号, error 名称冲突或资源错误
+func (p *Package) AddDocument(part string) (int, error) {
+	if err := p.lock(); err != nil {
+		return 0, err
+	}
+	defer p.mu.Unlock()
+	return p.addDocumentLocked(part)
+}
+
+// AddPage 将类型化页面加入默认首文档，包尚无文档时自动创建首文档并在失败时回滚
+// 入参: ctx 取消Context，nil采用Background, page 页面模型，Part为空时自动分配
+// 返回: int 新页面在首文档内的序号, error 模型、名称、编码、取消或资源错误
+func (p *Package) AddPage(ctx context.Context, page *Page) (int, error) {
+	ctx = normalizeContext(ctx)
+	if err := p.lock(); err != nil {
+		return 0, err
+	}
+	defer p.mu.Unlock()
+	if err := checkContext(ctx); err != nil {
+		return 0, err
+	}
+	if page == nil {
+		return 0, fmt.Errorf("%w: document index or page", ErrInvalid)
+	}
+	if len(p.documents) != 0 {
+		return p.addPageLocked(ctx, 0, page)
+	}
+	q := p.storyCopy()
+	if _, err := q.addDocumentLocked(""); err != nil {
+		return 0, err
+	}
+	index, err := q.addPageLocked(ctx, 0, page)
+	if err != nil {
+		return 0, err
+	}
+	p.commitStory(q)
+	return index, nil
+}
+
+// AddPageTo 将类型化页面编码后加入指定文档，不修改调用方模型，资源可在写出前补齐
+// 入参: ctx 取消Context，nil采用Background, docIndex 文档序号, page 页面模型，Part为空时自动分配
+// 返回: int 新页面在文档内的序号, error 模型、名称、编码、取消或资源错误
+func (p *Package) AddPageTo(ctx context.Context, docIndex int, page *Page) (int, error) {
+	ctx = normalizeContext(ctx)
+	if err := p.lock(); err != nil {
+		return 0, err
+	}
+	defer p.mu.Unlock()
+	return p.addPageLocked(ctx, docIndex, page)
+}
+
+// AddFont 校验字体嵌入许可后按唯一GUID路径混淆存入包中，禁止嵌入的字体返回ErrRestricted
+// 入参: data 原始OpenType或TrueType字体字节
+// 返回: string 混淆字体的包根URI, error 字体格式、许可、名称或资源错误
+func (p *Package) AddFont(data []byte) (string, error) {
+	return p.AddFontWithOptions(context.Background(), data, nil)
+}
+
+// AddFontWithOptions 按指定选项校验许可、可选单面提取、去重与混淆嵌入字体，整份TTC/OTC集合返回带#index的FontUri
+// 入参: ctx 取消Context，nil采用Background, data 原始OpenType/TrueType或TTC/OTC字体字节, options 嵌入选项，nil默认混淆
+// 返回: string 字体部件URI，保留集合封装时附加#index片段, error 字体格式、许可、索引、取消或资源错误
+func (p *Package) AddFontWithOptions(ctx context.Context, data []byte, options *AddFontOptions) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	obfuscate := true
+	deduplicate := false
+	collectionIndex := 0
+	extractFace := false
+	if options != nil {
+		if options.Obfuscate != nil {
+			obfuscate = *options.Obfuscate
+		}
+		deduplicate = options.Deduplicate
+		collectionIndex = options.CollectionIndex
+		extractFace = options.ExtractCollectionFace
+	}
+	isCollection, isCFF, err := validateEmbeddedFontDataWithPolicy(ctx, data, p.limits.MaxPartBytes, obfuscate, collectionIndex, extractFace)
+	if err != nil {
+		return "", err
+	}
+	if isCollection && extractFace {
+		extracted, faceCFF, extractErr := extractCollectionFaceSFNT(ctx, data, uint32(collectionIndex), p.limits.MaxPartBytes)
+		if extractErr != nil {
+			return "", extractErr
+		}
+		data = extracted
+		isCollection = false
+		isCFF = faceCFF
+	}
+	media, pattern := embeddedFontMediaAndPattern(obfuscate, isCollection, isCFF)
+	if deduplicate {
+		if existing, found := p.findDuplicateFontLocked(data, media, obfuscate); found {
+			if isCollection {
+				return fmt.Sprintf("%s#%d", existing, collectionIndex), nil
+			}
+			return existing, nil
+		}
+	}
+	var part string
+	if obfuscate {
+		part, err = allocateObfuscatedFontPart(p.available)
+	} else {
+		part, err = p.newName(pattern, ctx)
+	}
+	if err != nil {
+		return "", err
+	}
+	payload := data
+	if obfuscate {
+		payload, err = ObfuscateFont(part, data)
+		if err != nil {
+			return "", err
+		}
+	}
+	if err := p.editable(part); err != nil {
+		return "", err
+	}
+	if err := p.storePart(part, media, payload, false); err != nil {
+		return "", err
+	}
+	p.commitName(pattern, part)
+	if isCollection {
+		return fmt.Sprintf("%s#%d", part, collectionIndex), nil
+	}
+	return part, nil
+}
+
+// AddImage 按魔数识别PNG、JPEG、TIFF或JPEG XR图像并分配唯一路径存入包中
+// 入参: data 原始图像字节
+// 返回: string 图像部件的包根URI, error 格式、预算或名称冲突错误
+func (p *Package) AddImage(data []byte) (string, error) {
+	return p.AddImageWithOptions(context.Background(), data, nil)
+}
+
+// AddImageWithOptions 按魔数识别图像并支持内容去重后存入包中
+// 入参: ctx 取消Context，nil采用Background, data 原始图像字节, options 嵌入选项，nil禁用去重
+// 返回: string 图像部件的包根URI, error 格式、预算、取消或名称冲突错误
+func (p *Package) AddImageWithOptions(ctx context.Context, data []byte, options *AddImageOptions) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	if len(data) == 0 {
+		return "", fmt.Errorf("%w: empty image data", ErrInvalid)
+	}
+	media, ext, err := detectImageFormat(data)
+	if err != nil {
+		return "", err
+	}
+	return p.storeDeduplicatedResourceLocked(ctx, "/Resources/Images/%d."+ext, media, data, options != nil && options.Deduplicate)
+}
+
+// AddGoImage 将Go标准图像按指定格式、质量、分辨率与ICC配置编码并嵌入包中，支持内容去重
+// 入参: ctx 取消Context，nil采用Background, img 标准Go图像, options 编码与去重选项，nil自动选择格式
+// 返回: string 图像部件的包根URI, error 编码、许可、预算或取消错误
+func (p *Package) AddGoImage(ctx context.Context, img image.Image, options *ImageEncodeOptions) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	data, media, ext, err := encodeGoImageWithLimits(ctx, img, options, p.limits.MaxPartBytes, p.maxImagePixels)
+	if err != nil {
+		return "", err
+	}
+	return p.storeDeduplicatedResourceLocked(ctx, "/Resources/Images/%d."+ext, media, data, options != nil && options.Deduplicate)
+}
+
+// AddImageFromRows 通过逐行流式回调对接jxrgo.EncodeRows编码为JPEG XR图像并嵌入包中
+// 入参: ctx 取消Context，nil采用Background, info JPEG XR图像头信息, read 按行读取回调, options JPEG XR编码选项，nil采用默认值
+// 返回: string 图像部件的包根URI, error 编码、预算或取消错误
+func (p *Package) AddImageFromRows(ctx context.Context, info jxrgo.Info, read jxrgo.RasterRowReader, options *jxrgo.EncodeOptions) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if read == nil {
+		return "", fmt.Errorf("%w: missing row reader", ErrInvalid)
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	if err := validateImageRowsInfoLimits(info, p.maxImagePixels); err != nil {
+		return "", err
+	}
+	var cfg jxrgo.EncodeOptions
+	if options != nil {
+		cfg = *options
+	}
+	if cfg.MaxOutputBytes == 0 || cfg.MaxOutputBytes > uint64(p.limits.MaxPartBytes) {
+		cfg.MaxOutputBytes = uint64(p.limits.MaxPartBytes)
+	}
+	if cfg.Limits.MaxPixels == 0 || cfg.Limits.MaxPixels > p.maxImagePixels {
+		cfg.Limits.MaxPixels = p.maxImagePixels
+	}
+	var buf bytes.Buffer
+	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
+	if err := jxrgo.EncodeRows(ctx, &counted, info, read, &cfg); err != nil {
+		return "", jxrImageError(err)
+	}
+	return p.storeAllocatedResourceLocked(ctx, "/Resources/Images/%d.jxr", "image/vnd.ms-photo", buf.Bytes())
+}
+
+// AddPNGFromRows 通过逐行扫描回调流式编码标准PNG图像并嵌入包中
+// 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、分辨率与ICC配置, readRow 按零基行号填充原始扫描行的回调
+// 返回: string 图像部件的包根URI, error 参数、回调、编码、预算或取消错误
+func (p *Package) AddPNGFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if readRow == nil {
+		return "", fmt.Errorf("%w: missing PNG row reader", ErrInvalid)
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	var buf bytes.Buffer
+	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
+	if err := encodePNGFromRowsTo(ctx, &counted, options, p.maxImagePixels, readRow); err != nil {
+		return "", err
+	}
+	return p.storeAllocatedResourceLocked(ctx, "/Resources/Images/%d.png", "image/png", buf.Bytes())
+}
+
+// AddTIFFFromRows 通过逐行扫描回调按多Strip编码Little-Endian Baseline TIFF并嵌入包中
+// 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、压缩方式、分辨率与ICC配置, readRow 按零基行号填充原始像素的回调，16位样本按大端字节序
+// 返回: string 图像部件的包根URI, error 参数、回调、编码、预算或取消错误
+func (p *Package) AddTIFFFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if readRow == nil {
+		return "", fmt.Errorf("%w: missing TIFF row reader", ErrInvalid)
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	var buf bytes.Buffer
+	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
+	if err := encodeTIFFFromRowsTo(ctx, &counted, options, p.limits.MaxPartBytes, p.maxImagePixels, readRow); err != nil {
+		return "", err
+	}
+	return p.storeAllocatedResourceLocked(ctx, "/Resources/Images/%d.tif", "image/tiff", buf.Bytes())
+}
+
+// AddColorProfile 校验ICC颜色配置文件并分配唯一路径存入包中
+// 入参: data 原始ICC颜色配置文件字节
+// 返回: string 配置文件部件的包根URI, error 格式、预算或名称冲突错误
+func (p *Package) AddColorProfile(data []byte) (string, error) {
+	return p.AddColorProfileWithOptions(context.Background(), data, false)
+}
+
+// AddColorProfileWithOptions 校验ICC颜色配置文件并支持按内容去重后存入包中
+// 入参: ctx 取消Context，nil采用Background, data 原始ICC颜色配置文件字节, deduplicate 是否按内容去重复用已有部件
+// 返回: string 配置文件部件的包根URI, error 格式、预算、取消或名称冲突错误
+func (p *Package) AddColorProfileWithOptions(ctx context.Context, data []byte, deduplicate bool) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	if len(data) == 0 {
+		return "", fmt.Errorf("%w: empty color profile data", ErrInvalid)
+	}
+	if int64(len(data)) > p.limits.MaxPartBytes {
+		return "", fmt.Errorf("%w: color profile byte budget", ErrLimit)
+	}
+	if _, err := validateCreatedICCProfile(data, ctx); err != nil {
+		return "", err
+	}
+	return p.storeDeduplicatedResourceLocked(ctx, "/Resources/Profiles/%d.icc", "application/vnd.ms-color.iccprofile", data, deduplicate)
+}
+
+// AddResourceDictionary 编码共享远程资源字典并分配唯一部件路径存入包中
+// 入参: ctx 取消Context，nil采用Background, dict 资源字典模型，Source必须为空
+// 返回: string 资源字典部件的包根URI, error 模型、编码、预算或取消错误
+func (p *Package) AddResourceDictionary(ctx context.Context, dict *ResourceDictionary) (string, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	if dict == nil {
+		return "", fmt.Errorf("%w: nil resource dictionary", ErrInvalid)
+	}
+	if err := p.lock(); err != nil {
+		return "", err
+	}
+	defer p.mu.Unlock()
+	const pattern = "/Resources/Dictionaries/%d.dict"
+	part, err := p.newName(pattern, ctx)
+	if err != nil {
+		return "", err
+	}
+	_, data, err := encodeResourceDictionaryTree(ctx, dict, &EncodeOptions{Format: p.format, Limits: p.limits, Part: part, Compact: p.compact})
+	if err != nil {
+		return "", err
+	}
+	if err := p.editable(part); err != nil {
+		return "", err
+	}
+	if err := p.storePart(part, resourceDictionaryContentType, data, false); err != nil {
+		return "", err
+	}
+	p.commitName(pattern, part)
+	return part, nil
+}
+
+// SetPart 新增或替换资源及扩展部件，名称与数据独立保存，不允许覆盖受文档模型管理的部件
+// 入参: part 部件URI, media 内容类型, data 部件内容
+// 返回: error 名称、媒体类型、冲突或预算错误
+func (p *Package) SetPart(part, media string, data []byte) error {
+	if err := p.lock(); err != nil {
+		return err
+	}
+	defer p.mu.Unlock()
+	canonical, err := opcPartName(part)
+	if err != nil {
+		return err
+	}
+	if p.managed(canonical) || opcRelationshipName(canonical) {
+		return fmt.Errorf("%w: managed package part", ErrInvalid)
+	}
+	if err := p.editable(canonical); err != nil {
+		return err
+	}
+	if err := p.store(canonical, media, data); err != nil {
+		return err
+	}
+	delete(p.deleted, strings.ToLower(canonical))
+	return nil
+}
+
+// ReadPart 返回已经存入模型的页面、资源或扩展部件副本，生成的索引与关系通过Reader读取
+// 入参: part 部件URI
+// 返回: []byte 独立数据, error 名称或部件不存在错误
+func (p *Package) ReadPart(part string) ([]byte, error) {
+	if err := p.lock(); err != nil {
+		return nil, err
+	}
+	defer p.mu.Unlock()
+	canonical, err := opcPartName(part)
+	if err != nil {
+		return nil, err
+	}
+	value, exists := p.parts[strings.ToLower(canonical)]
+	if !exists {
+		return nil, fmt.Errorf("%w: missing package part %s", ErrInvalid, canonical)
+	}
+	return bytes.Clone(value.data), nil
+}
+
+// Reader 生成独立只读快照并校验固定布局与资源关系，不压缩生成中间ZIP，不接管原模型生命周期
+// 入参: ctx 取消Context，nil采用Background
+// 返回: *Reader 独立快照, error 标准结构、资源或取消错误
+func (p *Package) Reader(ctx context.Context) (*Reader, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := p.lock(); err != nil {
+		return nil, err
+	}
+	snapshot := p.snapshot()
+	p.mu.Unlock()
+	return snapshot.reader(ctx)
+}
+
+// Write 校验完整只读快照后写出包，启用SubsetFonts时仅对临时副本子集化而不修改原包
+// 入参: ctx 取消Context，nil采用Background, output 输出流, options 写出选项，nil采用默认值
+// 返回: int64 已写字节数, error 校验、子集化、取消、压缩或输出错误
+func (p *Package) Write(ctx context.Context, output io.Writer, options *WriteOptions) (int64, error) {
+	ctx = normalizeContext(ctx)
+	if output == nil || !validPackageWriteOptions(options) {
+		return 0, fmt.Errorf("%w: package write parameters", ErrInvalid)
+	}
+	r, flush, err := p.writeReader(ctx, options)
+	if err != nil {
+		return 0, err
+	}
+	defer r.Close()
+	written, err := r.Write(ctx, output, options)
+	if err != nil {
+		return written, err
+	}
+	flush()
+	return written, nil
+}
+
+// WriteFile 校验完整只读快照后写出到目标文件，写出或关闭失败时清理新建残缺文件
+// 入参: ctx 取消Context，nil采用Background, path 目标文件路径, options 写出选项，nil采用默认值
+// 返回: error 参数、校验、子集化、取消或文件写入错误
+func (p *Package) WriteFile(ctx context.Context, path string, options *WriteOptions) error {
+	ctx = normalizeContext(ctx)
+	if path == "" || !validPackageWriteOptions(options) {
+		return fmt.Errorf("%w: package write parameters", ErrInvalid)
+	}
+	r, flush, err := p.writeReader(ctx, options)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	_, writeErr := r.Write(ctx, file, options)
+	closeErr := file.Close()
+	if writeErr != nil {
+		_ = os.Remove(path)
+		return writeErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(path)
+		return closeErr
+	}
+	flush()
+	return nil
+}
+
+// WriteTo 将当前模型写入输出流，不关闭调用方输出流
+// 入参: output 输出流
+// 返回: int64 已写字节数, error 校验或写出错误
+func (p *Package) WriteTo(output io.Writer) (int64, error) {
+	return p.Write(context.Background(), output, nil)
+}
+
+// AddText 向页面追加文字字形元素，fill为nil时默认使用纯黑画刷，页面为nil时返回nil
+// 入参: fontURI 字体部件URI, origin 基线起点坐标, size 字号，以1/96英寸计, text 文字内容, fill 填充颜色
+// 返回: *Glyphs 新建并已追加的字形元素
+func (p *Page) AddText(fontURI string, origin Point, size float64, text string, fill color.Color) *Glyphs {
+	if p == nil {
+		return nil
+	}
+	if fill == nil {
+		fill = color.Black
+	}
+	glyphs := NewGlyphs(fontURI, size, text)
+	glyphs.Origin = origin
+	glyphs.Fill = SolidBrush(fill)
+	p.Elements = append(p.Elements, glyphs)
+	return glyphs
+}
+
+// AddPath 向页面追加路径元素，页面为nil时返回nil
+// 入参: data 路径几何，nil表示未指定, fill 填充画刷, stroke 描边画刷
+// 返回: *Path 新建并已追加的路径元素
+func (p *Page) AddPath(data *Geometry, fill, stroke *Brush) *Path {
+	if p == nil {
+		return nil
+	}
+	path := NewPath(data)
+	path.Fill, path.Stroke = fill, stroke
+	p.Elements = append(p.Elements, path)
+	return path
+}
+
+// AddImage 向页面追加覆盖目标区域的矩形图像路径元素，页面为nil时返回nil
+// 入参: imageURI 图像部件URI, viewbox 源图像裁切区域, viewport 目标页面矩形区域
+// 返回: *Path 新建并已追加的图像路径元素
+func (p *Page) AddImage(imageURI string, viewbox, viewport Rect) *Path {
+	if p == nil {
+		return nil
+	}
+	geometry := &Geometry{
+		FillRule: GeometryEvenOdd,
+		Figures: []GeometryFigure{{
+			StartPoint: Point{X: viewport.X, Y: viewport.Y},
+			IsClosed:   true,
+			IsFilled:   true,
+			Segments: []GeometrySegment{
+				{Kind: GeometryLine, Point: Point{X: viewport.X + viewport.Width, Y: viewport.Y}, IsStroked: true},
+				{Kind: GeometryLine, Point: Point{X: viewport.X + viewport.Width, Y: viewport.Y + viewport.Height}, IsStroked: true},
+				{Kind: GeometryLine, Point: Point{X: viewport.X, Y: viewport.Y + viewport.Height}, IsStroked: true},
+			},
+		}},
+	}
+	return p.AddPath(geometry, ImageBrush(imageURI, viewbox, viewport), nil)
+}
+
+// AddCanvas 向页面追加不透明画布容器元素，页面为nil时返回nil
+// 返回: *Canvas 新建并已追加的画布元素
+func (p *Page) AddCanvas() *Canvas {
+	if p == nil {
+		return nil
+	}
+	canvas := NewCanvas()
+	p.Elements = append(p.Elements, canvas)
+	return canvas
+}
+
+// addDocumentLocked 在调用方持有包写锁时新增固定文档
+// 入参: part 文档部件URI，空值自动分配
+// 返回: int 新文档序号, error 名称冲突、编辑许可或资源错误
+func (p *Package) addDocumentLocked(part string) (int, error) {
+	pattern := ""
+	if part == "" {
+		pattern = "/Documents/%d/FixedDoc.fdoc"
+		var err error
+		part, err = p.newName(pattern, nil)
+		if err != nil {
+			return 0, err
+		}
+	}
+	canonical, err := opcPartName(part)
+	if err != nil {
+		return 0, err
+	}
+	if err := p.available(canonical); err != nil {
+		return 0, err
+	}
+	if err := p.editable(canonical, p.sequence); err != nil {
+		return 0, err
+	}
+	if len(p.names) >= p.limits.MaxPartCount-1 {
+		return 0, fmt.Errorf("%w: package part count", ErrLimit)
+	}
+	p.documents = append(p.documents, Document{Part: canonical})
+	p.registerName(canonical)
+	p.layout[strings.ToLower(canonical)] = true
+	p.dirty[strings.ToLower(p.sequence)] = true
+	p.commitName(pattern, canonical)
+	return len(p.documents) - 1, nil
+}
+
+// addPageLocked 在调用方持有包写锁时编码并将页面加入指定文档
+// 入参: ctx 取消Context, docIndex 文档序号, page 页面模型
+// 返回: int 新页面在文档内的序号, error 模型、名称、编码、取消或资源错误
+func (p *Package) addPageLocked(ctx context.Context, docIndex int, page *Page) (int, error) {
+	if err := checkContext(ctx); err != nil {
+		return 0, err
+	}
+	if docIndex < 0 || docIndex >= len(p.documents) || page == nil {
+		return 0, fmt.Errorf("%w: document index or page", ErrInvalid)
+	}
+	if err := p.editable(p.documents[docIndex].Part); err != nil {
+		return 0, err
+	}
+	if p.pageCount >= p.limits.MaxPageCount {
+		return 0, fmt.Errorf("%w: page count", ErrLimit)
+	}
+	value := *page
+	pattern := ""
+	if value.Part == "" {
+		base := p.documents[docIndex].Part
+		base = base[:strings.LastIndexByte(base, '/')+1]
+		pattern = base + "Pages/%d.fpage"
+		var err error
+		value.Part, err = p.newName(pattern, ctx)
+		if err != nil {
+			return 0, err
+		}
+	}
+	part, err := opcPartName(value.Part)
+	if err != nil {
+		return 0, err
+	}
+	if err := p.available(part); err != nil {
+		return 0, err
+	}
+	if err := p.editable(part); err != nil {
+		return 0, err
+	}
+	value.Part = part
+	if err := p.mutateWithDiscardSync(func(target *Package) error {
+		targets, err := target.storePage(&value, docIndex, -1, ctx)
+		if err != nil {
+			return err
+		}
+		target.layout[strings.ToLower(part)] = true
+		target.documents[docIndex].Pages = append(target.documents[docIndex].Pages, PageReference{Part: part, Width: value.Width, Height: value.Height, LinkTargets: targets})
+		target.recordDocLinkTargets(docIndex, nil, targets)
+		target.pageCount++
+		target.dirty[strings.ToLower(target.documents[docIndex].Part)] = true
+		target.commitName(pattern, part)
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	return len(p.documents[docIndex].Pages) - 1, nil
+}
+
+// ensurePartHashIndexLocked 按需惰性构建包内普通资源与字体的SHA-256哈希去重索引，须持有写锁
+func (p *Package) ensurePartHashIndexLocked() {
+	if p.partHashes != nil && p.fontHashes != nil && p.hashPartsCount == len(p.parts) {
+		return
+	}
+	p.partHashes = make(map[[32]byte][]string, len(p.parts))
+	p.fontHashes = make(map[[32]byte][]string)
+	for _, key := range slices.Sorted(maps.Keys(p.parts)) {
+		p.indexPartHashLocked(key, p.parts[key])
+	}
+	p.hashPartsCount = len(p.parts)
+}
+
+// indexPartHashLocked 将单个部件登记到SHA-256普通索引或字体明文摘要索引，须持有写锁
+// 入参: key 部件小写键, part 部件数据
+func (p *Package) indexPartHashLocked(key string, part packagePart) {
+	digest := sha256.Sum256(part.data)
+	if !slices.Contains(p.partHashes[digest], key) {
+		p.partHashes[digest] = append(p.partHashes[digest], key)
+	}
+	if strings.EqualFold(part.media, "application/vnd.ms-package.obfuscated-opentype") {
+		if len(part.data) >= 32 {
+			if xorKey, err := FontObfuscationKey(part.name); err == nil {
+				var prefix [32]byte
+				copy(prefix[:], part.data[:32])
+				for i := range 32 {
+					prefix[i] ^= xorKey[i%len(xorKey)]
+				}
+				h := sha256.New()
+				_, _ = h.Write(prefix[:])
+				_, _ = h.Write(part.data[32:])
+				var plainDigest [32]byte
+				h.Sum(plainDigest[:0])
+				if !slices.Contains(p.fontHashes[plainDigest], key) {
+					p.fontHashes[plainDigest] = append(p.fontHashes[plainDigest], key)
+				}
+			}
+		}
+		return
+	}
+	if strings.EqualFold(part.media, "application/vnd.ms-opentype") {
+		if !slices.Contains(p.fontHashes[digest], key) {
+			p.fontHashes[digest] = append(p.fontHashes[digest], key)
+		}
+	}
+}
+
+// invalidatePartHashIndexLocked 清空包级哈希去重索引以在下次去重时按最新状态重建，须持有写锁
+func (p *Package) invalidatePartHashIndexLocked() {
+	p.partHashes = nil
+	p.fontHashes = nil
+	p.hashPartsCount = 0
+}
+
+// findDuplicateFontLocked 在已存入部件中按SHA-256索引、媒体类型与完整字节查找可复用的同类型字体部件
+// 入参: raw 原始未混淆字体字节, media 目标媒体类型, obfuscated 是否混淆部件
+// 返回: string 已存在的字体部件URI, bool 是否命中复用
+func (p *Package) findDuplicateFontLocked(raw []byte, media string, obfuscated bool) (string, bool) {
+	p.ensurePartHashIndexLocked()
+	digest := sha256.Sum256(raw)
+	candidates := p.fontHashes[digest]
+	for _, key := range candidates {
+		part, exists := p.parts[key]
+		if !exists || !strings.EqualFold(part.media, media) || len(part.data) != len(raw) {
+			continue
+		}
+		candidate := part.data
+		if obfuscated {
+			if len(candidate) < 32 {
+				continue
+			}
+			xorKey, err := FontObfuscationKey(part.name)
+			if err != nil {
+				continue
+			}
+			var prefix [32]byte
+			copy(prefix[:], candidate[:32])
+			for i := range 32 {
+				prefix[i] ^= xorKey[i%len(xorKey)]
+			}
+			if !bytes.Equal(prefix[:], raw[:32]) || !bytes.Equal(candidate[32:], raw[32:]) {
+				continue
+			}
+			return part.name, true
+		}
+		if bytes.Equal(candidate, raw) {
+			return part.name, true
+		}
+	}
+	return "", false
+}
+
+// findDuplicatePartLocked 在已存入部件中按SHA-256索引、媒体类型与完整字节查找可复用的相同资源部件
+// 入参: media 目标媒体类型, data 原始资源字节
+// 返回: string 已存在的部件URI, bool 是否命中复用
+func (p *Package) findDuplicatePartLocked(media string, data []byte) (string, bool) {
+	p.ensurePartHashIndexLocked()
+	digest := sha256.Sum256(data)
+	for _, key := range p.partHashes[digest] {
+		part, exists := p.parts[key]
+		if !exists || !strings.EqualFold(part.media, media) || len(part.data) != len(data) {
+			continue
+		}
+		if bytes.Equal(part.data, data) {
+			return part.name, true
+		}
+	}
+	return "", false
+}
+
+// storeDeduplicatedResourceLocked 在持有写锁时按可选字节去重复用已有部件或分配路径原子存储
+// 入参: ctx 已规范化取消Context, pattern 路径模板, media 内容类型, data 资源字节, deduplicate 是否启用内容去重
+// 返回: string 资源部件URI, error 名称、预算、许可或取消错误
+func (p *Package) storeDeduplicatedResourceLocked(ctx context.Context, pattern, media string, data []byte, deduplicate bool) (string, error) {
+	if deduplicate {
+		if existing, found := p.findDuplicatePartLocked(media, data); found {
+			return existing, nil
+		}
+	}
+	return p.storeAllocatedResourceLocked(ctx, pattern, media, data)
+}
+
+// storeAllocatedResourceLocked 在持有写锁时按模板分配资源部件路径并原子存储
+// 入参: ctx 取消Context, pattern 含唯一%d占位符的部件路径模板, media 内容类型, data 部件字节
+// 返回: string 分配后的部件URI, error 分配、许可或预算错误
+func (p *Package) storeAllocatedResourceLocked(ctx context.Context, pattern, media string, data []byte) (string, error) {
+	part, err := p.newName(pattern, ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := p.editable(part); err != nil {
+		return "", err
+	}
+	if err := p.storePart(part, media, data, false); err != nil {
+		return "", err
+	}
+	p.commitName(pattern, part)
+	return part, nil
+}
+
+// writeReader 为包写出准备已校验只读快照并暂存阶段警告，启用SubsetFonts时在独立副本上执行子集化并复用快照
+// 入参: ctx 取消Context, options 写出选项
+// 返回: *Reader 独立只读快照, func() 写出成功后统一刷出警告的回调, error 校验、子集化或取消错误
+func (p *Package) writeReader(ctx context.Context, options *WriteOptions) (*Reader, func(), error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, nil, err
+	}
+	if options == nil || !options.SubsetFonts {
+		if err := p.lock(); err != nil {
+			return nil, nil, err
+		}
+		snapshot := p.snapshot()
+		p.mu.Unlock()
+		collect, flush := newWarningBuffer(snapshot.warning)
+		snapshot.warning = collect
+		r, _, err := snapshot.assembleAndValidate(ctx, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		return r, flush, nil
+	}
+	if err := p.lock(); err != nil {
+		return nil, nil, err
+	}
+	clone := p.storyCopy()
+	p.mu.Unlock()
+	collect, flush := newWarningBuffer(clone.warning)
+	clone.warning = collect
+	cfg := FontSubsetOptions{MaxBytes: clone.limits.MaxPartBytes, MaxWork: 1 << 20, CompactGIDs: options.CompactFontGIDs}
+	_, view, err := clone.subsetFontsWithReader(ctx, nil, cfg, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	return view, flush, nil
+}
+
+// lock 校验可编辑包状态并获取写锁，成功后由调用方负责释放写锁
+// 返回: error 空指针或未初始化包错误
+func (p *Package) lock() error {
+	if p == nil {
+		return fmt.Errorf("%w: nil package", ErrInvalid)
+	}
+	p.mu.Lock()
+	if p.parts == nil {
+		p.mu.Unlock()
+		return fmt.Errorf("%w: uninitialized package", ErrInvalid)
+	}
+	return nil
+}
+
+// snapshot 在调用方持有包锁时构造独立的浅拷贝快照，共享不可变部件字节
+// 返回: *Package 独立快照
+func (p *Package) snapshot() *Package {
+	snapshot := &Package{format: p.format, limits: p.limits, warning: p.warning, sequence: p.sequence, maxImagePixels: p.maxImagePixels, compact: p.compact, parts: maps.Clone(p.parts), relations: maps.Clone(p.relations), documents: slices.Clone(p.documents), original: p.original, originalRels: p.originalRels, comment: p.comment, dirty: maps.Clone(p.dirty), dirtyRels: maps.Clone(p.dirtyRels), deleted: maps.Clone(p.deleted)}
+	for index := range snapshot.documents {
+		snapshot.documents[index].Pages = slices.Clone(snapshot.documents[index].Pages)
+	}
+	return snapshot
+}
+
+// managed 通过固定布局索引判断部件是否受模型管理，按OPC等价名称比较
+// 入参: part 部件名称
+// 返回: bool 是否受模型管理
+func (p *Package) managed(part string) bool {
+	return p.layout[strings.ToLower(part)]
+}
+
+// docLinkTargetsFor 在XPS 1.0下惰性构建并返回指定文档的持久化链接目标计数表
+// 入参: docIndex 所属文档序号
+// 返回: map[string]int 文档内各显式链接目标出现次数，非XPS 1.0或序号越界时为nil
+func (p *Package) docLinkTargetsFor(docIndex int) map[string]int {
+	if p.format != FormatXPS || docIndex < 0 || docIndex >= len(p.documents) {
+		return nil
+	}
+	for len(p.docLinkTargets) <= docIndex {
+		p.docLinkTargets = append(p.docLinkTargets, nil)
+	}
+	counts := p.docLinkTargets[docIndex]
+	if counts != nil {
+		return counts
+	}
+	counts = make(map[string]int)
+	for _, ref := range p.documents[docIndex].Pages {
+		for _, name := range ref.LinkTargets {
+			counts[name]++
+		}
+	}
+	p.docLinkTargets[docIndex] = counts
+	return counts
+}
+
+// recordDocLinkTargets 在页面提交后增量更新指定文档的持久化链接目标计数表
+// 入参: docIndex 所属文档序号, oldTargets 被替换页面的旧链接目标, newTargets 新提交页面的链接目标
+func (p *Package) recordDocLinkTargets(docIndex int, oldTargets, newTargets []string) {
+	if p.format != FormatXPS || docIndex < 0 || docIndex >= len(p.docLinkTargets) {
+		return
+	}
+	counts := p.docLinkTargets[docIndex]
+	if counts == nil {
+		return
+	}
+	for _, name := range oldTargets {
+		if n := counts[name]; n <= 1 {
+			delete(counts, name)
+		} else {
+			counts[name] = n - 1
+		}
+	}
+	for _, name := range newTargets {
+		counts[name]++
+	}
+}
+
+// storePage 完成页面编码及显式链接目标校验后原子替换部件，直接复用编码节点树消除写后二次解码
+// 入参: page 带有目标部件名的模型, docIndex 所属文档序号, replacePageIndex 替换页面序号，新增页传-1, ctx 取消Context
+// 返回: []string 经校验的显式页面链接目标, error 编码、链接目标或预算错误
+func (p *Package) storePage(page *Page, docIndex, replacePageIndex int, ctx context.Context) ([]string, error) {
+	root, data, err := encodePageTree(ctx, page, &EncodeOptions{Format: p.format, Limits: p.limits, Compact: p.compact})
+	if err != nil {
+		return nil, err
+	}
+	var counts map[string]int
+	var replaceOld []string
+	if len(page.LinkTargets) != 0 && p.format == FormatXPS && docIndex >= 0 && docIndex < len(p.documents) {
+		counts = p.docLinkTargetsFor(docIndex)
+		if replacePageIndex >= 0 && replacePageIndex < len(p.documents[docIndex].Pages) {
+			replaceOld = p.documents[docIndex].Pages[replacePageIndex].LinkTargets
+		}
+	}
+	targets, err := validateExplicitLinkTargetsForPage(p.format, nil, counts, replaceOld, page.LinkTargets, createdPageTargets(root))
+	if err != nil {
+		return nil, err
+	}
+	if err := p.storePart(page.Part, fixedContentType("fixedpage"), data, false); err != nil {
+		return nil, err
+	}
+	return targets, nil
+}
+
+// available 检查新名称不与既有部件相同或构成部件路径派生，不接受关系保留名称
+// 入参: part 已规范化名称
+// 返回: error 冲突错误
+func (p *Package) available(part string) error {
+	if opcRelationshipName(part) || p.managed(part) {
+		return fmt.Errorf("%w: managed part name collision", ErrInvalid)
+	}
+	return p.availableName(part)
+}
+
+// availableName 检查部件名称及其祖先、后代是否已被占用，不限制部件用途
+// 入参: part 已规范化名称
+// 返回: error 名称冲突错误
+func (p *Package) availableName(part string) error {
+	registry := partNameRegistry{names: p.names, parents: p.parents}
+	return registry.available(part)
+}
+
+// store 校验资源类型和预算后提交独立字节，失败时保留之前的部件
+// 入参: part 已规范化部件名, media 内容类型, data 部件内容
+// 返回: error 类型或预算错误
+func (p *Package) store(part, media string, data []byte) error {
+	return p.storePart(part, media, data, true)
+}
+
+// storePart 校验媒体类型与预算后提交独立字节，可选跳过调用方已完成的名称冲突检查
+// 入参: part 已规范化部件名, media 内容类型, data 部件内容, checkName 是否检查新部件名称冲突
+// 返回: error 类型、冲突或预算错误
+func (p *Package) storePart(part, media string, data []byte, checkName bool) error {
+	if err := validatePackageMediaForFormat(p.format, media); err != nil {
+		return err
+	}
+	if int64(len(data)) > p.limits.MaxPartBytes {
+		return fmt.Errorf("%w: part byte budget", ErrLimit)
+	}
+	key := strings.ToLower(part)
+	old, exists := p.parts[key]
+	if !exists {
+		if checkName {
+			if err := p.availableName(part); err != nil {
+				return err
+			}
+		}
+		if len(p.names)+1 >= p.limits.MaxPartCount {
+			return fmt.Errorf("%w: package part count", ErrLimit)
+		}
+	}
+	size := p.total - int64(len(old.data))
+	if int64(len(data)) > p.limits.MaxPackageBytes-size {
+		return fmt.Errorf("%w: package byte budget", ErrLimit)
+	}
+	stored := packagePart{name: part, media: media, data: bytes.Clone(data)}
+	p.parts[key] = stored
+	if !exists {
+		p.registerName(part)
+	}
+	p.total = size + int64(len(data))
+	p.dirty[key] = true
+	delete(p.deleted, key)
+	if exists {
+		p.invalidatePartHashIndexLocked()
+	} else if p.partHashes != nil && p.fontHashes != nil {
+		p.indexPartHashLocked(key, stored)
+		p.hashPartsCount = len(p.parts)
+	}
+	return nil
+}
+
+// registerName 累计祖先名称的占用，部件派生冲突检查不反复扫描整个包
+// 入参: part 已规范化的新部件名称
+func (p *Package) registerName(part string) {
+	registry := partNameRegistry{names: p.names, parents: p.parents}
+	registry.register(part)
+}
+
+// validateRequiredResourceLinks 校验待写包全部关系分支的必要资源来源、内部目标及存在性，不解码额外资源
+// 入参: ctx 取消Context，nil不取消
+// 返回: error 关系位置、模式、缺失目标、预算或取消错误
+func (r *Reader) validateRequiredResourceLinks(ctx context.Context) error {
+	if err := r.readLock(); err != nil {
+		return err
+	}
+	defer r.mu.RUnlock()
+	remaining, work := r.limits.MaxPackageBytes, r.limits.MaxXMLNodes
+	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		if !opcRelationshipName(key) {
+			continue
+		}
+		name := r.pkg.names[key]
+		source := relationshipSource(name)
+		data, err := r.pkg.readItems(key, min(r.limits.MaxPartBytes, r.limits.MaxMetadataBytes, remaining))
+		if err != nil {
+			return &PartError{Part: name, Err: err}
+		}
+		remaining -= int64(len(data))
+		_, err = decodeXMLVisit(data, r.limits, func(token xml.Token, node *xmlElement) error {
+			if err := checkContext(ctx); err != nil {
+				return err
+			}
+			if work == 0 {
+				return fmt.Errorf("%w: required resource relationship work budget", ErrLimit)
+			}
+			work--
+			if _, start := token.(xml.StartElement); !start || node.Name != (xml.Name{Space: opcRelsNS, Local: "Relationship"}) {
+				return nil
+			}
+			kind, _ := node.attribute("Type")
+			if kind != formatNamespace(r.format)+"/required-resource" {
+				return nil
+			}
+			media, err := r.pkg.contentType(source)
+			if source == "/" || err != nil || !strings.EqualFold(media, fixedContentType("fixedpage")) {
+				return fmt.Errorf("%w: Required Resource relationship must originate from FixedPage", ErrInvalid)
+			}
+			mode, present := node.attribute("TargetMode")
+			if present && TargetMode(mode) != TargetModeInternal {
+				return fmt.Errorf("%w: external Required Resource relationship", ErrInvalid)
+			}
+			uri, present := node.attribute("Target")
+			if !present {
+				return fmt.Errorf("%w: missing Required Resource relationship target", ErrInvalid)
+			}
+			target, err := resolvePart(source, uri)
+			if err != nil {
+				return err
+			}
+			_, err = r.pkg.contentType(target)
+			return err
+		})
+		if err != nil {
+			return &PartError{Part: name, Err: err}
+		}
+	}
+	return checkContext(ctx)
+}
+
+// validateCollect 检查页面及资源定义中的内部链接，onErr非nil时按节点非短路收集诊断
+// 入参: page 页面部件URI, graph 完整资源图, ctx 取消Context, onErr 非短路错误收集回调，nil时遇错即返回
+// 返回: error 导航地址、URI或取消错误
+func (n *createdNavigation) validateCollect(page string, graph *resourceGraph, ctx context.Context, onErr func(part, element, attr string, err error) error) error {
+	for _, node := range graph.Nodes {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		if node.Name.Local != "Canvas" && node.Name.Local != "Path" && node.Name.Local != "Glyphs" {
+			continue
+		}
+		if target, present := node.attribute("FixedPage.NavigateUri"); present {
+			if err := n.target(page, target); err != nil {
+				wrapped := &PartError{Part: graph.partOf(node), Element: node.Name.Local, Err: fmt.Errorf("FixedPage.NavigateUri: %w", err)}
+				if onErr == nil {
+					return wrapped
+				}
+				if cancelErr := onErr(graph.partOf(node), node.Name.Local, "FixedPage.NavigateUri", wrapped); cancelErr != nil {
+					return cancelErr
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// target 校验内部导航链接的布局地址约束，不访问外部资源
+// 入参: source 所属页面部件URI, value 原始链接声明
+// 返回: error 导航地址或URI错误
+func (n *createdNavigation) target(source, value string) error {
+	value = structureURI(value)
+	if linkExternal(value) {
+		return nil
+	}
+	escapedPath, fragment, _, err := parseInternalURI(value)
+	if err != nil {
+		return fmt.Errorf("%w: navigation URI: %w", ErrInvalid, err)
+	}
+	if fragment == "" {
+		return nil
+	}
+	part := source
+	if escapedPath != "" {
+		part, err = resolvePart(source, escapedPath)
+		if err != nil {
+			return err
+		}
+	}
+	kind := n.parts[strings.ToLower(part)]
+	if kind == createdNavigationOther {
+		return nil
+	}
+	if linkPageNumber(fragment) {
+		if kind != createdNavigationSequence {
+			return fmt.Errorf("%w: M9.8 page address must target the fixed document sequence", ErrInvalid)
+		}
+	} else if kind == createdNavigationPage {
+		return fmt.Errorf("%w: M9.4 named address must target a fixed document or sequence", ErrInvalid)
+	}
+	return nil
+}
+
+// outlineTarget 校验大纲书签OutlineEntry.Target的目标部件存在性、页码边界与LinkTarget锚点存在性
+// 入参: source 文档结构部件URI, value 原始OutlineTarget声明
+// 返回: error 空地址、URI语法、部件缺失、页码越界或锚点缺失错误
+func (n *createdNavigation) outlineTarget(source, value string) error {
+	value = structureURI(value)
+	if value == "" {
+		return fmt.Errorf("%w: empty outline target URI on %s", ErrInvalid, source)
+	}
+	if linkExternal(value) {
+		return nil
+	}
+	escapedPath, fragment, _, err := parseInternalURI(value)
+	if err != nil {
+		return fmt.Errorf("%w: outline target URI: %w", ErrInvalid, err)
+	}
+	part := source
+	if escapedPath != "" {
+		part, err = resolvePart(source, escapedPath)
+		if err != nil {
+			return err
+		}
+	}
+	partKey := strings.ToLower(part)
+	kind := n.parts[partKey]
+	if kind == createdNavigationOther {
+		if n.existingParts != nil && !n.existingParts[partKey] {
+			return fmt.Errorf("%w: outline target part %s does not exist", ErrInvalid, part)
+		}
+		return nil
+	}
+	if fragment == "" {
+		return nil
+	}
+	if linkPageNumber(fragment) {
+		if kind != createdNavigationSequence {
+			return fmt.Errorf("%w: M9.8 page address must target the fixed document sequence", ErrInvalid)
+		}
+		number, parseErr := strconv.ParseUint(fragment, 10, 64)
+		if parseErr != nil || number < 1 || number > uint64(n.pageCount) {
+			return fmt.Errorf("%w: outline page number #%s out of range (1..%d)", ErrInvalid, fragment, n.pageCount)
+		}
+		return nil
+	}
+	if kind == createdNavigationPage {
+		return fmt.Errorf("%w: M9.4 named address must target a fixed document or sequence", ErrInvalid)
+	}
+	if kind == createdNavigationDocument {
+		if !n.docTargets[partKey][fragment] {
+			return fmt.Errorf("%w: outline LinkTarget %q does not exist in %s", ErrInvalid, fragment, part)
+		}
+	} else if kind == createdNavigationSequence {
+		if !n.allTargets[fragment] {
+			return fmt.Errorf("%w: outline LinkTarget %q does not exist in %s", ErrInvalid, fragment, part)
+		}
+	}
+	return nil
+}
+
+// newName 有限查找模板内可用的部件URI，累计限制候选及祖先名称的检查字节，不修改编号或名称索引
+// 入参: pattern 含唯一%d占位的URI模板，百分号转义保持原义, ctx 取消Context
+// 返回: string 已规范化的可用名称, error 模板、冲突、预算、编号耗尽或取消错误
+func (p *Package) newName(pattern string, ctx context.Context) (string, error) {
+	if err := checkContext(ctx); err != nil {
+		return "", err
+	}
+	work := p.limits.MaxMetadataBytes
+	if int64(len(pattern))-1 > min(work, p.limits.MaxPartBytes) || p.limits.MaxPartCount <= 1 || len(p.names) >= p.limits.MaxPartCount-1 {
+		return "", fmt.Errorf("%w: part name allocation budget", ErrLimit)
+	}
+	prefix, suffix, err := packageNamePattern(pattern, ctx)
+	if err != nil {
+		return "", err
+	}
+	key := strings.ToLower(prefix)
+	for slash := strings.LastIndexByte(key, '/'); slash > 0; slash = strings.LastIndexByte(key[:slash], '/') {
+		if err := checkContext(ctx); err != nil {
+			return "", err
+		}
+		if int64(slash) > work {
+			return "", fmt.Errorf("%w: part name ancestor byte budget", ErrLimit)
+		}
+		work -= int64(slash)
+		if p.names[key[:slash]] {
+			return "", fmt.Errorf("%w: occupied part name directory", ErrInvalid)
+		}
+	}
+	index := p.allocated[pattern]
+	if index < 0 || index == math.MaxInt {
+		return "", fmt.Errorf("%w: part name index exhausted", ErrLimit)
+	}
+	for remaining := min(p.limits.MaxPartCount, len(p.names)); remaining >= 0; remaining-- {
+		if err := checkContext(ctx); err != nil {
+			return "", err
+		}
+		if index == math.MaxInt {
+			break
+		}
+		index++
+		number := strconv.Itoa(index)
+		if int64(len(number)) > min(work, p.limits.MaxPartBytes)-int64(len(prefix))-int64(len(suffix)) {
+			return "", fmt.Errorf("%w: part name search byte budget", ErrLimit)
+		}
+		part := prefix + number + suffix
+		work -= int64(len(part))
+		key := strings.ToLower(part)
+		if p.names[key] || p.parents[key] != 0 || p.managed(part) {
+			continue
+		}
+		blocked := false
+		for slash := strings.LastIndexByte(key, '/'); slash > len(prefix); slash = strings.LastIndexByte(key[:slash], '/') {
+			if err := checkContext(ctx); err != nil {
+				return "", err
+			}
+			if int64(slash) > work {
+				return "", fmt.Errorf("%w: part name ancestor byte budget", ErrLimit)
+			}
+			work -= int64(slash)
+			if p.names[key[:slash]] {
+				blocked = true
+				break
+			}
+		}
+		if blocked {
+			continue
+		}
+		if err := checkContext(ctx); err != nil {
+			return "", err
+		}
+		return part, nil
+	}
+	return "", fmt.Errorf("%w: part name search exhausted", ErrLimit)
+}
+
+// commitName 提交成功操作所用编号，空模板表示调用方指定名称
+// 入参: pattern 已通过newName校验的模板, part 同次查找返回的部件URI
+func (p *Package) commitName(pattern, part string) {
+	if index, ok := extractAllocatedPatternIndex(pattern, part); ok {
+		p.allocated[pattern] = index
+	}
+}
+
+// validateCreatedResourcesCollect 复用已提取依赖列表校验页面引用的图像与ICC资源，onErr非nil时按部件非短路收集诊断
+// 入参: pkg 部件快照, graph 完整页面资源图, resources 已收集页面依赖列表, checked 已检查部件, channels 配置文件的输入分量数, failedProfiles 已损坏无法解析的ICC部件小写键集合, ctx 取消Context, onErr 非短路错误收集回调，nil时遇错即返回
+// 返回: error 资源、解码、预算或取消错误
+func (p *Package) validateCreatedResourcesCollect(pkg *packageReader, graph *resourceGraph, resources []requiredResource, checked map[string]bool, channels map[string]uint32, failedProfiles map[string]bool, ctx context.Context, onErr func(part, element, attr string, err error) error) error {
+	report := func(part, element, attr string, err error) (bool, error) {
+		if onErr == nil {
+			return true, err
+		}
+		if cancelErr := onErr(part, element, attr, err); cancelErr != nil {
+			return true, cancelErr
+		}
+		return false, nil
+	}
+	for _, resource := range resources {
+		if resource.Kind != requiredImage && resource.Kind != requiredProfile {
+			continue
+		}
+		key := fmt.Sprintf("%d:%s", resource.Kind, strings.ToLower(resource.Part))
+		if checked[key] {
+			continue
+		}
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		checked[key] = true
+		partKey := strings.ToLower(resource.Part)
+		media, mediaErr := pkg.contentType(resource.Part)
+		if mediaErr != nil {
+			if resource.Kind == requiredProfile && failedProfiles != nil {
+				failedProfiles[partKey] = true
+			}
+			if onErr == nil {
+				return &PartError{Part: resource.Part, Err: mediaErr}
+			}
+			continue
+		}
+		if !requiredResourceMedia(resource.Kind, media) {
+			if resource.Kind == requiredProfile && failedProfiles != nil {
+				failedProfiles[partKey] = true
+			}
+			if onErr == nil {
+				return &PartError{Part: resource.Part, Err: fmt.Errorf("%w: unexpected resource content type %q for %s", ErrInvalid, media, resource.Part)}
+			}
+			continue
+		}
+		data, err := pkg.readPart(resource.Part)
+		if err != nil {
+			if resource.Kind == requiredProfile && failedProfiles != nil {
+				failedProfiles[partKey] = true
+			}
+			if stop, retErr := report(resource.Part, resource.Element, resource.Attribute, &PartError{Part: resource.Part, Err: err}); stop {
+				return retErr
+			}
+			continue
+		}
+		if resource.Kind == requiredProfile {
+			profile, err := validateCreatedICCProfile(data, ctx)
+			if err != nil {
+				if failedProfiles != nil {
+					failedProfiles[partKey] = true
+				}
+				if stop, retErr := report(resource.Part, resource.Element, resource.Attribute, &PartError{Part: resource.Part, Err: err}); stop {
+					return retErr
+				}
+				continue
+			}
+			channels[partKey] = uint32(profile.inputChannels())
+		} else {
+			collect, flush := newWarningBuffer(pkg.warning)
+			img, err := decodeRasterImageWithWarning(ctx, data, media, p.maxImagePixels, 0, resource.Part, collect)
+			if err == nil && len(img.profile) != 0 {
+				profile := img.profile
+				if img.profileCompressed {
+					profile, err = inflatePNGProfile(profile, p.limits.MaxMetadataBytes)
+				}
+				if err == nil {
+					var parsed *iccProfile
+					parsed, err = validateCreatedICCProfile(profile, ctx)
+					if err == nil && (parsed.class == "link" || parsed.class == "abst") {
+						err = fmt.Errorf("%w: ICC profile class cannot be embedded in an image", ErrInvalid)
+					}
+				}
+			}
+			if err != nil {
+				if stop, retErr := report(resource.Part, resource.Element, resource.Attribute, &PartError{Part: resource.Part, Err: err}); stop {
+					return retErr
+				}
+			} else {
+				flush()
+			}
+		}
+	}
+	return validateCreatedContextColorsCollect(graph, channels, failedProfiles, ctx, onErr)
+}
+
+// validateStoryLinks 校验实际关联的故事结构，不解析字体、几何或拼装文本，不改动源数据
+// 入参: ctx 取消Context，nil不取消
+// 返回: error 关闭、关联、模式、预算或取消错误
+func (r *Reader) validateStoryLinks(ctx context.Context) error {
+	if err := r.readLock(); err != nil {
+		return err
+	}
+	defer r.mu.RUnlock()
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	g := createdStoryGraph{context: ctx, remaining: r.limits.MaxPackageBytes, work: r.limits.MaxXMLNodes, relations: make(map[string][]Relationship), structures: make(map[string]*DocumentStructure), fragments: make(map[string]*StoryFragments), names: make(map[string]map[string]bool)}
+	backend := *r.pkg
+	previous := backend.beforeRead
+	backend.beforeRead = func(key string, size uint64, limit int64) (int64, error) {
+		if err := g.step(0); err != nil {
+			return 0, err
+		}
+		if size > uint64(g.remaining) {
+			return 0, fmt.Errorf("%w: story part %s exceeds byte budget", ErrLimit, key)
+		}
+		g.remaining -= int64(size)
+		limit = min(limit, int64(size))
+		if previous != nil {
+			return previous(key, size, limit)
+		}
+		return limit, nil
+	}
+	g.backend = &backend
+	pkg := backend
+	pkg.relation = g.relationships
+	g.reader = &Reader{pkg: &pkg, format: r.format, limits: r.limits, warning: r.warning, sequence: r.sequence, documents: r.documents, pages: r.pages}
+	navigation, err := newCreatedNavigation(g.reader, ctx)
+	if err != nil {
+		return err
+	}
+	first := 0
+	for index, document := range r.documents {
+		if err := g.step(1); err != nil {
+			return err
+		}
+		structure, err := g.document(index)
+		if err != nil {
+			return err
+		}
+		known := make(map[string]bool)
+		if structure != nil {
+			if structure.Outline != nil {
+				for _, entry := range structure.Outline.Entries {
+					if err := g.step(1); err != nil {
+						return err
+					}
+					if err := navigation.outlineTarget(structure.Part, entry.Target); err != nil {
+						return &PartError{Part: structure.Part, Element: "OutlineEntry", Err: err}
+					}
+				}
+			}
+			for _, story := range structure.Stories {
+				if err := g.step(1); err != nil {
+					return err
+				}
+				known[story.Name] = true
+			}
+		}
+		locations := make(map[contentFragmentKey]int)
+		fragmentNames := make(map[contentFragmentKey]bool)
+		for local := range document.Pages {
+			if err := g.step(1); err != nil {
+				return err
+			}
+			fragments, err := g.pageFragments(first + local)
+			if err != nil {
+				return err
+			}
+			if fragments == nil {
+				continue
+			}
+			for _, fragment := range fragments.Fragments {
+				if err := g.step(1); err != nil {
+					return err
+				}
+				if fragment.StoryName != nil {
+					if !known[*fragment.StoryName] {
+						return &PartError{Part: fragments.Part, Element: "StoryFragment", Err: fmt.Errorf("%w: story %q is not defined in its fixed document", ErrInvalid, *fragment.StoryName)}
+					}
+					key := contentFragmentKey{page: local, story: *fragment.StoryName}
+					locations[key]++
+					if fragment.FragmentName != nil {
+						key.named, key.name = true, *fragment.FragmentName
+						locations[key]++
+						identity := contentFragmentKey{story: key.story, name: key.name, named: true}
+						if fragmentNames[identity] {
+							return &PartError{Part: fragments.Part, Element: "StoryFragment", Err: fmt.Errorf("%w: duplicate fragment name %q in story %q", ErrInvalid, key.name, key.story)}
+						}
+						fragmentNames[identity] = true
+					}
+				}
+				if err := g.content(first+local, fragment.Content, 0); err != nil {
+					return &PartError{Part: fragments.Part, Element: "StoryFragment", Err: err}
+				}
+			}
+		}
+		if structure != nil {
+			for _, story := range structure.Stories {
+				for _, reference := range story.Fragments {
+					if err := g.step(1); err != nil {
+						return err
+					}
+					key := contentFragmentKey{page: reference.PageNumber - 1, story: story.Name}
+					if reference.FragmentName != nil {
+						key.named, key.name = true, *reference.FragmentName
+					}
+					if reference.PageNumber < 1 || reference.PageNumber > len(document.Pages) || locations[key] != 1 {
+						return &PartError{Part: structure.Part, Element: "StoryFragmentReference", Err: fmt.Errorf("%w: story %q page %d identifies %d fragments", ErrInvalid, story.Name, reference.PageNumber, locations[key])}
+					}
+				}
+			}
+		}
+		first += len(document.Pages)
+	}
+	return g.step(0)
+}
+
+// step 检查取消并限制整次校验的关联和索引工作量
+// 入参: count 本次处理数量
+// 返回: error 取消或预算错误
+func (g *createdStoryGraph) step(count int) error {
+	if err := checkContext(g.context); err != nil {
+		return err
+	}
+	if count > g.work {
+		return fmt.Errorf("%w: story link work budget", ErrLimit)
+	}
+	g.work -= count
+	return nil
+}
+
+// relationships 缓存源部件关系，避免结构解析器重复读取同一关系部件
+// 入参: source 规范化源部件
+// 返回: []Relationship 关系, bool 是否已处理, error 读取或预算错误
+func (g *createdStoryGraph) relationships(source string) ([]Relationship, bool, error) {
+	if err := g.step(0); err != nil {
+		return nil, true, err
+	}
+	key := strings.ToLower(source)
+	if relations, found := g.relations[key]; found {
+		return relations, true, nil
+	}
+	relations, err := g.backend.relationships(source)
+	if err != nil {
+		return nil, true, err
+	}
+	if err := g.step(len(relations)); err != nil {
+		return nil, true, err
+	}
+	g.relations[key] = relations
+	return relations, true, nil
+}
+
+// target 仅按当前方言的明确关系定位结构，不根据内容类型猜测未关联部件
+// 入参: source 源部件, kind 关系种类
+// 返回: string 目标部件，未关联时为空, error 关联或取消错误
+func (g *createdStoryGraph) target(source, kind string) (string, error) {
+	relations, _, err := g.relationships(source)
+	if err != nil {
+		return "", err
+	}
+	part := ""
+	for _, relation := range relations {
+		if err := g.step(1); err != nil {
+			return "", err
+		}
+		if relation.Type != formatNamespace(g.reader.format)+"/"+kind {
+			continue
+		}
+		if relation.TargetMode != TargetModeInternal {
+			return "", &PartError{Part: source, Err: fmt.Errorf("%w: external %s part", ErrInvalid, kind)}
+		}
+		target, err := resolvePart(source, relation.Target)
+		if err != nil {
+			return "", &PartError{Part: source, Err: err}
+		}
+		if part != "" && !strings.EqualFold(part, target) {
+			return "", &PartError{Part: source, Err: fmt.Errorf("%w: multiple distinct %s parts", ErrInvalid, kind)}
+		}
+		part = target
+	}
+	return part, nil
+}
+
+// document 复用标准结构解析，缓存共享部件，页码在每个所属文档中另行检查
+// 入参: index 固定文档序号
+// 返回: *DocumentStructure 结构，未关联时为nil, error 读取或模式错误
+func (g *createdStoryGraph) document(index int) (*DocumentStructure, error) {
+	part, err := g.target(g.reader.documents[index].Part, "documentstructure")
+	if err != nil || part == "" {
+		return nil, err
+	}
+	key := strings.ToLower(part)
+	if structure, found := g.structures[key]; found {
+		return structure, nil
+	}
+	structure, err := g.reader.readDocumentStructure(index)
+	if err != nil {
+		return nil, err
+	}
+	if structure.Outline != nil {
+		if err := g.step(len(structure.Outline.Entries)); err != nil {
+			return nil, err
+		}
+	}
+	g.structures[key] = structure
+	return structure, nil
+}
+
+// pageFragments 复用标准片段解析，共享部件只解码一次但不共享页面绑定结论
+// 入参: index 全局页面序号
+// 返回: *StoryFragments 片段，未关联时为nil, error 读取或模式错误
+func (g *createdStoryGraph) pageFragments(index int) (*StoryFragments, error) {
+	part, err := g.target(g.reader.pages[index].Part, "storyfragments")
+	if err != nil || part == "" {
+		return nil, err
+	}
+	key := strings.ToLower(part)
+	if fragments, found := g.fragments[key]; found {
+		return fragments, nil
+	}
+	fragments, err := g.reader.readStoryFragments(index)
+	if err != nil {
+		return nil, err
+	}
+	g.fragments[key] = fragments
+	return fragments, nil
+}
+
+// content 绑定命名元素与列表标记，不要求LinkTarget声明或限制重复内容引用
+// 入参: index 全局页号, content 语义节点, depth 当前深度
+// 返回: error 名称、深度、预算或取消错误
+func (g *createdStoryGraph) content(index int, content []ContentStructure, depth int) error {
+	if depth >= g.reader.limits.MaxXMLDepth {
+		return fmt.Errorf("%w: story link depth", ErrLimit)
+	}
+	for _, node := range content {
+		if err := g.step(1); err != nil {
+			return err
+		}
+		if node.Kind == StructureNamedElement || node.Marker != nil {
+			names, err := g.pageNames(index)
+			if err != nil {
+				return err
+			}
+			name := node.NameReference
+			if node.Marker != nil {
+				name = *node.Marker
+			}
+			if !names[name] {
+				return fmt.Errorf("%w: named element %q is absent from page %s", ErrInvalid, name, g.reader.pages[index].Part)
+			}
+		}
+		if len(node.Children) != 0 {
+			if err := g.content(index, node.Children, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// pageNames 从页内XML建立可供故事结构引用的元素名称索引
+// 入参: index 全局页面序号
+// 返回: map[string]bool 页内名称, error 页面、预算或取消错误
+func (g *createdStoryGraph) pageNames(index int) (map[string]bool, error) {
+	key := strings.ToLower(g.reader.pages[index].Part)
+	if names, found := g.names[key]; found {
+		return names, nil
+	}
+	page, err := g.reader.readPageHeader(index, nil, g.context)
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]bool)
+	var visit func(*xmlElement) error
+	visit = func(node *xmlElement) error {
+		if err := g.step(1); err != nil {
+			return err
+		}
+		switch node.Name.Local {
+		case "FixedPage", "Canvas", "Path", "Glyphs":
+			if name, present := node.attribute("Name"); present {
+				names[name] = true
+			}
+		}
+		for _, child := range node.Children {
+			if err := visit(child); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := visit(page.root); err != nil {
+		return nil, err
+	}
+	g.names[key] = names
+	return names, nil
+}
+
+// relationSourceName 还原关系源部件的原始大小写，依次查找当前快照、文档序列及包内部件
+// 入参: pkg 内存快照索引, source 小写关系键或包根
+// 返回: string 保留原始大小写的源部件名称
+func (p *Package) relationSourceName(pkg *packageReader, source string) string {
+	if source == "/" {
+		return "/"
+	}
+	if name := pkg.names[source]; name != "" {
+		return name
+	}
+	if part, exists := p.parts[source]; exists && part.name != "" {
+		return part.name
+	}
+	if name := resolveLayoutPartName(p.sequence, p.documents, source); name != "" {
+		return name
+	}
+	return source
+}
+
+// validateRequiredResourcesCollect 复用已收集依赖列表校验页面RequiredResource关系及媒体类型匹配，onErr非nil时按条目非短路收集诊断
+// 入参: pagePart 规范页面部件URI, dependencies 已收集页面依赖列表, onErr 非短路错误收集回调，nil时遇错即返回
+// 返回: error 关系、目标、媒体类型或取消错误
+func (r *Reader) validateRequiredResourcesCollect(pagePart string, dependencies []requiredResource, onErr func(part, element, attr string, err error) error) error {
+	report := func(part, element, attr string, err error) (bool, error) {
+		if onErr == nil {
+			return true, err
+		}
+		if cancelErr := onErr(part, element, attr, err); cancelErr != nil {
+			return true, cancelErr
+		}
+		return false, nil
+	}
+	relations, err := r.pkg.relationships(pagePart)
+	if err != nil {
+		if stop, retErr := report(pagePart, "Relationships", "", &PartError{Part: pagePart, Err: err}); stop {
+			return retErr
+		}
+		return nil
+	}
+	typeURI := formatNamespace(r.format) + "/required-resource"
+	targets := make(map[string]string, len(relations))
+	missingTargets := make(map[string]bool)
+	for _, relation := range relations {
+		if relation.Type != typeURI {
+			continue
+		}
+		if relation.TargetMode != TargetModeInternal {
+			if stop, retErr := report(pagePart, "Relationship", "TargetMode", &PartError{Part: pagePart, Err: fmt.Errorf("%w: external Required Resource relationship %q", ErrInvalid, relation.ID)}); stop {
+				return retErr
+			}
+			continue
+		}
+		target, err := resolvePart(pagePart, relation.Target)
+		if err != nil {
+			if stop, retErr := report(pagePart, "Relationship", "Target", &PartError{Part: pagePart, Err: err}); stop {
+				return retErr
+			}
+			continue
+		}
+		targetKey := strings.ToLower(target)
+		media, err := r.pkg.contentType(target)
+		if err != nil {
+			missingTargets[targetKey] = true
+			if stop, retErr := report(target, "Relationship", "Target", &PartError{Part: pagePart, Err: fmt.Errorf("Required Resource relationship %q target %s: %w", relation.ID, target, err)}); stop {
+				return retErr
+			}
+			continue
+		}
+		targets[targetKey] = media
+	}
+	for _, dependency := range dependencies {
+		depKey := strings.ToLower(dependency.Part)
+		media, ok := targets[depKey]
+		if !ok {
+			if missingTargets[depKey] {
+				continue
+			}
+			if stop, retErr := report(dependency.Part, dependency.Element, dependency.Attribute, requiredResourceError(dependency, fmt.Errorf("%w: missing Required Resource relationship from page %s to %s", ErrInvalid, pagePart, dependency.Part))); stop {
+				return retErr
+			}
+			continue
+		}
+		if !requiredResourceMedia(dependency.Kind, media) {
+			if stop, retErr := report(dependency.Part, dependency.Element, dependency.Attribute, requiredResourceError(dependency, fmt.Errorf("%w: unexpected resource content type %q for %s", ErrInvalid, media, dependency.Part))); stop {
+				return retErr
+			}
+		}
+	}
+	checked := make(map[string]bool, len(dependencies))
+	for _, dependency := range dependencies {
+		key := strings.ToLower(dependency.Part)
+		if checked[key] {
+			continue
+		}
+		checked[key] = true
+		depRels, err := r.pkg.relationships(dependency.Part)
+		if err != nil {
+			if stop, retErr := report(dependency.Part, "Relationships", "", &PartError{Part: dependency.Part, Err: err}); stop {
+				return retErr
+			}
+			continue
+		}
+		for _, relation := range depRels {
+			if relation.Type == typeURI {
+				if stop, retErr := report(dependency.Part, "Relationship", "Type", &PartError{Part: dependency.Part, Err: fmt.Errorf("%w: Required Resource relationship %q must originate from FixedPage, not a resource part", ErrInvalid, relation.ID)}); stop {
+					return retErr
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// changedResourcesWithDeps 复用已收集依赖列表判断页面或其任一依赖是否发生修改
+// 入参: pagePart 规范页面部件URI, dependencies 已收集页面依赖列表
+// 返回: bool 是否需要执行生产者资源校验
+func (p *Package) changedResourcesWithDeps(pagePart string, dependencies []requiredResource) bool {
+	if p.original == nil || p.dirty[strings.ToLower(pagePart)] {
+		return true
+	}
+	for _, resource := range dependencies {
+		if p.dirty[strings.ToLower(resource.Part)] {
+			return true
+		}
+	}
+	return false
+}
+
+// reader 构造独立部件索引，单遍完成全部页面解析、依赖关系合成与资源校验，不创建中间ZIP
+// 入参: ctx 取消Context
+// 返回: *Reader 已校验快照, error 结构、资源或取消错误
+func (p *Package) reader(ctx context.Context) (*Reader, error) {
+	r, _, err := p.assembleAndValidate(ctx, false)
+	return r, err
+}
+
+// assembleAndValidate 统一执行包编排、关系合成与全链路校验，collect为false时短路报错返回只读快照，collect为true时非短路收集全部诊断
+// 入参: ctx 已规范化取消Context, collect 是否启用非短路诊断收集模式
+// 返回: *Reader 快照读取器，collect模式可能为部分组装视图, []Diagnostic 非短路诊断列表, error 短路模式校验错误或取消错误
+func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reader, []Diagnostic, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, nil, err
+	}
+	var diagnostics []Diagnostic
+	report := func(part, element, attr string, err error) error {
+		if err == nil {
+			return nil
+		}
+		if !collect {
+			return err
+		}
+		return appendValidationError(&diagnostics, part, element, attr, err)
+	}
+	var onErr func(part, element, attr string, err error) error
+	if collect {
+		onErr = report
+	}
+	if len(p.documents) == 0 {
+		if err := report(p.sequence, "FixedDocumentSequence", "", fmt.Errorf("%w: package needs a document", ErrInvalid)); err != nil {
+			return nil, nil, err
+		}
+	}
+	if collect {
+		for _, key := range slices.Sorted(maps.Keys(p.parts)) {
+			if err := checkContext(ctx); err != nil {
+				return nil, nil, err
+			}
+			part := p.parts[key]
+			if err := report(part.name, "", "ContentType", validatePackageMediaForFormat(p.format, part.media)); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	pkg := p.partReader()
+	warnCollect, warnFlush := newWarningBuffer(p.warning)
+	pkg.warning = warnCollect
+	var allPages []PageReference
+	for _, document := range p.documents {
+		if err := checkContext(ctx); err != nil {
+			return nil, nil, err
+		}
+		if len(document.Pages) == 0 {
+			if err := report(document.Part, "FixedDocument", "", fmt.Errorf("%w: document %s needs a page", ErrInvalid, document.Part)); err != nil {
+				return nil, nil, err
+			}
+		}
+		docTargets := make(map[string]string)
+		for _, pageRef := range document.Pages {
+			allPages = append(allPages, pageRef)
+			if len(pageRef.LinkTargets) != 0 {
+				pageSeen := make(map[string]bool, len(pageRef.LinkTargets))
+				for _, target := range pageRef.LinkTargets {
+					if pageSeen[target] {
+						if err := report(document.Part, "LinkTarget", "Name", fmt.Errorf("%w: duplicate LinkTarget %q on page %s", ErrInvalid, target, pageRef.Part)); err != nil {
+							return nil, nil, err
+						}
+					}
+					pageSeen[target] = true
+					if p.format == FormatXPS {
+						if prev, exists := docTargets[target]; exists {
+							if err := report(document.Part, "LinkTarget", "Name", fmt.Errorf("%w: duplicate XPS LinkTarget %q on pages %s and %s", ErrInvalid, target, prev, pageRef.Part)); err != nil {
+								return nil, nil, err
+							}
+						} else {
+							docTargets[target] = pageRef.Part
+						}
+					}
+				}
+			}
+		}
+		if _, present := p.original[strings.ToLower(document.Part)]; present && !p.dirty[strings.ToLower(document.Part)] {
+			continue
+		}
+		root, err := buildFixedDocumentNode(p.format, document)
+		if err != nil {
+			if retErr := report(document.Part, "FixedDocument", "Source", err); retErr != nil {
+				return nil, nil, retErr
+			}
+			continue
+		}
+		data, err := createdMarkup(root, p.limits, ctx)
+		if err != nil {
+			if retErr := report(document.Part, "FixedDocument", "", err); retErr != nil {
+				return nil, nil, retErr
+			}
+			continue
+		}
+		createdPut(pkg, document.Part, fixedContentType("fixeddocument"), data)
+	}
+	if _, present := p.original[strings.ToLower(p.sequence)]; !present || p.dirty[strings.ToLower(p.sequence)] {
+		sequence, err := buildFixedDocumentSequenceNode(p.format, p.sequence, p.documents)
+		if err != nil {
+			if retErr := report(p.sequence, "FixedDocumentSequence", "Source", err); retErr != nil {
+				return nil, nil, retErr
+			}
+		} else {
+			data, err := createdMarkup(sequence, p.limits, ctx)
+			if err != nil {
+				if retErr := report(p.sequence, "FixedDocumentSequence", "", err); retErr != nil {
+					return nil, nil, retErr
+				}
+			} else {
+				createdPut(pkg, p.sequence, fixedContentType("fixeddocumentsequence"), data)
+			}
+		}
+	}
+	deferred := make(map[string]bool, len(p.documents)+len(allPages)+1)
+	deferred["/"] = true
+	for _, document := range p.documents {
+		deferred[strings.ToLower(document.Part)] = true
+		for _, page := range document.Pages {
+			deferred[strings.ToLower(page.Part)] = true
+		}
+	}
+	for _, source := range slices.Sorted(maps.Keys(p.relations)) {
+		if err := checkContext(ctx); err != nil {
+			return nil, nil, err
+		}
+		if deferred[source] {
+			continue
+		}
+		sourceName := p.relationSourceName(pkg, source)
+		if err := report(createdRelationshipPart(sourceName), "Relationships", "", p.composeRelationships(pkg, sourceName, nil, ctx)); err != nil {
+			return nil, nil, err
+		}
+	}
+	rootRelations := []Relationship{{Type: formatNamespace(p.format) + "/fixedrepresentation", Target: p.sequence, TargetMode: TargetModeInternal}}
+	if err := report(createdRelationshipPart("/"), "Relationships", "", p.composeRelationships(pkg, "/", rootRelations, ctx)); err != nil {
+		return nil, nil, err
+	}
+	r := &Reader{pkg: pkg, format: p.format, limits: p.limits, warning: warnCollect}
+	if err := r.readSequence(); err != nil {
+		if retErr := report(p.sequence, "FixedDocumentSequence", "", err); retErr != nil {
+			return nil, nil, retErr
+		}
+		r.sequence, r.documents, r.pages = p.sequence, p.documents, allPages
+	}
+	if _, err := r.CoreProperties(ctx); err != nil {
+		if retErr := report("/", "CoreProperties", "", err); retErr != nil {
+			return nil, nil, retErr
+		}
+	}
+	navigation, err := newCreatedNavigation(r, ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	fonts := fontCache{pkg: pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: p.limits.MaxPackageBytes, maxFaces: p.limits.MaxPartCount}
+	restricted := make(map[string][]Relationship)
+	checkedResources := make(map[string]bool)
+	profileChannels := make(map[string]uint32)
+	var failedProfiles map[string]bool
+	if collect {
+		failedProfiles = make(map[string]bool)
+	}
+	ns := formatNamespace(p.format)
+	loadDict := func(part string) (*xmlElement, error) { return r.readResourceDictionaryLoader(part, nil, ctx) }
+	for _, document := range r.documents {
+		docKey := strings.ToLower(document.Part)
+		for _, page := range document.Pages {
+			if err := checkContext(ctx); err != nil {
+				return nil, nil, err
+			}
+			root, err := r.readFixedPartLoader(page.Part, "fixedpage", "FixedPage", nil, ctx)
+			if err != nil {
+				if retErr := report(page.Part, "FixedPage", "", err); retErr != nil {
+					return nil, nil, retErr
+				}
+				continue
+			}
+			if _, err := parsePageHeader(root, page.Part, r.format); err != nil {
+				if retErr := report(page.Part, "FixedPage", "", err); retErr != nil {
+					return nil, nil, retErr
+				}
+			}
+			if collect && len(page.LinkTargets) != 0 {
+				pageNames := make(map[string]bool)
+				for _, name := range createdPageTargets(root) {
+					pageNames[name] = true
+				}
+				for _, target := range page.LinkTargets {
+					if !pageNames[target] {
+						if err := report(page.Part, "LinkTarget", "Name", fmt.Errorf("%w: LinkTarget %q is absent from page", ErrInvalid, target)); err != nil {
+							return nil, nil, err
+						}
+					}
+				}
+			}
+			graph, err := parseResourceGraphContext(page.Part, root, r.format, r.limits, loadDict, ctx)
+			if err != nil {
+				if retErr := report(page.Part, "FixedPage", "", err); retErr != nil {
+					return nil, nil, retErr
+				}
+				continue
+			}
+			parser := newSceneParser(r.format, graph)
+			parser.shareSolid = true
+			if _, err := parser.parse(root); err != nil {
+				if retErr := report(page.Part, "FixedPage", "", err); retErr != nil {
+					return nil, nil, retErr
+				}
+			}
+			if err := navigation.validateCollect(page.Part, graph, ctx, onErr); err != nil {
+				return nil, nil, err
+			}
+			dependencies, err := collectRequiredResources(graph, p.format)
+			if err != nil {
+				if retErr := report(page.Part, "FixedPage", "", err); retErr != nil {
+					return nil, nil, retErr
+				}
+				continue
+			}
+			var relations []Relationship
+			seen := make(map[string]bool, len(dependencies))
+			for _, dependency := range dependencies {
+				depKey := strings.ToLower(dependency.Part)
+				if seen[depKey] {
+					continue
+				}
+				seen[depKey] = true
+				relations = append(relations, Relationship{Type: ns + "/required-resource", Target: dependency.Part, TargetMode: TargetModeInternal})
+			}
+			if err := report(createdRelationshipPart(page.Part), "Relationships", "", p.composeRelationships(pkg, page.Part, relations, ctx)); err != nil {
+				return nil, nil, err
+			}
+			if err := r.validateRequiredResourcesCollect(page.Part, dependencies, onErr); err != nil {
+				return nil, nil, err
+			}
+			if collect || p.changedResourcesWithDeps(page.Part, dependencies) {
+				parts, err := validateCreatedFontsCollect(&fonts, graph, p.format, ctx, onErr)
+				if err != nil {
+					return nil, nil, err
+				}
+				if err := p.validateCreatedResourcesCollect(pkg, graph, dependencies, checkedResources, profileChannels, failedProfiles, ctx, onErr); err != nil {
+					return nil, nil, err
+				}
+				for _, part := range parts {
+					duplicate := false
+					for _, relation := range restricted[docKey] {
+						duplicate = duplicate || strings.EqualFold(relation.Target, part)
+					}
+					if !duplicate {
+						restricted[docKey] = append(restricted[docKey], Relationship{Type: ns + "/restricted-font", Target: part, TargetMode: TargetModeInternal})
+					}
+				}
+			}
+		}
+	}
+	for _, document := range r.documents {
+		if err := report(createdRelationshipPart(document.Part), "Relationships", "", p.composeRelationships(pkg, document.Part, restricted[strings.ToLower(document.Part)], ctx)); err != nil {
+			return nil, nil, err
+		}
+	}
+	types := createdNode(opcTypesNS, "Types")
+	for _, key := range slices.Sorted(maps.Keys(pkg.parts)) {
+		child := createdNode(opcTypesNS, "Override")
+		child.Attr = []xml.Attr{{Name: xml.Name{Local: "PartName"}, Value: pkg.names[key]}, {Name: xml.Name{Local: "ContentType"}, Value: pkg.overrides[key]}}
+		types.Children = append(types.Children, child)
+	}
+	data := p.originalTypes(pkg)
+	if data == nil {
+		var err error
+		data, err = createdMarkup(types, p.limits, ctx)
+		if err != nil {
+			if retErr := report(opcTypesName, "Types", "", err); retErr != nil {
+				return nil, nil, retErr
+			}
+		}
+	}
+	if data != nil {
+		createdPut(pkg, opcTypesName, "", data)
+	}
+	registry := newPartNameRegistry()
+	if _, hasTypes := pkg.parts[strings.ToLower(opcTypesName)]; !hasTypes {
+		registry.register(opcTypesName)
+	}
+	for _, key := range slices.Sorted(maps.Keys(pkg.parts)) {
+		name := pkg.names[key]
+		if name == "" {
+			continue
+		}
+		if err := registry.available(name); err != nil {
+			if !collect {
+				return nil, nil, fmt.Errorf("%w: derived generated part name", ErrInvalid)
+			}
+			diagnostics = append(diagnostics, Diagnostic{Part: name, Message: err.Error()})
+		}
+		registry.register(name)
+	}
+	if registry.count() > p.limits.MaxPartCount {
+		if !collect {
+			return nil, nil, fmt.Errorf("%w: generated package part count", ErrLimit)
+		}
+		diagnostics = append(diagnostics, Diagnostic{Part: "/", Message: "package exceeds MaxPartCount"})
+	}
+	var total int64
+	packageLimitReported := false
+	for _, key := range slices.Sorted(maps.Keys(pkg.data)) {
+		raw := pkg.data[key]
+		if int64(len(raw)) > p.limits.MaxPartBytes {
+			if !collect {
+				return nil, nil, fmt.Errorf("%w: generated package byte budget", ErrLimit)
+			}
+			diagnostics = append(diagnostics, Diagnostic{Part: pkg.names[key], Message: "part exceeds MaxPartBytes"})
+		}
+		if int64(len(raw)) > p.limits.MaxPackageBytes-total {
+			if !collect {
+				return nil, nil, fmt.Errorf("%w: generated package byte budget", ErrLimit)
+			}
+			if !packageLimitReported {
+				diagnostics = append(diagnostics, Diagnostic{Part: "/", Message: "package exceeds MaxPackageBytes"})
+				packageLimitReported = true
+			}
+		} else {
+			total += int64(len(raw))
+		}
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, nil, err
+	}
+	if err := report("/", "RequiredResource", "", r.validateRequiredResourceLinks(ctx)); err != nil {
+		return nil, nil, err
+	}
+	if err := report("/", "PrintTicket", "", r.validatePrintTicketLinks(ctx)); err != nil {
+		return nil, nil, err
+	}
+	if err := report("/", "SignatureDefinitions", "", r.validateSignatureDefinitionLinks(ctx)); err != nil {
+		return nil, nil, err
+	}
+	if err := report("/", "Thumbnail", "", p.validateThumbnailLinks(r, ctx)); err != nil {
+		return nil, nil, err
+	}
+	control, err := r.DiscardControl(ctx)
+	if err != nil {
+		if retErr := report("/", "DiscardControl", "", err); retErr != nil {
+			return nil, nil, retErr
+		}
+	} else if control != nil {
+		if control.Ignored != 0 {
+			if !collect {
+				return nil, nil, fmt.Errorf("%w: invalid produced discard reference", ErrInvalid)
+			}
+			diagnostics = append(diagnostics, Diagnostic{Part: control.Part.Name, Element: "DiscardControl", Message: "invalid discard reference"})
+		}
+		pageSet := make(map[string]bool, len(r.pages))
+		for _, pageRef := range r.pages {
+			pageSet[strings.ToLower(pageRef.Part)] = true
+		}
+		for _, hint := range control.Hints {
+			if _, exists := pkg.parts[strings.ToLower(hint.Target)]; !exists {
+				if !collect {
+					return nil, nil, fmt.Errorf("%w: discard target is absent", ErrInvalid)
+				}
+				diagnostics = append(diagnostics, Diagnostic{Part: control.Part.Name, Element: "Discard", Attribute: "Target", Message: fmt.Sprintf("discard target %s is absent", hint.Target)})
+			}
+			if !pageSet[strings.ToLower(hint.SentinelPage)] {
+				if !collect {
+					return nil, nil, fmt.Errorf("%w: discard sentinel is not a fixed page", ErrInvalid)
+				}
+				diagnostics = append(diagnostics, Diagnostic{Part: control.Part.Name, Element: "Discard", Attribute: "SentinelPage", Message: fmt.Sprintf("discard sentinel %s is not a fixed page", hint.SentinelPage)})
+			}
+		}
+		if len(control.Hints) != 0 {
+			if err := report(control.Part.Name, "DiscardControl", "", r.validateDiscardLifetime(control, ctx)); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	if err := report("/", "DocumentStructure", "", r.validateStoryLinks(ctx)); err != nil {
+		return nil, nil, err
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, nil, err
+	}
+	pkg.warning = p.warning
+	r.warning = p.warning
+	if !collect {
+		warnFlush()
+	}
+	return r, diagnostics, nil
 }

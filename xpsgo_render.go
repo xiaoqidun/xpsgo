@@ -53,12 +53,12 @@ const (
 	renderSurfaceU8PoolMax = renderSurfacePoolMax * 4
 )
 
-// rasterMaxDimension 等常量规定扫描线光栅化的尺寸、边数、工作量与数值容差上限
+// rasterMaxDimension 等常量规定扫描线光栅化的尺寸、边数、工作量、数值容差与平台可寻址不限上限
 const (
 	// rasterMaxDimension 限制光栅化单边最大像素尺寸
 	rasterMaxDimension = 1 << 20
-	// rasterMaxPixels 限制默认光栅化最大像素总数
-	rasterMaxPixels = 1 << 24
+	// rasterMaxPixels 限制默认光栅化最大像素总数（对齐DefaultImageOptions默认134.2MP）
+	rasterMaxPixels = 1 << 27
 	// rasterMaxEdges 限制默认几何展开最大边数
 	rasterMaxEdges = 1 << 20
 	// rasterMaxWork 限制默认光栅化最大扫描线工作预算
@@ -69,6 +69,12 @@ const (
 	rasterMaxRegions = 1 << 10
 	// rasterAtOrRightEps 定义扫描线坐标右边界判定浮点容差
 	rasterAtOrRightEps = 0x1p-49
+	// renderUnlimitedInt 表示负值放开后的平台可寻址最大整数上限
+	renderUnlimitedInt = int(^uint(0) >> 1)
+	// renderUnlimitedEdges 表示负值放开后的安全边数上限（避免四倍边界换算溢出）
+	renderUnlimitedEdges = renderUnlimitedInt / 4
+	// renderUnlimitedBytes 表示负值放开后的平台单切片可寻址最大字节预算
+	renderUnlimitedBytes = int64(^uint(0)>>1) - 1
 )
 
 // renderSurfacePool 复用隔离合成与图块光栅化所需的渲染表面及其子像素缓冲
@@ -80,7 +86,7 @@ var boldScratchPool sync.Pool
 // rasterFullMaskRow 保存用于快速填充的满覆盖率掩模行模板
 var rasterFullMaskRow = makeRasterFullMaskRow()
 
-// RenderLimits 规定单次绘制的资源上限，零值字段采用DefaultRenderLimits默认值，负值返回ErrInvalid
+// RenderLimits 规定单次绘制的资源上限，零值字段采用DefaultRenderLimits默认值，有符号字段负值表示不限制（仅保留平台切片可寻址防溢出检查）
 // MaxPixels累计输出与活动隔离表面像素，MaxImagePixels按RGBA64容量计入原生图像存储，MaxWork累计节点、边与像素操作
 // 设备输出另将目标ICC及转换权重计入预算，输出分量缓冲另受DeviceColorTarget.MaxBytes约束
 type RenderLimits struct {
@@ -2886,6 +2892,293 @@ func rasterSweepCharge(work *uint64, cost, maxWork uint64) error {
 	return nil
 }
 
+// linearGradientSRGBToRender 将sRGB渐变插值空间非预乘分量与画刷不透明度转为预乘工作颜色
+// 入参: vals 非预乘RGBA分量, opacity 画刷不透明度
+// 返回: renderColor 预乘sRGB颜色
+func linearGradientSRGBToRender(vals [4]float64, opacity float64) renderColor {
+	a := colorClamp(vals[3] * opacity)
+	if a == 0 {
+		return renderColor{}
+	}
+	if a == 1 {
+		return renderColor{vals[0], vals[1], vals[2], 1}
+	}
+	return renderColor{vals[0] * a, vals[1] * a, vals[2] * a, a}
+}
+
+// linearGradientCellSegment 判断单个输出像素覆盖的全部子像素参数区间是否严格落入同一线性渐变停靠点区间
+// 入参: sampler 线性渐变采样器, tCenter 像素中心参数, halfSpan 像素四角相对中心的最大参数半跨距
+// 返回: gradientSampleStop 左端点, gradientSampleStop 右端点, float64 映射后的像素中心参数, bool 是否严格落入单一停靠点区间
+func linearGradientCellSegment(sampler *gradientSampler, tCenter, halfSpan float64) (gradientSampleStop, gradientSampleStop, float64, bool) {
+	eps := 1e-12 * max(1, math.Abs(tCenter))
+	tMin := tCenter - halfSpan - eps
+	tMax := tCenter + halfSpan + eps
+	var fMin, fMax, fCenter float64
+	switch sampler.spread {
+	case SpreadPad:
+		if tMin <= 0 || tMax >= 1 {
+			return gradientSampleStop{}, gradientSampleStop{}, 0, false
+		}
+		fMin, fMax, fCenter = tMin, tMax, tCenter
+	case SpreadRepeat:
+		if math.Abs(tCenter) >= 1<<52 || math.Floor(tMin) != math.Floor(tMax) {
+			return gradientSampleStop{}, gradientSampleStop{}, 0, false
+		}
+		period := math.Floor(tCenter)
+		fMin, fMax, fCenter = tMin-period, tMax-period, tCenter-period
+		if fMin <= 0 || fMax >= 1 {
+			return gradientSampleStop{}, gradientSampleStop{}, 0, false
+		}
+	case SpreadReflect:
+		if math.Abs(tCenter) >= 1<<52 || math.Floor(tMin) != math.Floor(tMax) {
+			return gradientSampleStop{}, gradientSampleStop{}, 0, false
+		}
+		period := math.Floor(tCenter)
+		if int64(period)&1 == 0 {
+			fMin, fMax, fCenter = tMin-period, tMax-period, tCenter-period
+		} else {
+			fMin, fMax, fCenter = 1-(tMax-period), 1-(tMin-period), 1-(tCenter-period)
+		}
+		if fMin <= 0 || fMax >= 1 {
+			return gradientSampleStop{}, gradientSampleStop{}, 0, false
+		}
+	default:
+		return gradientSampleStop{}, gradientSampleStop{}, 0, false
+	}
+	lo, hi, ok := sampler.findStopSegment(fCenter)
+	if !ok || fMin <= lo.offset || fMax >= hi.offset {
+		return gradientSampleStop{}, gradientSampleStop{}, 0, false
+	}
+	return lo, hi, fCenter, true
+}
+
+// paintLinearGradientSolidSpan 将一段恒定sRGB颜色按有无掩模分发至SIMD实色行核
+// 入参: dst 目标像素片段, mask 可选二值掩模片段, fg 预乘sRGB颜色
+func paintLinearGradientSolidSpan(dst []renderColor, mask []byte, fg renderColor) {
+	if fg.a == 0 || len(dst) == 0 {
+		return
+	}
+	if mask == nil {
+		if fg.a == 1 {
+			fillRenderColor(dst, fg)
+		} else {
+			blendSolidRowSRGB(dst, fg, 1-fg.a)
+		}
+		return
+	}
+	if fg.a == 1 {
+		paintBinarySolidRowOpaque(dst, mask, fg)
+	} else {
+		paintBinarySolidRowBlendSRGB(dst, mask, fg, 1-fg.a)
+	}
+}
+
+// paintLinearGradientRowSRGB 按常数步进dt/dx将单条sRGB线性渐变扫描行切分为单调段并分发至AVX2/NEON/purego向量核
+// 入参: dstRow 目标像素行, maskRow 可选二值掩模行, sampler 线性渐变采样器, tStart 行首渐变参数, dtDx 子像素步进
+func paintLinearGradientRowSRGB(dstRow []renderColor, maskRow []byte, sampler *gradientSampler, tStart, dtDx float64) {
+	width := len(dstRow)
+	if width == 0 {
+		return
+	}
+	if dtDx == 0 {
+		fg := linearGradientSRGBToRender(sampler.at(sampler.applySpread(tStart)), sampler.opacity)
+		paintLinearGradientSolidSpan(dstRow, maskRow, fg)
+		return
+	}
+	stops := sampler.stops
+	lastStop := stops[len(stops)-1]
+	spread := sampler.spread
+	opacity := sampler.opacity
+	for col := 0; col < width; {
+		if maskRow != nil {
+			for col+8 <= width && binary.LittleEndian.Uint64(maskRow[col:]) == 0 {
+				col += 8
+			}
+			for col < width && maskRow[col] == 0 {
+				col++
+			}
+			if col >= width {
+				break
+			}
+		}
+		tCur := tStart + float64(float64(col)*dtDx)
+		remCols := width - col
+		if spread == SpreadPad {
+			if tCur <= 0 {
+				run := remCols
+				if dtDx > 0 {
+					steps := math.Floor(-tCur/dtDx) + 1
+					if steps < float64(run) {
+						run = max(1, int(steps))
+					}
+					for run > 1 && tStart+float64(float64(col+run-1)*dtDx) > 0 {
+						run--
+					}
+				}
+				fg := linearGradientSRGBToRender(stops[0].values, opacity)
+				if maskRow == nil {
+					paintLinearGradientSolidSpan(dstRow[col:col+run], nil, fg)
+				} else {
+					paintLinearGradientSolidSpan(dstRow[col:col+run], maskRow[col:col+run], fg)
+				}
+				col += run
+				continue
+			}
+			if tCur >= 1 {
+				run := remCols
+				if dtDx < 0 {
+					steps := math.Floor((tCur-1)/(-dtDx)) + 1
+					if steps < float64(run) {
+						run = max(1, int(steps))
+					}
+					for run > 1 && tStart+float64(float64(col+run-1)*dtDx) < 1 {
+						run--
+					}
+				}
+				fg := linearGradientSRGBToRender(lastStop.values, opacity)
+				if maskRow == nil {
+					paintLinearGradientSolidSpan(dstRow[col:col+run], nil, fg)
+				} else {
+					paintLinearGradientSolidSpan(dstRow[col:col+run], maskRow[col:col+run], fg)
+				}
+				col += run
+				continue
+			}
+			lo, hi, ok := sampler.findStopSegment(tCur)
+			if ok {
+				run := remCols
+				if dtDx > 0 {
+					steps := math.Floor((hi.offset-tCur)/dtDx) + 1
+					if steps < float64(run) {
+						run = max(1, int(steps))
+					}
+					for run > 1 && tStart+float64(float64(col+run-1)*dtDx) >= hi.offset {
+						run--
+					}
+				} else {
+					steps := math.Floor((tCur-lo.offset)/(-dtDx)) + 1
+					if steps < float64(run) {
+						run = max(1, int(steps))
+					}
+					for run > 1 && tStart+float64(float64(col+run-1)*dtDx) < lo.offset {
+						run--
+					}
+				}
+				if lo.values == hi.values {
+					fg := linearGradientSRGBToRender(lo.values, opacity)
+					if maskRow == nil {
+						paintLinearGradientSolidSpan(dstRow[col:col+run], nil, fg)
+					} else {
+						paintLinearGradientSolidSpan(dstRow[col:col+run], maskRow[col:col+run], fg)
+					}
+					col += run
+					continue
+				}
+				if run >= 2 {
+					span := hi.offset - lo.offset
+					u0 := (tCur - lo.offset) / span
+					du := dtDx / span
+					diff := [4]float64{hi.values[0] - lo.values[0], hi.values[1] - lo.values[1], hi.values[2] - lo.values[2], hi.values[3] - lo.values[3]}
+					if maskRow == nil {
+						linearGradientSpanSRGB(dstRow[col:col+run], lo.values, diff, u0, du, opacity)
+					} else {
+						linearGradientSpanMaskSRGB(dstRow[col:col+run], maskRow[col:col+run], lo.values, diff, u0, du, opacity)
+					}
+					col += run
+					continue
+				}
+			}
+		} else if math.Abs(tCur) < 1<<52 {
+			period := math.Floor(tCur)
+			odd := spread == SpreadReflect && int64(period)&1 != 0
+			tEff := tCur - period
+			dtEff := dtDx
+			if odd {
+				tEff = 1 - tEff
+				dtEff = -dtDx
+			}
+			if tEff >= 0 && tEff < 1 {
+				lo, hi, ok := sampler.findStopSegment(tEff)
+				if ok {
+					run := remCols
+					if dtDx > 0 {
+						pSteps := math.Floor((period+1-tCur)/dtDx) + 1
+						if pSteps < float64(run) {
+							run = max(1, int(pSteps))
+						}
+					} else {
+						pSteps := math.Floor((tCur-period)/(-dtDx)) + 1
+						if pSteps < float64(run) {
+							run = max(1, int(pSteps))
+						}
+					}
+					if dtEff > 0 {
+						sSteps := math.Floor((hi.offset-tEff)/dtEff) + 1
+						if sSteps < float64(run) {
+							run = max(1, int(sSteps))
+						}
+					} else {
+						sSteps := math.Floor((tEff-lo.offset)/(-dtEff)) + 1
+						if sSteps < float64(run) {
+							run = max(1, int(sSteps))
+						}
+					}
+					for run > 1 {
+						tEnd := tStart + float64(float64(col+run-1)*dtDx)
+						if math.Floor(tEnd) != period {
+							run--
+							continue
+						}
+						eEnd := tEnd - period
+						if odd {
+							eEnd = 1 - eEnd
+						}
+						if eEnd < lo.offset || eEnd >= hi.offset {
+							run--
+							continue
+						}
+						break
+					}
+					if lo.values == hi.values && run >= 2 {
+						fg := linearGradientSRGBToRender(lo.values, opacity)
+						if maskRow == nil {
+							paintLinearGradientSolidSpan(dstRow[col:col+run], nil, fg)
+						} else {
+							paintLinearGradientSolidSpan(dstRow[col:col+run], maskRow[col:col+run], fg)
+						}
+						col += run
+						continue
+					}
+					if run >= 2 {
+						span := hi.offset - lo.offset
+						u0 := (tEff - lo.offset) / span
+						du := dtEff / span
+						diff := [4]float64{hi.values[0] - lo.values[0], hi.values[1] - lo.values[1], hi.values[2] - lo.values[2], hi.values[3] - lo.values[3]}
+						if maskRow == nil {
+							linearGradientSpanSRGB(dstRow[col:col+run], lo.values, diff, u0, du, opacity)
+						} else {
+							linearGradientSpanMaskSRGB(dstRow[col:col+run], maskRow[col:col+run], lo.values, diff, u0, du, opacity)
+						}
+						col += run
+						continue
+					}
+				}
+			}
+		}
+		fg := linearGradientSRGBToRender(sampler.at(sampler.applySpread(tCur)), opacity)
+		if fg.a != 0 {
+			if fg.a == 1 {
+				dstRow[col] = fg
+			} else {
+				rem := 1 - fg.a
+				d := dstRow[col]
+				dstRow[col] = renderColor{fg.r + float64(d.r*rem), fg.g + float64(d.g*rem), fg.b + float64(d.b*rem), fg.a + float64(d.a*rem)}
+			}
+		}
+		col++
+	}
+}
+
 // String 返回ICC渲染意图的名称
 // 返回: string 渲染意图名称
 func (i RenderingIntent) String() string {
@@ -3119,29 +3412,40 @@ func (o RenderOptions) settings(ctx context.Context) (sceneRenderOptions, Matrix
 	return settings, transform, nil
 }
 
-// apply 将非零公开资源上限应用到独立绘制配置，负值不得替代默认值
+// apply 将公开资源上限应用到独立绘制配置，零值保留默认值，有符号负值映射为平台可寻址不限上限
 // 入参: options 内部绘制配置
 // 返回: error 无效资源上限错误
 func (limits RenderLimits) apply(options *sceneRenderOptions) error {
 	for _, field := range []struct {
-		value int
-		to    *int
-	}{{limits.MaxPixels, &options.pixels}, {limits.MaxElements, &options.elements}, {limits.MaxEdges, &options.edges}, {limits.MaxGlyphs, &options.glyphs}, {limits.MaxFonts, &options.fonts}, {limits.MaxImages, &options.images}, {limits.MaxProfiles, &options.profiles}} {
+		value     int
+		to        *int
+		unlimited int
+	}{
+		{limits.MaxPixels, &options.pixels, renderUnlimitedInt},
+		{limits.MaxElements, &options.elements, renderUnlimitedInt},
+		{limits.MaxEdges, &options.edges, renderUnlimitedEdges},
+		{limits.MaxGlyphs, &options.glyphs, renderUnlimitedInt},
+		{limits.MaxFonts, &options.fonts, renderUnlimitedInt},
+		{limits.MaxImages, &options.images, renderUnlimitedInt},
+		{limits.MaxProfiles, &options.profiles, renderUnlimitedInt},
+	} {
 		if field.value < 0 {
-			return fmt.Errorf("%w: negative render resource limit", ErrInvalid)
-		}
-		if field.value != 0 {
+			*field.to = field.unlimited
+		} else if field.value != 0 {
 			*field.to = field.value
 		}
 	}
 	for _, field := range []struct {
 		value int64
 		to    *int64
-	}{{limits.MaxFontBytes, &options.fontBytes}, {limits.MaxImageBytes, &options.imageBytes}, {limits.MaxProfileBytes, &options.profileBytes}} {
+	}{
+		{limits.MaxFontBytes, &options.fontBytes},
+		{limits.MaxImageBytes, &options.imageBytes},
+		{limits.MaxProfileBytes, &options.profileBytes},
+	} {
 		if field.value < 0 {
-			return fmt.Errorf("%w: negative render byte limit", ErrInvalid)
-		}
-		if field.value != 0 {
+			*field.to = renderUnlimitedBytes
+		} else if field.value != 0 {
 			*field.to = field.value
 		}
 	}
@@ -3739,293 +4043,6 @@ func (s *renderSurface) paintBinarySolid(mask *image.Alpha, fg renderColor) erro
 		}
 	}
 	return nil
-}
-
-// linearGradientSRGBToRender 将sRGB渐变插值空间非预乘分量与画刷不透明度转为预乘工作颜色
-// 入参: vals 非预乘RGBA分量, opacity 画刷不透明度
-// 返回: renderColor 预乘sRGB颜色
-func linearGradientSRGBToRender(vals [4]float64, opacity float64) renderColor {
-	a := colorClamp(vals[3] * opacity)
-	if a == 0 {
-		return renderColor{}
-	}
-	if a == 1 {
-		return renderColor{vals[0], vals[1], vals[2], 1}
-	}
-	return renderColor{vals[0] * a, vals[1] * a, vals[2] * a, a}
-}
-
-// linearGradientCellSegment 判断单个输出像素覆盖的全部子像素参数区间是否严格落入同一线性渐变停靠点区间
-// 入参: sampler 线性渐变采样器, tCenter 像素中心参数, halfSpan 像素四角相对中心的最大参数半跨距
-// 返回: gradientSampleStop 左端点, gradientSampleStop 右端点, float64 映射后的像素中心参数, bool 是否严格落入单一停靠点区间
-func linearGradientCellSegment(sampler *gradientSampler, tCenter, halfSpan float64) (gradientSampleStop, gradientSampleStop, float64, bool) {
-	eps := 1e-12 * max(1, math.Abs(tCenter))
-	tMin := tCenter - halfSpan - eps
-	tMax := tCenter + halfSpan + eps
-	var fMin, fMax, fCenter float64
-	switch sampler.spread {
-	case SpreadPad:
-		if tMin <= 0 || tMax >= 1 {
-			return gradientSampleStop{}, gradientSampleStop{}, 0, false
-		}
-		fMin, fMax, fCenter = tMin, tMax, tCenter
-	case SpreadRepeat:
-		if math.Abs(tCenter) >= 1<<52 || math.Floor(tMin) != math.Floor(tMax) {
-			return gradientSampleStop{}, gradientSampleStop{}, 0, false
-		}
-		period := math.Floor(tCenter)
-		fMin, fMax, fCenter = tMin-period, tMax-period, tCenter-period
-		if fMin <= 0 || fMax >= 1 {
-			return gradientSampleStop{}, gradientSampleStop{}, 0, false
-		}
-	case SpreadReflect:
-		if math.Abs(tCenter) >= 1<<52 || math.Floor(tMin) != math.Floor(tMax) {
-			return gradientSampleStop{}, gradientSampleStop{}, 0, false
-		}
-		period := math.Floor(tCenter)
-		if int64(period)&1 == 0 {
-			fMin, fMax, fCenter = tMin-period, tMax-period, tCenter-period
-		} else {
-			fMin, fMax, fCenter = 1-(tMax-period), 1-(tMin-period), 1-(tCenter-period)
-		}
-		if fMin <= 0 || fMax >= 1 {
-			return gradientSampleStop{}, gradientSampleStop{}, 0, false
-		}
-	default:
-		return gradientSampleStop{}, gradientSampleStop{}, 0, false
-	}
-	lo, hi, ok := sampler.findStopSegment(fCenter)
-	if !ok || fMin <= lo.offset || fMax >= hi.offset {
-		return gradientSampleStop{}, gradientSampleStop{}, 0, false
-	}
-	return lo, hi, fCenter, true
-}
-
-// paintLinearGradientSolidSpan 将一段恒定sRGB颜色按有无掩模分发至SIMD实色行核
-// 入参: dst 目标像素片段, mask 可选二值掩模片段, fg 预乘sRGB颜色
-func paintLinearGradientSolidSpan(dst []renderColor, mask []byte, fg renderColor) {
-	if fg.a == 0 || len(dst) == 0 {
-		return
-	}
-	if mask == nil {
-		if fg.a == 1 {
-			fillRenderColor(dst, fg)
-		} else {
-			blendSolidRowSRGB(dst, fg, 1-fg.a)
-		}
-		return
-	}
-	if fg.a == 1 {
-		paintBinarySolidRowOpaque(dst, mask, fg)
-	} else {
-		paintBinarySolidRowBlendSRGB(dst, mask, fg, 1-fg.a)
-	}
-}
-
-// paintLinearGradientRowSRGB 按常数步进dt/dx将单条sRGB线性渐变扫描行切分为单调段并分发至AVX2/NEON/purego向量核
-// 入参: dstRow 目标像素行, maskRow 可选二值掩模行, sampler 线性渐变采样器, tStart 行首渐变参数, dtDx 子像素步进
-func paintLinearGradientRowSRGB(dstRow []renderColor, maskRow []byte, sampler *gradientSampler, tStart, dtDx float64) {
-	width := len(dstRow)
-	if width == 0 {
-		return
-	}
-	if dtDx == 0 {
-		fg := linearGradientSRGBToRender(sampler.at(sampler.applySpread(tStart)), sampler.opacity)
-		paintLinearGradientSolidSpan(dstRow, maskRow, fg)
-		return
-	}
-	stops := sampler.stops
-	lastStop := stops[len(stops)-1]
-	spread := sampler.spread
-	opacity := sampler.opacity
-	for col := 0; col < width; {
-		if maskRow != nil {
-			for col+8 <= width && binary.LittleEndian.Uint64(maskRow[col:]) == 0 {
-				col += 8
-			}
-			for col < width && maskRow[col] == 0 {
-				col++
-			}
-			if col >= width {
-				break
-			}
-		}
-		tCur := tStart + float64(float64(col)*dtDx)
-		remCols := width - col
-		if spread == SpreadPad {
-			if tCur <= 0 {
-				run := remCols
-				if dtDx > 0 {
-					steps := math.Floor(-tCur/dtDx) + 1
-					if steps < float64(run) {
-						run = max(1, int(steps))
-					}
-					for run > 1 && tStart+float64(float64(col+run-1)*dtDx) > 0 {
-						run--
-					}
-				}
-				fg := linearGradientSRGBToRender(stops[0].values, opacity)
-				if maskRow == nil {
-					paintLinearGradientSolidSpan(dstRow[col:col+run], nil, fg)
-				} else {
-					paintLinearGradientSolidSpan(dstRow[col:col+run], maskRow[col:col+run], fg)
-				}
-				col += run
-				continue
-			}
-			if tCur >= 1 {
-				run := remCols
-				if dtDx < 0 {
-					steps := math.Floor((tCur-1)/(-dtDx)) + 1
-					if steps < float64(run) {
-						run = max(1, int(steps))
-					}
-					for run > 1 && tStart+float64(float64(col+run-1)*dtDx) < 1 {
-						run--
-					}
-				}
-				fg := linearGradientSRGBToRender(lastStop.values, opacity)
-				if maskRow == nil {
-					paintLinearGradientSolidSpan(dstRow[col:col+run], nil, fg)
-				} else {
-					paintLinearGradientSolidSpan(dstRow[col:col+run], maskRow[col:col+run], fg)
-				}
-				col += run
-				continue
-			}
-			lo, hi, ok := sampler.findStopSegment(tCur)
-			if ok {
-				run := remCols
-				if dtDx > 0 {
-					steps := math.Floor((hi.offset-tCur)/dtDx) + 1
-					if steps < float64(run) {
-						run = max(1, int(steps))
-					}
-					for run > 1 && tStart+float64(float64(col+run-1)*dtDx) >= hi.offset {
-						run--
-					}
-				} else {
-					steps := math.Floor((tCur-lo.offset)/(-dtDx)) + 1
-					if steps < float64(run) {
-						run = max(1, int(steps))
-					}
-					for run > 1 && tStart+float64(float64(col+run-1)*dtDx) < lo.offset {
-						run--
-					}
-				}
-				if lo.values == hi.values {
-					fg := linearGradientSRGBToRender(lo.values, opacity)
-					if maskRow == nil {
-						paintLinearGradientSolidSpan(dstRow[col:col+run], nil, fg)
-					} else {
-						paintLinearGradientSolidSpan(dstRow[col:col+run], maskRow[col:col+run], fg)
-					}
-					col += run
-					continue
-				}
-				if run >= 2 {
-					span := hi.offset - lo.offset
-					u0 := (tCur - lo.offset) / span
-					du := dtDx / span
-					diff := [4]float64{hi.values[0] - lo.values[0], hi.values[1] - lo.values[1], hi.values[2] - lo.values[2], hi.values[3] - lo.values[3]}
-					if maskRow == nil {
-						linearGradientSpanSRGB(dstRow[col:col+run], lo.values, diff, u0, du, opacity)
-					} else {
-						linearGradientSpanMaskSRGB(dstRow[col:col+run], maskRow[col:col+run], lo.values, diff, u0, du, opacity)
-					}
-					col += run
-					continue
-				}
-			}
-		} else if math.Abs(tCur) < 1<<52 {
-			period := math.Floor(tCur)
-			odd := spread == SpreadReflect && int64(period)&1 != 0
-			tEff := tCur - period
-			dtEff := dtDx
-			if odd {
-				tEff = 1 - tEff
-				dtEff = -dtDx
-			}
-			if tEff >= 0 && tEff < 1 {
-				lo, hi, ok := sampler.findStopSegment(tEff)
-				if ok {
-					run := remCols
-					if dtDx > 0 {
-						pSteps := math.Floor((period+1-tCur)/dtDx) + 1
-						if pSteps < float64(run) {
-							run = max(1, int(pSteps))
-						}
-					} else {
-						pSteps := math.Floor((tCur-period)/(-dtDx)) + 1
-						if pSteps < float64(run) {
-							run = max(1, int(pSteps))
-						}
-					}
-					if dtEff > 0 {
-						sSteps := math.Floor((hi.offset-tEff)/dtEff) + 1
-						if sSteps < float64(run) {
-							run = max(1, int(sSteps))
-						}
-					} else {
-						sSteps := math.Floor((tEff-lo.offset)/(-dtEff)) + 1
-						if sSteps < float64(run) {
-							run = max(1, int(sSteps))
-						}
-					}
-					for run > 1 {
-						tEnd := tStart + float64(float64(col+run-1)*dtDx)
-						if math.Floor(tEnd) != period {
-							run--
-							continue
-						}
-						eEnd := tEnd - period
-						if odd {
-							eEnd = 1 - eEnd
-						}
-						if eEnd < lo.offset || eEnd >= hi.offset {
-							run--
-							continue
-						}
-						break
-					}
-					if lo.values == hi.values && run >= 2 {
-						fg := linearGradientSRGBToRender(lo.values, opacity)
-						if maskRow == nil {
-							paintLinearGradientSolidSpan(dstRow[col:col+run], nil, fg)
-						} else {
-							paintLinearGradientSolidSpan(dstRow[col:col+run], maskRow[col:col+run], fg)
-						}
-						col += run
-						continue
-					}
-					if run >= 2 {
-						span := hi.offset - lo.offset
-						u0 := (tEff - lo.offset) / span
-						du := dtEff / span
-						diff := [4]float64{hi.values[0] - lo.values[0], hi.values[1] - lo.values[1], hi.values[2] - lo.values[2], hi.values[3] - lo.values[3]}
-						if maskRow == nil {
-							linearGradientSpanSRGB(dstRow[col:col+run], lo.values, diff, u0, du, opacity)
-						} else {
-							linearGradientSpanMaskSRGB(dstRow[col:col+run], maskRow[col:col+run], lo.values, diff, u0, du, opacity)
-						}
-						col += run
-						continue
-					}
-				}
-			}
-		}
-		fg := linearGradientSRGBToRender(sampler.at(sampler.applySpread(tCur)), opacity)
-		if fg.a != 0 {
-			if fg.a == 1 {
-				dstRow[col] = fg
-			} else {
-				rem := 1 - fg.a
-				d := dstRow[col]
-				dstRow[col] = renderColor{fg.r + float64(d.r*rem), fg.g + float64(d.g*rem), fg.b + float64(d.b*rem), fg.a + float64(d.a*rem)}
-			}
-		}
-		col++
-	}
 }
 
 // paintLinearGradientPixelMode 在pixelMode下对全覆盖安全内部像素免去64x子像素展开，并对边界与重叠像素局部按需展开后以向量核合成

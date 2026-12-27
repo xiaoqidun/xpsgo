@@ -258,6 +258,926 @@ type StreamPrintPlanner struct {
 	flushed            bool
 }
 
+// NewStreamPrintPlanner 按作业默认打印设置与编排选项创建流式拼版规划器并分析流式可行性模式
+// 入参: ctx 取消Context，nil采用Background, defaults 作业级有效或默认打印设置，nil采用空默认设置, options 介质、预算与忽略策略，nil采用默认值
+// 返回: *StreamPrintPlanner 独立流式拼版器, error 设置、冲突、预算或取消错误
+func NewStreamPrintPlanner(ctx context.Context, defaults *PrintSettings, options *PrintPlanOptions) (*StreamPrintPlanner, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	configuration := normalizePrintPlanOptions(options)
+	if configuration.Print.Settings.Scope != PrintScopeUnknown {
+		return nil, fmt.Errorf("%w: stream print planner options", ErrInvalid)
+	}
+	if err := validatePrintMedia(configuration.Print.Media); err != nil {
+		return nil, err
+	}
+	settingsCfg, err := printSettingsOptions(ctx, &configuration.Print.Settings)
+	if err != nil {
+		return nil, err
+	}
+	settingsCfg.ignoreUnsupported = configuration.Print.IgnoreUnsupportedFeatures
+	jobSettings := &PrintSettings{Version: 1}
+	if configuration.Print.Defaults != nil {
+		jobSettings, err = mergeStreamPrintSettings(ctx, jobSettings, configuration.Print.Defaults, settingsCfg, PrintScopeUnknown)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if defaults != nil {
+		jobSettings, err = mergeStreamPrintSettings(ctx, jobSettings, defaults, settingsCfg, PrintScopeUnknown)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if settingsCfg.ignoreUnsupported {
+		jobSettings = printStripPrivateExtensions(jobSettings)
+	}
+	capability, err := AnalyzePrintStreamCapability(ctx, jobSettings, &settingsCfg.PrintSettingsOptions)
+	if err != nil {
+		return nil, err
+	}
+	control := newPrintLayoutSettings(jobSettings, settingsCfg)
+	if err := control.checkBindingConflict(); err != nil {
+		return nil, err
+	}
+	jobFinishing, _, err := control.binding("JobBindAllDocuments")
+	if err != nil {
+		return nil, err
+	}
+	jobCopies, err := control.count("JobCopiesAllDocuments", 1, configuration.MaxPlacements)
+	if err != nil {
+		return nil, err
+	}
+	jobCollate, err := control.choice("JobCollateAllDocuments", "Collated", "Collated", "Uncollated")
+	if err != nil {
+		return nil, err
+	}
+	pageOrder, err := control.choice("JobPageOrder", "Standard", "Standard", "Reverse")
+	if err != nil {
+		return nil, err
+	}
+	jobNUp, jobDirection, err := control.nup("JobNUpAllDocumentsContiguously", configuration.MaxPlacements)
+	if err != nil {
+		return nil, err
+	}
+	jobDuplex, jobManual, err := control.duplex("JobDuplexAllDocumentsContiguously")
+	if err != nil {
+		return nil, err
+	}
+	jobDuplexOpt, _, _ := control.option(jobSettings.Elements, "JobDuplexAllDocumentsContiguously")
+	jobHasDuplex := jobDuplexOpt != nil
+	settingsCfg.context = nil
+	planner := &StreamPrintPlanner{
+		capability:   capability,
+		options:      configuration,
+		settings:     settingsCfg,
+		jobSettings:  jobSettings,
+		jobFinishing: jobFinishing,
+		jobCopies:    jobCopies,
+		jobCollated:  jobCollate == "Collated",
+		reverseOrder: pageOrder == "Reverse",
+		jobNUp:       jobNUp,
+		jobDirection: jobDirection,
+		jobDuplex:    jobDuplex,
+		jobManual:    jobManual,
+		jobHasDuplex: jobHasDuplex,
+		seenDocs:     make(map[int]bool),
+	}
+	planner.builder = printPlanBuilder{
+		options:      configuration,
+		settings:     settingsCfg,
+		remaining:    configuration.MaxWork,
+		jobFinishing: jobFinishing,
+	}
+	planner.packer = printSheetPacker{
+		builder: &planner.builder,
+		output:  &planner.batch,
+	}
+	defaultDoc, err := planner.resolveDocumentConfig(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	planner.defaultDoc = defaultDoc
+	planner.activeDoc = defaultDoc
+	return planner, nil
+}
+
+// ConsumeStreamPrintPlan 以有界窗口流式消费XPS或OpenXPS输入并实时驱动StreamPrintPlanner产出物理纸张视图
+// 在OnSheet回调期间可直接执行WalkPrintSide、RenderPrintSide或RenderPrintSideDevice，窗口滑出后立即释放不再被引用的源页面与资源存储
+// 内存占用严格受Stream.MaxMemoryBytes约束；支持非Ignore数字签名延迟验签、错误报告纸与OnComplete完流汇总回调，并与Reader.PrintPlan保持等价
+// 入参: ctx 取消Context，nil采用Background, input 前向输入, options 流式读取、打印计划、纸张与完流汇总回调参数，nil采用默认值
+// 返回: error 输入、封装、票据、拼版、签名、存储、回调、预算或取消错误
+func ConsumeStreamPrintPlan(ctx context.Context, input io.Reader, options *StreamPrintOptions) error {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	streamOpts := DefaultStreamReadOptions()
+	planOpts := DefaultPrintPlanOptions()
+	var onSheet func(context.Context, *StreamPrintSheet) error
+	var onComplete func(context.Context, StreamPrintSummary) error
+	var userOnPage func(context.Context, *StreamPage) error
+	var pinKeys []string
+	pinSeen := make(map[string]bool)
+	addPin := func(part string) error {
+		canonical, err := opcPartName(part)
+		if err != nil {
+			return err
+		}
+		key := strings.ToLower(canonical)
+		if !pinSeen[key] {
+			pinSeen[key] = true
+			pinKeys = append(pinKeys, key)
+		}
+		return nil
+	}
+	if options != nil {
+		streamOpts = options.Stream
+		userOnPage = options.Stream.OnPage
+		planOpts = normalizePrintPlanOptions(&options.Plan)
+		onSheet = options.OnSheet
+		onComplete = options.OnComplete
+		for _, part := range options.PinParts {
+			if err := addPin(part); err != nil {
+				return err
+			}
+		}
+	}
+	if planOpts.Print.Settings.Scope != PrintScopeUnknown {
+		return fmt.Errorf("%w: stream print options", ErrInvalid)
+	}
+	if err := validatePrintMedia(planOpts.Print.Media); err != nil {
+		return err
+	}
+	if planOpts.Signatures != nil && planOpts.Signatures.Policy > PrintSignatureRequireValid {
+		return fmt.Errorf("%w: stream print signature policy", ErrInvalid)
+	}
+	if planOpts.Signatures != nil && planOpts.Signatures.ReportPage != "" {
+		if err := addPin(planOpts.Signatures.ReportPage); err != nil {
+			return err
+		}
+	}
+	needFullStream := false
+	if planOpts.Signatures != nil && planOpts.Signatures.Policy != PrintSignatureIgnore && planOpts.Signatures.Policy != PrintSignatureFromTicket {
+		needFullStream = true
+	} else if (planOpts.Signatures == nil || planOpts.Signatures.Policy == PrintSignatureFromTicket) && planOpts.Print.Defaults != nil {
+		if defPolicy, err := printSignaturePolicy(planOpts.Print.Defaults, ctx); err == nil && defPolicy != PrintSignatureIgnore {
+			needFullStream = true
+		}
+	}
+	if needFullStream && streamOpts.Storage == nil {
+		limits := mergeLimits(DefaultLimits(), streamOpts.Limits)
+		maxInput := streamOpts.MaxInputBytes
+		if maxInput == 0 {
+			maxInput = limits.MaxPackageBytes
+		}
+		memLimit := streamOpts.MaxMemoryBytes
+		if memLimit == 0 {
+			memLimit = maxInput
+		}
+		if maxInput > 0 && maxInput < memLimit {
+			memLimit = maxInput
+		}
+		if memLimit > 0 && maxInput > 0 {
+			retained := &streamMemory{limit: memLimit, reclaim: false}
+			defer retained.Close()
+			streamOpts.Storage = retained
+		}
+	}
+	warnFlush := func() {}
+	if streamOpts.Warning != nil && !hasStreamReadCallbacks(streamOpts) {
+		var warnCollect func(Diagnostic)
+		warnCollect, warnFlush = newWarningBuffer(wrapWarning(streamOpts.Warning))
+		streamOpts.Warning = warnCollect
+	}
+	coord := &streamPrintCoordinator{
+		planOptions:  planOpts,
+		onSheet:      onSheet,
+		onComplete:   onComplete,
+		lastDoc:      -1,
+		sigPolicy:    PrintSignatureIgnore,
+		pinnedByPage: make(map[int][]string),
+		warnFlush:    warnFlush,
+	}
+	defer coord.releaseAll()
+	streamOpts.OnPage = func(pageCtx context.Context, sp *StreamPage) error {
+		if userOnPage != nil {
+			if err := userOnPage(pageCtx, sp); err != nil {
+				return err
+			}
+			if err := checkContext(pageCtx); err != nil {
+				return err
+			}
+		}
+		return coord.handlePage(pageCtx, sp)
+	}
+	hooks := &streamConsumeHooks{
+		pinParts: pinKeys,
+		onPartReady: func(key string) error {
+			return coord.handlePartReady(ctx, key)
+		},
+		onFinish: func(source *Reader, complete bool) error {
+			return coord.finish(ctx, source, complete)
+		},
+	}
+	if err := consumeStreamInternal(ctx, input, &streamOpts, hooks); err != nil {
+		return err
+	}
+	warnFlush()
+	return nil
+}
+
+// clonePageHeader 构造PageHeader的独立深拷贝，避免调用方修改Diagnostics影响视图缓存
+// 入参: src 原始页面头信息
+// 返回: *PageHeader 独立页面头副本
+func clonePageHeader(src *PageHeader) *PageHeader {
+	copied := *src
+	copied.Diagnostics = slices.Clone(src.Diagnostics)
+	return &copied
+}
+
+// pageHeaderFromPage 从已解析Page模型提取完整PageHeader并深拷贝Diagnostics
+// 入参: page 已解析页面模型
+// 返回: *PageHeader 独立页面头信息
+func pageHeaderFromPage(page *Page) *PageHeader {
+	if page == nil {
+		return nil
+	}
+	return &PageHeader{
+		Part:          page.Part,
+		Width:         page.Width,
+		Height:        page.Height,
+		ContentBox:    page.ContentBox,
+		BleedBox:      page.BleedBox,
+		HasContentBox: page.HasContentBox,
+		HasBleedBox:   page.HasBleedBox,
+		Language:      page.Language,
+		Name:          page.Name,
+		Diagnostics:   slices.Clone(page.Diagnostics),
+	}
+}
+
+// pageStubFromHeader 将轻量PageHeader包装为仅含页头几何属性的Page，供打印布局计算复用
+// 入参: header 轻量页面头信息
+// 返回: *Page 仅含页头字段的轻量Page
+func pageStubFromHeader(header *PageHeader) *Page {
+	return &Page{
+		Part:          header.Part,
+		Width:         header.Width,
+		Height:        header.Height,
+		ContentBox:    header.ContentBox,
+		BleedBox:      header.BleedBox,
+		HasContentBox: header.HasContentBox,
+		HasBleedBox:   header.HasBleedBox,
+		Language:      header.Language,
+		Name:          header.Name,
+		Diagnostics:   slices.Clone(header.Diagnostics),
+	}
+}
+
+// streamCollectResourceParts 提取单页资源图中全部直接与间接必需资源的规范化去重并按字典序稳定排列的部件URI列表
+// 入参: graph 页面资源图, format 文档方言, names 包内原始规范部件名映射
+// 返回: []string 规范资源部件URI列表
+func streamCollectResourceParts(graph *resourceGraph, format Format, names map[string]string) []string {
+	if graph == nil {
+		return nil
+	}
+	resources, err := collectRequiredResources(graph, format)
+	if err != nil || len(resources) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(resources))
+	parts := make([]string, 0, len(resources))
+	for _, dep := range resources {
+		key := strings.ToLower(dep.Part)
+		if !seen[key] {
+			seen[key] = true
+			name := names[key]
+			if name == "" {
+				name = dep.Part
+			}
+			parts = append(parts, name)
+		}
+	}
+	slices.Sort(parts)
+	return parts
+}
+
+// streamPotentialPrintTicketMedia 判断内容类型声明在当前方言下是否可能表示打印票据部件
+// 入参: format 文档方言, media 已解析的媒体类型字符串
+// 返回: bool 是否可能用于打印票据
+func streamPotentialPrintTicketMedia(format Format, media string) bool {
+	base := opcMediaTypeBase(media)
+	if base == "" {
+		return false
+	}
+	if strings.EqualFold(base, printTicketType) {
+		return true
+	}
+	if format != FormatOpenXPS {
+		return false
+	}
+	if strings.EqualFold(base, printTicket2Type) {
+		return true
+	}
+	if standardResourceMedia(base) != 0 {
+		return false
+	}
+	lower := strings.ToLower(base)
+	for _, prefix := range [...]string{"image/", "font/", "audio/", "video/", "model/", "application/font-", "application/x-font-"} {
+		if strings.HasPrefix(lower, prefix) {
+			return false
+		}
+	}
+	for _, known := range []string{
+		fixedContentType("fixeddocumentsequence"),
+		fixedContentType("fixeddocument"),
+		fixedContentType("fixedpage"),
+		fixedContentType("documentstructure"),
+		fixedContentType("storyfragments"),
+		fixedContentType("discard-control"),
+		fixedContentType("signaturedefinitions"),
+		opcRelsType,
+		opcCoreType,
+		opcSignatureType,
+		opcSignatureOriginType,
+		opcCertificateType,
+		"application/vnd.ms-package.3dmanufacturing-3dmodel+xml",
+		"application/vnd.ms-printing.printcapabilities+xml",
+		"application/vnd.ms-printschemacapabilities+xml",
+		"application/vnd.ms-printdevicecapabilities+xml",
+		"application/vnd.iccprofile",
+		"application/pdf",
+		"application/zip",
+		"application/gzip",
+		"application/x-zip-compressed",
+	} {
+		if strings.EqualFold(base, known) {
+			return false
+		}
+	}
+	return true
+}
+
+// streamCorePropertiesTarget 从包根关系列表中解析唯一的核心属性目标部件URI，未关联返回空字符串
+// 入参: relations 包根关系列表
+// 返回: string 目标部件URI, error 多重关系、外部目标或非法URI错误
+func streamCorePropertiesTarget(relations []Relationship) (string, error) {
+	part := ""
+	for _, relation := range relations {
+		if relation.Type != opcCoreRel {
+			continue
+		}
+		if part != "" {
+			return "", fmt.Errorf("%w: multiple package core properties relationships", ErrInvalid)
+		}
+		if relation.TargetMode != TargetModeInternal {
+			return "", fmt.Errorf("%w: external package core properties", ErrInvalid)
+		}
+		var err error
+		part, err = resolvePart("/", relation.Target)
+		if err != nil {
+			return "", err
+		}
+	}
+	return part, nil
+}
+
+// streamReadStoryFragmentsTarget 解析页面关系中的StoryFragments目标部件URI，未关联返回空字符串
+// 入参: pagePart 页面部件URI, relations 页面关系列表, format 文档方言
+// 返回: string 目标部件URI, error 外部目标、非法URI或多目标错误
+func streamReadStoryFragmentsTarget(pagePart string, relations []Relationship, format Format) (string, error) {
+	part := ""
+	typeURI := formatNamespace(format) + "/storyfragments"
+	for _, relation := range relations {
+		if relation.Type != typeURI {
+			continue
+		}
+		if relation.TargetMode != TargetModeInternal {
+			return "", &PartError{Part: pagePart, Err: fmt.Errorf("%w: external StoryFragments part", ErrInvalid)}
+		}
+		target, err := resolvePart(pagePart, relation.Target)
+		if err != nil {
+			return "", &PartError{Part: pagePart, Err: err}
+		}
+		if part != "" && !strings.EqualFold(part, target) {
+			return "", &PartError{Part: pagePart, Err: fmt.Errorf("%w: multiple distinct StoryFragments parts", ErrInvalid)}
+		}
+		part = target
+	}
+	return part, nil
+}
+
+// streamReadDocumentStructureTarget 解析文档关系中的DocumentStructure目标部件URI，未关联返回空字符串
+// 入参: docPart 固定文档部件URI, relations 文档关系列表, format 文档方言
+// 返回: string 目标部件URI, error 外部目标、非法URI或多目标错误
+func streamReadDocumentStructureTarget(docPart string, relations []Relationship, format Format) (string, error) {
+	part := ""
+	typeURI := formatNamespace(format) + "/documentstructure"
+	for _, relation := range relations {
+		if relation.Type != typeURI {
+			continue
+		}
+		if relation.TargetMode != TargetModeInternal {
+			return "", &PartError{Part: docPart, Err: fmt.Errorf("%w: external DocumentStructure part", ErrInvalid)}
+		}
+		target, err := resolvePart(docPart, relation.Target)
+		if err != nil {
+			return "", &PartError{Part: docPart, Err: err}
+		}
+		if part != "" && !strings.EqualFold(part, target) {
+			return "", &PartError{Part: docPart, Err: fmt.Errorf("%w: multiple distinct DocumentStructure parts", ErrInvalid)}
+		}
+		part = target
+	}
+	return part, nil
+}
+
+// cloneOptionalString 深拷贝可选字符串指针，确保调用方修改不影响流式缓存
+// 入参: value 原始指针
+// 返回: *string 独立指针副本
+func cloneOptionalString(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	copied := *value
+	return &copied
+}
+
+// cloneCoreProperties 构造CoreProperties的完整独立深拷贝
+// 入参: src 原始核心属性
+// 返回: *CoreProperties 独立深拷贝
+func cloneCoreProperties(src *CoreProperties) *CoreProperties {
+	dst := &CoreProperties{
+		Part:           src.Part,
+		Category:       cloneOptionalString(src.Category),
+		ContentStatus:  cloneOptionalString(src.ContentStatus),
+		ContentType:    cloneOptionalString(src.ContentType),
+		Created:        cloneOptionalString(src.Created),
+		Creator:        cloneOptionalString(src.Creator),
+		Description:    cloneOptionalString(src.Description),
+		Identifier:     cloneOptionalString(src.Identifier),
+		Keywords:       cloneOptionalString(src.Keywords),
+		Language:       cloneOptionalString(src.Language),
+		LastModifiedBy: cloneOptionalString(src.LastModifiedBy),
+		LastPrinted:    cloneOptionalString(src.LastPrinted),
+		Modified:       cloneOptionalString(src.Modified),
+		Revision:       cloneOptionalString(src.Revision),
+		Subject:        cloneOptionalString(src.Subject),
+		Title:          cloneOptionalString(src.Title),
+		Version:        cloneOptionalString(src.Version),
+	}
+	if len(src.KeywordValues) != 0 {
+		dst.KeywordValues = make([]CoreKeyword, len(src.KeywordValues))
+		for i, item := range src.KeywordValues {
+			dst.KeywordValues[i] = CoreKeyword{Value: item.Value, Language: cloneOptionalString(item.Language), IsText: item.IsText}
+		}
+	}
+	if len(src.Languages) != 0 {
+		dst.Languages = maps.Clone(src.Languages)
+	}
+	if len(src.Diagnostics) != 0 {
+		dst.Diagnostics = slices.Clone(src.Diagnostics)
+	}
+	return dst
+}
+
+// cloneDocumentStructure 构造DocumentStructure的完整独立深拷贝
+// 入参: src 原始文档结构
+// 返回: *DocumentStructure 独立深拷贝
+func cloneDocumentStructure(src *DocumentStructure) *DocumentStructure {
+	dst := &DocumentStructure{Part: src.Part}
+	if src.Outline != nil {
+		outline := &DocumentOutline{Language: src.Outline.Language}
+		if len(src.Outline.Entries) != 0 {
+			outline.Entries = make([]OutlineEntry, len(src.Outline.Entries))
+			for i, entry := range src.Outline.Entries {
+				outline.Entries[i] = OutlineEntry{Level: entry.Level, Target: entry.Target, Description: entry.Description, Language: cloneOptionalString(entry.Language)}
+			}
+		}
+		dst.Outline = outline
+	}
+	if len(src.Stories) != 0 {
+		dst.Stories = make([]Story, len(src.Stories))
+		for i, story := range src.Stories {
+			copied := Story{Name: story.Name}
+			if len(story.Fragments) != 0 {
+				copied.Fragments = make([]StoryFragmentReference, len(story.Fragments))
+				for j, frag := range story.Fragments {
+					copied.Fragments[j] = StoryFragmentReference{PageNumber: frag.PageNumber, FragmentName: cloneOptionalString(frag.FragmentName)}
+				}
+			}
+			dst.Stories[i] = copied
+		}
+	}
+	return dst
+}
+
+// cloneContentStructures 递归构造语义内容结构切片的独立深拷贝
+// 入参: src 原始语义结构切片
+// 返回: []ContentStructure 独立深拷贝切片
+func cloneContentStructures(src []ContentStructure) []ContentStructure {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make([]ContentStructure, len(src))
+	for i, item := range src {
+		dst[i] = ContentStructure{
+			Kind:          item.Kind,
+			NameReference: item.NameReference,
+			Marker:        cloneOptionalString(item.Marker),
+			RowSpan:       item.RowSpan,
+			ColumnSpan:    item.ColumnSpan,
+			Children:      cloneContentStructures(item.Children),
+		}
+	}
+	return dst
+}
+
+// cloneStoryFragments 构造StoryFragments的完整独立深拷贝
+// 入参: src 原始故事片段
+// 返回: *StoryFragments 独立深拷贝
+func cloneStoryFragments(src *StoryFragments) *StoryFragments {
+	dst := &StoryFragments{Part: src.Part}
+	if len(src.Fragments) != 0 {
+		dst.Fragments = make([]StoryFragment, len(src.Fragments))
+		for i, frag := range src.Fragments {
+			dst.Fragments[i] = StoryFragment{
+				StoryName:    cloneOptionalString(frag.StoryName),
+				FragmentName: cloneOptionalString(frag.FragmentName),
+				Type:         frag.Type,
+				BreakBefore:  frag.BreakBefore,
+				BreakAfter:   frag.BreakAfter,
+				Content:      cloneContentStructures(frag.Content),
+			}
+		}
+	}
+	return dst
+}
+
+// mergeStreamPrintSettings 在纯内存中按作用域校验增量设置并使用内部免重复校验核心与基线合并，避免重复整树校验与XML往返
+// 入参: ctx 取消Context, base 已校验基线设置, delta 待合并增量设置, cfg 解析与预算配置, scope 增量设置的作用域过滤
+// 返回: *PrintSettings 独立合并设置, error 结构、预算或取消错误
+func mergeStreamPrintSettings(ctx context.Context, base, delta *PrintSettings, cfg printSettingsConfig, scope PrintScope) (*PrintSettings, error) {
+	deltaCfg := cfg
+	deltaCfg.context = ctx
+	deltaCfg.Scope = scope
+	change, err := validatePrintSettingsModel(delta, deltaCfg, printDocumentTicket)
+	if err != nil {
+		return nil, err
+	}
+	mergeCfg := cfg
+	mergeCfg.context = ctx
+	mergeCfg.Scope = PrintScopeUnknown
+	return mergePrintSettingsInternal(base, change, mergeCfg)
+}
+
+// streamPlanPageHeader 将StreamPlanPage尺寸与盒边界转换为PrintLayout计算所需的轻量Page头并校验盒合法性
+// 入参: page 流式输入页面描述
+// 返回: *Page 仅含尺寸与盒信息的轻量页面对象, error 盒几何非法错误
+func streamPlanPageHeader(page StreamPlanPage) (*Page, error) {
+	result := &Page{
+		Width:         page.Width,
+		Height:        page.Height,
+		ContentBox:    Rect{Width: page.Width, Height: page.Height},
+		BleedBox:      Rect{Width: page.Width, Height: page.Height},
+		HasContentBox: page.HasContentBox,
+		HasBleedBox:   page.HasBleedBox,
+	}
+	if page.HasContentBox {
+		box := page.ContentBox
+		if !finite6(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) || box.Width < 0 || box.Height < 0 {
+			return nil, fmt.Errorf("%w: stream plan page ContentBox", ErrInvalid)
+		}
+		result.ContentBox = box
+	}
+	if page.HasBleedBox {
+		box := page.BleedBox
+		if !finite6(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) || box.Width < 0 || box.Height < 0 {
+			return nil, fmt.Errorf("%w: stream plan page BleedBox", ErrInvalid)
+		}
+		result.BleedBox = box
+	}
+	return result, nil
+}
+
+// streamPageRangeHits 统计指定一基页码在单调页码范围区间列表中被命中的总次数
+// 入参: spans 单调闭区间列表, pageNumber 一基文档内页码
+// 返回: int 命中次数，未命中返回0
+func streamPageRangeHits(spans []printPageRangeSpan, pageNumber int64) int {
+	target := big.NewInt(pageNumber)
+	hits := 0
+	for _, span := range spans {
+		if target.Cmp(span.start) >= 0 && target.Cmp(span.end) <= 0 {
+			hits++
+		}
+	}
+	return hits
+}
+
+// streamPageRangeContains 判断指定一基页码是否落入任意正向或反向页码范围闭区间内
+// 入参: spans 页码闭区间列表, pageNumber 一基文档内页码
+// 返回: bool 是否至少命中一个区间
+func streamPageRangeContains(spans []printPageRangeSpan, pageNumber int64) bool {
+	target := big.NewInt(pageNumber)
+	for _, span := range spans {
+		lo, hi := span.start, span.end
+		if lo.Cmp(hi) > 0 {
+			lo, hi = hi, lo
+		}
+		if target.Cmp(lo) >= 0 && target.Cmp(hi) <= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// streamPageRangesOutOfBounds 检查页码范围区间列表中是否存在超出文档实际页数的端点
+// 入参: spans 页码闭区间列表, pageCount 文档实际页数
+// 返回: bool 是否存在越界页码
+func streamPageRangesOutOfBounds(spans []printPageRangeSpan, pageCount int) bool {
+	one := big.NewInt(1)
+	limit := big.NewInt(int64(pageCount))
+	for _, span := range spans {
+		lo, hi := span.start, span.end
+		if lo.Cmp(hi) > 0 {
+			lo, hi = hi, lo
+		}
+		if lo.Cmp(one) < 0 || hi.Cmp(limit) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// streamPublicKeyEqual 比较两个可选公钥对象是否等价，不依赖reflect包
+// 入参: a, b 待比较公钥
+// 返回: bool 两公钥是否等价
+func streamPublicKeyEqual(a, b any) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if eq, ok := a.(interface{ Equal(crypto.PublicKey) bool }); ok {
+		return eq.Equal(b)
+	}
+	return false
+}
+
+// streamVerifyOptionsEqual 判断两次数字签名校验选项的公钥、信任池、验证时间、用途与扩展命名空间是否完全一致
+// 入参: a, b 待比较的签名验证选项
+// 返回: bool 验证选项是否完全一致
+func streamVerifyOptionsEqual(a, b SignatureVerifyOptions) bool {
+	if !streamPublicKeyEqual(a.PublicKey, b.PublicKey) {
+		return false
+	}
+	if a.Trust.Roots != b.Trust.Roots || a.Trust.Intermediates != b.Trust.Intermediates || a.Trust.DNSName != b.Trust.DNSName || a.Trust.MaxConstraintComparisions != b.Trust.MaxConstraintComparisions {
+		return false
+	}
+	if a.Trust.CurrentTime.IsZero() != b.Trust.CurrentTime.IsZero() || !a.Trust.CurrentTime.Equal(b.Trust.CurrentTime) {
+		return false
+	}
+	if !slices.Equal(a.Trust.KeyUsages, b.Trust.KeyUsages) || !slices.Equal(a.Namespaces, b.Namespaces) {
+		return false
+	}
+	return true
+}
+
+// streamSignatureOptionsUnchanged 判断纸面回调传入的签名选项相对完流阶段已通过的验签选项是否存在策略或预算覆盖
+// 入参: base 完流验签使用的签名选项, req 回调传入的签名选项
+// 返回: bool 是否未引入新的验签覆盖策略
+func streamSignatureOptionsUnchanged(base, req *PrintSignatureOptions) bool {
+	if req == nil {
+		return true
+	}
+	var b PrintSignatureOptions
+	if base != nil {
+		b = *base
+	}
+	if req.ReportPage != "" && req.ReportPage != b.ReportPage {
+		return false
+	}
+	if req.MaxSignatures != 0 && req.MaxSignatures != b.MaxSignatures {
+		return false
+	}
+	if req.MaxBytes != 0 && req.MaxBytes != b.MaxBytes {
+		return false
+	}
+	if req.MaxWork != 0 && req.MaxWork != b.MaxWork {
+		return false
+	}
+	if req.MaxEvidence != 0 && req.MaxEvidence != b.MaxEvidence {
+		return false
+	}
+	return streamVerifyOptionsEqual(b.Verify, req.Verify)
+}
+
+// promoteStreamMemoryToRetained 在流中途发现需要完流签名验签且尚未发生任何分块回收时，就地将可回收内存存储原子转换为有界非回收内存存储
+// 入参: owner 流式包状态
+// 返回: error 已回收、缺失分块或超限错误
+func promoteStreamMemoryToRetained(owner *streamPackage) error {
+	if owner.reclaimed {
+		return fmt.Errorf("%w: digital signature verification requires completed package stream", ErrUnsupported)
+	}
+	mem := owner.ownedMemory
+	if mem == nil {
+		return nil
+	}
+	mem.mu.Lock()
+	defer mem.mu.Unlock()
+	if mem.closed {
+		return ErrClosed
+	}
+	if mem.reclaim {
+		if mem.size > mem.limit {
+			return fmt.Errorf("%w: stream memory bytes", ErrLimit)
+		}
+		blockSize := mem.chunkSize
+		if blockSize <= 0 {
+			blockSize = streamBufferBytes
+		}
+		var chunks [][]byte
+		var offset int64
+		for offset < mem.size {
+			chunkIdx := int(offset / blockSize)
+			src := mem.liveChunks[chunkIdx]
+			if src == nil {
+				return fmt.Errorf("%w: digital signature verification requires completed package stream", ErrUnsupported)
+			}
+			remain := int(min(blockSize, mem.size-offset))
+			data := src[:remain]
+			for len(data) != 0 {
+				dstIdx := int(offset / streamBufferBytes)
+				dstPos := int(offset % streamBufferBytes)
+				if dstIdx == len(chunks) {
+					capacity := int(min(int64(streamBufferBytes), mem.limit-int64(dstIdx)*streamBufferBytes))
+					chunks = append(chunks, make([]byte, capacity))
+				}
+				n := copy(chunks[dstIdx][dstPos:], data)
+				offset += int64(n)
+				data = data[n:]
+			}
+		}
+		mem.chunks = chunks
+		mem.liveChunks = nil
+		mem.liveFreed = nil
+		mem.chunkSize = 0
+		mem.live = 0
+		mem.reclaim = false
+	}
+	owner.ownedMemory = nil
+	owner.input.ownedMemory = nil
+	owner.input.onLimit = nil
+	return nil
+}
+
+// readSingleScopePrintSettings 仅按指定作用域从单个固定布局部件关系中读取并解析打印票据，未关联时返回nil
+// 入参: ctx 取消Context, r 有效只读阅读器, sourcePart 固定序列、文档或页面部件URI, scope 目标作用域, opts 票据解析预算选项
+// 返回: *PrintSettings 单层独立打印设置或nil, error 关系、类型、读取、格式、预算或取消错误
+func readSingleScopePrintSettings(ctx context.Context, r *Reader, sourcePart string, scope PrintScope, opts PrintSettingsOptions) (*PrintSettings, error) {
+	canonical, err := opcPartName(sourcePart)
+	if err != nil {
+		return nil, err
+	}
+	relations, err := r.pkg.relationshipsContext(ctx, canonical)
+	if err != nil {
+		return nil, err
+	}
+	part, err := printTicketTarget(canonical, relations, r.format)
+	if err != nil || part == "" {
+		return nil, err
+	}
+	typeName, err := r.pkg.contentType(part)
+	if err != nil {
+		return nil, &PartError{Part: part, Err: err}
+	}
+	sourceName := r.pkg.names[strings.ToLower(canonical)]
+	if sourceName == "" {
+		sourceName = canonical
+	}
+	partName := r.pkg.names[strings.ToLower(part)]
+	if partName == "" {
+		partName = part
+	}
+	local := opts
+	local.Scope = scope
+	normalized, err := printSettingsOptions(ctx, &local)
+	if err != nil {
+		return nil, err
+	}
+	limit := min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes, r.limits.MaxPackageBytes, normalized.Limits.MaxMetadataBytes, normalized.Limits.MaxPartBytes, normalized.Limits.MaxPackageBytes)
+	ticket := PrintTicket{Source: sourceName, Part: partName, Scope: scope, ContentType: typeName}
+	if err := r.readPrintTicketData(&ticket, limit, ctx); err != nil {
+		return nil, err
+	}
+	settings, err := ticket.Settings(ctx, &normalized.PrintSettingsOptions)
+	if err != nil {
+		return nil, &PartError{Part: ticket.Part, Err: err}
+	}
+	return settings, nil
+}
+
+// collectStreamPagePinKeys 收集单个页面及其关系、必需资源与可选颜色计划ICC配置的小写规范部件键
+// 入参: owner 流式包状态, pagePart 页面部件URI, resources 已解析必需资源URI列表, colorPlan 可选有效颜色计划
+// 返回: []string 去重后的小写规范部件键列表
+func collectStreamPagePinKeys(owner *streamPackage, pagePart string, resources []string, colorPlan *PrintColorPlan) []string {
+	seen := make(map[string]bool, len(resources)+4)
+	var keys []string
+	add := func(uri string) {
+		if uri == "" {
+			return
+		}
+		key := strings.ToLower(uri)
+		if !seen[key] {
+			seen[key] = true
+			keys = append(keys, key)
+		}
+	}
+	add(pagePart)
+	add(createdRelationshipPart(pagePart))
+	for _, res := range resources {
+		add(res)
+		resRels := strings.ToLower(createdRelationshipPart(res))
+		if owner != nil && owner.parts[resRels] != nil {
+			add(resRels)
+		}
+	}
+	if colorPlan != nil {
+		for _, uri := range [4]string{colorPlan.Device.URI, colorPlan.Source.URI, colorPlan.Destination.URI, colorPlan.Blend.URI} {
+			if uri != "" {
+				if canonical, err := opcPartName(uri); err == nil {
+					add(canonical)
+				}
+			}
+		}
+	}
+	return keys
+}
+
+// collectStreamSheetICCKeys 收集单张物理纸张全部放置页颜色计划引用的规范化包内ICC配置小写键列表
+// 入参: sheet 待交付物理纸张
+// 返回: []string 去重后的包内ICC配置小写键列表
+func collectStreamSheetICCKeys(sheet PrintSheet) []string {
+	var seen map[string]bool
+	var keys []string
+	addPlan := func(plan *PrintColorPlan) {
+		if plan == nil {
+			return
+		}
+		for _, uri := range [4]string{plan.Device.URI, plan.Source.URI, plan.Destination.URI, plan.Blend.URI} {
+			if uri == "" {
+				continue
+			}
+			canonical, err := opcPartName(uri)
+			if err != nil {
+				continue
+			}
+			key := strings.ToLower(canonical)
+			if seen == nil {
+				seen = make(map[string]bool, 4)
+			}
+			if !seen[key] {
+				seen[key] = true
+				keys = append(keys, key)
+			}
+		}
+	}
+	for _, pl := range sheet.Front.Pages {
+		addPlan(pl.Color)
+	}
+	if sheet.Back != nil {
+		for _, pl := range sheet.Back.Pages {
+			addPlan(pl.Color)
+		}
+	}
+	return keys
+}
+
+// streamSheetsContainPage 判断物理纸张列表中是否包含指定全局序号的源页面
+// 入参: sheets 待检查的物理纸张列表, pageIndex 全局零基源页序号
+// 返回: bool 是否至少被一张纸面引用
+func streamSheetsContainPage(sheets []PrintSheet, pageIndex int) bool {
+	for i := range sheets {
+		for _, pl := range sheets[i].Front.Pages {
+			if pl.Page == pageIndex {
+				return true
+			}
+		}
+		if sheets[i].Back != nil {
+			for _, pl := range sheets[i].Back.Pages {
+				if pl.Page == pageIndex {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // DocumentIndex 返回当前页面所属文档在固定文档序列中的零基序号，无效或未初始化返回-1
 // 返回: int 零基文档序号
 func (p *StreamPage) DocumentIndex() int {
@@ -921,124 +1841,6 @@ func (p *StreamPage) WalkPrint(ctx context.Context, options *StreamPrintWalkOpti
 	return r.WalkPrintSide(walkCtx, side, visitor, effectiveWalk)
 }
 
-// NewStreamPrintPlanner 按作业默认打印设置与编排选项创建流式拼版规划器并分析流式可行性模式
-// 入参: ctx 取消Context，nil采用Background, defaults 作业级有效或默认打印设置，nil采用空默认设置, options 介质、预算与忽略策略，nil采用默认值
-// 返回: *StreamPrintPlanner 独立流式拼版器, error 设置、冲突、预算或取消错误
-func NewStreamPrintPlanner(ctx context.Context, defaults *PrintSettings, options *PrintPlanOptions) (*StreamPrintPlanner, error) {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	configuration := DefaultPrintPlanOptions()
-	if options != nil {
-		configuration = *options
-		if configuration.MaxSheets == 0 {
-			configuration.MaxSheets = 1 << 16
-		}
-		if configuration.MaxPlacements == 0 {
-			configuration.MaxPlacements = 1 << 18
-		}
-		if configuration.MaxWork == 0 {
-			configuration.MaxWork = 1 << 28
-		}
-	}
-	if configuration.MaxSheets < 1 || configuration.MaxPlacements < 1 || configuration.Print.Settings.Scope != PrintScopeUnknown {
-		return nil, fmt.Errorf("%w: stream print planner options", ErrInvalid)
-	}
-	if err := validatePrintMedia(configuration.Print.Media); err != nil {
-		return nil, err
-	}
-	settingsCfg, err := printSettingsOptions(ctx, &configuration.Print.Settings)
-	if err != nil {
-		return nil, err
-	}
-	settingsCfg.ignoreUnsupported = configuration.Print.IgnoreUnsupportedFeatures
-	jobSettings := &PrintSettings{Version: 1}
-	if configuration.Print.Defaults != nil {
-		jobSettings, err = mergeStreamPrintSettings(ctx, jobSettings, configuration.Print.Defaults, settingsCfg, PrintScopeUnknown)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if defaults != nil {
-		jobSettings, err = mergeStreamPrintSettings(ctx, jobSettings, defaults, settingsCfg, PrintScopeUnknown)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if settingsCfg.ignoreUnsupported {
-		jobSettings = printStripPrivateExtensions(jobSettings)
-	}
-	capability, err := AnalyzePrintStreamCapability(ctx, jobSettings, &settingsCfg.PrintSettingsOptions)
-	if err != nil {
-		return nil, err
-	}
-	control := newPrintLayoutSettings(jobSettings, settingsCfg)
-	if err := control.checkBindingConflict(); err != nil {
-		return nil, err
-	}
-	jobFinishing, _, err := control.binding("JobBindAllDocuments")
-	if err != nil {
-		return nil, err
-	}
-	jobCopies, err := control.count("JobCopiesAllDocuments", 1, configuration.MaxPlacements)
-	if err != nil {
-		return nil, err
-	}
-	jobCollate, err := control.choice("JobCollateAllDocuments", "Collated", "Collated", "Uncollated")
-	if err != nil {
-		return nil, err
-	}
-	pageOrder, err := control.choice("JobPageOrder", "Standard", "Standard", "Reverse")
-	if err != nil {
-		return nil, err
-	}
-	jobNUp, jobDirection, err := control.nup("JobNUpAllDocumentsContiguously", configuration.MaxPlacements)
-	if err != nil {
-		return nil, err
-	}
-	jobDuplex, jobManual, err := control.duplex("JobDuplexAllDocumentsContiguously")
-	if err != nil {
-		return nil, err
-	}
-	jobDuplexOpt, _, _ := control.option(jobSettings.Elements, "JobDuplexAllDocumentsContiguously")
-	jobHasDuplex := jobDuplexOpt != nil
-	settingsCfg.context = nil
-	planner := &StreamPrintPlanner{
-		capability:   capability,
-		options:      configuration,
-		settings:     settingsCfg,
-		jobSettings:  jobSettings,
-		jobFinishing: jobFinishing,
-		jobCopies:    jobCopies,
-		jobCollated:  jobCollate == "Collated",
-		reverseOrder: pageOrder == "Reverse",
-		jobNUp:       jobNUp,
-		jobDirection: jobDirection,
-		jobDuplex:    jobDuplex,
-		jobManual:    jobManual,
-		jobHasDuplex: jobHasDuplex,
-		seenDocs:     make(map[int]bool),
-	}
-	planner.builder = printPlanBuilder{
-		options:      configuration,
-		settings:     settingsCfg,
-		remaining:    configuration.MaxWork,
-		jobFinishing: jobFinishing,
-	}
-	planner.packer = printSheetPacker{
-		builder: &planner.builder,
-		output:  &planner.batch,
-	}
-	defaultDoc, err := planner.resolveDocumentConfig(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	planner.defaultDoc = defaultDoc
-	planner.activeDoc = defaultDoc
-	return planner, nil
-}
-
 // Summary 返回当前流式拼版规划器已收集的作业装订、各文档装订与去重非致命诊断独立副本
 // 返回: StreamPrintSummary 流式拼版汇总结果
 func (p *StreamPrintPlanner) Summary() StreamPrintSummary {
@@ -1431,188 +2233,6 @@ func (s *StreamPrintSheet) RenderBrushTileWithState(ctx context.Context, brush *
 	}
 	defer cleanup()
 	return r.RenderBrushTileWithState(renderCtx, brush, basePart, state, options)
-}
-
-// ConsumeStreamPrintPlan 以有界窗口流式消费XPS或OpenXPS输入并实时驱动StreamPrintPlanner产出物理纸张视图
-// 在OnSheet回调期间可直接执行WalkPrintSide、RenderPrintSide或RenderPrintSideDevice，窗口滑出后立即释放不再被引用的源页面与资源存储
-// 内存占用严格受Stream.MaxMemoryBytes约束；支持非Ignore数字签名延迟验签、错误报告纸与OnComplete完流汇总回调，并与Reader.PrintPlan保持等价
-// 入参: ctx 取消Context，nil采用Background, input 前向输入, options 流式读取、打印计划、纸张与完流汇总回调参数，nil采用默认值
-// 返回: error 输入、封装、票据、拼版、签名、存储、回调、预算或取消错误
-func ConsumeStreamPrintPlan(ctx context.Context, input io.Reader, options *StreamPrintOptions) error {
-	ctx = normalizeContext(ctx)
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	streamOpts := DefaultStreamReadOptions()
-	planOpts := DefaultPrintPlanOptions()
-	var onSheet func(context.Context, *StreamPrintSheet) error
-	var onComplete func(context.Context, StreamPrintSummary) error
-	var userOnPage func(context.Context, *StreamPage) error
-	var pinKeys []string
-	pinSeen := make(map[string]bool)
-	addPin := func(part string) error {
-		canonical, err := opcPartName(part)
-		if err != nil {
-			return err
-		}
-		key := strings.ToLower(canonical)
-		if !pinSeen[key] {
-			pinSeen[key] = true
-			pinKeys = append(pinKeys, key)
-		}
-		return nil
-	}
-	if options != nil {
-		streamOpts = options.Stream
-		userOnPage = options.Stream.OnPage
-		planOpts = options.Plan
-		if planOpts.MaxSheets == 0 {
-			planOpts.MaxSheets = 1 << 16
-		}
-		if planOpts.MaxPlacements == 0 {
-			planOpts.MaxPlacements = 1 << 18
-		}
-		if planOpts.MaxWork == 0 {
-			planOpts.MaxWork = 1 << 28
-		}
-		onSheet = options.OnSheet
-		onComplete = options.OnComplete
-		for _, part := range options.PinParts {
-			if err := addPin(part); err != nil {
-				return err
-			}
-		}
-	}
-	if planOpts.MaxSheets < 1 || planOpts.MaxPlacements < 1 || planOpts.Print.Settings.Scope != PrintScopeUnknown {
-		return fmt.Errorf("%w: stream print options", ErrInvalid)
-	}
-	if err := validatePrintMedia(planOpts.Print.Media); err != nil {
-		return err
-	}
-	if planOpts.Signatures != nil && planOpts.Signatures.Policy > PrintSignatureRequireValid {
-		return fmt.Errorf("%w: stream print signature policy", ErrInvalid)
-	}
-	if planOpts.Signatures != nil && planOpts.Signatures.ReportPage != "" {
-		if err := addPin(planOpts.Signatures.ReportPage); err != nil {
-			return err
-		}
-	}
-	needFullStream := false
-	if planOpts.Signatures != nil && planOpts.Signatures.Policy != PrintSignatureIgnore && planOpts.Signatures.Policy != PrintSignatureFromTicket {
-		needFullStream = true
-	} else if (planOpts.Signatures == nil || planOpts.Signatures.Policy == PrintSignatureFromTicket) && planOpts.Print.Defaults != nil {
-		if defPolicy, err := printSignaturePolicy(planOpts.Print.Defaults, ctx); err == nil && defPolicy != PrintSignatureIgnore {
-			needFullStream = true
-		}
-	}
-	if needFullStream && streamOpts.Storage == nil {
-		limits := mergeLimits(DefaultLimits(), streamOpts.Limits)
-		maxInput := streamOpts.MaxInputBytes
-		if maxInput == 0 {
-			maxInput = limits.MaxPackageBytes
-		}
-		memLimit := streamOpts.MaxMemoryBytes
-		if memLimit == 0 {
-			memLimit = maxInput
-		}
-		if maxInput > 0 && maxInput < memLimit {
-			memLimit = maxInput
-		}
-		if memLimit > 0 && maxInput > 0 {
-			retained := &streamMemory{limit: memLimit, reclaim: false}
-			defer retained.Close()
-			streamOpts.Storage = retained
-		}
-	}
-	warnFlush := func() {}
-	if streamOpts.Warning != nil && !hasStreamReadCallbacks(streamOpts) {
-		var warnCollect func(Diagnostic)
-		warnCollect, warnFlush = newWarningBuffer(wrapWarning(streamOpts.Warning))
-		streamOpts.Warning = warnCollect
-	}
-	coord := &streamPrintCoordinator{
-		planOptions:  planOpts,
-		onSheet:      onSheet,
-		onComplete:   onComplete,
-		lastDoc:      -1,
-		sigPolicy:    PrintSignatureIgnore,
-		pinnedByPage: make(map[int][]string),
-		warnFlush:    warnFlush,
-	}
-	defer coord.releaseAll()
-	streamOpts.OnPage = func(pageCtx context.Context, sp *StreamPage) error {
-		if userOnPage != nil {
-			if err := userOnPage(pageCtx, sp); err != nil {
-				return err
-			}
-			if err := checkContext(pageCtx); err != nil {
-				return err
-			}
-		}
-		return coord.handlePage(pageCtx, sp)
-	}
-	hooks := &streamConsumeHooks{
-		pinParts: pinKeys,
-		onPartReady: func(key string) error {
-			return coord.handlePartReady(ctx, key)
-		},
-		onFinish: func(source *Reader, complete bool) error {
-			return coord.finish(ctx, source, complete)
-		},
-	}
-	if err := consumeStreamInternal(ctx, input, &streamOpts, hooks); err != nil {
-		return err
-	}
-	warnFlush()
-	return nil
-}
-
-// clonePageHeader 构造PageHeader的独立深拷贝，避免调用方修改Diagnostics影响视图缓存
-// 入参: src 原始页面头信息
-// 返回: *PageHeader 独立页面头副本
-func clonePageHeader(src *PageHeader) *PageHeader {
-	copied := *src
-	copied.Diagnostics = slices.Clone(src.Diagnostics)
-	return &copied
-}
-
-// pageHeaderFromPage 从已解析Page模型提取完整PageHeader并深拷贝Diagnostics
-// 入参: page 已解析页面模型
-// 返回: *PageHeader 独立页面头信息
-func pageHeaderFromPage(page *Page) *PageHeader {
-	if page == nil {
-		return nil
-	}
-	return &PageHeader{
-		Part:          page.Part,
-		Width:         page.Width,
-		Height:        page.Height,
-		ContentBox:    page.ContentBox,
-		BleedBox:      page.BleedBox,
-		HasContentBox: page.HasContentBox,
-		HasBleedBox:   page.HasBleedBox,
-		Language:      page.Language,
-		Name:          page.Name,
-		Diagnostics:   slices.Clone(page.Diagnostics),
-	}
-}
-
-// pageStubFromHeader 将轻量PageHeader包装为仅含页头几何属性的Page，供打印布局计算复用
-// 入参: header 轻量页面头信息
-// 返回: *Page 仅含页头字段的轻量Page
-func pageStubFromHeader(header *PageHeader) *Page {
-	return &Page{
-		Part:          header.Part,
-		Width:         header.Width,
-		Height:        header.Height,
-		ContentBox:    header.ContentBox,
-		BleedBox:      header.BleedBox,
-		HasContentBox: header.HasContentBox,
-		HasBleedBox:   header.HasBleedBox,
-		Language:      header.Language,
-		Name:          header.Name,
-		Diagnostics:   slices.Clone(header.Diagnostics),
-	}
 }
 
 // pageHeaderModel 在持有阅读器读锁期间优先复用缓存页头或流式根标签读取，回退路径完整保留Diagnostics
@@ -2082,34 +2702,6 @@ func (p *streamPackage) streamPageMissingResources(index int) []string {
 	return missing
 }
 
-// streamCollectResourceParts 提取单页资源图中全部直接与间接必需资源的规范化去重并按字典序稳定排列的部件URI列表
-// 入参: graph 页面资源图, format 文档方言, names 包内原始规范部件名映射
-// 返回: []string 规范资源部件URI列表
-func streamCollectResourceParts(graph *resourceGraph, format Format, names map[string]string) []string {
-	if graph == nil {
-		return nil
-	}
-	resources, err := collectRequiredResources(graph, format)
-	if err != nil || len(resources) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(resources))
-	parts := make([]string, 0, len(resources))
-	for _, dep := range resources {
-		key := strings.ToLower(dep.Part)
-		if !seen[key] {
-			seen[key] = true
-			name := names[key]
-			if name == "" {
-				name = dep.Part
-			}
-			parts = append(parts, name)
-		}
-	}
-	slices.Sort(parts)
-	return parts
-}
-
 // emitReadyPages 按当前索引交付依赖完整的页面，缓存缺失必需资源清单与已校验状态以消除重复全解析
 // 入参: name 当前到达或已消费的部件名
 // 返回: error 页面、资源、预算或回调错误
@@ -2434,62 +3026,6 @@ func (p *streamPackage) finishPages(r *Reader) error {
 		}
 	}
 	return p.releaseProcessed()
-}
-
-// streamPotentialPrintTicketMedia 判断内容类型声明在当前方言下是否可能表示打印票据部件
-// 入参: format 文档方言, media 已解析的媒体类型字符串
-// 返回: bool 是否可能用于打印票据
-func streamPotentialPrintTicketMedia(format Format, media string) bool {
-	base := opcMediaTypeBase(media)
-	if base == "" {
-		return false
-	}
-	if strings.EqualFold(base, printTicketType) {
-		return true
-	}
-	if format != FormatOpenXPS {
-		return false
-	}
-	if strings.EqualFold(base, printTicket2Type) {
-		return true
-	}
-	if standardResourceMedia(base) != 0 {
-		return false
-	}
-	lower := strings.ToLower(base)
-	for _, prefix := range [...]string{"image/", "font/", "audio/", "video/", "model/", "application/font-", "application/x-font-"} {
-		if strings.HasPrefix(lower, prefix) {
-			return false
-		}
-	}
-	for _, known := range []string{
-		fixedContentType("fixeddocumentsequence"),
-		fixedContentType("fixeddocument"),
-		fixedContentType("fixedpage"),
-		fixedContentType("documentstructure"),
-		fixedContentType("storyfragments"),
-		fixedContentType("discard-control"),
-		fixedContentType("signaturedefinitions"),
-		opcRelsType,
-		opcCoreType,
-		opcSignatureType,
-		opcSignatureOriginType,
-		opcCertificateType,
-		"application/vnd.ms-package.3dmanufacturing-3dmodel+xml",
-		"application/vnd.ms-printing.printcapabilities+xml",
-		"application/vnd.ms-printschemacapabilities+xml",
-		"application/vnd.ms-printdevicecapabilities+xml",
-		"application/vnd.iccprofile",
-		"application/pdf",
-		"application/zip",
-		"application/gzip",
-		"application/x-zip-compressed",
-	} {
-		if strings.EqualFold(base, known) {
-			return false
-		}
-	}
-	return true
 }
 
 // mayHavePrintTicket 检查内容类型流是否声明了任何可能作为打印票据的媒体类型，内容类型流未完结前保守返回true
@@ -2890,30 +3426,6 @@ func (r *Reader) streamReadCorePropertiesPart(ctx context.Context, part string, 
 	return nil, false, &PartError{Part: part, Err: err}
 }
 
-// streamCorePropertiesTarget 从包根关系列表中解析唯一的核心属性目标部件URI，未关联返回空字符串
-// 入参: relations 包根关系列表
-// 返回: string 目标部件URI, error 多重关系、外部目标或非法URI错误
-func streamCorePropertiesTarget(relations []Relationship) (string, error) {
-	part := ""
-	for _, relation := range relations {
-		if relation.Type != opcCoreRel {
-			continue
-		}
-		if part != "" {
-			return "", fmt.Errorf("%w: multiple package core properties relationships", ErrInvalid)
-		}
-		if relation.TargetMode != TargetModeInternal {
-			return "", fmt.Errorf("%w: external package core properties", ErrInvalid)
-		}
-		var err error
-		part, err = resolvePart("/", relation.Target)
-		if err != nil {
-			return "", err
-		}
-	}
-	return part, nil
-}
-
 // streamReadCorePropertiesIfPresent 若包级核心属性已关联且目标部件已到达则解析返回，尚未到达时返回nil
 // 入参: ctx 取消Context, relaxDates 是否跳过无效日期声明
 // 返回: *CoreProperties 独立核心属性或nil, bool 是否命中已到达核心属性, error 关系、类型、解析、预算或取消错误
@@ -2930,31 +3442,6 @@ func (r *Reader) streamReadCorePropertiesIfPresent(ctx context.Context, relaxDat
 		return nil, false, err
 	}
 	return r.streamReadCorePropertiesPart(ctx, part, relaxDates)
-}
-
-// streamReadStoryFragmentsTarget 解析页面关系中的StoryFragments目标部件URI，未关联返回空字符串
-// 入参: pagePart 页面部件URI, relations 页面关系列表, format 文档方言
-// 返回: string 目标部件URI, error 外部目标、非法URI或多目标错误
-func streamReadStoryFragmentsTarget(pagePart string, relations []Relationship, format Format) (string, error) {
-	part := ""
-	typeURI := formatNamespace(format) + "/storyfragments"
-	for _, relation := range relations {
-		if relation.Type != typeURI {
-			continue
-		}
-		if relation.TargetMode != TargetModeInternal {
-			return "", &PartError{Part: pagePart, Err: fmt.Errorf("%w: external StoryFragments part", ErrInvalid)}
-		}
-		target, err := resolvePart(pagePart, relation.Target)
-		if err != nil {
-			return "", &PartError{Part: pagePart, Err: err}
-		}
-		if part != "" && !strings.EqualFold(part, target) {
-			return "", &PartError{Part: pagePart, Err: fmt.Errorf("%w: multiple distinct StoryFragments parts", ErrInvalid)}
-		}
-		part = target
-	}
-	return part, nil
 }
 
 // streamReadStoryFragmentsPart 直接按已确定的StoryFragments部件URI读取并校验故事片段，支持页面关系已被回收的后置到达场景
@@ -3021,31 +3508,6 @@ func (r *Reader) streamReadStoryFragmentsIfPresent(ctx context.Context, pagePart
 	}
 	result, _, err := r.streamReadStoryFragmentsPart(ctx, part)
 	return result, err
-}
-
-// streamReadDocumentStructureTarget 解析文档关系中的DocumentStructure目标部件URI，未关联返回空字符串
-// 入参: docPart 固定文档部件URI, relations 文档关系列表, format 文档方言
-// 返回: string 目标部件URI, error 外部目标、非法URI或多目标错误
-func streamReadDocumentStructureTarget(docPart string, relations []Relationship, format Format) (string, error) {
-	part := ""
-	typeURI := formatNamespace(format) + "/documentstructure"
-	for _, relation := range relations {
-		if relation.Type != typeURI {
-			continue
-		}
-		if relation.TargetMode != TargetModeInternal {
-			return "", &PartError{Part: docPart, Err: fmt.Errorf("%w: external DocumentStructure part", ErrInvalid)}
-		}
-		target, err := resolvePart(docPart, relation.Target)
-		if err != nil {
-			return "", &PartError{Part: docPart, Err: err}
-		}
-		if part != "" && !strings.EqualFold(part, target) {
-			return "", &PartError{Part: docPart, Err: fmt.Errorf("%w: multiple distinct DocumentStructure parts", ErrInvalid)}
-		}
-		part = target
-	}
-	return part, nil
 }
 
 // streamReadDocumentStructurePart 直接按已确定的结构部件URI读取并校验文档结构，支持文档关系已被回收的后置到达场景
@@ -3197,128 +3659,6 @@ func (r *Reader) streamReadJobPrintSettingsIfPresent(ctx context.Context, owner 
 		tp.ticketVerifiedScopes |= streamTicketScopeBit(PrintScopeJob)
 	}
 	return printCloneSettings(settings), target, true, nil
-}
-
-// cloneOptionalString 深拷贝可选字符串指针，确保调用方修改不影响流式缓存
-// 入参: value 原始指针
-// 返回: *string 独立指针副本
-func cloneOptionalString(value *string) *string {
-	if value == nil {
-		return nil
-	}
-	copied := *value
-	return &copied
-}
-
-// cloneCoreProperties 构造CoreProperties的完整独立深拷贝
-// 入参: src 原始核心属性
-// 返回: *CoreProperties 独立深拷贝
-func cloneCoreProperties(src *CoreProperties) *CoreProperties {
-	dst := &CoreProperties{
-		Part:           src.Part,
-		Category:       cloneOptionalString(src.Category),
-		ContentStatus:  cloneOptionalString(src.ContentStatus),
-		ContentType:    cloneOptionalString(src.ContentType),
-		Created:        cloneOptionalString(src.Created),
-		Creator:        cloneOptionalString(src.Creator),
-		Description:    cloneOptionalString(src.Description),
-		Identifier:     cloneOptionalString(src.Identifier),
-		Keywords:       cloneOptionalString(src.Keywords),
-		Language:       cloneOptionalString(src.Language),
-		LastModifiedBy: cloneOptionalString(src.LastModifiedBy),
-		LastPrinted:    cloneOptionalString(src.LastPrinted),
-		Modified:       cloneOptionalString(src.Modified),
-		Revision:       cloneOptionalString(src.Revision),
-		Subject:        cloneOptionalString(src.Subject),
-		Title:          cloneOptionalString(src.Title),
-		Version:        cloneOptionalString(src.Version),
-	}
-	if len(src.KeywordValues) != 0 {
-		dst.KeywordValues = make([]CoreKeyword, len(src.KeywordValues))
-		for i, item := range src.KeywordValues {
-			dst.KeywordValues[i] = CoreKeyword{Value: item.Value, Language: cloneOptionalString(item.Language), IsText: item.IsText}
-		}
-	}
-	if len(src.Languages) != 0 {
-		dst.Languages = maps.Clone(src.Languages)
-	}
-	if len(src.Diagnostics) != 0 {
-		dst.Diagnostics = slices.Clone(src.Diagnostics)
-	}
-	return dst
-}
-
-// cloneDocumentStructure 构造DocumentStructure的完整独立深拷贝
-// 入参: src 原始文档结构
-// 返回: *DocumentStructure 独立深拷贝
-func cloneDocumentStructure(src *DocumentStructure) *DocumentStructure {
-	dst := &DocumentStructure{Part: src.Part}
-	if src.Outline != nil {
-		outline := &DocumentOutline{Language: src.Outline.Language}
-		if len(src.Outline.Entries) != 0 {
-			outline.Entries = make([]OutlineEntry, len(src.Outline.Entries))
-			for i, entry := range src.Outline.Entries {
-				outline.Entries[i] = OutlineEntry{Level: entry.Level, Target: entry.Target, Description: entry.Description, Language: cloneOptionalString(entry.Language)}
-			}
-		}
-		dst.Outline = outline
-	}
-	if len(src.Stories) != 0 {
-		dst.Stories = make([]Story, len(src.Stories))
-		for i, story := range src.Stories {
-			copied := Story{Name: story.Name}
-			if len(story.Fragments) != 0 {
-				copied.Fragments = make([]StoryFragmentReference, len(story.Fragments))
-				for j, frag := range story.Fragments {
-					copied.Fragments[j] = StoryFragmentReference{PageNumber: frag.PageNumber, FragmentName: cloneOptionalString(frag.FragmentName)}
-				}
-			}
-			dst.Stories[i] = copied
-		}
-	}
-	return dst
-}
-
-// cloneContentStructures 递归构造语义内容结构切片的独立深拷贝
-// 入参: src 原始语义结构切片
-// 返回: []ContentStructure 独立深拷贝切片
-func cloneContentStructures(src []ContentStructure) []ContentStructure {
-	if len(src) == 0 {
-		return nil
-	}
-	dst := make([]ContentStructure, len(src))
-	for i, item := range src {
-		dst[i] = ContentStructure{
-			Kind:          item.Kind,
-			NameReference: item.NameReference,
-			Marker:        cloneOptionalString(item.Marker),
-			RowSpan:       item.RowSpan,
-			ColumnSpan:    item.ColumnSpan,
-			Children:      cloneContentStructures(item.Children),
-		}
-	}
-	return dst
-}
-
-// cloneStoryFragments 构造StoryFragments的完整独立深拷贝
-// 入参: src 原始故事片段
-// 返回: *StoryFragments 独立深拷贝
-func cloneStoryFragments(src *StoryFragments) *StoryFragments {
-	dst := &StoryFragments{Part: src.Part}
-	if len(src.Fragments) != 0 {
-		dst.Fragments = make([]StoryFragment, len(src.Fragments))
-		for i, frag := range src.Fragments {
-			dst.Fragments[i] = StoryFragment{
-				StoryName:    cloneOptionalString(frag.StoryName),
-				FragmentName: cloneOptionalString(frag.FragmentName),
-				Type:         frag.Type,
-				BreakBefore:  frag.BreakBefore,
-				BreakAfter:   frag.BreakAfter,
-				Content:      cloneContentStructures(frag.Content),
-			}
-		}
-	}
-	return dst
 }
 
 // emitMetadataCallbacks 在作业票据、核心属性、文档结构或故事片段就绪时立即触发对应流式回调并缓存结果
@@ -4330,23 +4670,6 @@ func (p *StreamPrintPlanner) pushPageWithColorPlan(ctx context.Context, page Str
 	return p.prependReadySheets(sheets), planPage.colorPlan, nil
 }
 
-// mergeStreamPrintSettings 在纯内存中按作用域校验增量设置并使用内部免重复校验核心与基线合并，避免重复整树校验与XML往返
-// 入参: ctx 取消Context, base 已校验基线设置, delta 待合并增量设置, cfg 解析与预算配置, scope 增量设置的作用域过滤
-// 返回: *PrintSettings 独立合并设置, error 结构、预算或取消错误
-func mergeStreamPrintSettings(ctx context.Context, base, delta *PrintSettings, cfg printSettingsConfig, scope PrintScope) (*PrintSettings, error) {
-	deltaCfg := cfg
-	deltaCfg.context = ctx
-	deltaCfg.Scope = scope
-	change, err := validatePrintSettingsModel(delta, deltaCfg, printDocumentTicket)
-	if err != nil {
-		return nil, err
-	}
-	mergeCfg := cfg
-	mergeCfg.context = ctx
-	mergeCfg.Scope = PrintScopeUnknown
-	return mergePrintSettingsInternal(base, change, mergeCfg)
-}
-
 // resolveDocumentConfig 在当前作业基线上合并文档级打印设置并解析文档编排参数及流式缓冲策略
 // 入参: ctx 已规范化取消Context, docSettings 文档级打印设置，nil沿用作业默认设置
 // 返回: streamDocumentConfig 独立文档编排配置, error 票据、冲突、预算或取消错误
@@ -4828,35 +5151,6 @@ func (p *StreamPrintPlanner) preparePlanPage(ctx context.Context, page StreamPla
 	}, nil
 }
 
-// streamPlanPageHeader 将StreamPlanPage尺寸与盒边界转换为PrintLayout计算所需的轻量Page头并校验盒合法性
-// 入参: page 流式输入页面描述
-// 返回: *Page 仅含尺寸与盒信息的轻量页面对象, error 盒几何非法错误
-func streamPlanPageHeader(page StreamPlanPage) (*Page, error) {
-	result := &Page{
-		Width:         page.Width,
-		Height:        page.Height,
-		ContentBox:    Rect{Width: page.Width, Height: page.Height},
-		BleedBox:      Rect{Width: page.Width, Height: page.Height},
-		HasContentBox: page.HasContentBox,
-		HasBleedBox:   page.HasBleedBox,
-	}
-	if page.HasContentBox {
-		box := page.ContentBox
-		if !finite6(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) || box.Width < 0 || box.Height < 0 {
-			return nil, fmt.Errorf("%w: stream plan page ContentBox", ErrInvalid)
-		}
-		result.ContentBox = box
-	}
-	if page.HasBleedBox {
-		box := page.BleedBox
-		if !finite6(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) || box.Width < 0 || box.Height < 0 {
-			return nil, fmt.Errorf("%w: stream plan page BleedBox", ErrInvalid)
-		}
-		result.BleedBox = box
-	}
-	return result, nil
-}
-
 // flushRandomAccess 对随机访问缓冲模式下的所有缓冲文档执行与Reader.PrintPlan等价的完整选页、小册子、逐份与逆序编排
 // 入参: ctx 已规范化取消Context
 // 返回: []PrintSheet 最终物理纸张切片, error 冲突、容量或取消错误
@@ -4947,55 +5241,6 @@ func (p *StreamPrintPlanner) retainedPages() map[int]bool {
 	return keep
 }
 
-// streamPageRangeHits 统计指定一基页码在单调页码范围区间列表中被命中的总次数
-// 入参: spans 单调闭区间列表, pageNumber 一基文档内页码
-// 返回: int 命中次数，未命中返回0
-func streamPageRangeHits(spans []printPageRangeSpan, pageNumber int64) int {
-	target := big.NewInt(pageNumber)
-	hits := 0
-	for _, span := range spans {
-		if target.Cmp(span.start) >= 0 && target.Cmp(span.end) <= 0 {
-			hits++
-		}
-	}
-	return hits
-}
-
-// streamPageRangeContains 判断指定一基页码是否落入任意正向或反向页码范围闭区间内
-// 入参: spans 页码闭区间列表, pageNumber 一基文档内页码
-// 返回: bool 是否至少命中一个区间
-func streamPageRangeContains(spans []printPageRangeSpan, pageNumber int64) bool {
-	target := big.NewInt(pageNumber)
-	for _, span := range spans {
-		lo, hi := span.start, span.end
-		if lo.Cmp(hi) > 0 {
-			lo, hi = hi, lo
-		}
-		if target.Cmp(lo) >= 0 && target.Cmp(hi) <= 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// streamPageRangesOutOfBounds 检查页码范围区间列表中是否存在超出文档实际页数的端点
-// 入参: spans 页码闭区间列表, pageCount 文档实际页数
-// 返回: bool 是否存在越界页码
-func streamPageRangesOutOfBounds(spans []printPageRangeSpan, pageCount int) bool {
-	one := big.NewInt(1)
-	limit := big.NewInt(int64(pageCount))
-	for _, span := range spans {
-		lo, hi := span.start, span.end
-		if lo.Cmp(hi) > 0 {
-			lo, hi = hi, lo
-		}
-		if lo.Cmp(one) < 0 || hi.Cmp(limit) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
 // prepareCall 校验临时纸张视图未关闭并合并检查流取消Context，不持有阅读器读锁
 // 入参: ctx 取消Context，nil沿用流读取Context
 // 返回: *Reader 有效只读阅读器, context.Context 合并后的Context, func() 取消监听清理函数, error 关闭或取消错误
@@ -5014,70 +5259,6 @@ func (s *StreamPrintSheet) lockReader(ctx context.Context) (*Reader, context.Con
 		return nil, nil, nil, ErrClosed
 	}
 	return s.streamReaderView.lockReader(ctx)
-}
-
-// streamPublicKeyEqual 比较两个可选公钥对象是否等价，不依赖reflect包
-// 入参: a, b 待比较公钥
-// 返回: bool 两公钥是否等价
-func streamPublicKeyEqual(a, b any) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	if eq, ok := a.(interface{ Equal(crypto.PublicKey) bool }); ok {
-		return eq.Equal(b)
-	}
-	return false
-}
-
-// streamVerifyOptionsEqual 判断两次数字签名校验选项的公钥、信任池、验证时间、用途与扩展命名空间是否完全一致
-// 入参: a, b 待比较的签名验证选项
-// 返回: bool 验证选项是否完全一致
-func streamVerifyOptionsEqual(a, b SignatureVerifyOptions) bool {
-	if !streamPublicKeyEqual(a.PublicKey, b.PublicKey) {
-		return false
-	}
-	if a.Trust.Roots != b.Trust.Roots || a.Trust.Intermediates != b.Trust.Intermediates || a.Trust.DNSName != b.Trust.DNSName || a.Trust.MaxConstraintComparisions != b.Trust.MaxConstraintComparisions {
-		return false
-	}
-	if a.Trust.CurrentTime.IsZero() != b.Trust.CurrentTime.IsZero() || !a.Trust.CurrentTime.Equal(b.Trust.CurrentTime) {
-		return false
-	}
-	if !slices.Equal(a.Trust.KeyUsages, b.Trust.KeyUsages) || !slices.Equal(a.Namespaces, b.Namespaces) {
-		return false
-	}
-	return true
-}
-
-// streamSignatureOptionsUnchanged 判断纸面回调传入的签名选项相对完流阶段已通过的验签选项是否存在策略或预算覆盖
-// 入参: base 完流验签使用的签名选项, req 回调传入的签名选项
-// 返回: bool 是否未引入新的验签覆盖策略
-func streamSignatureOptionsUnchanged(base, req *PrintSignatureOptions) bool {
-	if req == nil {
-		return true
-	}
-	var b PrintSignatureOptions
-	if base != nil {
-		b = *base
-	}
-	if req.ReportPage != "" && req.ReportPage != b.ReportPage {
-		return false
-	}
-	if req.MaxSignatures != 0 && req.MaxSignatures != b.MaxSignatures {
-		return false
-	}
-	if req.MaxBytes != 0 && req.MaxBytes != b.MaxBytes {
-		return false
-	}
-	if req.MaxWork != 0 && req.MaxWork != b.MaxWork {
-		return false
-	}
-	if req.MaxEvidence != 0 && req.MaxEvidence != b.MaxEvidence {
-		return false
-	}
-	return streamVerifyOptionsEqual(b.Verify, req.Verify)
 }
 
 // resolveSignatureOptions 结合纸面最低策略与流式状态生成安全签名选项，完流已验签且未变更策略覆盖时跳过重复整包验签
@@ -5114,187 +5295,6 @@ func (s *StreamPrintSheet) resolveSignatureOptions(side *PrintSide, options *Pri
 	}
 	copied.Policy = effective
 	return &copied, nil
-}
-
-// promoteStreamMemoryToRetained 在流中途发现需要完流签名验签且尚未发生任何分块回收时，就地将可回收内存存储原子转换为有界非回收内存存储
-// 入参: owner 流式包状态
-// 返回: error 已回收、缺失分块或超限错误
-func promoteStreamMemoryToRetained(owner *streamPackage) error {
-	if owner.reclaimed {
-		return fmt.Errorf("%w: digital signature verification requires completed package stream", ErrUnsupported)
-	}
-	mem := owner.ownedMemory
-	if mem == nil {
-		return nil
-	}
-	mem.mu.Lock()
-	defer mem.mu.Unlock()
-	if mem.closed {
-		return ErrClosed
-	}
-	if mem.reclaim {
-		if mem.size > mem.limit {
-			return fmt.Errorf("%w: stream memory bytes", ErrLimit)
-		}
-		blockSize := mem.chunkSize
-		if blockSize <= 0 {
-			blockSize = streamBufferBytes
-		}
-		var chunks [][]byte
-		var offset int64
-		for offset < mem.size {
-			chunkIdx := int(offset / blockSize)
-			src := mem.liveChunks[chunkIdx]
-			if src == nil {
-				return fmt.Errorf("%w: digital signature verification requires completed package stream", ErrUnsupported)
-			}
-			remain := int(min(blockSize, mem.size-offset))
-			data := src[:remain]
-			for len(data) != 0 {
-				dstIdx := int(offset / streamBufferBytes)
-				dstPos := int(offset % streamBufferBytes)
-				if dstIdx == len(chunks) {
-					capacity := int(min(int64(streamBufferBytes), mem.limit-int64(dstIdx)*streamBufferBytes))
-					chunks = append(chunks, make([]byte, capacity))
-				}
-				n := copy(chunks[dstIdx][dstPos:], data)
-				offset += int64(n)
-				data = data[n:]
-			}
-		}
-		mem.chunks = chunks
-		mem.liveChunks = nil
-		mem.liveFreed = nil
-		mem.chunkSize = 0
-		mem.live = 0
-		mem.reclaim = false
-	}
-	owner.ownedMemory = nil
-	owner.input.ownedMemory = nil
-	owner.input.onLimit = nil
-	return nil
-}
-
-// readSingleScopePrintSettings 仅按指定作用域从单个固定布局部件关系中读取并解析打印票据，未关联时返回nil
-// 入参: ctx 取消Context, r 有效只读阅读器, sourcePart 固定序列、文档或页面部件URI, scope 目标作用域, opts 票据解析预算选项
-// 返回: *PrintSettings 单层独立打印设置或nil, error 关系、类型、读取、格式、预算或取消错误
-func readSingleScopePrintSettings(ctx context.Context, r *Reader, sourcePart string, scope PrintScope, opts PrintSettingsOptions) (*PrintSettings, error) {
-	canonical, err := opcPartName(sourcePart)
-	if err != nil {
-		return nil, err
-	}
-	relations, err := r.pkg.relationshipsContext(ctx, canonical)
-	if err != nil {
-		return nil, err
-	}
-	part, err := printTicketTarget(canonical, relations, r.format)
-	if err != nil || part == "" {
-		return nil, err
-	}
-	typeName, err := r.pkg.contentType(part)
-	if err != nil {
-		return nil, &PartError{Part: part, Err: err}
-	}
-	sourceName := r.pkg.names[strings.ToLower(canonical)]
-	if sourceName == "" {
-		sourceName = canonical
-	}
-	partName := r.pkg.names[strings.ToLower(part)]
-	if partName == "" {
-		partName = part
-	}
-	local := opts
-	local.Scope = scope
-	normalized, err := printSettingsOptions(ctx, &local)
-	if err != nil {
-		return nil, err
-	}
-	limit := min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes, r.limits.MaxPackageBytes, normalized.Limits.MaxMetadataBytes, normalized.Limits.MaxPartBytes, normalized.Limits.MaxPackageBytes)
-	ticket := PrintTicket{Source: sourceName, Part: partName, Scope: scope, ContentType: typeName}
-	if err := r.readPrintTicketData(&ticket, limit, ctx); err != nil {
-		return nil, err
-	}
-	settings, err := ticket.Settings(ctx, &normalized.PrintSettingsOptions)
-	if err != nil {
-		return nil, &PartError{Part: ticket.Part, Err: err}
-	}
-	return settings, nil
-}
-
-// collectStreamPagePinKeys 收集单个页面及其关系、必需资源与可选颜色计划ICC配置的小写规范部件键
-// 入参: owner 流式包状态, pagePart 页面部件URI, resources 已解析必需资源URI列表, colorPlan 可选有效颜色计划
-// 返回: []string 去重后的小写规范部件键列表
-func collectStreamPagePinKeys(owner *streamPackage, pagePart string, resources []string, colorPlan *PrintColorPlan) []string {
-	seen := make(map[string]bool, len(resources)+4)
-	var keys []string
-	add := func(uri string) {
-		if uri == "" {
-			return
-		}
-		key := strings.ToLower(uri)
-		if !seen[key] {
-			seen[key] = true
-			keys = append(keys, key)
-		}
-	}
-	add(pagePart)
-	add(createdRelationshipPart(pagePart))
-	for _, res := range resources {
-		add(res)
-		resRels := strings.ToLower(createdRelationshipPart(res))
-		if owner != nil && owner.parts[resRels] != nil {
-			add(resRels)
-		}
-	}
-	if colorPlan != nil {
-		for _, uri := range [4]string{colorPlan.Device.URI, colorPlan.Source.URI, colorPlan.Destination.URI, colorPlan.Blend.URI} {
-			if uri != "" {
-				if canonical, err := opcPartName(uri); err == nil {
-					add(canonical)
-				}
-			}
-		}
-	}
-	return keys
-}
-
-// collectStreamSheetICCKeys 收集单张物理纸张全部放置页颜色计划引用的规范化包内ICC配置小写键列表
-// 入参: sheet 待交付物理纸张
-// 返回: []string 去重后的包内ICC配置小写键列表
-func collectStreamSheetICCKeys(sheet PrintSheet) []string {
-	var seen map[string]bool
-	var keys []string
-	addPlan := func(plan *PrintColorPlan) {
-		if plan == nil {
-			return
-		}
-		for _, uri := range [4]string{plan.Device.URI, plan.Source.URI, plan.Destination.URI, plan.Blend.URI} {
-			if uri == "" {
-				continue
-			}
-			canonical, err := opcPartName(uri)
-			if err != nil {
-				continue
-			}
-			key := strings.ToLower(canonical)
-			if seen == nil {
-				seen = make(map[string]bool, 4)
-			}
-			if !seen[key] {
-				seen[key] = true
-				keys = append(keys, key)
-			}
-		}
-	}
-	for _, pl := range sheet.Front.Pages {
-		addPlan(pl.Color)
-	}
-	if sheet.Back != nil {
-		for _, pl := range sheet.Back.Pages {
-			addPlan(pl.Color)
-		}
-	}
-	return keys
 }
 
 // handlePage 处理单页到达事件：按需初始化规划器、切换文档边界、按DocumentPageRanges预过滤跳过未选中页，锁定窗口页资源并及时交付或延迟暂存纸张
@@ -5522,27 +5522,6 @@ func (c *streamPrintCoordinator) handlePartReady(ctx context.Context, key string
 		c.pendingSheets = nil
 	}
 	return nil
-}
-
-// streamSheetsContainPage 判断物理纸张列表中是否包含指定全局序号的源页面
-// 入参: sheets 待检查的物理纸张列表, pageIndex 全局零基源页序号
-// 返回: bool 是否至少被一张纸面引用
-func streamSheetsContainPage(sheets []PrintSheet, pageIndex int) bool {
-	for i := range sheets {
-		for _, pl := range sheets[i].Front.Pages {
-			if pl.Page == pageIndex {
-				return true
-			}
-		}
-		if sheets[i].Back != nil {
-			for _, pl := range sheets[i].Back.Pages {
-				if pl.Page == pageIndex {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 // finish 在全流校验完成后执行延迟签名验签、生成可选错误报告纸、刷出残余等待队列与窗口或随机访问缓冲的全部物理纸张，并在交付后触发OnComplete与释放全部锁定资源

@@ -214,51 +214,6 @@ func SubsetFontMapped(ctx context.Context, data []byte, collectionIndex int, gly
 	return subsetFontMapped(normalizeContext(ctx), data, glyphIDs, &options, nil)
 }
 
-// SubsetFonts 汇总包内字体使用并裁剪资源，默认保持GID不变；启用CompactGIDs时按升序紧凑重编号并同步重写所有引用页面与资源字典的Glyphs.Indices
-// 不绕过字体许可且不自动重签，失败不修改包；不支持或X3D关联字体原样保留并以ErrUnsupported记入结果
-// 入参: ctx 取消Context，nil采用Background, options 字节、累计工作及CompactGIDs参数，nil采用默认值
-// 返回: []ResourceOptimization 按部件名排列的资源结果，失败为nil, error 使用汇总、字体、预算或取消错误
-func (p *Package) SubsetFonts(ctx context.Context, options *OptimizationOptions) ([]ResourceOptimization, error) {
-	ctx = normalizeContext(ctx)
-	if err := p.lock(); err != nil {
-		return nil, err
-	}
-	defer p.mu.Unlock()
-	configuration := OptimizationOptions{MaxBytes: p.limits.MaxPartBytes, MaxWork: 1 << 20}
-	if options != nil {
-		if options.MaxBytes != 0 {
-			configuration.MaxBytes = options.MaxBytes
-		}
-		if options.MaxWork != 0 {
-			configuration.MaxWork = options.MaxWork
-		}
-		configuration.CompactGIDs = options.CompactGIDs
-	}
-	return p.subsetFontsLocked(ctx, FontSubsetOptions{MaxBytes: configuration.MaxBytes, MaxWork: configuration.MaxWork, CompactGIDs: configuration.CompactGIDs})
-}
-
-// SubsetFontsWithOptions 按FontSubsetOptions裁剪包内字体资源，支持CompactGIDs紧凑重编号并同步重写引用页面与字典中的Glyphs.Indices
-// 入参: ctx 取消Context，nil采用Background, options 字体子集化选项，nil采用默认值
-// 返回: []ResourceOptimization 按部件名排列的资源结果，失败为nil, error 使用汇总、字体、预算或取消错误
-func (p *Package) SubsetFontsWithOptions(ctx context.Context, options *FontSubsetOptions) ([]ResourceOptimization, error) {
-	ctx = normalizeContext(ctx)
-	if err := p.lock(); err != nil {
-		return nil, err
-	}
-	defer p.mu.Unlock()
-	cfg := FontSubsetOptions{MaxBytes: p.limits.MaxPartBytes, MaxWork: 1 << 20}
-	if options != nil {
-		cfg = *options
-		if cfg.MaxBytes == 0 {
-			cfg.MaxBytes = p.limits.MaxPartBytes
-		}
-		if cfg.MaxWork == 0 {
-			cfg.MaxWork = 1 << 20
-		}
-	}
-	return p.subsetFontsLocked(ctx, cfg)
-}
-
 // newCFFSubrTraceState 初始化面向单字体紧凑规划的轻量化子程序追踪状态
 // 入参: globalCount 全局子程序数量
 // 返回: *cffSubrTraceState 追踪状态实例
@@ -276,124 +231,6 @@ func newCFFSubrTraceState(globalCount int) *cffSubrTraceState {
 		progs:       make([][]byte, 0, 16),
 		refToTag:    make(map[cffProgRef]uint64, 16),
 	}
-}
-
-// addPoint 将单个有限二维点并入包围盒
-// 入参: p 二维点坐标
-// 返回: error 非有限坐标错误
-func (b *cffBoundsAcc) addPoint(p Point) error {
-	if !finite2(p.X, p.Y) {
-		return fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrLimit)
-	}
-	if !b.have {
-		b.minX, b.minY, b.maxX, b.maxY, b.have = p.X, p.Y, p.X, p.Y, true
-		return nil
-	}
-	if p.X < b.minX {
-		b.minX = p.X
-	} else if p.X > b.maxX {
-		b.maxX = p.X
-	}
-	if p.Y < b.minY {
-		b.minY = p.Y
-	} else if p.Y > b.maxY {
-		b.maxY = p.Y
-	}
-	return nil
-}
-
-// addCubic 将三次贝塞尔曲线的精确轴向边界并入包围盒，控制点均在当前盒内时跳过求根
-// 入参: p0 起点, c1 第一控制点, c2 第二控制点, p1 终点
-// 返回: error 非有限坐标错误
-func (b *cffBoundsAcc) addCubic(p0, c1, c2, p1 Point) error {
-	if !finite4(c1.X, c1.Y, c2.X, c2.Y) {
-		return fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrLimit)
-	}
-	if err := b.addPoint(p0); err != nil {
-		return err
-	}
-	if err := b.addPoint(p1); err != nil {
-		return err
-	}
-	needX := c1.X < b.minX || c1.X > b.maxX || c2.X < b.minX || c2.X > b.maxX
-	needY := c1.Y < b.minY || c1.Y > b.maxY || c2.Y < b.minY || c2.Y > b.maxY
-	if !needX && !needY {
-		return nil
-	}
-	ctrl := [4]Point{p0, c1, c2, p1}
-	controls := ctrl[:]
-	if needX {
-		roots, count := geometryExtremaArray(controls, false)
-		for i := range count {
-			t := roots[i]
-			if t > 0 && t < 1 {
-				if err := b.addPoint(geometryBezier(controls, t)); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	if needY {
-		roots, count := geometryExtremaArray(controls, true)
-		for i := range count {
-			t := roots[i]
-			if t > 0 && t < 1 {
-				if err := b.addPoint(geometryBezier(controls, t)); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// mergeTranslated 将另一包围盒平移指定偏移后并入当前包围盒
-// 入参: other 源包围盒, dx 横向偏移, dy 纵向偏移
-// 返回: error 非有限坐标错误
-func (b *cffBoundsAcc) mergeTranslated(other cffBoundsAcc, dx, dy float64) error {
-	if !other.have {
-		return nil
-	}
-	if err := b.addPoint(Point{other.minX + dx, other.minY + dy}); err != nil {
-		return err
-	}
-	return b.addPoint(Point{other.maxX + dx, other.maxY + dy})
-}
-
-// transformAxisAligned 在无旋转斜切的轴对齐仿射矩阵下直接映射包围盒
-// 入参: m 轴对齐仿射矩阵（B与C为零）
-// 返回: cffBoundsAcc 变换后包围盒, error 非有限坐标错误
-func (b cffBoundsAcc) transformAxisAligned(m Matrix) (cffBoundsAcc, error) {
-	if !b.have {
-		return cffBoundsAcc{}, nil
-	}
-	var out cffBoundsAcc
-	if err := out.addPoint(Point{m.A*b.minX + m.E, m.D*b.minY + m.F}); err != nil {
-		return cffBoundsAcc{}, err
-	}
-	if err := out.addPoint(Point{m.A*b.maxX + m.E, m.D*b.maxY + m.F}); err != nil {
-		return cffBoundsAcc{}, err
-	}
-	return out, nil
-}
-
-// rect 将累计包围盒转为与Geometry.Bounds逐位一致的标准矩形
-// 返回: Rect 精确包围矩形, error 尺寸溢出错误
-func (b cffBoundsAcc) rect() (Rect, error) {
-	if !b.have {
-		return Rect{}, nil
-	}
-	r := Rect{X: b.minX, Y: b.minY, Width: b.maxX - b.minX, Height: b.maxY - b.minY}
-	if r.X+r.Width < b.maxX {
-		r.Width = math.Nextafter(r.Width, math.Inf(1))
-	}
-	if r.Y+r.Height < b.maxY {
-		r.Height = math.Nextafter(r.Height, math.Inf(1))
-	}
-	if !finite2(r.Width, r.Height) {
-		return Rect{}, fmt.Errorf("%w: bounds exceed finite float64 range", ErrLimit)
-	}
-	return r, nil
 }
 
 // subsetFontConfig 规范化字体裁剪预算参数并结合累计剩余工作上限约束单次上限
@@ -1130,349 +967,6 @@ func analyzeSubsetCFFGlyph(ctx context.Context, font *cffFont, gid uint16, units
 		hasFDMatrix:  hasFDMatrix,
 		seac:         interp.seac,
 	}, nil
-}
-
-// spend 扣减单字形与跨字形共享操作预算并检查Context取消信号
-// 入参: count 操作数
-// 返回: error 取消或预算错误
-func (p *cffSubsetInterpreter) spend(count int) error {
-	if err := checkContext(p.ctx); err != nil {
-		return err
-	}
-	if count > p.remaining {
-		return fmt.Errorf("%w: Type2 operation budget", ErrLimit)
-	}
-	if p.work != nil {
-		if count > *p.work {
-			return fmt.Errorf("%w: Type2 cumulative operation budget", ErrLimit)
-		}
-		*p.work -= count
-	}
-	p.remaining -= count
-	return nil
-}
-
-// setWidth 校验Type2宽度有限性
-// 入参: delta 相对nominalWidthX的增量
-// 返回: error 非有限宽度错误
-func (p *cffSubsetInterpreter) setWidth(delta float64) error {
-	if !finite1(p.nominalWidth + delta) {
-		return fmt.Errorf("%w: non-finite Type2 width", ErrInvalid)
-	}
-	return nil
-}
-
-// onCallSubr 在单遍执行期间同步记录可达子程序索引与静态调用字面量区间
-// 入参: isGlobal 是否全局子程序, idx 子程序索引, meta 操作数字面量元数据
-// 返回: uint64 被调子程序追踪标签, error 固定返回nil
-func (p *cffSubsetInterpreter) onCallSubr(isGlobal bool, idx int, meta cffType2OperandMeta) (uint64, error) {
-	t := p.trace
-	callOp := byte(10)
-	childRef := cffProgRef{kind: 2, privKey: p.privKey, index: idx}
-	var childCode []byte
-	if isGlobal {
-		callOp = 29
-		childRef = cffProgRef{kind: 1, index: idx}
-		childCode = p.engine.globalSubr[idx]
-		t.usedGlobal[idx] = true
-	} else {
-		childCode = p.localSubr[idx]
-		flags := t.usedLocal[p.privKey]
-		if flags == nil {
-			flags = make([]bool, len(p.localSubr))
-			t.usedLocal[p.privKey] = flags
-		}
-		flags[idx] = true
-	}
-	static := false
-	if meta.literal {
-		raw := t.progs[meta.tag]
-		if meta.end < len(raw) && raw[meta.start] != 255 && raw[meta.end] == callOp {
-			static = true
-		}
-	}
-	if static {
-		ref := t.refs[meta.tag]
-		t.sites[ref] = append(t.sites[ref], cffType2CallSite{
-			start:    meta.start,
-			end:      meta.end,
-			isGlobal: isGlobal,
-			privKey:  p.privKey,
-			target:   idx,
-		})
-	} else if isGlobal {
-		t.globalPinned = true
-	} else {
-		t.localPinned[p.privKey] = true
-	}
-	if tag, exists := t.refToTag[childRef]; exists {
-		return tag, nil
-	}
-	tag := uint64(len(t.refs))
-	t.refs = append(t.refs, childRef)
-	t.progs = append(t.progs, childCode)
-	t.refToTag[childRef] = tag
-	return tag, nil
-}
-
-// endChar 校验endchar参数并记录可选seac组合字形引用
-// 入参: a 清栈后操作数
-// 返回: error 参数数量或seac码点错误
-func (p *cffSubsetInterpreter) endChar(a []float64) error {
-	if len(a) != 0 && len(a) != 4 {
-		return type2Arguments(14)
-	}
-	if len(a) == 4 {
-		if !type2Integer(a[2], 0, 255) || !type2Integer(a[3], 0, 255) {
-			return fmt.Errorf("%w: Type2 seac character code", ErrInvalid)
-		}
-		p.seac = &type2Seac{offset: Point{a[0], a[1]}, base: uint8(a[2]), accent: uint8(a[3])}
-	}
-	return nil
-}
-
-// move 推进子路径起点，空子路径在真正发射线段或曲线前不计入轮廓包围盒
-// 入参: dx 横向增量, dy 纵向增量
-// 返回: error 非有限坐标错误
-func (p *cffSubsetInterpreter) move(dx, dy float64) error {
-	p.point.X += dx
-	p.point.Y += dy
-	if !finite2(p.point.X, p.point.Y) {
-		return fmt.Errorf("%w: non-finite Type2 point", ErrInvalid)
-	}
-	p.figStart = p.point
-	p.hasFigure = true
-	p.figHasSeg = false
-	return nil
-}
-
-// line 按相对增量推进直线并流式更新全部所需包围盒
-// 入参: dx 横向增量, dy 纵向增量
-// 返回: error 路径或坐标错误
-func (p *cffSubsetInterpreter) line(dx, dy float64) error {
-	if !p.hasFigure {
-		return fmt.Errorf("%w: Type2 line before moveto", ErrInvalid)
-	}
-	p.point.X += dx
-	p.point.Y += dy
-	if !finite2(p.point.X, p.point.Y) {
-		return fmt.Errorf("%w: non-finite Type2 line", ErrInvalid)
-	}
-	p.hasOutline = true
-	if !p.figHasSeg {
-		p.figHasSeg = true
-		if err := p.rawBox.addPoint(p.figStart); err != nil {
-			return err
-		}
-		if p.trackFD {
-			if err := p.fdBox.addPoint(p.fdMatrix.Transform(p.figStart)); err != nil {
-				return err
-			}
-		}
-		if p.trackDesign {
-			if err := p.designBox.addPoint(p.designMatrix.Transform(p.figStart)); err != nil {
-				return err
-			}
-		}
-	}
-	if err := p.rawBox.addPoint(p.point); err != nil {
-		return err
-	}
-	if p.trackFD {
-		if err := p.fdBox.addPoint(p.fdMatrix.Transform(p.point)); err != nil {
-			return err
-		}
-	}
-	if p.trackDesign {
-		if err := p.designBox.addPoint(p.designMatrix.Transform(p.point)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// curve 按相对增量推进三次贝塞尔曲线并流式更新精确极值包围盒
-// 入参: dx1,dy1,dx2,dy2,dx3,dy3 连续相对增量
-// 返回: error 路径或坐标错误
-func (p *cffSubsetInterpreter) curve(dx1, dy1, dx2, dy2, dx3, dy3 float64) error {
-	if !p.hasFigure {
-		return fmt.Errorf("%w: Type2 curve before moveto", ErrInvalid)
-	}
-	p0 := p.point
-	c1 := Point{p0.X + dx1, p0.Y + dy1}
-	c2 := Point{c1.X + dx2, c1.Y + dy2}
-	p1 := Point{c2.X + dx3, c2.Y + dy3}
-	p.point = p1
-	if !finite6(c1.X, c1.Y, c2.X, c2.Y, p1.X, p1.Y) {
-		return fmt.Errorf("%w: non-finite Type2 curve", ErrInvalid)
-	}
-	p.hasOutline = true
-	p.figHasSeg = true
-	if err := p.rawBox.addCubic(p0, c1, c2, p1); err != nil {
-		return err
-	}
-	if p.trackFD {
-		m := p.fdMatrix
-		if err := p.fdBox.addCubic(m.Transform(p0), m.Transform(c1), m.Transform(c2), m.Transform(p1)); err != nil {
-			return err
-		}
-	}
-	if p.trackDesign {
-		m := p.designMatrix
-		if err := p.designBox.addCubic(m.Transform(p0), m.Transform(c1), m.Transform(c2), m.Transform(p1)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// path 执行全部单字节Type2路径命令
-// 入参: op 路径操作符, a 操作数列表
-// 返回: error 参数或坐标错误
-func (p *cffSubsetInterpreter) path(op byte, a []float64) error {
-	if op != 4 && op != 21 && op != 22 && !p.hasFigure {
-		return type2Arguments(op)
-	}
-	n := len(a)
-	switch op {
-	case 4, 22:
-		if n != 1 {
-			return type2Arguments(op)
-		}
-		if op == 4 {
-			return p.move(0, a[0])
-		}
-		return p.move(a[0], 0)
-	case 21:
-		if n != 2 {
-			return type2Arguments(op)
-		}
-		return p.move(a[0], a[1])
-	case 5:
-		if n < 2 || n%2 != 0 {
-			return type2Arguments(op)
-		}
-		for i := 0; i < n; i += 2 {
-			if err := p.line(a[i], a[i+1]); err != nil {
-				return err
-			}
-		}
-	case 6, 7:
-		if n == 0 {
-			return type2Arguments(op)
-		}
-		for i, value := range a {
-			dx, dy := value, 0.0
-			if (i%2 == 0) == (op == 7) {
-				dx, dy = 0, value
-			}
-			if err := p.line(dx, dy); err != nil {
-				return err
-			}
-		}
-	case 8, 24:
-		curves := n
-		if op == 24 {
-			curves -= 2
-		}
-		if curves < 6 || curves%6 != 0 {
-			return type2Arguments(op)
-		}
-		for i := 0; i < curves; i += 6 {
-			if err := p.curve(a[i], a[i+1], a[i+2], a[i+3], a[i+4], a[i+5]); err != nil {
-				return err
-			}
-		}
-		if op == 24 {
-			return p.line(a[n-2], a[n-1])
-		}
-	case 25:
-		if n < 8 || (n-6)%2 != 0 {
-			return type2Arguments(op)
-		}
-		for i := 0; i < n-6; i += 2 {
-			if err := p.line(a[i], a[i+1]); err != nil {
-				return err
-			}
-		}
-		return p.curve(a[n-6], a[n-5], a[n-4], a[n-3], a[n-2], a[n-1])
-	case 26, 27, 30, 31:
-		if n < 4 || n%4 > 1 {
-			return type2Arguments(op)
-		}
-		odd := 0.0
-		if (op == 26 || op == 27) && n%4 == 1 {
-			odd, a = a[0], a[1:]
-		}
-		horizontal := op == 27 || op == 31
-		for len(a) >= 4 {
-			var dx1, dy1, dx3, dy3 float64
-			if op == 26 || op == 27 {
-				dx1, dy1, dx3, dy3 = odd, a[0], 0, a[3]
-				if horizontal {
-					dx1, dy1, dx3, dy3 = a[0], odd, a[3], 0
-				}
-				odd = 0
-			} else {
-				if horizontal {
-					dx1, dy3 = a[0], a[3]
-					if len(a) == 5 {
-						dx3 = a[4]
-					}
-				} else {
-					dy1, dx3 = a[0], a[3]
-					if len(a) == 5 {
-						dy3 = a[4]
-					}
-				}
-				horizontal = !horizontal
-			}
-			if err := p.curve(dx1, dy1, a[1], a[2], dx3, dy3); err != nil {
-				return err
-			}
-			a = a[4:]
-		}
-	}
-	return nil
-}
-
-// flex 将四种Type2 flex命令展开为两条三次贝塞尔曲线直接累计包围盒
-// 入参: op 转义操作符, a flex操作数列表
-// 返回: error 参数或坐标错误
-func (p *cffSubsetInterpreter) flex(op byte, a []float64) error {
-	var d [12]float64
-	switch op {
-	case 34:
-		if len(a) != 7 {
-			return type2Arguments(op)
-		}
-		d = [12]float64{a[0], 0, a[1], a[2], a[3], 0, a[4], 0, a[5], -a[2], a[6], 0}
-	case 35:
-		if len(a) != 13 {
-			return type2Arguments(op)
-		}
-		copy(d[:], a[:12])
-	case 36:
-		if len(a) != 9 {
-			return type2Arguments(op)
-		}
-		d = [12]float64{a[0], a[1], a[2], a[3], a[4], 0, a[5], 0, a[6], a[7], a[8], -(a[1] + a[3] + a[7])}
-	case 37:
-		if len(a) != 11 {
-			return type2Arguments(op)
-		}
-		copy(d[:10], a[:10])
-		dx, dy := a[0]+a[2]+a[4]+a[6]+a[8], a[1]+a[3]+a[5]+a[7]+a[9]
-		if math.Abs(dx) > math.Abs(dy) {
-			d[10], d[11] = a[10], -dy
-		} else {
-			d[10], d[11] = -dx, a[10]
-		}
-	}
-	if err := p.curve(d[0], d[1], d[2], d[3], d[4], d[5]); err != nil {
-		return err
-	}
-	return p.curve(d[6], d[7], d[8], d[9], d[10], d[11])
 }
 
 // subsetCFFGlyphPrivate 按原FDSelect选择宽度及局部子程序，不把FD索引改写为字体集合索引
@@ -2705,6 +2199,1057 @@ func newFontCollectionBuilder(count uint32, maximum int64, ctx context.Context) 
 	return b, nil
 }
 
+// fontSubsetHasNonIdentityRemap 判断字体各面的GID映射是否存在实际变化
+// 入参: gidMaps 字体面索引到旧新GID映射表的集合
+// 返回: bool 是否至少有一个字形编号发生改变
+func fontSubsetHasNonIdentityRemap(gidMaps map[uint32]map[uint16]uint16) bool {
+	for _, faceMap := range gidMaps {
+		for oldGID, newGID := range faceMap {
+			if oldGID != newGID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// rewriteSubsetFontGlyphIndices 重写FixedPage或ResourceDictionary中引用紧凑重映射字体的Glyphs.Indices属性
+// 入参: partName 当前标记部件URI, original 原始XML字节, format 文档方言, limits 资源上限, remaps 字体部件及面索引对应的旧新GID映射, relaxStructure 是否容忍跨方言结构命名空间, ctx 取消Context
+// 返回: []byte 重写后XML字节, bool 是否发生修改, error XML、解析或映射缺失错误
+func rewriteSubsetFontGlyphIndices(partName string, original []byte, format Format, limits Limits, remaps map[string]map[uint32]map[uint16]uint16, relaxStructure bool, ctx context.Context) ([]byte, bool, error) {
+	namespace := formatNamespace(format)
+	tracker := newResourceMarkupIgnoreTracker(format, format == FormatOpenXPS, ctx).withRelaxStructure(relaxStructure)
+	filter := func(token xml.Token, node *xmlElement) (bool, error) {
+		skip, _, err := tracker.visit(token, node)
+		return skip, err
+	}
+	encoder := pageEncoder{format: format, ns: namespace, part: partName, limits: limits, ctx: ctx}
+	stepFn := encoder.getStepFn()
+	var clustersBuf []GlyphCluster
+	var glyphsBuf []GlyphIndex
+	var outBuf []byte
+	return rewriteXMLAttributes(original, limits, ctx, nil, filter, func(node *xmlElement, attr xml.Attr) (string, bool, error) {
+		if node.Name != (xml.Name{Space: namespace, Local: "Glyphs"}) || attr.Name != (xml.Name{Local: "Indices"}) {
+			return attr.Value, false, nil
+		}
+		fontAttr, ok := node.attribute("FontUri")
+		if !ok {
+			return attr.Value, false, nil
+		}
+		uri, faceIndex, _, err := ParseFontURI(strings.Trim(fontAttr, " \t\r\n"))
+		if err != nil {
+			return "", false, err
+		}
+		fontPart, err := resolvePart(partName, uri)
+		if err != nil {
+			return "", false, err
+		}
+		faceMaps, present := remaps[strings.ToLower(fontPart)]
+		if !present {
+			return attr.Value, false, nil
+		}
+		gidMap, present := faceMaps[faceIndex]
+		if !present {
+			return attr.Value, false, nil
+		}
+		clustersBuf = clustersBuf[:0]
+		glyphsBuf = glyphsBuf[:0]
+		clusters, err := parseGlyphIndicesInto(attr.Value, &clustersBuf, &glyphsBuf)
+		if err != nil {
+			return "", false, err
+		}
+		modified := false
+		for ci := range clusters {
+			for gi := range clusters[ci].Glyphs {
+				entry := &clusters[ci].Glyphs[gi]
+				if !entry.HasIndex {
+					continue
+				}
+				newGID, ok := gidMap[entry.Index]
+				if !ok {
+					return "", false, fmt.Errorf("%w: missing remapped glyph %d for %s", ErrInvalid, entry.Index, fontPart)
+				}
+				if newGID != entry.Index {
+					entry.Index = newGID
+					modified = true
+				}
+			}
+		}
+		if !modified {
+			return attr.Value, false, nil
+		}
+		encoder.work, encoder.bytes = 0, 0
+		needCap := len(attr.Value) + 16
+		if cap(outBuf) < needCap {
+			outBuf = make([]byte, 0, max(needCap, cap(outBuf)*2))
+		}
+		outBuf, err = appendGlyphIndices(outBuf[:0], clusters, 1, stepFn, limits.MaxPartBytes)
+		if err != nil {
+			return "", false, err
+		}
+		return string(outBuf), true, nil
+	})
+}
+
+// buildSubsetGIDMap 按保留字形集合生成旧GID到新GID映射表及按新GID排序的旧GID切片
+// 入参: needed 源字体各GID保留标记, compact 是否启用紧凑升序重编号
+// 返回: map[uint16]uint16 旧GID到新GID映射表, []uint16 新GID到旧GID反查表
+func buildSubsetGIDMap(needed []bool, compact bool) (map[uint16]uint16, []uint16) {
+	oldToNew := make(map[uint16]uint16)
+	var newToOld []uint16
+	for oldGID, keep := range needed {
+		if !keep {
+			continue
+		}
+		if compact {
+			newGID := uint16(len(newToOld))
+			oldToNew[uint16(oldGID)] = newGID
+			newToOld = append(newToOld, uint16(oldGID))
+		} else {
+			oldToNew[uint16(oldGID)] = uint16(oldGID)
+			newToOld = append(newToOld, uint16(oldGID))
+		}
+	}
+	return oldToNew, newToOld
+}
+
+// rewriteCompositeGlyphIDs 按紧凑重映射表原地替换TrueType复合字形记录中的所有组件GID
+// 入参: raw 单个复合字形的glyf字节副本, oldToNew 旧GID到新GID映射表
+// 返回: error 复合记录截断或组件缺失错误
+func rewriteCompositeGlyphIDs(raw []byte, oldToNew map[uint16]uint16) error {
+	for pos := 10; ; {
+		if pos+4 > len(raw) {
+			return fmt.Errorf("%w: truncated composite glyph during GID remap", ErrInvalid)
+		}
+		flags := binary.BigEndian.Uint16(raw[pos:])
+		oldGID := binary.BigEndian.Uint16(raw[pos+2:])
+		newGID, ok := oldToNew[oldGID]
+		if !ok {
+			return fmt.Errorf("%w: missing remapped composite component %d", ErrInvalid, oldGID)
+		}
+		binary.BigEndian.PutUint16(raw[pos+2:], newGID)
+		pos += 4
+		if flags&0x0001 != 0 {
+			pos += 4
+		} else {
+			pos += 2
+		}
+		switch {
+		case flags&0x0008 != 0:
+			pos += 2
+		case flags&0x0040 != 0:
+			pos += 4
+		case flags&0x0080 != 0:
+			pos += 8
+		}
+		if pos > len(raw) {
+			return fmt.Errorf("%w: truncated composite glyph transform during GID remap", ErrInvalid)
+		}
+		if flags&0x0020 == 0 {
+			break
+		}
+	}
+	return nil
+}
+
+// applyCompactSubsetTables 按紧凑GID顺序重建hmtx、vmtx、maxp、post与可选VORG并同步hhea和vhea记录数与最大步进
+// 入参: face 原字体面, metrics 原字体度量, newToOld 新GID到旧GID表, oldToNew 旧GID到新GID表, tables 替换表集合
+// 返回: error 度量读取或表数据错误
+func applyCompactSubsetTables(face *fontFace, metrics *fontMetrics, newToOld []uint16, oldToNew map[uint16]uint16, tables map[string][]byte) error {
+	count := len(newToOld)
+	if count == 0 || count > 65535 {
+		return fmt.Errorf("%w: compact subset glyph count", ErrLimit)
+	}
+	hmtx := make([]byte, count*4)
+	var maxHAdv uint16
+	for newGID, oldGID := range newToOld {
+		adv, lsb, err := metrics.horizontal(oldGID)
+		if err != nil {
+			return err
+		}
+		binary.BigEndian.PutUint16(hmtx[newGID*4:], adv)
+		binary.BigEndian.PutUint16(hmtx[newGID*4+2:], uint16(lsb))
+		maxHAdv = max(maxHAdv, adv)
+	}
+	tables["hmtx"] = hmtx
+	binary.BigEndian.PutUint16(tables["hhea"][10:], maxHAdv)
+	binary.BigEndian.PutUint16(tables["hhea"][34:], uint16(count))
+	binary.BigEndian.PutUint16(tables["maxp"][4:], uint16(count))
+	if metrics.vhea != nil && tables["vhea"] != nil {
+		vmtx := make([]byte, count*4)
+		var maxVAdv uint16
+		for newGID, oldGID := range newToOld {
+			adv, tsb, err := metrics.vertical(oldGID)
+			if err != nil {
+				return err
+			}
+			binary.BigEndian.PutUint16(vmtx[newGID*4:], adv)
+			binary.BigEndian.PutUint16(vmtx[newGID*4+2:], uint16(tsb))
+			maxVAdv = max(maxVAdv, adv)
+		}
+		tables["vmtx"] = vmtx
+		binary.BigEndian.PutUint16(tables["vhea"][10:], maxVAdv)
+		binary.BigEndian.PutUint16(tables["vhea"][34:], uint16(count))
+	}
+	if _, hasPost := face.tables["post"]; hasPost {
+		postData, err := face.table("post")
+		if err != nil {
+			return err
+		}
+		if len(postData) >= 32 && binary.BigEndian.Uint32(postData) != 0x00030000 {
+			post3 := bytes.Clone(postData[:32])
+			binary.BigEndian.PutUint32(post3, 0x00030000)
+			tables["post"] = post3
+		}
+	}
+	if len(metrics.vorg) >= 8 {
+		type vorgEntry struct {
+			gid uint16
+			y   uint16
+		}
+		origCount := int(binary.BigEndian.Uint16(metrics.vorg[6:]))
+		var entries []vorgEntry
+		for i := range origCount {
+			oldGID := binary.BigEndian.Uint16(metrics.vorg[8+4*i:])
+			if newGID, ok := oldToNew[oldGID]; ok {
+				entries = append(entries, vorgEntry{gid: newGID, y: binary.BigEndian.Uint16(metrics.vorg[10+4*i:])})
+			}
+		}
+		slices.SortFunc(entries, func(a, b vorgEntry) int {
+			if a.gid < b.gid {
+				return -1
+			}
+			if a.gid > b.gid {
+				return 1
+			}
+			return 0
+		})
+		vorg := make([]byte, 8+4*len(entries))
+		copy(vorg[:6], metrics.vorg[:6])
+		binary.BigEndian.PutUint16(vorg[6:], uint16(len(entries)))
+		for i, entry := range entries {
+			binary.BigEndian.PutUint16(vorg[8+4*i:], entry.gid)
+			binary.BigEndian.PutUint16(vorg[10+4*i:], entry.y)
+		}
+		tables["VORG"] = vorg
+	}
+	return nil
+}
+
+// applySubsetCmapAndOS2 按配置构建子集cmap表，并在cmap重写且存在OS/2表时同步usFirstCharIndex与usLastCharIndex
+// 入参: face 原字体面, numGlyphs 原字形总数, oldToNew 旧GID到新GID映射表, newToOld 按新GID升序排列的原GID列表, requiredRunes 可选页面隐式查表使用的码点到旧GID映射, options 子集配置, tables 待写入的替换表集合
+// 返回: error 映射越界、表解析或编码错误
+func applySubsetCmapAndOS2(face *fontFace, numGlyphs uint32, oldToNew map[uint16]uint16, newToOld []uint16, requiredRunes map[rune]uint16, options FontSubsetOptions, tables map[string][]byte) error {
+	cmapTable, mapping, err := buildSubsetCmapTable(face, numGlyphs, oldToNew, newToOld, requiredRunes, options)
+	if err != nil || cmapTable == nil {
+		return err
+	}
+	tables["cmap"] = cmapTable
+	if _, hasOS2 := face.tables["OS/2"]; !hasOS2 {
+		return nil
+	}
+	os2Data, err := face.table("OS/2")
+	if err != nil {
+		return err
+	}
+	if len(os2Data) < 68 {
+		return nil
+	}
+	var firstCode, lastCode uint16
+	hasCode := false
+	for r, gid := range mapping {
+		if gid == 0 || !utf8.ValidRune(r) {
+			continue
+		}
+		code := uint16(0xffff)
+		if r <= 0xffff {
+			code = uint16(r)
+		}
+		if !hasCode {
+			firstCode, lastCode, hasCode = code, code, true
+		} else {
+			firstCode = min(firstCode, code)
+			lastCode = max(lastCode, code)
+		}
+	}
+	updated := bytes.Clone(os2Data)
+	binary.BigEndian.PutUint16(updated[64:], firstCode)
+	binary.BigEndian.PutUint16(updated[66:], lastCode)
+	if len(updated) >= 86 && binary.BigEndian.Uint16(updated[:2]) >= 1 {
+		codePage1 := binary.BigEndian.Uint32(updated[78:82])
+		if codePage1&(1<<31) != 0 {
+			binary.BigEndian.PutUint32(updated[78:82], codePage1&^(uint32(1)<<31))
+		}
+	}
+	tables["OS/2"] = updated
+	return nil
+}
+
+// buildSubsetCmapTable 按SynthesizeCmap或CompactGIDs生成标准OpenType Format 4与Format 12 cmap表，优先并入页面隐式码点并按newToOld确定性有序构建
+// 入参: face 原字体面, numGlyphs 原字形总数, oldToNew 旧GID到新GID映射表, newToOld 按新GID升序排列的原GID列表, requiredRunes 可选页面隐式查表使用的码点到旧GID映射, options 子集配置
+// 返回: []byte 新cmap表字节，无需重写时为nil, map[rune]uint16 写入新cmap的有效码点到新GID映射, error 映射越界或解析错误
+func buildSubsetCmapTable(face *fontFace, numGlyphs uint32, oldToNew map[uint16]uint16, newToOld []uint16, requiredRunes map[rune]uint16, options FontSubsetOptions) ([]byte, map[rune]uint16, error) {
+	if len(options.SynthesizeCmap) > 0 {
+		mapping := make(map[rune]uint16, len(options.SynthesizeCmap))
+		for _, r := range slices.Sorted(maps.Keys(options.SynthesizeCmap)) {
+			oldGID := options.SynthesizeCmap[r]
+			if !utf8.ValidRune(r) || uint32(oldGID) >= numGlyphs {
+				return nil, nil, fmt.Errorf("%w: invalid SynthesizeCmap rune %U or glyph %d", ErrInvalid, r, oldGID)
+			}
+			if oldGID == 0 {
+				continue
+			}
+			newGID, ok := oldToNew[oldGID]
+			if !ok {
+				continue
+			}
+			if newGID != 0 {
+				mapping[r] = newGID
+			}
+		}
+		encoded, err := encodeOpenTypeCmap(mapping)
+		return encoded, mapping, err
+	}
+	if !options.CompactGIDs {
+		return nil, nil, nil
+	}
+	_, hasCmap := face.tables["cmap"]
+	if !hasCmap && len(requiredRunes) == 0 {
+		return nil, nil, nil
+	}
+	mapping := make(map[rune]uint16, len(newToOld)+len(requiredRunes))
+	for _, r := range slices.Sorted(maps.Keys(requiredRunes)) {
+		oldGID := requiredRunes[r]
+		if !utf8.ValidRune(r) || oldGID == 0 {
+			continue
+		}
+		if newGID, ok := oldToNew[oldGID]; ok && newGID != 0 {
+			mapping[r] = newGID
+		}
+	}
+	if hasCmap {
+		cmapData, err := face.table("cmap")
+		if err != nil {
+			return nil, nil, err
+		}
+		parsed, err := parseFontCmapWithWarning(cmapData, numGlyphs, options.part, options.warning)
+		if err != nil {
+			return nil, nil, err
+		}
+		for newGID, oldGID := range newToOld {
+			if oldGID == 0 || newGID == 0 {
+				continue
+			}
+			for _, r := range parsed.runesForGlyph(oldGID, fontGlyphRunesLimit) {
+				if _, exists := mapping[r]; !exists {
+					mapping[r] = uint16(newGID)
+				}
+			}
+		}
+	}
+	encoded, err := encodeOpenTypeCmap(mapping)
+	return encoded, mapping, err
+}
+
+// encodeOpenTypeCmap 合成标准OpenType cmap表，BMP优先使用Format 4，含U+FFFF、增补平面码点或超限时写出Format 12
+// 入参: mapping Unicode标量到非零字形编号映射
+// 返回: []byte 符合OpenType规范的完整cmap表字节, error 超出格式限制错误
+func encodeOpenTypeCmap(mapping map[rune]uint16) ([]byte, error) {
+	type pair struct {
+		code uint32
+		gid  uint16
+	}
+	var all []pair
+	var bmp []pair
+	needsFormat12 := false
+	for r, gid := range mapping {
+		if gid == 0 || !utf8.ValidRune(r) {
+			continue
+		}
+		code := uint32(r)
+		all = append(all, pair{code: code, gid: gid})
+		if code <= 0xfffe {
+			bmp = append(bmp, pair{code: code, gid: gid})
+		} else {
+			needsFormat12 = true
+		}
+	}
+	slices.SortFunc(all, func(a, b pair) int {
+		if a.code < b.code {
+			return -1
+		}
+		if a.code > b.code {
+			return 1
+		}
+		return 0
+	})
+	slices.SortFunc(bmp, func(a, b pair) int {
+		if a.code < b.code {
+			return -1
+		}
+		if a.code > b.code {
+			return 1
+		}
+		return 0
+	})
+	type format4Seg struct {
+		start uint16
+		end   uint16
+		delta uint16
+		gids  []uint16
+	}
+	buildFormat4 := func(mergeGap uint32) []byte {
+		var segs []format4Seg
+		for i := 0; i < len(bmp); {
+			startCode := bmp[i].code
+			startGID := bmp[i].gid
+			endIdx := i
+			if mergeGap == 0 {
+				for endIdx+1 < len(bmp) && bmp[endIdx+1].code == bmp[endIdx].code+1 && uint32(bmp[endIdx+1].gid) == uint32(bmp[endIdx].gid)+1 {
+					endIdx++
+				}
+				segs = append(segs, format4Seg{start: uint16(startCode), end: uint16(bmp[endIdx].code), delta: startGID - uint16(startCode)})
+			} else {
+				for endIdx+1 < len(bmp) && bmp[endIdx+1].code-bmp[endIdx].code <= mergeGap {
+					endIdx++
+				}
+				endCode := bmp[endIdx].code
+				gids := make([]uint16, endCode-startCode+1)
+				for j := i; j <= endIdx; j++ {
+					gids[bmp[j].code-startCode] = bmp[j].gid
+				}
+				segs = append(segs, format4Seg{start: uint16(startCode), end: uint16(endCode), gids: gids})
+			}
+			i = endIdx + 1
+		}
+		segs = append(segs, format4Seg{start: 0xffff, end: 0xffff, delta: 1})
+		segCount := len(segs)
+		arrayLen := 0
+		for _, seg := range segs {
+			arrayLen += len(seg.gids)
+		}
+		totalLen := 16 + 8*segCount + 2*arrayLen
+		if totalLen > 65535 {
+			return nil
+		}
+		segCountX2 := uint16(segCount * 2)
+		entrySelector := uint16(bits.Len(uint(segCount)) - 1)
+		searchRange := uint16(2 << entrySelector)
+		rangeShift := segCountX2 - searchRange
+		out := make([]byte, totalLen)
+		binary.BigEndian.PutUint16(out[0:], 4)
+		binary.BigEndian.PutUint16(out[2:], uint16(totalLen))
+		binary.BigEndian.PutUint16(out[6:], segCountX2)
+		binary.BigEndian.PutUint16(out[8:], searchRange)
+		binary.BigEndian.PutUint16(out[10:], entrySelector)
+		binary.BigEndian.PutUint16(out[12:], rangeShift)
+		arrayPos := 16 + 8*segCount
+		for idx, seg := range segs {
+			binary.BigEndian.PutUint16(out[14+2*idx:], seg.end)
+			binary.BigEndian.PutUint16(out[16+2*segCount+2*idx:], seg.start)
+			binary.BigEndian.PutUint16(out[16+4*segCount+2*idx:], seg.delta)
+			wordPos := 16 + 6*segCount + 2*idx
+			if len(seg.gids) > 0 {
+				binary.BigEndian.PutUint16(out[wordPos:], uint16(arrayPos-wordPos))
+				for _, gid := range seg.gids {
+					binary.BigEndian.PutUint16(out[arrayPos:], gid)
+					arrayPos += 2
+				}
+			}
+		}
+		return out
+	}
+	sub4 := buildFormat4(0)
+	if sub4 == nil {
+		sub4 = buildFormat4(8)
+	}
+	if sub4 == nil {
+		sub4 = buildFormat4(65535)
+	}
+	if sub4 != nil && !needsFormat12 {
+		headerLen := uint32(4 + 2*8)
+		out := make([]byte, int(headerLen)+len(sub4))
+		binary.BigEndian.PutUint16(out[2:], 2)
+		binary.BigEndian.PutUint16(out[4:], 0)
+		binary.BigEndian.PutUint16(out[6:], 3)
+		binary.BigEndian.PutUint32(out[8:], headerLen)
+		binary.BigEndian.PutUint16(out[12:], 3)
+		binary.BigEndian.PutUint16(out[14:], 1)
+		binary.BigEndian.PutUint32(out[16:], headerLen)
+		copy(out[headerLen:], sub4)
+		return out, nil
+	}
+	type format12Group struct {
+		start uint32
+		end   uint32
+		gid   uint32
+	}
+	var groups []format12Group
+	for i := 0; i < len(all); {
+		j := i
+		for j+1 < len(all) && all[j+1].code == all[j].code+1 && uint32(all[j+1].gid) == uint32(all[j].gid)+1 {
+			j++
+		}
+		groups = append(groups, format12Group{start: all[i].code, end: all[j].code, gid: uint32(all[i].gid)})
+		i = j + 1
+	}
+	sub12Len := uint64(16) + 12*uint64(len(groups))
+	if sub12Len > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: encoded cmap format 12 exceeds uint32 range", ErrLimit)
+	}
+	sub12 := make([]byte, int(sub12Len))
+	binary.BigEndian.PutUint16(sub12[0:], 12)
+	binary.BigEndian.PutUint32(sub12[4:], uint32(sub12Len))
+	binary.BigEndian.PutUint32(sub12[12:], uint32(len(groups)))
+	for i, group := range groups {
+		pos := 16 + 12*i
+		binary.BigEndian.PutUint32(sub12[pos:], group.start)
+		binary.BigEndian.PutUint32(sub12[pos+4:], group.end)
+		binary.BigEndian.PutUint32(sub12[pos+8:], group.gid)
+	}
+	if sub4 == nil {
+		headerLen := uint32(4 + 2*8)
+		if uint64(headerLen)+sub12Len > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: encoded cmap exceeds uint32 range", ErrLimit)
+		}
+		out := make([]byte, int(headerLen)+len(sub12))
+		binary.BigEndian.PutUint16(out[2:], 2)
+		records := [2][3]uint32{{0, 4, headerLen}, {3, 10, headerLen}}
+		for i, rec := range records {
+			pos := 4 + 8*i
+			binary.BigEndian.PutUint16(out[pos:], uint16(rec[0]))
+			binary.BigEndian.PutUint16(out[pos+2:], uint16(rec[1]))
+			binary.BigEndian.PutUint32(out[pos+4:], rec[2])
+		}
+		copy(out[headerLen:], sub12)
+		return out, nil
+	}
+	headerLen := uint32(4 + 4*8)
+	off4 := headerLen
+	off12 := uint64(off4) + uint64((len(sub4)+3)&^3)
+	if off12+sub12Len > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: encoded cmap exceeds uint32 range", ErrLimit)
+	}
+	out := make([]byte, int(off12)+len(sub12))
+	binary.BigEndian.PutUint16(out[2:], 4)
+	records := [4][3]uint32{{0, 3, off4}, {0, 4, uint32(off12)}, {3, 1, off4}, {3, 10, uint32(off12)}}
+	for i, rec := range records {
+		pos := 4 + 8*i
+		binary.BigEndian.PutUint16(out[pos:], uint16(rec[0]))
+		binary.BigEndian.PutUint16(out[pos+2:], uint16(rec[1]))
+		binary.BigEndian.PutUint32(out[pos+4:], rec[2])
+	}
+	copy(out[off4:], sub4)
+	copy(out[int(off12):], sub12)
+	return out, nil
+}
+
+// SubsetFonts 汇总包内字体使用并裁剪资源，默认保持GID不变；启用CompactGIDs时按升序紧凑重编号并同步重写所有引用页面与资源字典的Glyphs.Indices
+// 不绕过字体许可且不自动重签，失败不修改包；不支持或X3D关联字体原样保留并以ErrUnsupported记入结果
+// 入参: ctx 取消Context，nil采用Background, options 字节、累计工作及CompactGIDs参数，nil采用默认值
+// 返回: []ResourceOptimization 按部件名排列的资源结果，失败为nil, error 使用汇总、字体、预算或取消错误
+func (p *Package) SubsetFonts(ctx context.Context, options *OptimizationOptions) ([]ResourceOptimization, error) {
+	ctx = normalizeContext(ctx)
+	if err := p.lock(); err != nil {
+		return nil, err
+	}
+	defer p.mu.Unlock()
+	configuration := OptimizationOptions{MaxBytes: p.limits.MaxPartBytes, MaxWork: 1 << 20}
+	if options != nil {
+		if options.MaxBytes != 0 {
+			configuration.MaxBytes = options.MaxBytes
+		}
+		if options.MaxWork != 0 {
+			configuration.MaxWork = options.MaxWork
+		}
+		configuration.CompactGIDs = options.CompactGIDs
+	}
+	return p.subsetFontsLocked(ctx, FontSubsetOptions{MaxBytes: configuration.MaxBytes, MaxWork: configuration.MaxWork, CompactGIDs: configuration.CompactGIDs})
+}
+
+// SubsetFontsWithOptions 按FontSubsetOptions裁剪包内字体资源，支持CompactGIDs紧凑重编号并同步重写引用页面与字典中的Glyphs.Indices
+// 入参: ctx 取消Context，nil采用Background, options 字体子集化选项，nil采用默认值
+// 返回: []ResourceOptimization 按部件名排列的资源结果，失败为nil, error 使用汇总、字体、预算或取消错误
+func (p *Package) SubsetFontsWithOptions(ctx context.Context, options *FontSubsetOptions) ([]ResourceOptimization, error) {
+	ctx = normalizeContext(ctx)
+	if err := p.lock(); err != nil {
+		return nil, err
+	}
+	defer p.mu.Unlock()
+	cfg := FontSubsetOptions{MaxBytes: p.limits.MaxPartBytes, MaxWork: 1 << 20}
+	if options != nil {
+		cfg = *options
+		if cfg.MaxBytes == 0 {
+			cfg.MaxBytes = p.limits.MaxPartBytes
+		}
+		if cfg.MaxWork == 0 {
+			cfg.MaxWork = 1 << 20
+		}
+	}
+	return p.subsetFontsLocked(ctx, cfg)
+}
+
+// addPoint 将单个有限二维点并入包围盒
+// 入参: p 二维点坐标
+// 返回: error 非有限坐标错误
+func (b *cffBoundsAcc) addPoint(p Point) error {
+	if !finite2(p.X, p.Y) {
+		return fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrLimit)
+	}
+	if !b.have {
+		b.minX, b.minY, b.maxX, b.maxY, b.have = p.X, p.Y, p.X, p.Y, true
+		return nil
+	}
+	if p.X < b.minX {
+		b.minX = p.X
+	} else if p.X > b.maxX {
+		b.maxX = p.X
+	}
+	if p.Y < b.minY {
+		b.minY = p.Y
+	} else if p.Y > b.maxY {
+		b.maxY = p.Y
+	}
+	return nil
+}
+
+// addCubic 将三次贝塞尔曲线的精确轴向边界并入包围盒，控制点均在当前盒内时跳过求根
+// 入参: p0 起点, c1 第一控制点, c2 第二控制点, p1 终点
+// 返回: error 非有限坐标错误
+func (b *cffBoundsAcc) addCubic(p0, c1, c2, p1 Point) error {
+	if !finite4(c1.X, c1.Y, c2.X, c2.Y) {
+		return fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrLimit)
+	}
+	if err := b.addPoint(p0); err != nil {
+		return err
+	}
+	if err := b.addPoint(p1); err != nil {
+		return err
+	}
+	needX := c1.X < b.minX || c1.X > b.maxX || c2.X < b.minX || c2.X > b.maxX
+	needY := c1.Y < b.minY || c1.Y > b.maxY || c2.Y < b.minY || c2.Y > b.maxY
+	if !needX && !needY {
+		return nil
+	}
+	ctrl := [4]Point{p0, c1, c2, p1}
+	controls := ctrl[:]
+	if needX {
+		roots, count := geometryExtremaArray(controls, false)
+		for i := range count {
+			t := roots[i]
+			if t > 0 && t < 1 {
+				if err := b.addPoint(geometryBezier(controls, t)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if needY {
+		roots, count := geometryExtremaArray(controls, true)
+		for i := range count {
+			t := roots[i]
+			if t > 0 && t < 1 {
+				if err := b.addPoint(geometryBezier(controls, t)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// mergeTranslated 将另一包围盒平移指定偏移后并入当前包围盒
+// 入参: other 源包围盒, dx 横向偏移, dy 纵向偏移
+// 返回: error 非有限坐标错误
+func (b *cffBoundsAcc) mergeTranslated(other cffBoundsAcc, dx, dy float64) error {
+	if !other.have {
+		return nil
+	}
+	if err := b.addPoint(Point{other.minX + dx, other.minY + dy}); err != nil {
+		return err
+	}
+	return b.addPoint(Point{other.maxX + dx, other.maxY + dy})
+}
+
+// transformAxisAligned 在无旋转斜切的轴对齐仿射矩阵下直接映射包围盒
+// 入参: m 轴对齐仿射矩阵（B与C为零）
+// 返回: cffBoundsAcc 变换后包围盒, error 非有限坐标错误
+func (b cffBoundsAcc) transformAxisAligned(m Matrix) (cffBoundsAcc, error) {
+	if !b.have {
+		return cffBoundsAcc{}, nil
+	}
+	var out cffBoundsAcc
+	if err := out.addPoint(Point{m.A*b.minX + m.E, m.D*b.minY + m.F}); err != nil {
+		return cffBoundsAcc{}, err
+	}
+	if err := out.addPoint(Point{m.A*b.maxX + m.E, m.D*b.maxY + m.F}); err != nil {
+		return cffBoundsAcc{}, err
+	}
+	return out, nil
+}
+
+// rect 将累计包围盒转为与Geometry.Bounds逐位一致的标准矩形
+// 返回: Rect 精确包围矩形, error 尺寸溢出错误
+func (b cffBoundsAcc) rect() (Rect, error) {
+	if !b.have {
+		return Rect{}, nil
+	}
+	r := Rect{X: b.minX, Y: b.minY, Width: b.maxX - b.minX, Height: b.maxY - b.minY}
+	if r.X+r.Width < b.maxX {
+		r.Width = math.Nextafter(r.Width, math.Inf(1))
+	}
+	if r.Y+r.Height < b.maxY {
+		r.Height = math.Nextafter(r.Height, math.Inf(1))
+	}
+	if !finite2(r.Width, r.Height) {
+		return Rect{}, fmt.Errorf("%w: bounds exceed finite float64 range", ErrLimit)
+	}
+	return r, nil
+}
+
+// spend 扣减单字形与跨字形共享操作预算并检查Context取消信号
+// 入参: count 操作数
+// 返回: error 取消或预算错误
+func (p *cffSubsetInterpreter) spend(count int) error {
+	if err := checkContext(p.ctx); err != nil {
+		return err
+	}
+	if count > p.remaining {
+		return fmt.Errorf("%w: Type2 operation budget", ErrLimit)
+	}
+	if p.work != nil {
+		if count > *p.work {
+			return fmt.Errorf("%w: Type2 cumulative operation budget", ErrLimit)
+		}
+		*p.work -= count
+	}
+	p.remaining -= count
+	return nil
+}
+
+// setWidth 校验Type2宽度有限性
+// 入参: delta 相对nominalWidthX的增量
+// 返回: error 非有限宽度错误
+func (p *cffSubsetInterpreter) setWidth(delta float64) error {
+	if !finite1(p.nominalWidth + delta) {
+		return fmt.Errorf("%w: non-finite Type2 width", ErrInvalid)
+	}
+	return nil
+}
+
+// onCallSubr 在单遍执行期间同步记录可达子程序索引与静态调用字面量区间
+// 入参: isGlobal 是否全局子程序, idx 子程序索引, meta 操作数字面量元数据
+// 返回: uint64 被调子程序追踪标签, error 固定返回nil
+func (p *cffSubsetInterpreter) onCallSubr(isGlobal bool, idx int, meta cffType2OperandMeta) (uint64, error) {
+	t := p.trace
+	callOp := byte(10)
+	childRef := cffProgRef{kind: 2, privKey: p.privKey, index: idx}
+	var childCode []byte
+	if isGlobal {
+		callOp = 29
+		childRef = cffProgRef{kind: 1, index: idx}
+		childCode = p.engine.globalSubr[idx]
+		t.usedGlobal[idx] = true
+	} else {
+		childCode = p.localSubr[idx]
+		flags := t.usedLocal[p.privKey]
+		if flags == nil {
+			flags = make([]bool, len(p.localSubr))
+			t.usedLocal[p.privKey] = flags
+		}
+		flags[idx] = true
+	}
+	static := false
+	if meta.literal {
+		raw := t.progs[meta.tag]
+		if meta.end < len(raw) && raw[meta.start] != 255 && raw[meta.end] == callOp {
+			static = true
+		}
+	}
+	if static {
+		ref := t.refs[meta.tag]
+		t.sites[ref] = append(t.sites[ref], cffType2CallSite{
+			start:    meta.start,
+			end:      meta.end,
+			isGlobal: isGlobal,
+			privKey:  p.privKey,
+			target:   idx,
+		})
+	} else if isGlobal {
+		t.globalPinned = true
+	} else {
+		t.localPinned[p.privKey] = true
+	}
+	if tag, exists := t.refToTag[childRef]; exists {
+		return tag, nil
+	}
+	tag := uint64(len(t.refs))
+	t.refs = append(t.refs, childRef)
+	t.progs = append(t.progs, childCode)
+	t.refToTag[childRef] = tag
+	return tag, nil
+}
+
+// endChar 校验endchar参数并记录可选seac组合字形引用
+// 入参: a 清栈后操作数
+// 返回: error 参数数量或seac码点错误
+func (p *cffSubsetInterpreter) endChar(a []float64) error {
+	if len(a) != 0 && len(a) != 4 {
+		return type2Arguments(14)
+	}
+	if len(a) == 4 {
+		if !type2Integer(a[2], 0, 255) || !type2Integer(a[3], 0, 255) {
+			return fmt.Errorf("%w: Type2 seac character code", ErrInvalid)
+		}
+		p.seac = &type2Seac{offset: Point{a[0], a[1]}, base: uint8(a[2]), accent: uint8(a[3])}
+	}
+	return nil
+}
+
+// move 推进子路径起点，空子路径在真正发射线段或曲线前不计入轮廓包围盒
+// 入参: dx 横向增量, dy 纵向增量
+// 返回: error 非有限坐标错误
+func (p *cffSubsetInterpreter) move(dx, dy float64) error {
+	p.point.X += dx
+	p.point.Y += dy
+	if !finite2(p.point.X, p.point.Y) {
+		return fmt.Errorf("%w: non-finite Type2 point", ErrInvalid)
+	}
+	p.figStart = p.point
+	p.hasFigure = true
+	p.figHasSeg = false
+	return nil
+}
+
+// line 按相对增量推进直线并流式更新全部所需包围盒
+// 入参: dx 横向增量, dy 纵向增量
+// 返回: error 路径或坐标错误
+func (p *cffSubsetInterpreter) line(dx, dy float64) error {
+	if !p.hasFigure {
+		return fmt.Errorf("%w: Type2 line before moveto", ErrInvalid)
+	}
+	p.point.X += dx
+	p.point.Y += dy
+	if !finite2(p.point.X, p.point.Y) {
+		return fmt.Errorf("%w: non-finite Type2 line", ErrInvalid)
+	}
+	p.hasOutline = true
+	if !p.figHasSeg {
+		p.figHasSeg = true
+		if err := p.rawBox.addPoint(p.figStart); err != nil {
+			return err
+		}
+		if p.trackFD {
+			if err := p.fdBox.addPoint(p.fdMatrix.Transform(p.figStart)); err != nil {
+				return err
+			}
+		}
+		if p.trackDesign {
+			if err := p.designBox.addPoint(p.designMatrix.Transform(p.figStart)); err != nil {
+				return err
+			}
+		}
+	}
+	if err := p.rawBox.addPoint(p.point); err != nil {
+		return err
+	}
+	if p.trackFD {
+		if err := p.fdBox.addPoint(p.fdMatrix.Transform(p.point)); err != nil {
+			return err
+		}
+	}
+	if p.trackDesign {
+		if err := p.designBox.addPoint(p.designMatrix.Transform(p.point)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// curve 按相对增量推进三次贝塞尔曲线并流式更新精确极值包围盒
+// 入参: dx1,dy1,dx2,dy2,dx3,dy3 连续相对增量
+// 返回: error 路径或坐标错误
+func (p *cffSubsetInterpreter) curve(dx1, dy1, dx2, dy2, dx3, dy3 float64) error {
+	if !p.hasFigure {
+		return fmt.Errorf("%w: Type2 curve before moveto", ErrInvalid)
+	}
+	p0 := p.point
+	c1 := Point{p0.X + dx1, p0.Y + dy1}
+	c2 := Point{c1.X + dx2, c1.Y + dy2}
+	p1 := Point{c2.X + dx3, c2.Y + dy3}
+	p.point = p1
+	if !finite6(c1.X, c1.Y, c2.X, c2.Y, p1.X, p1.Y) {
+		return fmt.Errorf("%w: non-finite Type2 curve", ErrInvalid)
+	}
+	p.hasOutline = true
+	p.figHasSeg = true
+	if err := p.rawBox.addCubic(p0, c1, c2, p1); err != nil {
+		return err
+	}
+	if p.trackFD {
+		m := p.fdMatrix
+		if err := p.fdBox.addCubic(m.Transform(p0), m.Transform(c1), m.Transform(c2), m.Transform(p1)); err != nil {
+			return err
+		}
+	}
+	if p.trackDesign {
+		m := p.designMatrix
+		if err := p.designBox.addCubic(m.Transform(p0), m.Transform(c1), m.Transform(c2), m.Transform(p1)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// path 执行全部单字节Type2路径命令
+// 入参: op 路径操作符, a 操作数列表
+// 返回: error 参数或坐标错误
+func (p *cffSubsetInterpreter) path(op byte, a []float64) error {
+	if op != 4 && op != 21 && op != 22 && !p.hasFigure {
+		return type2Arguments(op)
+	}
+	n := len(a)
+	switch op {
+	case 4, 22:
+		if n != 1 {
+			return type2Arguments(op)
+		}
+		if op == 4 {
+			return p.move(0, a[0])
+		}
+		return p.move(a[0], 0)
+	case 21:
+		if n != 2 {
+			return type2Arguments(op)
+		}
+		return p.move(a[0], a[1])
+	case 5:
+		if n < 2 || n%2 != 0 {
+			return type2Arguments(op)
+		}
+		for i := 0; i < n; i += 2 {
+			if err := p.line(a[i], a[i+1]); err != nil {
+				return err
+			}
+		}
+	case 6, 7:
+		if n == 0 {
+			return type2Arguments(op)
+		}
+		for i, value := range a {
+			dx, dy := value, 0.0
+			if (i%2 == 0) == (op == 7) {
+				dx, dy = 0, value
+			}
+			if err := p.line(dx, dy); err != nil {
+				return err
+			}
+		}
+	case 8, 24:
+		curves := n
+		if op == 24 {
+			curves -= 2
+		}
+		if curves < 6 || curves%6 != 0 {
+			return type2Arguments(op)
+		}
+		for i := 0; i < curves; i += 6 {
+			if err := p.curve(a[i], a[i+1], a[i+2], a[i+3], a[i+4], a[i+5]); err != nil {
+				return err
+			}
+		}
+		if op == 24 {
+			return p.line(a[n-2], a[n-1])
+		}
+	case 25:
+		if n < 8 || (n-6)%2 != 0 {
+			return type2Arguments(op)
+		}
+		for i := 0; i < n-6; i += 2 {
+			if err := p.line(a[i], a[i+1]); err != nil {
+				return err
+			}
+		}
+		return p.curve(a[n-6], a[n-5], a[n-4], a[n-3], a[n-2], a[n-1])
+	case 26, 27, 30, 31:
+		if n < 4 || n%4 > 1 {
+			return type2Arguments(op)
+		}
+		odd := 0.0
+		if (op == 26 || op == 27) && n%4 == 1 {
+			odd, a = a[0], a[1:]
+		}
+		horizontal := op == 27 || op == 31
+		for len(a) >= 4 {
+			var dx1, dy1, dx3, dy3 float64
+			if op == 26 || op == 27 {
+				dx1, dy1, dx3, dy3 = odd, a[0], 0, a[3]
+				if horizontal {
+					dx1, dy1, dx3, dy3 = a[0], odd, a[3], 0
+				}
+				odd = 0
+			} else {
+				if horizontal {
+					dx1, dy3 = a[0], a[3]
+					if len(a) == 5 {
+						dx3 = a[4]
+					}
+				} else {
+					dy1, dx3 = a[0], a[3]
+					if len(a) == 5 {
+						dy3 = a[4]
+					}
+				}
+				horizontal = !horizontal
+			}
+			if err := p.curve(dx1, dy1, a[1], a[2], dx3, dy3); err != nil {
+				return err
+			}
+			a = a[4:]
+		}
+	}
+	return nil
+}
+
+// flex 将四种Type2 flex命令展开为两条三次贝塞尔曲线直接累计包围盒
+// 入参: op 转义操作符, a flex操作数列表
+// 返回: error 参数或坐标错误
+func (p *cffSubsetInterpreter) flex(op byte, a []float64) error {
+	var d [12]float64
+	switch op {
+	case 34:
+		if len(a) != 7 {
+			return type2Arguments(op)
+		}
+		d = [12]float64{a[0], 0, a[1], a[2], a[3], 0, a[4], 0, a[5], -a[2], a[6], 0}
+	case 35:
+		if len(a) != 13 {
+			return type2Arguments(op)
+		}
+		copy(d[:], a[:12])
+	case 36:
+		if len(a) != 9 {
+			return type2Arguments(op)
+		}
+		d = [12]float64{a[0], a[1], a[2], a[3], a[4], 0, a[5], 0, a[6], a[7], a[8], -(a[1] + a[3] + a[7])}
+	case 37:
+		if len(a) != 11 {
+			return type2Arguments(op)
+		}
+		copy(d[:10], a[:10])
+		dx, dy := a[0]+a[2]+a[4]+a[6]+a[8], a[1]+a[3]+a[5]+a[7]+a[9]
+		if math.Abs(dx) > math.Abs(dy) {
+			d[10], d[11] = a[10], -dy
+		} else {
+			d[10], d[11] = -dx, a[10]
+		}
+	}
+	if err := p.curve(d[0], d[1], d[2], d[3], d[4], d[5]); err != nil {
+		return err
+	}
+	return p.curve(d[6], d[7], d[8], d[9], d[10], d[11])
+}
+
 // put 写入一个四字节对齐的数据块，预算不足时不扩张缓冲
 // 入参: data 数据块
 // 返回: uint32 集合内地址, error 字节预算或取消错误
@@ -3309,549 +3854,4 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 	verified.Close()
 	flush()
 	return result, nil, nil
-}
-
-// fontSubsetHasNonIdentityRemap 判断字体各面的GID映射是否存在实际变化
-// 入参: gidMaps 字体面索引到旧新GID映射表的集合
-// 返回: bool 是否至少有一个字形编号发生改变
-func fontSubsetHasNonIdentityRemap(gidMaps map[uint32]map[uint16]uint16) bool {
-	for _, faceMap := range gidMaps {
-		for oldGID, newGID := range faceMap {
-			if oldGID != newGID {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// rewriteSubsetFontGlyphIndices 重写FixedPage或ResourceDictionary中引用紧凑重映射字体的Glyphs.Indices属性
-// 入参: partName 当前标记部件URI, original 原始XML字节, format 文档方言, limits 资源上限, remaps 字体部件及面索引对应的旧新GID映射, relaxStructure 是否容忍跨方言结构命名空间, ctx 取消Context
-// 返回: []byte 重写后XML字节, bool 是否发生修改, error XML、解析或映射缺失错误
-func rewriteSubsetFontGlyphIndices(partName string, original []byte, format Format, limits Limits, remaps map[string]map[uint32]map[uint16]uint16, relaxStructure bool, ctx context.Context) ([]byte, bool, error) {
-	namespace := formatNamespace(format)
-	tracker := newResourceMarkupIgnoreTracker(format, format == FormatOpenXPS, ctx).withRelaxStructure(relaxStructure)
-	filter := func(token xml.Token, node *xmlElement) (bool, error) {
-		skip, _, err := tracker.visit(token, node)
-		return skip, err
-	}
-	encoder := pageEncoder{format: format, ns: namespace, part: partName, limits: limits, ctx: ctx}
-	stepFn := encoder.getStepFn()
-	var clustersBuf []GlyphCluster
-	var glyphsBuf []GlyphIndex
-	var outBuf []byte
-	return rewriteXMLAttributes(original, limits, ctx, nil, filter, func(node *xmlElement, attr xml.Attr) (string, bool, error) {
-		if node.Name != (xml.Name{Space: namespace, Local: "Glyphs"}) || attr.Name != (xml.Name{Local: "Indices"}) {
-			return attr.Value, false, nil
-		}
-		fontAttr, ok := node.attribute("FontUri")
-		if !ok {
-			return attr.Value, false, nil
-		}
-		uri, faceIndex, _, err := ParseFontURI(strings.Trim(fontAttr, " \t\r\n"))
-		if err != nil {
-			return "", false, err
-		}
-		fontPart, err := resolvePart(partName, uri)
-		if err != nil {
-			return "", false, err
-		}
-		faceMaps, present := remaps[strings.ToLower(fontPart)]
-		if !present {
-			return attr.Value, false, nil
-		}
-		gidMap, present := faceMaps[faceIndex]
-		if !present {
-			return attr.Value, false, nil
-		}
-		clustersBuf = clustersBuf[:0]
-		glyphsBuf = glyphsBuf[:0]
-		clusters, err := parseGlyphIndicesInto(attr.Value, &clustersBuf, &glyphsBuf)
-		if err != nil {
-			return "", false, err
-		}
-		modified := false
-		for ci := range clusters {
-			for gi := range clusters[ci].Glyphs {
-				entry := &clusters[ci].Glyphs[gi]
-				if !entry.HasIndex {
-					continue
-				}
-				newGID, ok := gidMap[entry.Index]
-				if !ok {
-					return "", false, fmt.Errorf("%w: missing remapped glyph %d for %s", ErrInvalid, entry.Index, fontPart)
-				}
-				if newGID != entry.Index {
-					entry.Index = newGID
-					modified = true
-				}
-			}
-		}
-		if !modified {
-			return attr.Value, false, nil
-		}
-		encoder.work, encoder.bytes = 0, 0
-		needCap := len(attr.Value) + 16
-		if cap(outBuf) < needCap {
-			outBuf = make([]byte, 0, max(needCap, cap(outBuf)*2))
-		}
-		outBuf, err = appendGlyphIndices(outBuf[:0], clusters, 1, stepFn, limits.MaxPartBytes)
-		if err != nil {
-			return "", false, err
-		}
-		return string(outBuf), true, nil
-	})
-}
-
-// buildSubsetGIDMap 按保留字形集合生成旧GID到新GID映射表及按新GID排序的旧GID切片
-// 入参: needed 源字体各GID保留标记, compact 是否启用紧凑升序重编号
-// 返回: map[uint16]uint16 旧GID到新GID映射表, []uint16 新GID到旧GID反查表
-func buildSubsetGIDMap(needed []bool, compact bool) (map[uint16]uint16, []uint16) {
-	oldToNew := make(map[uint16]uint16)
-	var newToOld []uint16
-	for oldGID, keep := range needed {
-		if !keep {
-			continue
-		}
-		if compact {
-			newGID := uint16(len(newToOld))
-			oldToNew[uint16(oldGID)] = newGID
-			newToOld = append(newToOld, uint16(oldGID))
-		} else {
-			oldToNew[uint16(oldGID)] = uint16(oldGID)
-			newToOld = append(newToOld, uint16(oldGID))
-		}
-	}
-	return oldToNew, newToOld
-}
-
-// rewriteCompositeGlyphIDs 按紧凑重映射表原地替换TrueType复合字形记录中的所有组件GID
-// 入参: raw 单个复合字形的glyf字节副本, oldToNew 旧GID到新GID映射表
-// 返回: error 复合记录截断或组件缺失错误
-func rewriteCompositeGlyphIDs(raw []byte, oldToNew map[uint16]uint16) error {
-	for pos := 10; ; {
-		if pos+4 > len(raw) {
-			return fmt.Errorf("%w: truncated composite glyph during GID remap", ErrInvalid)
-		}
-		flags := binary.BigEndian.Uint16(raw[pos:])
-		oldGID := binary.BigEndian.Uint16(raw[pos+2:])
-		newGID, ok := oldToNew[oldGID]
-		if !ok {
-			return fmt.Errorf("%w: missing remapped composite component %d", ErrInvalid, oldGID)
-		}
-		binary.BigEndian.PutUint16(raw[pos+2:], newGID)
-		pos += 4
-		if flags&0x0001 != 0 {
-			pos += 4
-		} else {
-			pos += 2
-		}
-		switch {
-		case flags&0x0008 != 0:
-			pos += 2
-		case flags&0x0040 != 0:
-			pos += 4
-		case flags&0x0080 != 0:
-			pos += 8
-		}
-		if pos > len(raw) {
-			return fmt.Errorf("%w: truncated composite glyph transform during GID remap", ErrInvalid)
-		}
-		if flags&0x0020 == 0 {
-			break
-		}
-	}
-	return nil
-}
-
-// applyCompactSubsetTables 按紧凑GID顺序重建hmtx、vmtx、maxp、post与可选VORG并同步hhea和vhea记录数与最大步进
-// 入参: face 原字体面, metrics 原字体度量, newToOld 新GID到旧GID表, oldToNew 旧GID到新GID表, tables 替换表集合
-// 返回: error 度量读取或表数据错误
-func applyCompactSubsetTables(face *fontFace, metrics *fontMetrics, newToOld []uint16, oldToNew map[uint16]uint16, tables map[string][]byte) error {
-	count := len(newToOld)
-	if count == 0 || count > 65535 {
-		return fmt.Errorf("%w: compact subset glyph count", ErrLimit)
-	}
-	hmtx := make([]byte, count*4)
-	var maxHAdv uint16
-	for newGID, oldGID := range newToOld {
-		adv, lsb, err := metrics.horizontal(oldGID)
-		if err != nil {
-			return err
-		}
-		binary.BigEndian.PutUint16(hmtx[newGID*4:], adv)
-		binary.BigEndian.PutUint16(hmtx[newGID*4+2:], uint16(lsb))
-		maxHAdv = max(maxHAdv, adv)
-	}
-	tables["hmtx"] = hmtx
-	binary.BigEndian.PutUint16(tables["hhea"][10:], maxHAdv)
-	binary.BigEndian.PutUint16(tables["hhea"][34:], uint16(count))
-	binary.BigEndian.PutUint16(tables["maxp"][4:], uint16(count))
-	if metrics.vhea != nil && tables["vhea"] != nil {
-		vmtx := make([]byte, count*4)
-		var maxVAdv uint16
-		for newGID, oldGID := range newToOld {
-			adv, tsb, err := metrics.vertical(oldGID)
-			if err != nil {
-				return err
-			}
-			binary.BigEndian.PutUint16(vmtx[newGID*4:], adv)
-			binary.BigEndian.PutUint16(vmtx[newGID*4+2:], uint16(tsb))
-			maxVAdv = max(maxVAdv, adv)
-		}
-		tables["vmtx"] = vmtx
-		binary.BigEndian.PutUint16(tables["vhea"][10:], maxVAdv)
-		binary.BigEndian.PutUint16(tables["vhea"][34:], uint16(count))
-	}
-	if _, hasPost := face.tables["post"]; hasPost {
-		postData, err := face.table("post")
-		if err != nil {
-			return err
-		}
-		if len(postData) >= 32 && binary.BigEndian.Uint32(postData) != 0x00030000 {
-			post3 := bytes.Clone(postData[:32])
-			binary.BigEndian.PutUint32(post3, 0x00030000)
-			tables["post"] = post3
-		}
-	}
-	if len(metrics.vorg) >= 8 {
-		type vorgEntry struct {
-			gid uint16
-			y   uint16
-		}
-		origCount := int(binary.BigEndian.Uint16(metrics.vorg[6:]))
-		var entries []vorgEntry
-		for i := range origCount {
-			oldGID := binary.BigEndian.Uint16(metrics.vorg[8+4*i:])
-			if newGID, ok := oldToNew[oldGID]; ok {
-				entries = append(entries, vorgEntry{gid: newGID, y: binary.BigEndian.Uint16(metrics.vorg[10+4*i:])})
-			}
-		}
-		slices.SortFunc(entries, func(a, b vorgEntry) int {
-			if a.gid < b.gid {
-				return -1
-			}
-			if a.gid > b.gid {
-				return 1
-			}
-			return 0
-		})
-		vorg := make([]byte, 8+4*len(entries))
-		copy(vorg[:6], metrics.vorg[:6])
-		binary.BigEndian.PutUint16(vorg[6:], uint16(len(entries)))
-		for i, entry := range entries {
-			binary.BigEndian.PutUint16(vorg[8+4*i:], entry.gid)
-			binary.BigEndian.PutUint16(vorg[10+4*i:], entry.y)
-		}
-		tables["VORG"] = vorg
-	}
-	return nil
-}
-
-// applySubsetCmapAndOS2 按配置构建子集cmap表，并在cmap重写且存在OS/2表时同步usFirstCharIndex与usLastCharIndex
-// 入参: face 原字体面, numGlyphs 原字形总数, oldToNew 旧GID到新GID映射表, newToOld 按新GID升序排列的原GID列表, requiredRunes 可选页面隐式查表使用的码点到旧GID映射, options 子集配置, tables 待写入的替换表集合
-// 返回: error 映射越界、表解析或编码错误
-func applySubsetCmapAndOS2(face *fontFace, numGlyphs uint32, oldToNew map[uint16]uint16, newToOld []uint16, requiredRunes map[rune]uint16, options FontSubsetOptions, tables map[string][]byte) error {
-	cmapTable, mapping, err := buildSubsetCmapTable(face, numGlyphs, oldToNew, newToOld, requiredRunes, options)
-	if err != nil || cmapTable == nil {
-		return err
-	}
-	tables["cmap"] = cmapTable
-	if _, hasOS2 := face.tables["OS/2"]; !hasOS2 {
-		return nil
-	}
-	os2Data, err := face.table("OS/2")
-	if err != nil {
-		return err
-	}
-	if len(os2Data) < 68 {
-		return nil
-	}
-	var firstCode, lastCode uint16
-	hasCode := false
-	for r, gid := range mapping {
-		if gid == 0 || !utf8.ValidRune(r) {
-			continue
-		}
-		code := uint16(0xffff)
-		if r <= 0xffff {
-			code = uint16(r)
-		}
-		if !hasCode {
-			firstCode, lastCode, hasCode = code, code, true
-		} else {
-			firstCode = min(firstCode, code)
-			lastCode = max(lastCode, code)
-		}
-	}
-	updated := bytes.Clone(os2Data)
-	binary.BigEndian.PutUint16(updated[64:], firstCode)
-	binary.BigEndian.PutUint16(updated[66:], lastCode)
-	if len(updated) >= 86 && binary.BigEndian.Uint16(updated[:2]) >= 1 {
-		codePage1 := binary.BigEndian.Uint32(updated[78:82])
-		if codePage1&(1<<31) != 0 {
-			binary.BigEndian.PutUint32(updated[78:82], codePage1&^(uint32(1)<<31))
-		}
-	}
-	tables["OS/2"] = updated
-	return nil
-}
-
-// buildSubsetCmapTable 按SynthesizeCmap或CompactGIDs生成标准OpenType Format 4与Format 12 cmap表，优先并入页面隐式码点并按newToOld确定性有序构建
-// 入参: face 原字体面, numGlyphs 原字形总数, oldToNew 旧GID到新GID映射表, newToOld 按新GID升序排列的原GID列表, requiredRunes 可选页面隐式查表使用的码点到旧GID映射, options 子集配置
-// 返回: []byte 新cmap表字节，无需重写时为nil, map[rune]uint16 写入新cmap的有效码点到新GID映射, error 映射越界或解析错误
-func buildSubsetCmapTable(face *fontFace, numGlyphs uint32, oldToNew map[uint16]uint16, newToOld []uint16, requiredRunes map[rune]uint16, options FontSubsetOptions) ([]byte, map[rune]uint16, error) {
-	if len(options.SynthesizeCmap) > 0 {
-		mapping := make(map[rune]uint16, len(options.SynthesizeCmap))
-		for _, r := range slices.Sorted(maps.Keys(options.SynthesizeCmap)) {
-			oldGID := options.SynthesizeCmap[r]
-			if !utf8.ValidRune(r) || uint32(oldGID) >= numGlyphs {
-				return nil, nil, fmt.Errorf("%w: invalid SynthesizeCmap rune %U or glyph %d", ErrInvalid, r, oldGID)
-			}
-			if oldGID == 0 {
-				continue
-			}
-			newGID, ok := oldToNew[oldGID]
-			if !ok {
-				continue
-			}
-			if newGID != 0 {
-				mapping[r] = newGID
-			}
-		}
-		encoded, err := encodeOpenTypeCmap(mapping)
-		return encoded, mapping, err
-	}
-	if !options.CompactGIDs {
-		return nil, nil, nil
-	}
-	_, hasCmap := face.tables["cmap"]
-	if !hasCmap && len(requiredRunes) == 0 {
-		return nil, nil, nil
-	}
-	mapping := make(map[rune]uint16, len(newToOld)+len(requiredRunes))
-	for _, r := range slices.Sorted(maps.Keys(requiredRunes)) {
-		oldGID := requiredRunes[r]
-		if !utf8.ValidRune(r) || oldGID == 0 {
-			continue
-		}
-		if newGID, ok := oldToNew[oldGID]; ok && newGID != 0 {
-			mapping[r] = newGID
-		}
-	}
-	if hasCmap {
-		cmapData, err := face.table("cmap")
-		if err != nil {
-			return nil, nil, err
-		}
-		parsed, err := parseFontCmapWithWarning(cmapData, numGlyphs, options.part, options.warning)
-		if err != nil {
-			return nil, nil, err
-		}
-		for newGID, oldGID := range newToOld {
-			if oldGID == 0 || newGID == 0 {
-				continue
-			}
-			for _, r := range parsed.runesForGlyph(oldGID, fontGlyphRunesLimit) {
-				if _, exists := mapping[r]; !exists {
-					mapping[r] = uint16(newGID)
-				}
-			}
-		}
-	}
-	encoded, err := encodeOpenTypeCmap(mapping)
-	return encoded, mapping, err
-}
-
-// encodeOpenTypeCmap 合成标准OpenType cmap表，BMP优先使用Format 4，含U+FFFF、增补平面码点或超限时写出Format 12
-// 入参: mapping Unicode标量到非零字形编号映射
-// 返回: []byte 符合OpenType规范的完整cmap表字节, error 超出格式限制错误
-func encodeOpenTypeCmap(mapping map[rune]uint16) ([]byte, error) {
-	type pair struct {
-		code uint32
-		gid  uint16
-	}
-	var all []pair
-	var bmp []pair
-	needsFormat12 := false
-	for r, gid := range mapping {
-		if gid == 0 || !utf8.ValidRune(r) {
-			continue
-		}
-		code := uint32(r)
-		all = append(all, pair{code: code, gid: gid})
-		if code <= 0xfffe {
-			bmp = append(bmp, pair{code: code, gid: gid})
-		} else {
-			needsFormat12 = true
-		}
-	}
-	slices.SortFunc(all, func(a, b pair) int {
-		if a.code < b.code {
-			return -1
-		}
-		if a.code > b.code {
-			return 1
-		}
-		return 0
-	})
-	slices.SortFunc(bmp, func(a, b pair) int {
-		if a.code < b.code {
-			return -1
-		}
-		if a.code > b.code {
-			return 1
-		}
-		return 0
-	})
-	type format4Seg struct {
-		start uint16
-		end   uint16
-		delta uint16
-		gids  []uint16
-	}
-	buildFormat4 := func(mergeGap uint32) []byte {
-		var segs []format4Seg
-		for i := 0; i < len(bmp); {
-			startCode := bmp[i].code
-			startGID := bmp[i].gid
-			endIdx := i
-			if mergeGap == 0 {
-				for endIdx+1 < len(bmp) && bmp[endIdx+1].code == bmp[endIdx].code+1 && uint32(bmp[endIdx+1].gid) == uint32(bmp[endIdx].gid)+1 {
-					endIdx++
-				}
-				segs = append(segs, format4Seg{start: uint16(startCode), end: uint16(bmp[endIdx].code), delta: startGID - uint16(startCode)})
-			} else {
-				for endIdx+1 < len(bmp) && bmp[endIdx+1].code-bmp[endIdx].code <= mergeGap {
-					endIdx++
-				}
-				endCode := bmp[endIdx].code
-				gids := make([]uint16, endCode-startCode+1)
-				for j := i; j <= endIdx; j++ {
-					gids[bmp[j].code-startCode] = bmp[j].gid
-				}
-				segs = append(segs, format4Seg{start: uint16(startCode), end: uint16(endCode), gids: gids})
-			}
-			i = endIdx + 1
-		}
-		segs = append(segs, format4Seg{start: 0xffff, end: 0xffff, delta: 1})
-		segCount := len(segs)
-		arrayLen := 0
-		for _, seg := range segs {
-			arrayLen += len(seg.gids)
-		}
-		totalLen := 16 + 8*segCount + 2*arrayLen
-		if totalLen > 65535 {
-			return nil
-		}
-		segCountX2 := uint16(segCount * 2)
-		entrySelector := uint16(bits.Len(uint(segCount)) - 1)
-		searchRange := uint16(2 << entrySelector)
-		rangeShift := segCountX2 - searchRange
-		out := make([]byte, totalLen)
-		binary.BigEndian.PutUint16(out[0:], 4)
-		binary.BigEndian.PutUint16(out[2:], uint16(totalLen))
-		binary.BigEndian.PutUint16(out[6:], segCountX2)
-		binary.BigEndian.PutUint16(out[8:], searchRange)
-		binary.BigEndian.PutUint16(out[10:], entrySelector)
-		binary.BigEndian.PutUint16(out[12:], rangeShift)
-		arrayPos := 16 + 8*segCount
-		for idx, seg := range segs {
-			binary.BigEndian.PutUint16(out[14+2*idx:], seg.end)
-			binary.BigEndian.PutUint16(out[16+2*segCount+2*idx:], seg.start)
-			binary.BigEndian.PutUint16(out[16+4*segCount+2*idx:], seg.delta)
-			wordPos := 16 + 6*segCount + 2*idx
-			if len(seg.gids) > 0 {
-				binary.BigEndian.PutUint16(out[wordPos:], uint16(arrayPos-wordPos))
-				for _, gid := range seg.gids {
-					binary.BigEndian.PutUint16(out[arrayPos:], gid)
-					arrayPos += 2
-				}
-			}
-		}
-		return out
-	}
-	sub4 := buildFormat4(0)
-	if sub4 == nil {
-		sub4 = buildFormat4(8)
-	}
-	if sub4 == nil {
-		sub4 = buildFormat4(65535)
-	}
-	if sub4 != nil && !needsFormat12 {
-		headerLen := uint32(4 + 2*8)
-		out := make([]byte, int(headerLen)+len(sub4))
-		binary.BigEndian.PutUint16(out[2:], 2)
-		binary.BigEndian.PutUint16(out[4:], 0)
-		binary.BigEndian.PutUint16(out[6:], 3)
-		binary.BigEndian.PutUint32(out[8:], headerLen)
-		binary.BigEndian.PutUint16(out[12:], 3)
-		binary.BigEndian.PutUint16(out[14:], 1)
-		binary.BigEndian.PutUint32(out[16:], headerLen)
-		copy(out[headerLen:], sub4)
-		return out, nil
-	}
-	type format12Group struct {
-		start uint32
-		end   uint32
-		gid   uint32
-	}
-	var groups []format12Group
-	for i := 0; i < len(all); {
-		j := i
-		for j+1 < len(all) && all[j+1].code == all[j].code+1 && uint32(all[j+1].gid) == uint32(all[j].gid)+1 {
-			j++
-		}
-		groups = append(groups, format12Group{start: all[i].code, end: all[j].code, gid: uint32(all[i].gid)})
-		i = j + 1
-	}
-	sub12Len := uint64(16) + 12*uint64(len(groups))
-	if sub12Len > math.MaxUint32 {
-		return nil, fmt.Errorf("%w: encoded cmap format 12 exceeds uint32 range", ErrLimit)
-	}
-	sub12 := make([]byte, int(sub12Len))
-	binary.BigEndian.PutUint16(sub12[0:], 12)
-	binary.BigEndian.PutUint32(sub12[4:], uint32(sub12Len))
-	binary.BigEndian.PutUint32(sub12[12:], uint32(len(groups)))
-	for i, group := range groups {
-		pos := 16 + 12*i
-		binary.BigEndian.PutUint32(sub12[pos:], group.start)
-		binary.BigEndian.PutUint32(sub12[pos+4:], group.end)
-		binary.BigEndian.PutUint32(sub12[pos+8:], group.gid)
-	}
-	if sub4 == nil {
-		headerLen := uint32(4 + 2*8)
-		if uint64(headerLen)+sub12Len > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: encoded cmap exceeds uint32 range", ErrLimit)
-		}
-		out := make([]byte, int(headerLen)+len(sub12))
-		binary.BigEndian.PutUint16(out[2:], 2)
-		records := [2][3]uint32{{0, 4, headerLen}, {3, 10, headerLen}}
-		for i, rec := range records {
-			pos := 4 + 8*i
-			binary.BigEndian.PutUint16(out[pos:], uint16(rec[0]))
-			binary.BigEndian.PutUint16(out[pos+2:], uint16(rec[1]))
-			binary.BigEndian.PutUint32(out[pos+4:], rec[2])
-		}
-		copy(out[headerLen:], sub12)
-		return out, nil
-	}
-	headerLen := uint32(4 + 4*8)
-	off4 := headerLen
-	off12 := uint64(off4) + uint64((len(sub4)+3)&^3)
-	if off12+sub12Len > math.MaxUint32 {
-		return nil, fmt.Errorf("%w: encoded cmap exceeds uint32 range", ErrLimit)
-	}
-	out := make([]byte, int(off12)+len(sub12))
-	binary.BigEndian.PutUint16(out[2:], 4)
-	records := [4][3]uint32{{0, 3, off4}, {0, 4, uint32(off12)}, {3, 1, off4}, {3, 10, uint32(off12)}}
-	for i, rec := range records {
-		pos := 4 + 8*i
-		binary.BigEndian.PutUint16(out[pos:], uint16(rec[0]))
-		binary.BigEndian.PutUint16(out[pos+2:], uint16(rec[1]))
-		binary.BigEndian.PutUint32(out[pos+4:], rec[2])
-	}
-	copy(out[off4:], sub4)
-	copy(out[int(off12):], sub12)
-	return out, nil
 }

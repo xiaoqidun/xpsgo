@@ -88,6 +88,7 @@ type jxrRowBuffer struct {
 // jxrRowCache 保存单工作Goroutine独占的两行滑动行缓存及读取器引用，避免双线性采样重复逐像素读取
 type jxrRowCache struct {
 	source       *jxrImage
+	ctx          context.Context
 	mode         jxrSampleMode
 	key          jxrLinearKey
 	linearReader *jxrgo.LinearReader
@@ -95,6 +96,7 @@ type jxrRowCache struct {
 	rows         [2]jxrRowBuffer
 	ys           [2]int
 	valid        [2]bool
+	ctxTick      uint8
 }
 
 // jxrDecodeWorkersKey 用于在Context中传递本次绘制允许的JPEG XR解码并发上限
@@ -664,411 +666,6 @@ func jxrSampleComponent(comp jxrgo.Component, x, y int, bounds image.Rectangle) 
 	return (values[0]*(1-fx)+values[1]*fx)*(1-fy) + (values[2]*(1-fx)+values[3]*fx)*fy, nil
 }
 
-// getLinearReader 线程安全地按参数键复用或懒创建JXRGo线性读取器
-// 入参: key 线性读取配置键
-// 返回: *jxrgo.LinearReader 只读并发安全的线性读取器, error 构建失败错误
-func (source *jxrImage) getLinearReader(key jxrLinearKey) (*jxrgo.LinearReader, error) {
-	if source.raster == nil {
-		return nil, fmt.Errorf("%w: JPEG XR linear reader requires native raster", ErrUnsupported)
-	}
-	source.readerMu.Lock()
-	defer source.readerMu.Unlock()
-	if reader := source.linearReaders[key]; reader != nil {
-		return reader, nil
-	}
-	opts := jxrgo.LinearOptions{
-		Filter:        jxrgo.ResampleBilinear,
-		ApplyCICP:     key.applyCICP,
-		ApplyICC:      key.applyICC,
-		Intent:        key.intent,
-		HDRPeakNits:   key.hdrPeakNits,
-		Unpremultiply: true,
-		Limits:        source.limits,
-	}
-	reader, err := source.raster.NewLinearReader(context.Background(), &opts)
-	if err != nil {
-		return nil, jxrImageError(err)
-	}
-	if source.linearReaders == nil {
-		source.linearReaders = make(map[jxrLinearKey]*jxrgo.LinearReader)
-	}
-	source.linearReaders[key] = reader
-	return reader, nil
-}
-
-// getRGBReader 线程安全地复用或懒创建JXRGo设备域非线性RGB读取器
-// 返回: *jxrgo.RGBReader 只读并发安全的设备RGB读取器, error 构建失败错误
-func (source *jxrImage) getRGBReader() (*jxrgo.RGBReader, error) {
-	if source.raster == nil {
-		return nil, fmt.Errorf("%w: JPEG XR RGB reader requires native raster", ErrUnsupported)
-	}
-	source.readerMu.Lock()
-	defer source.readerMu.Unlock()
-	if source.rgbReader != nil {
-		return source.rgbReader, nil
-	}
-	opts := jxrgo.RGBOptions{
-		Filter:          jxrgo.ResampleBilinear,
-		ApplyCICPMatrix: source.info.ColorEncoding != nil,
-		Unpremultiply:   true,
-		Limits:          source.limits,
-	}
-	reader, err := source.raster.NewRGBReader(context.Background(), &opts)
-	if err != nil {
-		return nil, jxrImageError(err)
-	}
-	source.rgbReader = reader
-	return reader, nil
-}
-
-// sampleRow4 复用对象池行缓冲经指定行读取函数提取单像素三通道与透明度
-// 入参: read 行读取回调, x, y 像素坐标, components 至少三通道输出缓冲
-// 返回: float64 有限且归一化的透明度, error 读取或非有限数值错误
-func (source *jxrImage) sampleRow4(read func(context.Context, int, []float64) error, x, y int, components []float64) (float64, error) {
-	need := source.bounds.Dx() * 4
-	var holder *[]float64
-	if pooled, ok := source.rowPool.Get().(*[]float64); ok && pooled != nil && cap(*pooled) >= need {
-		holder = pooled
-		*holder = (*holder)[:need]
-	} else {
-		buf := make([]float64, need)
-		holder = &buf
-	}
-	row := *holder
-	err := read(context.Background(), y, row)
-	if err != nil {
-		source.rowPool.Put(holder)
-		return 0, jxrImageError(err)
-	}
-	at := (x - source.bounds.Min.X) * 4
-	r, g, b, alpha := row[at], row[at+1], row[at+2], row[at+3]
-	source.rowPool.Put(holder)
-	if !finite1(alpha) {
-		return 0, fmt.Errorf("%w: JPEG XR non-finite alpha", ErrUnsupported)
-	}
-	if !finite3(r, g, b) {
-		return 0, fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
-	}
-	components[0], components[1], components[2] = r, g, b
-	return colorClamp(alpha), nil
-}
-
-// sampleLinear 经缓存线性读取器按单行采样YCC或CICP线性scRGB颜色及透明度
-// 入参: x, y 像素位置, components 至少三通道颜色缓冲区, key 线性读取配置键
-// 返回: float64 有限且归一化的透明度, error 取样或数值错误
-func (source *jxrImage) sampleLinear(x, y int, components []float64, key jxrLinearKey) (float64, error) {
-	reader, err := source.getLinearReader(key)
-	if err != nil {
-		return 0, err
-	}
-	return source.sampleRow4(reader.ReadRow, x, y, components)
-}
-
-// sampleRGB 经缓存设备RGB读取器按单行采样YCC解码后的非线性设备RGB颜色及透明度
-// 入参: x, y 像素位置, components 至少三通道颜色缓冲区
-// 返回: float64 有限且归一化的透明度, error 取样或数值错误
-func (source *jxrImage) sampleRGB(x, y int, components []float64) (float64, error) {
-	reader, err := source.getRGBReader()
-	if err != nil {
-		return 0, err
-	}
-	return source.sampleRow4(reader.ReadRow, x, y, components)
-}
-
-// readRow4 经四分量行读取器批量读取整行颜色与透明度并原地校验有限性及钳位透明度
-// 入参: read 行读取回调, y 图像行坐标, buf 可复用行缓冲
-// 返回: error 行读取或非有限数值错误
-func (source *jxrImage) readRow4(read func(context.Context, int, []float64) error, y int, buf *jxrRowBuffer) error {
-	width := source.bounds.Dx()
-	need := width * 4
-	if cap(buf.rgba) < need {
-		buf.rgba = make([]float64, need)
-	} else {
-		buf.rgba = buf.rgba[:need]
-	}
-	if err := read(context.Background(), y, buf.rgba); err != nil {
-		return jxrImageError(err)
-	}
-	for x := range width {
-		at := x * 4
-		r, g, b, alpha := buf.rgba[at], buf.rgba[at+1], buf.rgba[at+2], buf.rgba[at+3]
-		if !finite1(alpha) {
-			return fmt.Errorf("%w: JPEG XR non-finite alpha", ErrUnsupported)
-		}
-		if !finite3(r, g, b) {
-			return fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
-		}
-		buf.rgba[at+3] = colorClamp(alpha)
-	}
-	return nil
-}
-
-// sample 忠实读取源空间原生分量并展开预乘，子采样YCC按源相位上采样，不套用ICC或显示颜色转换
-// 入参: x, y 像素位置, components 颜色分量缓冲区
-// 返回: float64 有限且归一化的透明度, error 取样或数值错误
-func (source *jxrImage) sample(x, y int, components []float64) (float64, error) {
-	if source.direct != nil {
-		switch img := source.direct.(type) {
-		case *image.Gray:
-			if x < img.Rect.Min.X || x >= img.Rect.Max.X || y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
-				return 0, fmt.Errorf("%w: JPEG XR sample coordinates", ErrInvalid)
-			}
-			components[0] = imageByteToUnit[img.Pix[(y-img.Rect.Min.Y)*img.Stride+(x-img.Rect.Min.X)]]
-			return 1, nil
-		case *image.RGBA:
-			if x < img.Rect.Min.X || x >= img.Rect.Max.X || y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
-				return 0, fmt.Errorf("%w: JPEG XR sample coordinates", ErrInvalid)
-			}
-			off := (y-img.Rect.Min.Y)*img.Stride + (x-img.Rect.Min.X)*4
-			components[0] = imageByteToUnit[img.Pix[off]]
-			components[1] = imageByteToUnit[img.Pix[off+1]]
-			components[2] = imageByteToUnit[img.Pix[off+2]]
-			return 1, nil
-		case *image.NRGBA:
-			if x < img.Rect.Min.X || x >= img.Rect.Max.X || y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
-				return 0, fmt.Errorf("%w: JPEG XR sample coordinates", ErrInvalid)
-			}
-			off := (y-img.Rect.Min.Y)*img.Stride + (x-img.Rect.Min.X)*4
-			if source.channels == 1 {
-				components[0] = imageByteToUnit[img.Pix[off]]
-			} else {
-				components[0] = imageByteToUnit[img.Pix[off]]
-				components[1] = imageByteToUnit[img.Pix[off+1]]
-				components[2] = imageByteToUnit[img.Pix[off+2]]
-			}
-			return imageByteToUnit[img.Pix[off+3]], nil
-		}
-	}
-	alpha := 1.0
-	if source.alpha {
-		var value float64
-		var err error
-		if source.ycc {
-			value, err = jxrSampleComponent(source.components[source.channels], x, y, source.bounds)
-		} else {
-			value, err = source.components[source.channels].Sample(x, y)
-			if err != nil {
-				err = jxrImageError(err)
-			}
-		}
-		if err != nil {
-			return 0, err
-		}
-		if !finite1(value) {
-			return 0, fmt.Errorf("%w: JPEG XR non-finite alpha", ErrUnsupported)
-		}
-		alpha = colorClamp(value)
-	}
-	premultiplied := source.premultiplied
-	if !premultiplied && source.linear && !source.ycc {
-		for channel := range source.channels {
-			value, err := source.components[channel].Sample(x, y)
-			if err != nil {
-				return 0, jxrImageError(err)
-			}
-			if !finite1(value) {
-				return 0, fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
-			}
-			components[channel] = value
-		}
-		return alpha, nil
-	}
-	for channel := range source.channels {
-		comp := source.components[channel]
-		var value float64
-		var err error
-		if source.ycc {
-			value, err = jxrSampleComponent(comp, x, y, source.bounds)
-		} else {
-			value, err = comp.Sample(x, y)
-			if err != nil {
-				err = jxrImageError(err)
-			}
-		}
-		if err != nil {
-			return 0, err
-		}
-		preserveExtended := source.linear || comp.Info().Format != jxrgo.SampleUnsigned
-		if premultiplied {
-			value, err = jxrUnpremultiply(value, alpha, preserveExtended)
-			if err != nil {
-				return 0, err
-			}
-		} else if !finite1(value) {
-			return 0, fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
-		}
-		if !preserveExtended {
-			value = math.Floor(colorClamp(value)*65535+0.5) / 65535
-		}
-		components[channel] = value
-	}
-	if !source.linear {
-		alpha = math.Floor(alpha*65535+0.5) / 65535
-	}
-	return alpha, nil
-}
-
-// readRow 批量读取整行原生分量并执行非预乘展开与十六位舍入，结果与逐像素sample一致
-// 入参: y 图像行坐标, buf 调用方独占的可复用行缓冲
-// 返回: error 行读取或非有限颜色及透明度错误
-func (source *jxrImage) readRow(y int, buf *jxrRowBuffer) error {
-	width := source.bounds.Dx()
-	for channel := range source.channels {
-		if cap(buf.channels[channel]) < width {
-			buf.channels[channel] = make([]float64, width)
-		} else {
-			buf.channels[channel] = buf.channels[channel][:width]
-		}
-	}
-	if source.alpha {
-		if cap(buf.alpha) < width {
-			buf.alpha = make([]float64, width)
-		} else {
-			buf.alpha = buf.alpha[:width]
-		}
-	}
-	if source.direct != nil {
-		switch img := source.direct.(type) {
-		case *image.Gray:
-			if y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
-				return fmt.Errorf("%w: JPEG XR row coordinates", ErrInvalid)
-			}
-			srcRow := img.Pix[(y-img.Rect.Min.Y)*img.Stride : (y-img.Rect.Min.Y)*img.Stride+width]
-			dst0 := buf.channels[0][:width]
-			for x, v := range srcRow {
-				dst0[x] = imageByteToUnit[v]
-			}
-			return nil
-		case *image.RGBA:
-			if y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
-				return fmt.Errorf("%w: JPEG XR row coordinates", ErrInvalid)
-			}
-			srcRow := img.Pix[(y-img.Rect.Min.Y)*img.Stride : (y-img.Rect.Min.Y)*img.Stride+width*4]
-			dst0, dst1, dst2 := buf.channels[0][:width], buf.channels[1][:width], buf.channels[2][:width]
-			for x := range width {
-				off := x * 4
-				dst0[x] = imageByteToUnit[srcRow[off]]
-				dst1[x] = imageByteToUnit[srcRow[off+1]]
-				dst2[x] = imageByteToUnit[srcRow[off+2]]
-			}
-			return nil
-		case *image.NRGBA:
-			if y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
-				return fmt.Errorf("%w: JPEG XR row coordinates", ErrInvalid)
-			}
-			srcRow := img.Pix[(y-img.Rect.Min.Y)*img.Stride : (y-img.Rect.Min.Y)*img.Stride+width*4]
-			alphaRow := buf.alpha[:width]
-			if source.channels == 1 {
-				dst0 := buf.channels[0][:width]
-				for x := range width {
-					off := x * 4
-					dst0[x] = imageByteToUnit[srcRow[off]]
-					alphaRow[x] = imageByteToUnit[srcRow[off+3]]
-				}
-			} else {
-				dst0, dst1, dst2 := buf.channels[0][:width], buf.channels[1][:width], buf.channels[2][:width]
-				for x := range width {
-					off := x * 4
-					dst0[x] = imageByteToUnit[srcRow[off]]
-					dst1[x] = imageByteToUnit[srcRow[off+1]]
-					dst2[x] = imageByteToUnit[srcRow[off+2]]
-					alphaRow[x] = imageByteToUnit[srcRow[off+3]]
-				}
-			}
-			return nil
-		}
-	}
-	if source.alpha {
-		if err := source.readAlphaRow(y, buf.alpha); err != nil {
-			return err
-		}
-	}
-	premultiplied := source.premultiplied
-	for channel := range source.channels {
-		row := buf.channels[channel][:width]
-		component := source.components[channel]
-		info := component.Info()
-		subsampled := source.ycc && (info.XStep != 1 || info.YStep != 1 || info.Bounds != source.bounds)
-		preserveExtended := source.linear || info.Format != jxrgo.SampleUnsigned
-		if !subsampled && !preserveExtended && !premultiplied && !info.Inverted && (info.Precision == 8 || info.Precision == 16) {
-			if cap(buf.bits) < width {
-				buf.bits = make([]uint32, width)
-			}
-			bitsRow := buf.bits[:width]
-			if err := component.ReadRowBits(y, bitsRow); err != nil {
-				return jxrImageError(err)
-			}
-			if info.Precision == 8 {
-				for x, value := range bitsRow {
-					if value > 255 {
-						value = 255
-					}
-					row[x] = float64(value*257) / 65535
-				}
-			} else {
-				for x, value := range bitsRow {
-					if value > 65535 {
-						value = 65535
-					}
-					row[x] = float64(value) / 65535
-				}
-			}
-			continue
-		}
-		if subsampled {
-			for x := range width {
-				v, err := jxrSampleComponent(component, source.bounds.Min.X+x, y, source.bounds)
-				if err != nil {
-					return err
-				}
-				row[x] = v
-			}
-		} else if err := component.ReadRow(y, row); err != nil {
-			return jxrImageError(err)
-		}
-		if premultiplied {
-			alphaRow := buf.alpha[:width]
-			if preserveExtended {
-				for x, value := range row {
-					unpremultiplied, err := jxrUnpremultiply(value, alphaRow[x], true)
-					if err != nil {
-						return err
-					}
-					row[x] = unpremultiplied
-				}
-			} else {
-				for x, value := range row {
-					unpremultiplied, err := jxrUnpremultiply(value, alphaRow[x], false)
-					if err != nil {
-						return err
-					}
-					row[x] = math.Floor(colorClamp(unpremultiplied)*65535+0.5) / 65535
-				}
-			}
-		} else if preserveExtended {
-			for _, value := range row {
-				if !finite1(value) {
-					return fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
-				}
-			}
-		} else {
-			for x, value := range row {
-				if !finite1(value) {
-					return fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
-				}
-				row[x] = math.Floor(colorClamp(value)*65535+0.5) / 65535
-			}
-		}
-	}
-	if source.alpha && !source.linear {
-		alphaRow := buf.alpha[:width]
-		for x, value := range alphaRow {
-			alphaRow[x] = math.Floor(value*65535+0.5) / 65535
-		}
-	}
-	return nil
-}
-
 // jxrRowCacheBytes 计算单个JPEG XR两行滑动缓存所需字节数，供受控内存预算判定使用
 // 入参: source 只读JPEG XR视图, mode 采样模式
 // 返回: uint64 两行滑动缓存估算字节数
@@ -1087,86 +684,19 @@ func jxrRowCacheBytes(source *jxrImage, mode jxrSampleMode) uint64 {
 	return uint64(width) * (planes*8 + 4) * 2
 }
 
-// sample 优先从两行滑动缓存返回整行批量读取的结果，支持原生、设备域RGB及线性scRGB三种模式
-// 入参: source 只读JPEG XR视图, x, y 像素坐标, components 输出颜色分量缓冲区, mode 采样模式, key 线性读取配置键
-// 返回: float64 有限且归一化的透明度, error 取样或数值错误
-func (cache *jxrRowCache) sample(source *jxrImage, x, y int, components []float64, mode jxrSampleMode, key jxrLinearKey) (float64, error) {
-	needBytes := jxrRowCacheBytes(source, mode)
-	limit := uint64(jxrRowCacheMaxBytes)
-	if source.limits.MaxMemoryBytes > 0 && source.limits.MaxMemoryBytes < limit {
-		limit = source.limits.MaxMemoryBytes
-	}
-	if cache == nil || needBytes == 0 || needBytes > limit || x < source.bounds.Min.X || x >= source.bounds.Max.X || y < source.bounds.Min.Y || y >= source.bounds.Max.Y {
-		switch mode {
-		case jxrSampleLinear:
-			return source.sampleLinear(x, y, components, key)
-		case jxrSampleRGB:
-			return source.sampleRGB(x, y, components)
-		default:
-			return source.sample(x, y, components)
-		}
-	}
-	if cache.source != source || cache.mode != mode || mode == jxrSampleLinear && cache.key != key {
-		cache.source = source
-		cache.mode = mode
-		cache.key = key
-		cache.linearReader = nil
-		cache.rgbReader = nil
-		cache.valid = [2]bool{}
-	}
-	slot := y & 1
-	if !cache.valid[slot] || cache.ys[slot] != y {
-		switch mode {
-		case jxrSampleLinear:
-			if cache.linearReader == nil {
-				reader, err := source.getLinearReader(key)
-				if err != nil {
-					return 0, err
-				}
-				cache.linearReader = reader
-			}
-			if err := source.readRow4(cache.linearReader.ReadRow, y, &cache.rows[slot]); err != nil {
-				return 0, err
-			}
-		case jxrSampleRGB:
-			if cache.rgbReader == nil {
-				reader, err := source.getRGBReader()
-				if err != nil {
-					return 0, err
-				}
-				cache.rgbReader = reader
-			}
-			if err := source.readRow4(cache.rgbReader.ReadRow, y, &cache.rows[slot]); err != nil {
-				return 0, err
-			}
-		default:
-			if err := source.readRow(y, &cache.rows[slot]); err != nil {
-				return 0, err
-			}
-		}
-		cache.ys[slot] = y
-		cache.valid[slot] = true
-	}
-	col := x - source.bounds.Min.X
-	row := &cache.rows[slot]
-	if mode != jxrSampleNative {
-		at := col * 4
-		components[0], components[1], components[2] = row.rgba[at], row.rgba[at+1], row.rgba[at+2]
-		return row.rgba[at+3], nil
-	}
-	for channel := range source.channels {
-		components[channel] = row.channels[channel][col]
-	}
-	if !source.alpha {
-		return 1, nil
-	}
-	return row.alpha[col], nil
-}
-
-// jxrImageError 将独立编解码器错误映射到文档引擎分类，保留原始原因及取消错误
-// 入参: err 独立解码错误
+// jxrImageError 将底层JPEG XR编解码器错误映射到文档引擎分类，优先透传上下文取消及已有引擎哨兵并保留原始错误链
+// 入参: err 底层编解码错误
 // 返回: error 文档层错误
 func jxrImageError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrRestricted) {
+		return err
+	}
 	var category error
 	switch {
 	case errors.Is(err, jxrgo.ErrInvalid):
@@ -1175,6 +705,8 @@ func jxrImageError(err error) error {
 		category = ErrUnsupported
 	case errors.Is(err, jxrgo.ErrLimit):
 		category = ErrLimit
+	case errors.Is(err, jxrgo.ErrClosed):
+		category = ErrClosed
 	default:
 		return err
 	}
@@ -1310,49 +842,6 @@ func jxrDisplayConverter(ctx context.Context, info jxrgo.Info, cfg ImageConvertO
 		return nil, false, jxrImageError(err)
 	}
 	return conv, true, nil
-}
-
-// readAlphaRow 批量读取JPEG XR单行归一化透明度值，支持常规通道与子采样通道
-// 入参: y 目标显示行坐标, dst 长度至少为图像宽度的浮点切片
-// 返回: error 读取或非有限透明度错误
-func (source *jxrImage) readAlphaRow(y int, dst []float64) error {
-	width := source.bounds.Dx()
-	if !source.alpha {
-		for x := range width {
-			dst[x] = 1
-		}
-		return nil
-	}
-	if img, ok := source.direct.(*image.NRGBA); ok {
-		if y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
-			return fmt.Errorf("%w: JPEG XR row coordinates", ErrInvalid)
-		}
-		srcRow := img.Pix[(y-img.Rect.Min.Y)*img.Stride : (y-img.Rect.Min.Y)*img.Stride+width*4]
-		for x := range width {
-			dst[x] = imageByteToUnit[srcRow[x*4+3]]
-		}
-		return nil
-	}
-	alphaComp := source.components[source.channels]
-	alphaInfo := alphaComp.Info()
-	if source.ycc && (alphaInfo.XStep != 1 || alphaInfo.YStep != 1 || alphaInfo.Bounds != source.bounds) {
-		for x := range width {
-			v, err := jxrSampleComponent(alphaComp, source.bounds.Min.X+x, y, source.bounds)
-			if err != nil {
-				return err
-			}
-			dst[x] = v
-		}
-	} else if err := alphaComp.ReadRow(y, dst[:width]); err != nil {
-		return jxrImageError(err)
-	}
-	for x := range width {
-		if !finite1(dst[x]) {
-			return fmt.Errorf("%w: JPEG XR non-finite alpha", ErrUnsupported)
-		}
-		dst[x] = colorClamp(dst[x])
-	}
-	return nil
 }
 
 // jxrIntLCM 计算两个正整数的最小公倍数，用于对齐跨带分量采样边界
@@ -2368,9 +1857,6 @@ func recompressJXRLossless(ctx context.Context, data []byte, maxPixels uint64, p
 			flush()
 			return nil, nil
 		}
-		if errors.Is(err, jxrgo.ErrUnsupported) {
-			return nil, fmt.Errorf("%w: %v", ErrUnsupported, err)
-		}
 		return nil, jxrImageError(err)
 	}
 	flush()
@@ -2724,4 +2210,573 @@ func recompressImageLossy(ctx context.Context, media string, data []byte, maxPix
 		return nil, "", nil
 	}
 	return encoded, targetMedia, nil
+}
+
+// getLinearReader 线程安全地按参数键复用或懒创建JXRGo线性读取器
+// 入参: ctx 取消上下文, key 线性读取配置键
+// 返回: *jxrgo.LinearReader 只读并发安全的线性读取器, error 构建或取消错误
+func (source *jxrImage) getLinearReader(ctx context.Context, key jxrLinearKey) (*jxrgo.LinearReader, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if source.raster == nil {
+		return nil, fmt.Errorf("%w: JPEG XR linear reader requires native raster", ErrUnsupported)
+	}
+	source.readerMu.Lock()
+	defer source.readerMu.Unlock()
+	if reader := source.linearReaders[key]; reader != nil {
+		return reader, nil
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	opts := jxrgo.LinearOptions{
+		Filter:        jxrgo.ResampleBilinear,
+		ApplyCICP:     key.applyCICP,
+		ApplyICC:      key.applyICC,
+		Intent:        key.intent,
+		HDRPeakNits:   key.hdrPeakNits,
+		Unpremultiply: true,
+		Limits:        source.limits,
+	}
+	reader, err := source.raster.NewLinearReader(ctx, &opts)
+	if err != nil {
+		return nil, jxrImageError(err)
+	}
+	if source.linearReaders == nil {
+		source.linearReaders = make(map[jxrLinearKey]*jxrgo.LinearReader)
+	}
+	source.linearReaders[key] = reader
+	return reader, nil
+}
+
+// getRGBReader 线程安全地复用或懒创建JXRGo设备域非线性RGB读取器
+// 入参: ctx 取消上下文
+// 返回: *jxrgo.RGBReader 只读并发安全的设备RGB读取器, error 构建或取消错误
+func (source *jxrImage) getRGBReader(ctx context.Context) (*jxrgo.RGBReader, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if source.raster == nil {
+		return nil, fmt.Errorf("%w: JPEG XR RGB reader requires native raster", ErrUnsupported)
+	}
+	source.readerMu.Lock()
+	defer source.readerMu.Unlock()
+	if source.rgbReader != nil {
+		return source.rgbReader, nil
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	opts := jxrgo.RGBOptions{
+		Filter:          jxrgo.ResampleBilinear,
+		ApplyCICPMatrix: source.info.ColorEncoding != nil,
+		Unpremultiply:   true,
+		Limits:          source.limits,
+	}
+	reader, err := source.raster.NewRGBReader(ctx, &opts)
+	if err != nil {
+		return nil, jxrImageError(err)
+	}
+	source.rgbReader = reader
+	return reader, nil
+}
+
+// sampleRow4 复用对象池行缓冲经指定行读取函数提取单像素三通道与透明度
+// 入参: ctx 取消上下文, read 行读取回调, x, y 像素坐标, components 至少三通道输出缓冲
+// 返回: float64 有限且归一化的透明度, error 读取、取消或非有限数值错误
+func (source *jxrImage) sampleRow4(ctx context.Context, read func(context.Context, int, []float64) error, x, y int, components []float64) (float64, error) {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return 0, err
+	}
+	need := source.bounds.Dx() * 4
+	var holder *[]float64
+	if pooled, ok := source.rowPool.Get().(*[]float64); ok && pooled != nil && cap(*pooled) >= need {
+		holder = pooled
+		*holder = (*holder)[:need]
+	} else {
+		buf := make([]float64, need)
+		holder = &buf
+	}
+	row := *holder
+	err := read(ctx, y, row)
+	if err != nil {
+		source.rowPool.Put(holder)
+		return 0, jxrImageError(err)
+	}
+	at := (x - source.bounds.Min.X) * 4
+	r, g, b, alpha := row[at], row[at+1], row[at+2], row[at+3]
+	source.rowPool.Put(holder)
+	if !finite1(alpha) {
+		return 0, fmt.Errorf("%w: JPEG XR non-finite alpha", ErrUnsupported)
+	}
+	if !finite3(r, g, b) {
+		return 0, fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
+	}
+	components[0], components[1], components[2] = r, g, b
+	return colorClamp(alpha), nil
+}
+
+// sampleLinear 经缓存线性读取器按单行采样YCC或CICP线性scRGB颜色及透明度
+// 入参: ctx 取消上下文, x, y 像素位置, components 至少三通道颜色缓冲区, key 线性读取配置键
+// 返回: float64 有限且归一化的透明度, error 取样、取消或数值错误
+func (source *jxrImage) sampleLinear(ctx context.Context, x, y int, components []float64, key jxrLinearKey) (float64, error) {
+	reader, err := source.getLinearReader(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	return source.sampleRow4(ctx, reader.ReadRow, x, y, components)
+}
+
+// sampleRGB 经缓存设备RGB读取器按单行采样YCC解码后的非线性设备RGB颜色及透明度
+// 入参: ctx 取消上下文, x, y 像素位置, components 至少三通道颜色缓冲区
+// 返回: float64 有限且归一化的透明度, error 取样、取消或数值错误
+func (source *jxrImage) sampleRGB(ctx context.Context, x, y int, components []float64) (float64, error) {
+	reader, err := source.getRGBReader(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return source.sampleRow4(ctx, reader.ReadRow, x, y, components)
+}
+
+// readRow4 经四分量行读取器批量读取整行颜色与透明度并原地校验有限性及钳位透明度
+// 入参: ctx 取消上下文, read 行读取回调, y 图像行坐标, buf 可复用行缓冲
+// 返回: error 行读取、取消或非有限数值错误
+func (source *jxrImage) readRow4(ctx context.Context, read func(context.Context, int, []float64) error, y int, buf *jxrRowBuffer) error {
+	ctx = normalizeContext(ctx)
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	width := source.bounds.Dx()
+	need := width * 4
+	if cap(buf.rgba) < need {
+		buf.rgba = make([]float64, need)
+	} else {
+		buf.rgba = buf.rgba[:need]
+	}
+	if err := read(ctx, y, buf.rgba); err != nil {
+		return jxrImageError(err)
+	}
+	for x := range width {
+		at := x * 4
+		r, g, b, alpha := buf.rgba[at], buf.rgba[at+1], buf.rgba[at+2], buf.rgba[at+3]
+		if !finite1(alpha) {
+			return fmt.Errorf("%w: JPEG XR non-finite alpha", ErrUnsupported)
+		}
+		if !finite3(r, g, b) {
+			return fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
+		}
+		buf.rgba[at+3] = colorClamp(alpha)
+	}
+	return nil
+}
+
+// sample 忠实读取源空间原生分量并展开预乘，子采样YCC按源相位上采样，不套用ICC或显示颜色转换
+// 入参: ctx 取消上下文, x, y 像素位置, components 颜色分量缓冲区
+// 返回: float64 有限且归一化的透明度, error 取样、取消或数值错误
+func (source *jxrImage) sample(ctx context.Context, x, y int, components []float64) (float64, error) {
+	if err := checkContext(ctx); err != nil {
+		return 0, err
+	}
+	if source.direct != nil {
+		switch img := source.direct.(type) {
+		case *image.Gray:
+			if x < img.Rect.Min.X || x >= img.Rect.Max.X || y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
+				return 0, fmt.Errorf("%w: JPEG XR sample coordinates", ErrInvalid)
+			}
+			components[0] = imageByteToUnit[img.Pix[(y-img.Rect.Min.Y)*img.Stride+(x-img.Rect.Min.X)]]
+			return 1, nil
+		case *image.RGBA:
+			if x < img.Rect.Min.X || x >= img.Rect.Max.X || y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
+				return 0, fmt.Errorf("%w: JPEG XR sample coordinates", ErrInvalid)
+			}
+			off := (y-img.Rect.Min.Y)*img.Stride + (x-img.Rect.Min.X)*4
+			components[0] = imageByteToUnit[img.Pix[off]]
+			components[1] = imageByteToUnit[img.Pix[off+1]]
+			components[2] = imageByteToUnit[img.Pix[off+2]]
+			return 1, nil
+		case *image.NRGBA:
+			if x < img.Rect.Min.X || x >= img.Rect.Max.X || y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
+				return 0, fmt.Errorf("%w: JPEG XR sample coordinates", ErrInvalid)
+			}
+			off := (y-img.Rect.Min.Y)*img.Stride + (x-img.Rect.Min.X)*4
+			if source.channels == 1 {
+				components[0] = imageByteToUnit[img.Pix[off]]
+			} else {
+				components[0] = imageByteToUnit[img.Pix[off]]
+				components[1] = imageByteToUnit[img.Pix[off+1]]
+				components[2] = imageByteToUnit[img.Pix[off+2]]
+			}
+			return imageByteToUnit[img.Pix[off+3]], nil
+		}
+	}
+	alpha := 1.0
+	if source.alpha {
+		var value float64
+		var err error
+		if source.ycc {
+			value, err = jxrSampleComponent(source.components[source.channels], x, y, source.bounds)
+		} else {
+			value, err = source.components[source.channels].Sample(x, y)
+			if err != nil {
+				err = jxrImageError(err)
+			}
+		}
+		if err != nil {
+			return 0, err
+		}
+		if !finite1(value) {
+			return 0, fmt.Errorf("%w: JPEG XR non-finite alpha", ErrUnsupported)
+		}
+		alpha = colorClamp(value)
+	}
+	premultiplied := source.premultiplied
+	if !premultiplied && source.linear && !source.ycc {
+		for channel := range source.channels {
+			value, err := source.components[channel].Sample(x, y)
+			if err != nil {
+				return 0, jxrImageError(err)
+			}
+			if !finite1(value) {
+				return 0, fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
+			}
+			components[channel] = value
+		}
+		return alpha, nil
+	}
+	for channel := range source.channels {
+		comp := source.components[channel]
+		var value float64
+		var err error
+		if source.ycc {
+			value, err = jxrSampleComponent(comp, x, y, source.bounds)
+		} else {
+			value, err = comp.Sample(x, y)
+			if err != nil {
+				err = jxrImageError(err)
+			}
+		}
+		if err != nil {
+			return 0, err
+		}
+		preserveExtended := source.linear || comp.Info().Format != jxrgo.SampleUnsigned
+		if premultiplied {
+			value, err = jxrUnpremultiply(value, alpha, preserveExtended)
+			if err != nil {
+				return 0, err
+			}
+		} else if !finite1(value) {
+			return 0, fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
+		}
+		if !preserveExtended {
+			value = math.Floor(colorClamp(value)*65535+0.5) / 65535
+		}
+		components[channel] = value
+	}
+	if !source.linear {
+		alpha = math.Floor(alpha*65535+0.5) / 65535
+	}
+	return alpha, nil
+}
+
+// readRow 批量读取整行原生分量并执行非预乘展开与十六位舍入，结果与逐像素sample一致
+// 入参: ctx 取消上下文, y 图像行坐标, buf 调用方独占的可复用行缓冲
+// 返回: error 行读取、取消或非有限颜色及透明度错误
+func (source *jxrImage) readRow(ctx context.Context, y int, buf *jxrRowBuffer) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	width := source.bounds.Dx()
+	for channel := range source.channels {
+		if cap(buf.channels[channel]) < width {
+			buf.channels[channel] = make([]float64, width)
+		} else {
+			buf.channels[channel] = buf.channels[channel][:width]
+		}
+	}
+	if source.alpha {
+		if cap(buf.alpha) < width {
+			buf.alpha = make([]float64, width)
+		} else {
+			buf.alpha = buf.alpha[:width]
+		}
+	}
+	if source.direct != nil {
+		switch img := source.direct.(type) {
+		case *image.Gray:
+			if y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
+				return fmt.Errorf("%w: JPEG XR row coordinates", ErrInvalid)
+			}
+			srcRow := img.Pix[(y-img.Rect.Min.Y)*img.Stride : (y-img.Rect.Min.Y)*img.Stride+width]
+			dst0 := buf.channels[0][:width]
+			for x, v := range srcRow {
+				dst0[x] = imageByteToUnit[v]
+			}
+			return nil
+		case *image.RGBA:
+			if y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
+				return fmt.Errorf("%w: JPEG XR row coordinates", ErrInvalid)
+			}
+			srcRow := img.Pix[(y-img.Rect.Min.Y)*img.Stride : (y-img.Rect.Min.Y)*img.Stride+width*4]
+			dst0, dst1, dst2 := buf.channels[0][:width], buf.channels[1][:width], buf.channels[2][:width]
+			for x := range width {
+				off := x * 4
+				dst0[x] = imageByteToUnit[srcRow[off]]
+				dst1[x] = imageByteToUnit[srcRow[off+1]]
+				dst2[x] = imageByteToUnit[srcRow[off+2]]
+			}
+			return nil
+		case *image.NRGBA:
+			if y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
+				return fmt.Errorf("%w: JPEG XR row coordinates", ErrInvalid)
+			}
+			srcRow := img.Pix[(y-img.Rect.Min.Y)*img.Stride : (y-img.Rect.Min.Y)*img.Stride+width*4]
+			alphaRow := buf.alpha[:width]
+			if source.channels == 1 {
+				dst0 := buf.channels[0][:width]
+				for x := range width {
+					off := x * 4
+					dst0[x] = imageByteToUnit[srcRow[off]]
+					alphaRow[x] = imageByteToUnit[srcRow[off+3]]
+				}
+			} else {
+				dst0, dst1, dst2 := buf.channels[0][:width], buf.channels[1][:width], buf.channels[2][:width]
+				for x := range width {
+					off := x * 4
+					dst0[x] = imageByteToUnit[srcRow[off]]
+					dst1[x] = imageByteToUnit[srcRow[off+1]]
+					dst2[x] = imageByteToUnit[srcRow[off+2]]
+					alphaRow[x] = imageByteToUnit[srcRow[off+3]]
+				}
+			}
+			return nil
+		}
+	}
+	if source.alpha {
+		if err := source.readAlphaRow(y, buf.alpha); err != nil {
+			return err
+		}
+	}
+	premultiplied := source.premultiplied
+	for channel := range source.channels {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		row := buf.channels[channel][:width]
+		component := source.components[channel]
+		info := component.Info()
+		subsampled := source.ycc && (info.XStep != 1 || info.YStep != 1 || info.Bounds != source.bounds)
+		preserveExtended := source.linear || info.Format != jxrgo.SampleUnsigned
+		if !subsampled && !preserveExtended && !premultiplied && !info.Inverted && (info.Precision == 8 || info.Precision == 16) {
+			if cap(buf.bits) < width {
+				buf.bits = make([]uint32, width)
+			}
+			bitsRow := buf.bits[:width]
+			if err := component.ReadRowBits(y, bitsRow); err != nil {
+				return jxrImageError(err)
+			}
+			if info.Precision == 8 {
+				for x, value := range bitsRow {
+					if value > 255 {
+						value = 255
+					}
+					row[x] = float64(value*257) / 65535
+				}
+			} else {
+				for x, value := range bitsRow {
+					if value > 65535 {
+						value = 65535
+					}
+					row[x] = float64(value) / 65535
+				}
+			}
+			continue
+		}
+		if subsampled {
+			for x := range width {
+				v, err := jxrSampleComponent(component, source.bounds.Min.X+x, y, source.bounds)
+				if err != nil {
+					return err
+				}
+				row[x] = v
+			}
+		} else if err := component.ReadRow(y, row); err != nil {
+			return jxrImageError(err)
+		}
+		if premultiplied {
+			alphaRow := buf.alpha[:width]
+			if preserveExtended {
+				for x, value := range row {
+					unpremultiplied, err := jxrUnpremultiply(value, alphaRow[x], true)
+					if err != nil {
+						return err
+					}
+					row[x] = unpremultiplied
+				}
+			} else {
+				for x, value := range row {
+					unpremultiplied, err := jxrUnpremultiply(value, alphaRow[x], false)
+					if err != nil {
+						return err
+					}
+					row[x] = math.Floor(colorClamp(unpremultiplied)*65535+0.5) / 65535
+				}
+			}
+		} else if preserveExtended {
+			for _, value := range row {
+				if !finite1(value) {
+					return fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
+				}
+			}
+		} else {
+			for x, value := range row {
+				if !finite1(value) {
+					return fmt.Errorf("%w: JPEG XR non-finite color", ErrUnsupported)
+				}
+				row[x] = math.Floor(colorClamp(value)*65535+0.5) / 65535
+			}
+		}
+	}
+	if source.alpha && !source.linear {
+		alphaRow := buf.alpha[:width]
+		for x, value := range alphaRow {
+			alphaRow[x] = math.Floor(value*65535+0.5) / 65535
+		}
+	}
+	return nil
+}
+
+// sample 优先从两行滑动缓存返回整行批量读取的结果，支持原生、设备域RGB及线性scRGB三种模式
+// 入参: ctx 取消上下文, source 只读JPEG XR视图, x, y 像素坐标, components 输出颜色分量缓冲区, mode 采样模式, key 线性读取配置键
+// 返回: float64 有限且归一化的透明度, error 取样、取消或数值错误
+func (cache *jxrRowCache) sample(ctx context.Context, source *jxrImage, x, y int, components []float64, mode jxrSampleMode, key jxrLinearKey) (float64, error) {
+	if cache != nil && cache.ctx != nil {
+		ctx = cache.ctx
+	}
+	needBytes := jxrRowCacheBytes(source, mode)
+	limit := uint64(jxrRowCacheMaxBytes)
+	if source.limits.MaxMemoryBytes > 0 && source.limits.MaxMemoryBytes < limit {
+		limit = source.limits.MaxMemoryBytes
+	}
+	if cache == nil || needBytes == 0 || needBytes > limit || x < source.bounds.Min.X || x >= source.bounds.Max.X || y < source.bounds.Min.Y || y >= source.bounds.Max.Y {
+		switch mode {
+		case jxrSampleLinear:
+			return source.sampleLinear(ctx, x, y, components, key)
+		case jxrSampleRGB:
+			return source.sampleRGB(ctx, x, y, components)
+		default:
+			return source.sample(ctx, x, y, components)
+		}
+	}
+	if cache.source != source || cache.mode != mode || mode == jxrSampleLinear && cache.key != key {
+		cache.source = source
+		cache.mode = mode
+		cache.key = key
+		cache.linearReader = nil
+		cache.rgbReader = nil
+		cache.valid = [2]bool{}
+	}
+	slot := y & 1
+	if !cache.valid[slot] || cache.ys[slot] != y {
+		if err := checkContext(ctx); err != nil {
+			return 0, err
+		}
+		switch mode {
+		case jxrSampleLinear:
+			if cache.linearReader == nil {
+				reader, err := source.getLinearReader(ctx, key)
+				if err != nil {
+					return 0, err
+				}
+				cache.linearReader = reader
+			}
+			if err := source.readRow4(ctx, cache.linearReader.ReadRow, y, &cache.rows[slot]); err != nil {
+				return 0, err
+			}
+		case jxrSampleRGB:
+			if cache.rgbReader == nil {
+				reader, err := source.getRGBReader(ctx)
+				if err != nil {
+					return 0, err
+				}
+				cache.rgbReader = reader
+			}
+			if err := source.readRow4(ctx, cache.rgbReader.ReadRow, y, &cache.rows[slot]); err != nil {
+				return 0, err
+			}
+		default:
+			if err := source.readRow(ctx, y, &cache.rows[slot]); err != nil {
+				return 0, err
+			}
+		}
+		cache.ys[slot] = y
+		cache.valid[slot] = true
+	} else if contextHasCancel(ctx) {
+		cache.ctxTick++
+		if cache.ctxTick == 0 {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+		}
+	}
+	col := x - source.bounds.Min.X
+	row := &cache.rows[slot]
+	if mode != jxrSampleNative {
+		at := col * 4
+		components[0], components[1], components[2] = row.rgba[at], row.rgba[at+1], row.rgba[at+2]
+		return row.rgba[at+3], nil
+	}
+	for channel := range source.channels {
+		components[channel] = row.channels[channel][col]
+	}
+	if !source.alpha {
+		return 1, nil
+	}
+	return row.alpha[col], nil
+}
+
+// readAlphaRow 批量读取JPEG XR单行归一化透明度值，支持常规通道与子采样通道
+// 入参: y 目标显示行坐标, dst 长度至少为图像宽度的浮点切片
+// 返回: error 读取或非有限透明度错误
+func (source *jxrImage) readAlphaRow(y int, dst []float64) error {
+	width := source.bounds.Dx()
+	if !source.alpha {
+		for x := range width {
+			dst[x] = 1
+		}
+		return nil
+	}
+	if img, ok := source.direct.(*image.NRGBA); ok {
+		if y < img.Rect.Min.Y || y >= img.Rect.Max.Y {
+			return fmt.Errorf("%w: JPEG XR row coordinates", ErrInvalid)
+		}
+		srcRow := img.Pix[(y-img.Rect.Min.Y)*img.Stride : (y-img.Rect.Min.Y)*img.Stride+width*4]
+		for x := range width {
+			dst[x] = imageByteToUnit[srcRow[x*4+3]]
+		}
+		return nil
+	}
+	alphaComp := source.components[source.channels]
+	alphaInfo := alphaComp.Info()
+	if source.ycc && (alphaInfo.XStep != 1 || alphaInfo.YStep != 1 || alphaInfo.Bounds != source.bounds) {
+		for x := range width {
+			v, err := jxrSampleComponent(alphaComp, source.bounds.Min.X+x, y, source.bounds)
+			if err != nil {
+				return err
+			}
+			dst[x] = v
+		}
+	} else if err := alphaComp.ReadRow(y, dst[:width]); err != nil {
+		return jxrImageError(err)
+	}
+	for x := range width {
+		if !finite1(dst[x]) {
+			return fmt.Errorf("%w: JPEG XR non-finite alpha", ErrUnsupported)
+		}
+		dst[x] = colorClamp(dst[x])
+	}
+	return nil
 }

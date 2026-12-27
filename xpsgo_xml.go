@@ -942,285 +942,6 @@ type canonicalWriter struct {
 	nodes         int
 }
 
-// Write 在扩展属性转义缓冲区前检查剩余字节与取消状态
-// 入参: data 转义片段
-// 返回: int 已写入字节数, error 资源或取消错误
-func (b *xmlRewriteBuffer) Write(data []byte) (int, error) {
-	if err := checkContext(b.context); err != nil {
-		return 0, err
-	}
-	if int64(len(data)) > b.maximum-int64(b.Len()) {
-		return 0, fmt.Errorf("%w: XML attribute escape byte budget", ErrLimit)
-	}
-	if len(data) > b.Available() {
-		capacity := int(b.maximum)
-		if int64(b.Cap()) <= b.maximum/2 {
-			capacity = max(b.Len()+len(data), b.Cap()*2)
-		}
-		buffer := make([]byte, b.Len(), capacity)
-		copy(buffer, b.Bytes())
-		b.Buffer = *bytes.NewBuffer(buffer)
-	}
-	return b.Buffer.Write(data)
-}
-
-// Read 为标准库XML解码器提供批量字节读取能力，彻底消除逐字节虚函数调用与上下文检查
-// 入参: output 接收缓冲
-// 返回: int 已读字节数, error 输入、编码或结束信息
-func (s *xmlTokenInput) Read(output []byte) (int, error) {
-	if len(output) == 0 {
-		return 0, nil
-	}
-	if r, ok := s.reader.(io.Reader); ok {
-		n, err := r.Read(output)
-		if n > 0 && s.data == nil {
-			s.buffer = append(s.buffer, output[:n]...)
-		}
-		return n, err
-	}
-	for index := range output {
-		value, err := s.ReadByte()
-		if err != nil {
-			return index, err
-		}
-		output[index] = value
-	}
-	return len(output), nil
-}
-
-// ReadByte 保存前向词元的原始字节，完整字节输入不额外复制
-// 返回: byte UTF-8字节, error 输入或结束信息
-func (s *xmlTokenInput) ReadByte() (byte, error) {
-	value, err := s.reader.ReadByte()
-	if err == nil && s.data == nil {
-		s.buffer = append(s.buffer, value)
-	}
-	return value, err
-}
-
-// Read 批量校验并输出UTF-8字节块，在纯ASCII与多字节UTF-8路径下绕过逐字节包装
-// 入参: output 接收缓冲
-// 返回: int 已写入字节数, error 输入、编码、预算、取消或结束信息
-func (s *xmlUTF8Stream) Read(output []byte) (int, error) {
-	if len(output) == 0 {
-		return 0, nil
-	}
-	if err := checkContext(s.context); err != nil {
-		return 0, err
-	}
-	written := 0
-	for s.position < s.count && written < len(output) {
-		output[written] = s.pending[s.position]
-		s.position++
-		written++
-	}
-	if written == len(output) {
-		return written, nil
-	}
-	if s.encoding == "utf-8" {
-		rem := len(output) - written
-		avail := s.reader.Buffered()
-		if avail == 0 {
-			if _, err := s.reader.Peek(1); err != nil && err != io.EOF {
-				return written, err
-			}
-			avail = s.reader.Buffered()
-		}
-		if avail > 0 {
-			take := min(rem, avail)
-			if int64(take) > s.limit-s.consumed {
-				take = int(s.limit - s.consumed)
-				if take <= 0 {
-					if written > 0 {
-						return written, nil
-					}
-					return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-				}
-			}
-			peeked, _ := s.reader.Peek(take)
-			validLen := 0
-			for validLen+8 <= len(peeked) {
-				w := binary.LittleEndian.Uint64(peeked[validLen:])
-				if mask := (w | (w - xmlSWARLo20)) & xmlSWARHi80; mask == 0 {
-					validLen += 8
-					continue
-				} else {
-					validLen += bits.TrailingZeros64(mask) >> 3
-				}
-				b := peeked[validLen]
-				if b < utf8.RuneSelf {
-					if b != '\t' && b != '\r' && b != '\n' {
-						if validLen > 0 {
-							copy(output[written:], peeked[:validLen])
-							_, _ = s.reader.Discard(validLen)
-							s.consumed += int64(validLen)
-							return written + validLen, nil
-						}
-						if written > 0 {
-							return written, nil
-						}
-						return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, b)
-					}
-					validLen++
-					continue
-				}
-				if !utf8.FullRune(peeked[validLen:]) {
-					break
-				}
-				c, size := utf8.DecodeRune(peeked[validLen:])
-				if c == utf8.RuneError && size == 1 {
-					if validLen > 0 {
-						copy(output[written:], peeked[:validLen])
-						_, _ = s.reader.Discard(validLen)
-						s.consumed += int64(validLen)
-						return written + validLen, nil
-					}
-					if written > 0 {
-						return written, nil
-					}
-					return 0, fmt.Errorf("%w: invalid UTF-8", ErrInvalid)
-				}
-				if c == 0xfffe || c == 0xffff {
-					if validLen > 0 {
-						copy(output[written:], peeked[:validLen])
-						_, _ = s.reader.Discard(validLen)
-						s.consumed += int64(validLen)
-						return written + validLen, nil
-					}
-					if written > 0 {
-						return written, nil
-					}
-					return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, c)
-				}
-				validLen += size
-			}
-			for validLen < len(peeked) {
-				b := peeked[validLen]
-				if b < utf8.RuneSelf {
-					if b < 0x20 && b != '\t' && b != '\r' && b != '\n' {
-						if validLen > 0 {
-							copy(output[written:], peeked[:validLen])
-							_, _ = s.reader.Discard(validLen)
-							s.consumed += int64(validLen)
-							return written + validLen, nil
-						}
-						if written > 0 {
-							return written, nil
-						}
-						return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, b)
-					}
-					validLen++
-					continue
-				}
-				if !utf8.FullRune(peeked[validLen:]) {
-					break
-				}
-				c, size := utf8.DecodeRune(peeked[validLen:])
-				if c == utf8.RuneError && size == 1 {
-					if validLen > 0 {
-						copy(output[written:], peeked[:validLen])
-						_, _ = s.reader.Discard(validLen)
-						s.consumed += int64(validLen)
-						return written + validLen, nil
-					}
-					if written > 0 {
-						return written, nil
-					}
-					return 0, fmt.Errorf("%w: invalid UTF-8", ErrInvalid)
-				}
-				if c == 0xfffe || c == 0xffff {
-					if validLen > 0 {
-						copy(output[written:], peeked[:validLen])
-						_, _ = s.reader.Discard(validLen)
-						s.consumed += int64(validLen)
-						return written + validLen, nil
-					}
-					if written > 0 {
-						return written, nil
-					}
-					return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, c)
-				}
-				validLen += size
-			}
-			if validLen > 0 {
-				copy(output[written:], peeked[:validLen])
-				_, _ = s.reader.Discard(validLen)
-				s.consumed += int64(validLen)
-				return written + validLen, nil
-			}
-		}
-	}
-	for written < len(output) {
-		if written&4095 == 0 {
-			if err := checkContext(s.context); err != nil {
-				return written, err
-			}
-		}
-		if s.position == s.count {
-			character, err := s.readRune()
-			if err != nil {
-				if written > 0 && err == io.EOF {
-					return written, nil
-				}
-				return written, err
-			}
-			if character < 0x20 && character != '\t' && character != '\r' && character != '\n' || character == 0xfffe || character == 0xffff {
-				return written, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, character)
-			}
-			s.position, s.count = 0, utf8.EncodeRune(s.pending[:], character)
-		}
-		for s.position < s.count && written < len(output) {
-			output[written] = s.pending[s.position]
-			s.position++
-			written++
-		}
-	}
-	return written, nil
-}
-
-// ReadByte 转换一个完整Unicode字符后逐字节输出UTF-8，拒绝非法编码和XML禁止字符
-// 返回: byte 已校验UTF-8字节, error 输入、编码、预算、取消或结束信息
-func (s *xmlUTF8Stream) ReadByte() (byte, error) {
-	if s.consumed&4095 == 0 {
-		if err := checkContext(s.context); err != nil {
-			return 0, err
-		}
-	}
-	if s.position == s.count {
-		if s.encoding == "utf-8" {
-			value, err := s.reader.ReadByte()
-			if err != nil {
-				return 0, err
-			}
-			s.consumed++
-			if s.consumed > s.limit {
-				return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-			}
-			if value < utf8.RuneSelf {
-				if value < 0x20 && value != '\t' && value != '\r' && value != '\n' {
-					return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, value)
-				}
-				return value, nil
-			}
-			if err := s.reader.UnreadByte(); err != nil {
-				return 0, err
-			}
-			s.consumed--
-		}
-		character, err := s.readRune()
-		if err != nil {
-			return 0, err
-		}
-		if character < 0x20 && character != '\t' && character != '\r' && character != '\n' || character == 0xfffe || character == 0xffff {
-			return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, character)
-		}
-		s.position, s.count = 0, utf8.EncodeRune(s.pending[:], character)
-	}
-	value := s.pending[s.position]
-	s.position++
-	return value, nil
-}
-
 // decodeXML 解析UTF编码的XML并限制深度与节点数量
 // 入参: data XML数据, limits 资源上限
 // 返回: *xmlElement 根元素, error 错误信息
@@ -3014,25 +2735,6 @@ func normalizeXMLStart(data []byte) ([]byte, error) {
 	return nil, fmt.Errorf("%w: incomplete start tag", ErrInvalid)
 }
 
-// attribute 查找未限定命名空间的属性
-// 入参: name 属性名称
-// 返回: string 属性值, bool 是否存在
-func (e *xmlElement) attribute(name string) (string, bool) {
-	return e.attributeNS("", name)
-}
-
-// attributeNS 按展开名称查找属性
-// 入参: namespace 命名空间, name 属性名称
-// 返回: string 属性值, bool 是否存在
-func (e *xmlElement) attributeNS(namespace, name string) (string, bool) {
-	for _, attr := range e.Attr {
-		if attr.Name.Space == namespace && attr.Name.Local == name {
-			return attr.Value, true
-		}
-	}
-	return "", false
-}
-
 // xmlUTF8 将XML的UTF-16编码转换为UTF-8并检查字符序列
 // 入参: data XML数据
 // 返回: []byte UTF-8数据, error 错误信息
@@ -3772,48 +3474,6 @@ func decodeXMLContent(data []byte, limits Limits, ctx context.Context) (*xmlElem
 	return root, r, nil
 }
 
-// visit 记录子元素与文本、注释、处理指令的原始顺序，不保存XML声明或输入缓冲的共享视图
-// 入参: token 已校验词元, node 当前词元所属元素
-// 返回: error 复杂度或取消错误
-func (r *xmlContentReader) visit(token xml.Token, node *xmlElement) error {
-	if err := checkContext(r.context); err != nil {
-		return err
-	}
-	if _, end := token.(xml.EndElement); !end {
-		r.count++
-		if r.count > r.limit {
-			return fmt.Errorf("%w: ordered XML token count", ErrLimit)
-		}
-	}
-	switch token := token.(type) {
-	case xml.StartElement:
-		if len(r.stack) != 0 {
-			parent := r.stack[len(r.stack)-1]
-			r.nodes[parent] = append(r.nodes[parent], xmlContent{element: node})
-		}
-		r.nodes[node] = nil
-		r.stack = append(r.stack, node)
-	case xml.EndElement:
-		r.stack = r.stack[:len(r.stack)-1]
-	case xml.ProcInst:
-		if token.Target == "xml" {
-			return nil
-		}
-		r.append(node, xml.CopyToken(token))
-	case xml.CharData, xml.Comment:
-		r.append(node, xml.CopyToken(token))
-	}
-	return nil
-}
-
-// append 将非元素词元加入所属元素的内容列表，忽略根外词元并保持相对位置
-// 入参: node 所属元素，根外词元为nil, token 独立词元
-func (r *xmlContentReader) append(node *xmlElement, token xml.Token) {
-	if node != nil {
-		r.nodes[node] = append(r.nodes[node], xmlContent{token: token})
-	}
-}
-
 // rewriteXMLAttributes 在可选命名空间白名单与词元作用域过滤下定点改写XML属性，跳过被忽略或保留扩展子树并保留原编码
 // 入参: original 原始XML, limits 资源上限, ctx 取消Context, namespaces 允许的原URI到目标URI映射, filter 可选词元级跳过回调, rewrite 属性改写回调
 // 返回: []byte 原编码XML, bool 是否实际修改, error XML、绑定、作用域、资源或取消错误
@@ -4146,101 +3806,6 @@ func validateUTF8XMLBytes(data []byte) error {
 	return nil
 }
 
-// span 返回当前词元已经确认的UTF-8原文，仅供同步校验使用
-// 入参: start, end 解码器确认的字节范围
-// 返回: []byte 原始词元
-func (s *xmlTokenInput) span(start, end int64) []byte {
-	if s.data != nil {
-		return s.data[start:end]
-	}
-	return s.buffer[start-s.base : end-s.base]
-}
-
-// discard 丢弃已经提交的词元原文，保留解码器预读并待下次使用的字节
-// 入参: end 已经提交的UTF-8范围末尾
-func (s *xmlTokenInput) discard(end int64) {
-	if s.data != nil {
-		return
-	}
-	offset := int(end - s.base)
-	if offset >= len(s.buffer) {
-		s.buffer = s.buffer[:0]
-		s.base = end
-		return
-	}
-	remaining := copy(s.buffer, s.buffer[offset:])
-	s.buffer = s.buffer[:remaining]
-	s.base = end
-}
-
-// readRune 读取原编码中的完整字符，不把分片结束处的半个字符当作替代字符
-// 返回: rune Unicode字符, error 输入、代理对、编码、预算或结束信息
-func (s *xmlUTF8Stream) readRune() (rune, error) {
-	if s.encoding == "utf-8" {
-		character, count, err := s.reader.ReadRune()
-		s.consumed += int64(count)
-		if s.consumed > s.limit {
-			return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-		}
-		if err != nil {
-			return 0, err
-		}
-		if character == utf8.RuneError && count == 1 {
-			return 0, fmt.Errorf("%w: invalid UTF-8", ErrInvalid)
-		}
-		return character, nil
-	}
-	first, err := s.readUnit()
-	if err != nil {
-		return 0, err
-	}
-	if first >= 0xdc00 && first <= 0xdfff {
-		return 0, fmt.Errorf("%w: unmatched UTF-16 low surrogate", ErrInvalid)
-	}
-	if first < 0xd800 || first > 0xdbff {
-		return rune(first), nil
-	}
-	second, err := s.readUnit()
-	if err != nil {
-		if errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return 0, err
-		}
-		return 0, fmt.Errorf("%w: UTF-16 surrogate pair: %w", ErrInvalid, err)
-	}
-	if second < 0xdc00 || second > 0xdfff {
-		return 0, fmt.Errorf("%w: invalid UTF-16 surrogate pair", ErrInvalid)
-	}
-	return utf16.DecodeRune(rune(first), rune(second)), nil
-}
-
-// readUnit 读取一个原始UTF-16编码单元并检查实际输入预算
-// 返回: uint16 编码单元, error 输入、截断、预算或结束信息
-func (s *xmlUTF8Stream) readUnit() (uint16, error) {
-	b0, err := s.reader.ReadByte()
-	if err != nil {
-		return 0, err
-	}
-	s.consumed++
-	if s.consumed > s.limit {
-		return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-	}
-	b1, err := s.reader.ReadByte()
-	if err != nil {
-		if err == io.EOF {
-			return 0, io.ErrUnexpectedEOF
-		}
-		return 0, err
-	}
-	s.consumed++
-	if s.consumed > s.limit {
-		return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-	}
-	if s.encoding == "utf-16le" {
-		return uint16(b0) | uint16(b1)<<8, nil
-	}
-	return uint16(b0)<<8 | uint16(b1), nil
-}
-
 // preprocessXMLContext 在兼容性处理步骤检查取消信号，无MCE且命名空间全部受理解时原树零克隆直返
 // 入参: root 原始元素树, understood 明确理解的命名空间, ctx 取消Context
 // 返回: *xmlElement 唯一过滤根元素, error 兼容性或取消错误
@@ -4296,258 +3861,6 @@ func preprocessXMLContentContext(data []byte, understood []string, limits Limits
 	return fragment.elements[0], content.nodes, nil
 }
 
-// element 处理单个元素并移除不参与消费的包装
-// 入参: node 当前元素, inherited 祖先兼容性作用域
-// 返回: compatibilityFragment 过滤后的片段, error 错误信息
-func (p *compatibilityProcessor) element(node *xmlElement, inherited compatibilityScope) (compatibilityFragment, error) {
-	if err := checkContext(p.context); err != nil {
-		return compatibilityFragment{}, err
-	}
-	if node == nil {
-		return compatibilityFragment{}, fmt.Errorf("%w: nil XML element", ErrInvalid)
-	}
-	scope, err := p.rulesChecked(node, inherited, !p.ignorePreservation)
-	if err != nil {
-		return compatibilityFragment{}, err
-	}
-	if !p.understood[node.Name.Space] {
-		if !scope.ignorable[node.Name.Space] {
-			return compatibilityFragment{}, fmt.Errorf("%w: element namespace %q", ErrUnsupported, node.Name.Space)
-		}
-		if scope.processes(node.Name) {
-			if p.ignorePreservation {
-				if value, ok := node.attributeNS(mcNamespace, "MustUnderstand"); ok {
-					if err := p.checkMustUnderstand(node, value); err != nil {
-						return compatibilityFragment{}, err
-					}
-				}
-			}
-			if err := compatibilityNoXMLContext(node); err != nil {
-				return compatibilityFragment{}, err
-			}
-			if err := p.validateAttributes(node, scope, false); err != nil {
-				return compatibilityFragment{}, err
-			}
-			return p.contents(node, scope)
-		}
-		if !p.ignorePreservation && scope.preservesElement(node.Name) {
-			preserved, err := p.preserveElement(node, scope)
-			if err != nil {
-				return compatibilityFragment{}, err
-			}
-			result := compatibilityFragment{preserved: []*xmlElement{preserved}}
-			if p.content != nil && p.includePreserved {
-				result.ordered = []xmlContent{{element: preserved}}
-			}
-			return result, nil
-		}
-		return compatibilityFragment{}, nil
-	}
-	if p.ignorePreservation {
-		if value, ok := node.attributeNS(mcNamespace, "MustUnderstand"); ok {
-			if err := p.checkMustUnderstand(node, value); err != nil {
-				return compatibilityFragment{}, err
-			}
-		}
-	}
-	if node.Name.Space == mcNamespace {
-		if node.Name.Local != "AlternateContent" {
-			return compatibilityFragment{}, fmt.Errorf("%w: unexpected MCE element %s", ErrInvalid, node.Name.Local)
-		}
-		return p.alternate(node, scope)
-	}
-	attrs, preservedAttrs, err := p.attributesWithPreserved(node, scope)
-	if err != nil {
-		return compatibilityFragment{}, err
-	}
-	if len(node.PreservedAttributes) != 0 {
-		mergedAttrs := make([]xml.Attr, 0, len(node.PreservedAttributes)+len(preservedAttrs))
-		mergedAttrs = append(mergedAttrs, node.PreservedAttributes...)
-		mergedAttrs = append(mergedAttrs, preservedAttrs...)
-		preservedAttrs = mergedAttrs
-	}
-	content, err := p.contents(node, scope)
-	if err != nil {
-		return compatibilityFragment{}, err
-	}
-	var preservedElements []*xmlElement
-	if len(node.PreservedElements) != 0 || len(content.preserved) != 0 {
-		preservedElements = make([]*xmlElement, 0, len(node.PreservedElements)+len(content.preserved))
-		for _, item := range node.PreservedElements {
-			clonedItem, err := cloneXMLElement(item, p.context)
-			if err != nil {
-				return compatibilityFragment{}, err
-			}
-			preservedElements = append(preservedElements, clonedItem)
-		}
-		preservedElements = append(preservedElements, content.preserved...)
-	}
-	cloned := &xmlElement{
-		Name:                node.Name,
-		Attr:                attrs,
-		Children:            content.elements,
-		Text:                content.text,
-		Namespaces:          p.namespaceScope(node),
-		PreservedElements:   preservedElements,
-		PreservedAttributes: preservedAttrs,
-	}
-	result := compatibilityFragment{elements: []*xmlElement{cloned}}
-	if p.content != nil {
-		p.content[cloned] = content.ordered
-		result.ordered = []xmlContent{{element: cloned}}
-	}
-	return result, nil
-}
-
-// preserveElement 校验命中PreserveElements的元素属性及内部后代MustUnderstand与属性规则，返回独立深拷贝
-// 入参: node 命中的保留元素, scope 已解析的当前兼容性作用域
-// 返回: *xmlElement 校验并深拷贝后的保留元素, error 兼容性或取消错误
-func (p *compatibilityProcessor) preserveElement(node *xmlElement, scope compatibilityScope) (*xmlElement, error) {
-	if err := checkContext(p.context); err != nil {
-		return nil, err
-	}
-	if err := p.validateAttributes(node, scope, false); err != nil {
-		return nil, err
-	}
-	return p.clonePreservedSubtree(node, scope)
-}
-
-// clonePreservedSubtree 递归校验保留子树内部的MustUnderstand与属性规则并构造独立副本，同步映射有序内容索引
-// 入参: node 当前保留子树节点, scope 当前作用域
-// 返回: *xmlElement 独立副本, error 兼容性或取消错误
-func (p *compatibilityProcessor) clonePreservedSubtree(node *xmlElement, scope compatibilityScope) (*xmlElement, error) {
-	return p.clonePreservedChildren(node, func(child *xmlElement) (*xmlElement, error) {
-		return p.preserveDescendant(child, scope)
-	})
-}
-
-// clonePreservedRaw 深拷贝保留子树内无需评估后代规则的节点，并在启用有序内容索引时同步映射
-// 入参: node 原始节点
-// 返回: *xmlElement 独立副本, error 取消错误
-func (p *compatibilityProcessor) clonePreservedRaw(node *xmlElement) (*xmlElement, error) {
-	return p.clonePreservedChildren(node, p.clonePreservedRaw)
-}
-
-// clonePreservedChildren 按指定子节点克隆函数构造保留节点副本，并在启用有序内容索引时同步映射
-// 入参: node 原始节点, cloneChild 子节点克隆函数
-// 返回: *xmlElement 独立副本, error 兼容性或取消错误
-func (p *compatibilityProcessor) clonePreservedChildren(node *xmlElement, cloneChild func(*xmlElement) (*xmlElement, error)) (*xmlElement, error) {
-	if err := checkContext(p.context); err != nil {
-		return nil, err
-	}
-	if node == nil {
-		return nil, nil
-	}
-	cloned := &xmlElement{
-		Name:                node.Name,
-		Attr:                slices.Clone(node.Attr),
-		Text:                node.Text,
-		Namespaces:          maps.Clone(node.Namespaces),
-		PreservedAttributes: slices.Clone(node.PreservedAttributes),
-	}
-	childMap := make(map[*xmlElement]*xmlElement, len(node.Children)+len(node.PreservedElements))
-	if len(node.Children) != 0 {
-		cloned.Children = make([]*xmlElement, len(node.Children))
-		for i, child := range node.Children {
-			copyChild, err := cloneChild(child)
-			if err != nil {
-				return nil, err
-			}
-			cloned.Children[i] = copyChild
-			childMap[child] = copyChild
-		}
-	}
-	if len(node.PreservedElements) != 0 {
-		cloned.PreservedElements = make([]*xmlElement, len(node.PreservedElements))
-		for i, item := range node.PreservedElements {
-			copyItem, err := cloneChild(item)
-			if err != nil {
-				return nil, err
-			}
-			cloned.PreservedElements[i] = copyItem
-			childMap[item] = copyItem
-		}
-	}
-	if p.content != nil && p.includePreserved {
-		if items, ok := p.content[node]; ok {
-			mapped := make([]xmlContent, 0, len(items))
-			for _, item := range items {
-				if item.element != nil {
-					if copyChild, exists := childMap[item.element]; exists {
-						mapped = append(mapped, xmlContent{element: copyChild})
-					}
-					continue
-				}
-				mapped = append(mapped, item)
-			}
-			p.content[cloned] = mapped
-		}
-	}
-	return cloned, nil
-}
-
-// preserveDescendant 校验保留元素内部单个后代节点的MCE规则、控制属性及属性命名空间，返回深拷贝
-// 入参: node 后代元素, inherited 祖先兼容性作用域
-// 返回: *xmlElement 独立后代副本, error 兼容性或取消错误
-func (p *compatibilityProcessor) preserveDescendant(node *xmlElement, inherited compatibilityScope) (*xmlElement, error) {
-	if err := checkContext(p.context); err != nil {
-		return nil, err
-	}
-	if node == nil {
-		return nil, fmt.Errorf("%w: nil XML element", ErrInvalid)
-	}
-	isControl := node.Name.Space == mcNamespace
-	isBranch := isControl && (node.Name.Local == "Choice" || node.Name.Local == "Fallback")
-	scope, err := p.rulesChecked(node, inherited, !isBranch)
-	if err != nil {
-		return nil, err
-	}
-	if isControl && node.Name.Local != "AlternateContent" && !isBranch {
-		return nil, fmt.Errorf("%w: unexpected MCE element %s", ErrInvalid, node.Name.Local)
-	}
-	allowSelfSpace := !isControl && !p.understood[node.Name.Space] && node.Name.Space != ""
-	if err := p.validateAttributesMode(node, scope, isControl, allowSelfSpace); err != nil {
-		return nil, err
-	}
-	if isControl && node.Name.Local == "AlternateContent" {
-		if len(compatibilityWords(node.Text)) != 0 {
-			return nil, fmt.Errorf("%w: text directly inside AlternateContent", ErrInvalid)
-		}
-		var selection compatibilitySelection
-		for _, child := range node.Children {
-			if err := p.alternative(child, scope, &selection); err != nil {
-				return nil, err
-			}
-		}
-		if selection.choices == 0 {
-			return nil, fmt.Errorf("%w: AlternateContent requires a Choice", ErrInvalid)
-		}
-		return p.clonePreservedAlternate(node, scope, selection.selected, selection.scope)
-	}
-	return p.clonePreservedSubtree(node, scope)
-}
-
-// clonePreservedAlternate 克隆保留子树中的AlternateContent结构，仅对选中分支评估后代规则并对未选分支纯深拷贝
-// 入参: node AlternateContent或其ProcessContent包装元素, scope 当前作用域, selected 选中分支元素, selectedScope 选中分支作用域
-// 返回: *xmlElement 独立副本, error 兼容性或取消错误
-func (p *compatibilityProcessor) clonePreservedAlternate(node *xmlElement, scope compatibilityScope, selected *xmlElement, selectedScope compatibilityScope) (*xmlElement, error) {
-	return p.clonePreservedChildren(node, func(child *xmlElement) (*xmlElement, error) {
-		if child == selected {
-			return p.clonePreservedSubtree(child, selectedScope)
-		}
-		if child != nil && !p.understood[child.Name.Space] {
-			childScope, err := p.rulesChecked(child, scope, false)
-			if err != nil {
-				return nil, err
-			}
-			if childScope.ignorable[child.Name.Space] && childScope.processes(child.Name) {
-				return p.clonePreservedAlternate(child, childScope, selected, selectedScope)
-			}
-		}
-		return p.clonePreservedRaw(child)
-	})
-}
-
 // cloneXMLElement 深拷贝被MCE保留的未知扩展元素子树，避免输出与原始树共享可变状态
 // 入参: node 原始元素, ctx 取消Context
 // 返回: *xmlElement 独立元素副本, error 取消错误
@@ -4586,403 +3899,6 @@ func cloneXMLElement(node *xmlElement, ctx context.Context) (*xmlElement, error)
 		}
 	}
 	return cloned, nil
-}
-
-// namespaceScope 为解析器标识的只读作用域创建独立副本，避免每个节点重复复制全部绑定
-// 入参: node 原始节点，解析完成后不得修改其命名空间作用域
-// 返回: map[string]string 本次处理的只读作用域，手工构造节点仍逐节点复制
-func (p *compatibilityProcessor) namespaceScope(node *xmlElement) map[string]string {
-	if node.namespaceOwner == nil {
-		return maps.Clone(node.Namespaces)
-	}
-	if p.namespaceCopies == nil {
-		p.namespaceCopies = make(map[*xmlElement]map[string]string)
-	}
-	if scope, present := p.namespaceCopies[node.namespaceOwner]; present {
-		return scope
-	}
-	scope := maps.Clone(node.Namespaces)
-	p.namespaceCopies[node.namespaceOwner] = scope
-	return scope
-}
-
-// contents 处理子元素并保留当前数据模型中的聚合文本
-// 入参: node 内容所属元素, scope 当前兼容性作用域
-// 返回: compatibilityFragment 已处理内容, error 错误信息
-func (p *compatibilityProcessor) contents(node *xmlElement, scope compatibilityScope) (compatibilityFragment, error) {
-	if p.content != nil {
-		return p.orderedContents(node, scope)
-	}
-	var result compatibilityFragment
-	var text strings.Builder
-	text.WriteString(node.Text)
-	for _, child := range node.Children {
-		fragment, err := p.element(child, scope)
-		if err != nil {
-			return compatibilityFragment{}, err
-		}
-		result.elements = append(result.elements, fragment.elements...)
-		result.preserved = append(result.preserved, fragment.preserved...)
-		text.WriteString(fragment.text)
-	}
-	result.text = text.String()
-	return result, nil
-}
-
-// rules 校验当前元素的兼容性属性并构造不会修改祖先的作用域
-// 入参: node 当前元素, inherited 祖先兼容性作用域
-// 返回: compatibilityScope 当前作用域, error 错误信息
-func (p *compatibilityProcessor) rules(node *xmlElement, inherited compatibilityScope) (compatibilityScope, error) {
-	return p.rulesChecked(node, inherited, true)
-}
-
-// rulesChecked 按需校验MustUnderstand并按写时复制构造不修改祖先的作用域，消除无用克隆分配
-// 入参: node 当前元素, inherited 祖先兼容性作用域, checkMustUnderstand 是否立即校验MustUnderstand
-// 返回: compatibilityScope 当前作用域, error 错误信息
-func (p *compatibilityProcessor) rulesChecked(node *xmlElement, inherited compatibilityScope, checkMustUnderstand bool) (compatibilityScope, error) {
-	scope := inherited
-	var local map[string]bool
-	processCloned, preserveElemCloned, preserveAttrCloned := false, false, false
-	resetRule := func(rules map[xml.Name]bool, cloned *bool) map[xml.Name]bool {
-		for name := range rules {
-			if local[name.Space] {
-				if !*cloned {
-					rules = maps.Clone(rules)
-					*cloned = true
-				}
-				delete(rules, name)
-			}
-		}
-		return rules
-	}
-	if value, ok := node.attributeNS(mcNamespace, "Ignorable"); ok {
-		uris, err := compatibilityPrefixes(node, value)
-		if err != nil {
-			return scope, err
-		}
-		if len(uris) > 0 {
-			local = make(map[string]bool, len(uris))
-			scope.ignorable = maps.Clone(inherited.ignorable)
-			if scope.ignorable == nil {
-				scope.ignorable = make(map[string]bool, len(uris))
-			}
-			for _, uri := range uris {
-				local[uri] = true
-				scope.ignorable[uri] = true
-			}
-			scope.process = resetRule(scope.process, &processCloned)
-			scope.preserveElements = resetRule(scope.preserveElements, &preserveElemCloned)
-			scope.preserveAttributes = resetRule(scope.preserveAttributes, &preserveAttrCloned)
-		}
-	}
-	for _, attr := range node.Attr {
-		if attr.Name.Space != mcNamespace {
-			continue
-		}
-		switch attr.Name.Local {
-		case "Ignorable":
-		case "MustUnderstand":
-			if checkMustUnderstand {
-				if err := p.checkMustUnderstand(node, attr.Value); err != nil {
-					return scope, err
-				}
-			}
-		case "ProcessContent", "PreserveElements", "PreserveAttributes":
-			for _, word := range compatibilityWords(attr.Value) {
-				name, err := compatibilityQName(node, word)
-				if err != nil {
-					return scope, err
-				}
-				if !local[name.Space] {
-					return scope, fmt.Errorf("%w: %s name %q requires Ignorable on the same element", ErrInvalid, attr.Name.Local, word)
-				}
-				switch attr.Name.Local {
-				case "ProcessContent":
-					if !processCloned {
-						scope.process = maps.Clone(scope.process)
-						if scope.process == nil {
-							scope.process = make(map[xml.Name]bool)
-						}
-						processCloned = true
-					}
-					scope.process[name] = true
-				case "PreserveElements":
-					if p.ignorePreservation {
-						continue
-					}
-					if !preserveElemCloned {
-						scope.preserveElements = maps.Clone(scope.preserveElements)
-						if scope.preserveElements == nil {
-							scope.preserveElements = make(map[xml.Name]bool)
-						}
-						preserveElemCloned = true
-					}
-					scope.preserveElements[name] = true
-				case "PreserveAttributes":
-					if p.ignorePreservation {
-						continue
-					}
-					if !preserveAttrCloned {
-						scope.preserveAttributes = maps.Clone(scope.preserveAttributes)
-						if scope.preserveAttributes == nil {
-							scope.preserveAttributes = make(map[xml.Name]bool)
-						}
-						preserveAttrCloned = true
-					}
-					scope.preserveAttributes[name] = true
-				}
-			}
-		default:
-			return scope, fmt.Errorf("%w: unknown MCE attribute %s", ErrInvalid, attr.Name.Local)
-		}
-	}
-	return scope, nil
-}
-
-// checkMustUnderstand 校验MustUnderstand属性中的前缀列表是否全部属于已理解命名空间
-// 入参: node 当前元素, value 前缀列表文本
-// 返回: error 未声明前缀或未理解命名空间错误
-func (p *compatibilityProcessor) checkMustUnderstand(node *xmlElement, value string) error {
-	uris, err := compatibilityPrefixes(node, value)
-	if err != nil {
-		return err
-	}
-	for _, uri := range uris {
-		if !p.understood[uri] {
-			return fmt.Errorf("%w: MustUnderstand namespace %q", ErrUnsupported, uri)
-		}
-	}
-	return nil
-}
-
-// processes 判断展开名称是否命中内容处理规则
-// 入参: name 元素展开名称
-// 返回: bool 是否处理被忽略元素的内容
-func (s compatibilityScope) processes(name xml.Name) bool {
-	return s.process[name] || s.process[xml.Name{Space: name.Space, Local: "*"}]
-}
-
-// preservesElement 判断被忽略元素是否命中保留规则
-// 入参: name 元素展开名称
-// 返回: bool 是否保留该扩展元素
-func (s compatibilityScope) preservesElement(name xml.Name) bool {
-	return s.preserveElements[name] || s.preserveElements[xml.Name{Space: name.Space, Local: "*"}]
-}
-
-// preservesAttribute 判断被忽略属性是否命中保留规则
-// 入参: name 属性展开名称
-// 返回: bool 是否保留该扩展属性
-func (s compatibilityScope) preservesAttribute(name xml.Name) bool {
-	return s.preserveAttributes[name] || s.preserveAttributes[xml.Name{Space: name.Space, Local: "*"}]
-}
-
-// validateAttributes 零分配校验属性命名空间与MCE控制元素属性规则
-// 入参: node 当前元素, scope 当前兼容性作用域, control 是否为MCE控制元素
-// 返回: error 错误信息
-func (p *compatibilityProcessor) validateAttributes(node *xmlElement, scope compatibilityScope, control bool) error {
-	return p.validateAttributesMode(node, scope, control, false)
-}
-
-// validateAttributesMode 按可选扩展自身命名空间放行模式校验元素属性规则
-// 入参: node 当前元素, scope 当前兼容性作用域, control 是否为MCE控制元素, allowSelfSpace 是否放行元素自身命名空间属性
-// 返回: error 错误信息
-func (p *compatibilityProcessor) validateAttributesMode(node *xmlElement, scope compatibilityScope, control, allowSelfSpace bool) error {
-	if control {
-		if err := compatibilityNoXMLContext(node); err != nil {
-			return err
-		}
-	}
-	for _, attr := range node.Attr {
-		if attr.Name.Space == xmlnsNamespace || attr.Name.Space == "" && attr.Name.Local == "xmlns" || attr.Name.Space == mcNamespace {
-			continue
-		}
-		if attr.Name.Space == "" {
-			if control && (node.Name.Local != "Choice" || attr.Name.Local != "Requires") {
-				return fmt.Errorf("%w: unqualified attribute %s on MCE %s", ErrInvalid, attr.Name.Local, node.Name.Local)
-			}
-		} else if control {
-			if !scope.ignorable[attr.Name.Space] {
-				if attr.Name.Space == xmlNamespace || p.understood[attr.Name.Space] {
-					return fmt.Errorf("%w: attribute {%s}%s on MCE %s", ErrInvalid, attr.Name.Space, attr.Name.Local, node.Name.Local)
-				}
-				return fmt.Errorf("%w: attribute namespace %q", ErrUnsupported, attr.Name.Space)
-			}
-		} else if !p.understood[attr.Name.Space] && !scope.ignorable[attr.Name.Space] && (!allowSelfSpace || attr.Name.Space != node.Name.Space) {
-			return fmt.Errorf("%w: attribute namespace %q", ErrUnsupported, attr.Name.Space)
-		}
-	}
-	return nil
-}
-
-// attributesWithPreserved 校验属性命名空间并分别返回消费属性副本与命中的保留扩展属性副本
-// 入参: node 当前元素, scope 当前兼容性作用域
-// 返回: []xml.Attr 消费属性副本, []xml.Attr 保留扩展属性副本, error 错误信息
-func (p *compatibilityProcessor) attributesWithPreserved(node *xmlElement, scope compatibilityScope) ([]xml.Attr, []xml.Attr, error) {
-	var result []xml.Attr
-	var preserved []xml.Attr
-	for _, attr := range node.Attr {
-		if attr.Name.Space == xmlnsNamespace || attr.Name.Space == "" && attr.Name.Local == "xmlns" {
-			result = append(result, attr)
-			continue
-		}
-		if attr.Name.Space == mcNamespace {
-			continue
-		}
-		if attr.Name.Space != "" && !p.understood[attr.Name.Space] {
-			if scope.ignorable[attr.Name.Space] {
-				if !p.ignorePreservation && scope.preservesAttribute(attr.Name) {
-					preserved = append(preserved, attr)
-				}
-				continue
-			}
-			return nil, nil, fmt.Errorf("%w: attribute namespace %q", ErrUnsupported, attr.Name.Space)
-		}
-		result = append(result, attr)
-	}
-	return result, preserved, nil
-}
-
-// alternate 校验候选分支并处理首个可用选择或回退内容
-// 入参: node AlternateContent元素, scope 当前兼容性作用域
-// 返回: compatibilityFragment 被选择的内容，无可用分支时为空, error 错误信息
-func (p *compatibilityProcessor) alternate(node *xmlElement, scope compatibilityScope) (compatibilityFragment, error) {
-	if err := p.validateAttributes(node, scope, true); err != nil {
-		return compatibilityFragment{}, err
-	}
-	if len(compatibilityWords(node.Text)) != 0 {
-		return compatibilityFragment{}, fmt.Errorf("%w: text directly inside AlternateContent", ErrInvalid)
-	}
-	var selection compatibilitySelection
-	for _, child := range node.Children {
-		if err := p.alternative(child, scope, &selection); err != nil {
-			return compatibilityFragment{}, err
-		}
-	}
-	if selection.choices == 0 {
-		return compatibilityFragment{}, fmt.Errorf("%w: AlternateContent requires a Choice", ErrInvalid)
-	}
-	var result compatibilityFragment
-	if selection.selected != nil {
-		var err error
-		result, err = p.contents(selection.selected, selection.scope)
-		if err != nil {
-			return compatibilityFragment{}, err
-		}
-	}
-	if len(selection.preserved) != 0 {
-		preserved := make([]*xmlElement, 0, len(selection.preserved)+len(result.preserved))
-		preserved = append(preserved, selection.preserved...)
-		preserved = append(preserved, result.preserved...)
-		result.preserved = preserved
-		if p.content != nil && p.includePreserved {
-			ordered := make([]xmlContent, 0, len(selection.preserved)+len(result.ordered))
-			for _, item := range selection.preserved {
-				ordered = append(ordered, xmlContent{element: item})
-			}
-			ordered = append(ordered, result.ordered...)
-			result.ordered = ordered
-		}
-	}
-	return result, nil
-}
-
-// alternative 校验候选分支的属性与顺序，仅对选中分支校验MustUnderstand且不解释未选分支内部内容
-// 入参: node 当前候选或可忽略包装, inherited 祖先作用域, selection 选择状态
-// 返回: error 错误信息
-func (p *compatibilityProcessor) alternative(node *xmlElement, inherited compatibilityScope, selection *compatibilitySelection) error {
-	if node == nil {
-		return fmt.Errorf("%w: nil AlternateContent child", ErrInvalid)
-	}
-	branch := node.Name.Space == mcNamespace && (node.Name.Local == "Choice" || node.Name.Local == "Fallback")
-	scope, err := p.rulesChecked(node, inherited, !branch)
-	if err != nil {
-		return err
-	}
-	if !p.understood[node.Name.Space] {
-		if !scope.ignorable[node.Name.Space] {
-			return fmt.Errorf("%w: AlternateContent child namespace %q", ErrUnsupported, node.Name.Space)
-		}
-		if !scope.processes(node.Name) {
-			if !p.ignorePreservation && scope.preservesElement(node.Name) {
-				preserved, err := p.preserveElement(node, scope)
-				if err != nil {
-					return err
-				}
-				selection.preserved = append(selection.preserved, preserved)
-			}
-			return nil
-		}
-		if err := compatibilityNoXMLContext(node); err != nil {
-			return err
-		}
-		if err := p.validateAttributes(node, scope, false); err != nil {
-			return err
-		}
-		if len(compatibilityWords(node.Text)) != 0 {
-			return fmt.Errorf("%w: processed text directly inside AlternateContent", ErrInvalid)
-		}
-		for _, child := range node.Children {
-			if err := p.alternative(child, scope, selection); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if !branch {
-		return fmt.Errorf("%w: unexpected AlternateContent child %s", ErrInvalid, node.Name.Local)
-	}
-	selectable, err := p.checkAlternateBranch(node, scope, &selection.choices, &selection.fallback)
-	if err != nil {
-		return err
-	}
-	if selection.selected == nil && selectable {
-		if value, ok := node.attributeNS(mcNamespace, "MustUnderstand"); ok {
-			if err := p.checkMustUnderstand(node, value); err != nil {
-				return err
-			}
-		}
-		selection.selected = node
-		selection.scope = scope
-	}
-	return nil
-}
-
-// checkAlternateBranch 校验AlternateContent的Choice或Fallback分支属性顺序及Requires命名空间集合
-// 入参: node Choice或Fallback元素, scope 当前作用域, choices Choice计数指针, sawFallback Fallback状态指针
-// 返回: bool 当前分支是否可选, error 分支顺序、属性或前缀错误
-func (p *compatibilityProcessor) checkAlternateBranch(node *xmlElement, scope compatibilityScope, choices *int, sawFallback *bool) (bool, error) {
-	if err := p.validateAttributes(node, scope, true); err != nil {
-		return false, err
-	}
-	selectable := true
-	if node.Name.Local == "Choice" {
-		if *sawFallback {
-			return false, fmt.Errorf("%w: Choice follows Fallback", ErrInvalid)
-		}
-		*choices++
-		requires, ok := node.attributeNS("", "Requires")
-		if !ok {
-			return false, fmt.Errorf("%w: Choice requires an unqualified Requires attribute", ErrInvalid)
-		}
-		uris, err := compatibilityPrefixes(node, requires)
-		if err != nil {
-			return false, err
-		}
-		if len(uris) == 0 {
-			return false, fmt.Errorf("%w: empty Choice Requires", ErrInvalid)
-		}
-		for _, uri := range uris {
-			if !p.understood[uri] {
-				selectable = false
-			}
-		}
-	} else {
-		if *sawFallback || *choices == 0 {
-			return false, fmt.Errorf("%w: Fallback must occur once after all Choices", ErrInvalid)
-		}
-		*sawFallback = true
-	}
-	return selectable, nil
 }
 
 // compatibilityPrefixes 将当前元素上的前缀列表解析为命名空间URI
@@ -5032,40 +3948,6 @@ func compatibilityNoXMLContext(node *xmlElement) error {
 		}
 	}
 	return nil
-}
-
-// orderedContents 在内容索引启用时保留MCE过滤后的词元顺序，不把包装中的文本移到其他元素前后
-// 入参: node 当前元素, scope 当前兼容性作用域
-// 返回: compatibilityFragment 过滤后的有序内容, error 索引或兼容性错误
-func (p *compatibilityProcessor) orderedContents(node *xmlElement, scope compatibilityScope) (compatibilityFragment, error) {
-	items, present := p.content[node]
-	if !present {
-		return compatibilityFragment{}, fmt.Errorf("%w: missing ordered XML content", ErrInvalid)
-	}
-	var result compatibilityFragment
-	var text strings.Builder
-	for _, item := range items {
-		if err := checkContext(p.context); err != nil {
-			return compatibilityFragment{}, err
-		}
-		if item.element == nil {
-			result.ordered = append(result.ordered, item)
-			if data, ok := item.token.(xml.CharData); ok {
-				text.Write(data)
-			}
-			continue
-		}
-		fragment, err := p.element(item.element, scope)
-		if err != nil {
-			return compatibilityFragment{}, err
-		}
-		result.elements = append(result.elements, fragment.elements...)
-		result.preserved = append(result.preserved, fragment.preserved...)
-		result.ordered = append(result.ordered, fragment.ordered...)
-		text.WriteString(fragment.text)
-	}
-	result.text = text.String()
-	return result, nil
 }
 
 // canonicalXML 按C14N1.0、Exclusive C14N1.0或C14N1.1生成文档或单个子树的UTF-8字节，遵循OPC输入限制并拒绝DTD与相对命名空间
@@ -5274,216 +4156,6 @@ func canonicalElementScope(inherited map[string]string, attrs []xml.Attr) (map[s
 	return ns, rawAttrs, nil
 }
 
-// token 按已校验词元输出C14N1.0、Exclusive C14N1.0或C14N1.1，不将显示层的属性默认值或MCE改写用于摘要
-// 入参: token 保留原始前缀的词元, node 当前元素或词元所属元素
-// 返回: error 选择、命名空间、取消或输出错误
-func (w *canonicalWriter) token(token xml.Token, node *xmlElement) error {
-	if err := checkContext(w.options.context); err != nil {
-		return err
-	}
-	if _, end := token.(xml.EndElement); !end {
-		w.nodes++
-		if w.nodes > w.options.limits.MaxXMLNodes {
-			return fmt.Errorf("%w: canonical XML token count", ErrLimit)
-		}
-	}
-	switch token := token.(type) {
-	case xml.StartElement:
-		for _, attr := range token.Attr {
-			if attr.Name.Space != "xmlns" && attr.Name != (xml.Name{Local: "xmlns"}) {
-				continue
-			}
-			namespace := attr.Value
-			if namespace != "" {
-				uri, err := opcURI(namespace)
-				if err != nil || uri.Scheme == "" {
-					return fmt.Errorf("%w: relative or invalid canonical namespace", ErrInvalid)
-				}
-			}
-		}
-		w.path = append(w.path, node.Name)
-		selected := w.options.selectElement != nil && w.options.selectElement(node, w.path)
-		if selected {
-			if w.selected {
-				return fmt.Errorf("%w: multiple canonical elements", ErrInvalid)
-			}
-			w.selected, w.selectedDepth = true, len(w.path)
-		}
-		if w.options.selectElement == nil || w.selectedDepth != 0 {
-			if err := w.start(token, node, selected); err != nil {
-				return err
-			}
-		}
-		w.ancestors = append(w.ancestors, node)
-	case xml.EndElement:
-		if w.options.selectElement == nil || w.selectedDepth != 0 {
-			if err := w.write("</" + canonicalQName(token.Name) + ">"); err != nil {
-				return err
-			}
-			w.rendered = w.rendered[:len(w.rendered)-1]
-		}
-		if len(w.path) == w.selectedDepth {
-			w.selectedDepth = 0
-		}
-		if len(w.path) == 1 {
-			w.rootPassed = true
-		}
-		w.path = w.path[:len(w.path)-1]
-		w.ancestors = w.ancestors[:len(w.ancestors)-1]
-	case xml.CharData:
-		if len(w.path) != 0 && (w.options.selectElement == nil || w.selectedDepth != 0) {
-			return w.escaped(string(token), false)
-		}
-	case xml.Comment:
-		if w.options.comments && (w.options.selectElement == nil || w.selectedDepth != 0) {
-			return w.misc("<!--" + canonicalLineFeeds.Replace(string(token)) + "-->")
-		}
-	case xml.ProcInst:
-		if token.Target != "xml" && (w.options.selectElement == nil || w.selectedDepth != 0) {
-			value := "<?" + token.Target
-			if len(token.Inst) != 0 {
-				value += " " + canonicalLineFeeds.Replace(string(token.Inst))
-			}
-			return w.misc(value + "?>")
-		}
-	}
-	return nil
-}
-
-// start 按C14N1.0、Exclusive C14N1.0或C14N1.1规则输出起始标签、命名空间声明及排序属性
-// 入参: token 起始词元, node 当前元素, selected 是否为选定子树根
-// 返回: error 名称、URI合并或输出错误
-func (w *canonicalWriter) start(token xml.StartElement, node *xmlElement, selected bool) error {
-	if err := w.write("<" + canonicalQName(token.Name)); err != nil {
-		return err
-	}
-	var parent map[string]string
-	if len(w.rendered) != 0 {
-		parent = w.rendered[len(w.rendered)-1]
-	}
-	var prefixes []string
-	var nextRendered map[string]string
-	if w.options.exclusive {
-		visiblyUtilized := map[string]bool{token.Name.Space: true}
-		for _, attr := range token.Attr {
-			if attr.Name.Space != "" && attr.Name.Space != "xmlns" && attr.Name.Space != "xml" {
-				visiblyUtilized[attr.Name.Space] = true
-			}
-		}
-		nextRendered = make(map[string]string, len(parent)+len(node.Namespaces))
-		maps.Copy(nextRendered, parent)
-		if visiblyUtilized[""] || w.options.inclusive[""] {
-			defaultNS := node.Namespaces[""]
-			if defaultNS != parent[""] {
-				prefixes = append(prefixes, "")
-				nextRendered[""] = defaultNS
-			}
-		}
-		for prefix, namespace := range node.Namespaces {
-			if prefix == "" || prefix == "xml" {
-				continue
-			}
-			if (visiblyUtilized[prefix] || w.options.inclusive[prefix]) && namespace != parent[prefix] {
-				prefixes = append(prefixes, prefix)
-				nextRendered[prefix] = namespace
-			}
-		}
-	} else {
-		nextRendered = node.Namespaces
-		if parent[""] != "" && node.Namespaces[""] == "" {
-			prefixes = append(prefixes, "")
-		}
-		for prefix, namespace := range node.Namespaces {
-			if prefix == "" && namespace == "" {
-				continue
-			}
-			if prefix != "xml" && namespace != parent[prefix] {
-				prefixes = append(prefixes, prefix)
-			}
-		}
-	}
-	slices.Sort(prefixes)
-	for _, prefix := range prefixes {
-		name := xml.Name{Local: "xmlns"}
-		if prefix != "" {
-			name = xml.Name{Space: "xmlns", Local: prefix}
-		}
-		if err := w.attribute(name, nextRendered[prefix]); err != nil {
-			return err
-		}
-	}
-	var attributes []canonicalAttribute
-	inherited := make(map[string]string)
-	ancestorBase, hasBase := "", false
-	if selected && !w.options.exclusive {
-		for _, ancestor := range w.ancestors {
-			for _, attr := range ancestor.Attr {
-				if attr.Name.Space != xmlNamespace {
-					continue
-				}
-				if !w.options.version11 {
-					inherited[attr.Name.Local] = attr.Value
-					continue
-				}
-				switch attr.Name.Local {
-				case "lang", "space":
-					inherited[attr.Name.Local] = attr.Value
-				case "base":
-					var err error
-					ancestorBase, err = c14n11JoinURI(ancestorBase, attr.Value)
-					if err != nil {
-						return err
-					}
-					hasBase = true
-				}
-			}
-		}
-	}
-	for _, attr := range token.Attr {
-		if attr.Name.Space == "xmlns" || attr.Name == (xml.Name{Local: "xmlns"}) {
-			continue
-		}
-		name, err := xmlExpandedName(node.Namespaces, attr.Name, false)
-		if err != nil {
-			return err
-		}
-		value := attr.Value
-		if selected && !w.options.exclusive && w.options.version11 && name == (xml.Name{Space: xmlNamespace, Local: "base"}) && hasBase {
-			value, err = c14n11JoinURI(ancestorBase, value)
-			if err != nil {
-				return err
-			}
-			hasBase = false
-			if value == "" {
-				continue
-			}
-		}
-		attributes = append(attributes, canonicalAttribute{attr.Name, name, value})
-		if name.Space == xmlNamespace {
-			delete(inherited, name.Local)
-		}
-	}
-	if selected && !w.options.exclusive && w.options.version11 && hasBase && ancestorBase != "" {
-		attributes = append(attributes, canonicalAttribute{xml.Name{Space: "xml", Local: "base"}, xml.Name{Space: xmlNamespace, Local: "base"}, ancestorBase})
-	}
-	for local, value := range inherited {
-		attributes = append(attributes, canonicalAttribute{xml.Name{Space: "xml", Local: local}, xml.Name{Space: xmlNamespace, Local: local}, value})
-	}
-	slices.SortFunc(attributes, func(a, b canonicalAttribute) int {
-		if order := cmp.Compare(a.name.Space, b.name.Space); order != 0 {
-			return order
-		}
-		return cmp.Compare(a.name.Local, b.name.Local)
-	})
-	for _, attr := range attributes {
-		if err := w.attribute(attr.raw, attr.value); err != nil {
-			return err
-		}
-	}
-	w.rendered = append(w.rendered, nextRendered)
-	return w.write(">")
-}
-
 // canonicalQName 返回原始前缀对应的QName，不选择别名或生成新前缀
 // 入参: name 原始XML名称，Space字段为前缀
 // 返回: string QName
@@ -5492,89 +4164,6 @@ func canonicalQName(name xml.Name) string {
 		return name.Local
 	}
 	return name.Space + ":" + name.Local
-}
-
-// attribute 以双引号及C14N字符引用输出单个属性或命名空间声明
-// 入参: name 原始QName, value 已完成XML输入规范化的值
-// 返回: error 输出错误
-func (w *canonicalWriter) attribute(name xml.Name, value string) error {
-	if err := w.write(" " + canonicalQName(name) + "=\""); err != nil {
-		return err
-	}
-	if err := w.escaped(value, true); err != nil {
-		return err
-	}
-	return w.write("\"")
-}
-
-// escaped 按C14N规则逐段转义，输出超限前不分配完整扩张字符串
-// 入参: value XML解析后的内容, attribute 是否为属性值
-// 返回: error 输出或取消错误
-func (w *canonicalWriter) escaped(value string, attribute bool) error {
-	start := 0
-	for i := range len(value) {
-		escape := ""
-		switch value[i] {
-		case '&':
-			escape = "&amp;"
-		case '<':
-			escape = "&lt;"
-		case '>':
-			if !attribute {
-				escape = "&gt;"
-			}
-		case '"':
-			if attribute {
-				escape = "&quot;"
-			}
-		case '\t':
-			if attribute {
-				escape = "&#x9;"
-			}
-		case '\n':
-			if attribute {
-				escape = "&#xA;"
-			}
-		case '\r':
-			escape = "&#xD;"
-		}
-		if escape != "" {
-			if err := w.write(value[start:i]); err != nil {
-				return err
-			}
-			if err := w.write(escape); err != nil {
-				return err
-			}
-			start = i + 1
-		}
-	}
-	return w.write(value[start:])
-}
-
-// misc 按处理指令或注释相对文档根的位置添加规范化换行
-// 入参: value 完整标记
-// 返回: error 输出错误
-func (w *canonicalWriter) misc(value string) error {
-	if len(w.path) == 0 && w.rootPassed {
-		if err := w.write("\n"); err != nil {
-			return err
-		}
-	}
-	if err := w.write(value); err != nil {
-		return err
-	}
-	if len(w.path) == 0 && !w.rootPassed {
-		return w.write("\n")
-	}
-	return nil
-}
-
-// write 在统一输出预算及取消检查下写入规范化片段
-// 入参: value 输出片段
-// 返回: error 输出错误
-func (w *canonicalWriter) write(value string) error {
-	_, err := io.WriteString(&w.output, value)
-	return err
 }
 
 // bytesViewString 返回仅限当前函数瞬时只读解析的零拷贝string视图，严禁逃逸至长期结构或返回值
@@ -6040,176 +4629,6 @@ func releaseFlatXMLDoc(doc *flatXMLDoc) {
 	doc.hasNames = false
 	doc.hasNonWSText = false
 	flatXMLDocPool.Put(doc)
-}
-
-// internName 将元素或属性名字节映射为静态或文档内动态编号，动态编号超16位上限时返回false触发回退
-// 入参: b 名称字节切片
-// 返回: uint16 名称编号, bool 是否在16位编号容量内
-func (d *flatXMLDoc) internName(b []byte) (uint16, bool) {
-	if len(b) == 0 {
-		return flatNameEmpty, true
-	}
-	if id := flatStaticNameID(b); id != flatNameEmpty {
-		return id, true
-	}
-	for i, sp := range d.dynNames {
-		if int(sp.len) == len(b) && bytes.Equal(d.dynNameBuf[sp.off:sp.off+sp.len], b) {
-			return flatNameDynamicBase + uint16(i), true
-		}
-	}
-	idx := int(flatNameDynamicBase) + len(d.dynNames)
-	if idx >= 0xffff || len(d.dynNameBuf)+len(b) > math.MaxInt32 {
-		return 0, false
-	}
-	off := uint32(len(d.dynNameBuf))
-	d.dynNameBuf = append(d.dynNameBuf, b...)
-	d.dynNames = append(d.dynNames, flatXMLSpan{off: off, len: uint32(len(b))})
-	return uint16(idx), true
-}
-
-// internNS 将命名空间URI字节映射为静态或文档内动态编号，动态编号超16位上限时返回false触发回退
-// 入参: b 命名空间URI字节切片
-// 返回: uint16 命名空间编号, bool 是否在16位编号容量内
-func (d *flatXMLDoc) internNS(b []byte) (uint16, bool) {
-	if len(b) == 0 {
-		return flatNSEmpty, true
-	}
-	if id := flatStaticNSID(b); id != flatNSEmpty {
-		return id, true
-	}
-	for i, sp := range d.dynNS {
-		if int(sp.len) == len(b) && bytes.Equal(d.dynNSBuf[sp.off:sp.off+sp.len], b) {
-			return flatNSDynamicBase + uint16(i), true
-		}
-	}
-	idx := int(flatNSDynamicBase) + len(d.dynNS)
-	if idx >= 0xffff || len(d.dynNSBuf)+len(b) > math.MaxInt32 {
-		return 0, false
-	}
-	off := uint32(len(d.dynNSBuf))
-	d.dynNSBuf = append(d.dynNSBuf, b...)
-	d.dynNS = append(d.dynNS, flatXMLSpan{off: off, len: uint32(len(b))})
-	return uint16(idx), true
-}
-
-// nameString 将名称编号还原为独立安全的字符串
-// 入参: id 名称编号
-// 返回: string 名称字符串
-func (d *flatXMLDoc) nameString(id uint16) string {
-	if id < flatNameDynamicBase {
-		return flatStaticNameStrings[id]
-	}
-	sp := d.dynNames[id-flatNameDynamicBase]
-	return string(d.dynNameBuf[sp.off : sp.off+sp.len])
-}
-
-// nsString 将命名空间编号还原为独立安全的URI字符串
-// 入参: id 命名空间编号
-// 返回: string 命名空间URI字符串
-func (d *flatXMLDoc) nsString(id uint16) string {
-	if id < flatNSDynamicBase {
-		return flatStaticNSNames[id]
-	}
-	sp := d.dynNS[id-flatNSDynamicBase]
-	return string(d.dynNSBuf[sp.off : sp.off+sp.len])
-}
-
-// attrBytes 零拷贝返回属性规范化解码后的只读字节视图
-// 入参: a 扁平属性记录
-// 返回: []byte 属性值字节切片
-func (d *flatXMLDoc) attrBytes(a flatXMLAttr) []byte {
-	if a.valLen == 0 {
-		return nil
-	}
-	if a.flags&flatAttrInDecodeBuf != 0 {
-		return d.decodeBuf[a.valOff : a.valOff+a.valLen]
-	}
-	return d.src[a.valOff : a.valOff+a.valLen]
-}
-
-// attrView 返回仅限当前函数瞬时只读解析的非逃逸属性值string视图
-// 入参: a 扁平属性记录
-// 返回: string 非逃逸只读视图
-func (d *flatXMLDoc) attrView(a flatXMLAttr) string {
-	return bytesViewString(d.attrBytes(a))
-}
-
-// attrString 返回可安全逃逸存储的独立属性值字符串，高频固定布局常量零分配返回
-// 入参: a 扁平属性记录
-// 返回: string 独立属性值字符串
-func (d *flatXMLDoc) attrString(a flatXMLAttr) string {
-	return internFlatAttrConst(d.attrBytes(a))
-}
-
-// nodeTextBytes 零拷贝返回节点解码后的文本字节切片
-// 入参: n 扁平节点指针
-// 返回: []byte 文本字节切片
-func (d *flatXMLDoc) nodeTextBytes(n *flatXMLNode) []byte {
-	if n.textLen == 0 {
-		return nil
-	}
-	if n.flags&flatNodeTextInDecodeBuf != 0 {
-		return d.decodeBuf[n.textOff : n.textOff+n.textLen]
-	}
-	return d.src[n.textOff : n.textOff+n.textLen]
-}
-
-// findAttr 按展开后的静态命名空间编号与名称编号查找节点属性
-// 入参: nodeIdx 节点索引, spaceID 命名空间编号, localID 本地名编号
-// 返回: flatXMLAttr 匹配属性, bool 是否存在
-func (d *flatXMLDoc) findAttr(nodeIdx int32, spaceID, localID uint16) (flatXMLAttr, bool) {
-	node := &d.nodes[nodeIdx]
-	end := node.firstAttr + node.attrCount
-	for i := node.firstAttr; i < end; i++ {
-		a := d.attrs[i]
-		if a.spaceID == spaceID && a.localID == localID {
-			return a, true
-		}
-	}
-	return flatXMLAttr{}, false
-}
-
-// recordNS 记录文档中出现的命名空间并标记是否包含MCE扩展命名空间
-// 入参: nsID 命名空间编号
-func (d *flatXMLDoc) recordNS(nsID uint16) {
-	if nsID == flatNSMC {
-		d.hasMCE = true
-		return
-	}
-	if nsID == flatNSXML {
-		return
-	}
-	for _, existing := range d.seenNS {
-		if existing == nsID {
-			return
-		}
-	}
-	d.seenNS = append(d.seenNS, nsID)
-}
-
-// namespacesUnderstood 检查文档出现的全部命名空间编号是否均属于给定的一至两个允许命名空间
-// 入参: ns1 主命名空间编号, ns2 辅助命名空间编号（无辅助时传与ns1相同值）
-// 返回: bool 是否全部受理解
-func (d *flatXMLDoc) namespacesUnderstood(ns1, ns2 uint16) bool {
-	for _, item := range d.seenNS {
-		if item != ns1 && item != ns2 {
-			return false
-		}
-	}
-	return true
-}
-
-// lookupNS 沿无指针命名空间作用域链查找前缀对应的命名空间URI编号
-// 入参: scope 作用域链头索引, prefixID 前缀名称编号（0表示默认命名空间）
-// 返回: uint16 命名空间编号, bool 是否已声明
-func (d *flatXMLDoc) lookupNS(scope int32, prefixID uint16) (uint16, bool) {
-	for cur := scope; cur >= 0; cur = d.nsBindings[cur].prev {
-		b := d.nsBindings[cur]
-		if b.prefixID == prefixID {
-			return b.nsID, true
-		}
-	}
-	return flatNSEmpty, false
 }
 
 // decodeXMLFlatContext 使用单遍SWAR编码校验与全标量无指针扁平表解码只读内存XML，遇非ASCII名称或CDATA时返回ok=false供回退
@@ -6805,6 +5224,1587 @@ func parseFlatUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 		return true, fmt.Errorf("%w: unclosed XML element", ErrInvalid)
 	}
 	return true, nil
+}
+
+// Write 在扩展属性转义缓冲区前检查剩余字节与取消状态
+// 入参: data 转义片段
+// 返回: int 已写入字节数, error 资源或取消错误
+func (b *xmlRewriteBuffer) Write(data []byte) (int, error) {
+	if err := checkContext(b.context); err != nil {
+		return 0, err
+	}
+	if int64(len(data)) > b.maximum-int64(b.Len()) {
+		return 0, fmt.Errorf("%w: XML attribute escape byte budget", ErrLimit)
+	}
+	if len(data) > b.Available() {
+		capacity := int(b.maximum)
+		if int64(b.Cap()) <= b.maximum/2 {
+			capacity = max(b.Len()+len(data), b.Cap()*2)
+		}
+		buffer := make([]byte, b.Len(), capacity)
+		copy(buffer, b.Bytes())
+		b.Buffer = *bytes.NewBuffer(buffer)
+	}
+	return b.Buffer.Write(data)
+}
+
+// Read 为标准库XML解码器提供批量字节读取能力，彻底消除逐字节虚函数调用与上下文检查
+// 入参: output 接收缓冲
+// 返回: int 已读字节数, error 输入、编码或结束信息
+func (s *xmlTokenInput) Read(output []byte) (int, error) {
+	if len(output) == 0 {
+		return 0, nil
+	}
+	if r, ok := s.reader.(io.Reader); ok {
+		n, err := r.Read(output)
+		if n > 0 && s.data == nil {
+			s.buffer = append(s.buffer, output[:n]...)
+		}
+		return n, err
+	}
+	for index := range output {
+		value, err := s.ReadByte()
+		if err != nil {
+			return index, err
+		}
+		output[index] = value
+	}
+	return len(output), nil
+}
+
+// ReadByte 保存前向词元的原始字节，完整字节输入不额外复制
+// 返回: byte UTF-8字节, error 输入或结束信息
+func (s *xmlTokenInput) ReadByte() (byte, error) {
+	value, err := s.reader.ReadByte()
+	if err == nil && s.data == nil {
+		s.buffer = append(s.buffer, value)
+	}
+	return value, err
+}
+
+// Read 批量校验并输出UTF-8字节块，在纯ASCII与多字节UTF-8路径下绕过逐字节包装
+// 入参: output 接收缓冲
+// 返回: int 已写入字节数, error 输入、编码、预算、取消或结束信息
+func (s *xmlUTF8Stream) Read(output []byte) (int, error) {
+	if len(output) == 0 {
+		return 0, nil
+	}
+	if err := checkContext(s.context); err != nil {
+		return 0, err
+	}
+	written := 0
+	for s.position < s.count && written < len(output) {
+		output[written] = s.pending[s.position]
+		s.position++
+		written++
+	}
+	if written == len(output) {
+		return written, nil
+	}
+	if s.encoding == "utf-8" {
+		rem := len(output) - written
+		avail := s.reader.Buffered()
+		if avail == 0 {
+			if _, err := s.reader.Peek(1); err != nil && err != io.EOF {
+				return written, err
+			}
+			avail = s.reader.Buffered()
+		}
+		if avail > 0 {
+			take := min(rem, avail)
+			if int64(take) > s.limit-s.consumed {
+				take = int(s.limit - s.consumed)
+				if take <= 0 {
+					if written > 0 {
+						return written, nil
+					}
+					return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
+				}
+			}
+			peeked, _ := s.reader.Peek(take)
+			validLen := 0
+			for validLen+8 <= len(peeked) {
+				w := binary.LittleEndian.Uint64(peeked[validLen:])
+				if mask := (w | (w - xmlSWARLo20)) & xmlSWARHi80; mask == 0 {
+					validLen += 8
+					continue
+				} else {
+					validLen += bits.TrailingZeros64(mask) >> 3
+				}
+				b := peeked[validLen]
+				if b < utf8.RuneSelf {
+					if b != '\t' && b != '\r' && b != '\n' {
+						if validLen > 0 {
+							copy(output[written:], peeked[:validLen])
+							_, _ = s.reader.Discard(validLen)
+							s.consumed += int64(validLen)
+							return written + validLen, nil
+						}
+						if written > 0 {
+							return written, nil
+						}
+						return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, b)
+					}
+					validLen++
+					continue
+				}
+				if !utf8.FullRune(peeked[validLen:]) {
+					break
+				}
+				c, size := utf8.DecodeRune(peeked[validLen:])
+				if c == utf8.RuneError && size == 1 {
+					if validLen > 0 {
+						copy(output[written:], peeked[:validLen])
+						_, _ = s.reader.Discard(validLen)
+						s.consumed += int64(validLen)
+						return written + validLen, nil
+					}
+					if written > 0 {
+						return written, nil
+					}
+					return 0, fmt.Errorf("%w: invalid UTF-8", ErrInvalid)
+				}
+				if c == 0xfffe || c == 0xffff {
+					if validLen > 0 {
+						copy(output[written:], peeked[:validLen])
+						_, _ = s.reader.Discard(validLen)
+						s.consumed += int64(validLen)
+						return written + validLen, nil
+					}
+					if written > 0 {
+						return written, nil
+					}
+					return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, c)
+				}
+				validLen += size
+			}
+			for validLen < len(peeked) {
+				b := peeked[validLen]
+				if b < utf8.RuneSelf {
+					if b < 0x20 && b != '\t' && b != '\r' && b != '\n' {
+						if validLen > 0 {
+							copy(output[written:], peeked[:validLen])
+							_, _ = s.reader.Discard(validLen)
+							s.consumed += int64(validLen)
+							return written + validLen, nil
+						}
+						if written > 0 {
+							return written, nil
+						}
+						return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, b)
+					}
+					validLen++
+					continue
+				}
+				if !utf8.FullRune(peeked[validLen:]) {
+					break
+				}
+				c, size := utf8.DecodeRune(peeked[validLen:])
+				if c == utf8.RuneError && size == 1 {
+					if validLen > 0 {
+						copy(output[written:], peeked[:validLen])
+						_, _ = s.reader.Discard(validLen)
+						s.consumed += int64(validLen)
+						return written + validLen, nil
+					}
+					if written > 0 {
+						return written, nil
+					}
+					return 0, fmt.Errorf("%w: invalid UTF-8", ErrInvalid)
+				}
+				if c == 0xfffe || c == 0xffff {
+					if validLen > 0 {
+						copy(output[written:], peeked[:validLen])
+						_, _ = s.reader.Discard(validLen)
+						s.consumed += int64(validLen)
+						return written + validLen, nil
+					}
+					if written > 0 {
+						return written, nil
+					}
+					return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, c)
+				}
+				validLen += size
+			}
+			if validLen > 0 {
+				copy(output[written:], peeked[:validLen])
+				_, _ = s.reader.Discard(validLen)
+				s.consumed += int64(validLen)
+				return written + validLen, nil
+			}
+		}
+	}
+	for written < len(output) {
+		if written&4095 == 0 {
+			if err := checkContext(s.context); err != nil {
+				return written, err
+			}
+		}
+		if s.position == s.count {
+			character, err := s.readRune()
+			if err != nil {
+				if written > 0 && err == io.EOF {
+					return written, nil
+				}
+				return written, err
+			}
+			if character < 0x20 && character != '\t' && character != '\r' && character != '\n' || character == 0xfffe || character == 0xffff {
+				return written, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, character)
+			}
+			s.position, s.count = 0, utf8.EncodeRune(s.pending[:], character)
+		}
+		for s.position < s.count && written < len(output) {
+			output[written] = s.pending[s.position]
+			s.position++
+			written++
+		}
+	}
+	return written, nil
+}
+
+// ReadByte 转换一个完整Unicode字符后逐字节输出UTF-8，拒绝非法编码和XML禁止字符
+// 返回: byte 已校验UTF-8字节, error 输入、编码、预算、取消或结束信息
+func (s *xmlUTF8Stream) ReadByte() (byte, error) {
+	if s.consumed&4095 == 0 {
+		if err := checkContext(s.context); err != nil {
+			return 0, err
+		}
+	}
+	if s.position == s.count {
+		if s.encoding == "utf-8" {
+			value, err := s.reader.ReadByte()
+			if err != nil {
+				return 0, err
+			}
+			s.consumed++
+			if s.consumed > s.limit {
+				return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
+			}
+			if value < utf8.RuneSelf {
+				if value < 0x20 && value != '\t' && value != '\r' && value != '\n' {
+					return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, value)
+				}
+				return value, nil
+			}
+			if err := s.reader.UnreadByte(); err != nil {
+				return 0, err
+			}
+			s.consumed--
+		}
+		character, err := s.readRune()
+		if err != nil {
+			return 0, err
+		}
+		if character < 0x20 && character != '\t' && character != '\r' && character != '\n' || character == 0xfffe || character == 0xffff {
+			return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, character)
+		}
+		s.position, s.count = 0, utf8.EncodeRune(s.pending[:], character)
+	}
+	value := s.pending[s.position]
+	s.position++
+	return value, nil
+}
+
+// attribute 查找未限定命名空间的属性
+// 入参: name 属性名称
+// 返回: string 属性值, bool 是否存在
+func (e *xmlElement) attribute(name string) (string, bool) {
+	return e.attributeNS("", name)
+}
+
+// attributeNS 按展开名称查找属性
+// 入参: namespace 命名空间, name 属性名称
+// 返回: string 属性值, bool 是否存在
+func (e *xmlElement) attributeNS(namespace, name string) (string, bool) {
+	for _, attr := range e.Attr {
+		if attr.Name.Space == namespace && attr.Name.Local == name {
+			return attr.Value, true
+		}
+	}
+	return "", false
+}
+
+// visit 记录子元素与文本、注释、处理指令的原始顺序，不保存XML声明或输入缓冲的共享视图
+// 入参: token 已校验词元, node 当前词元所属元素
+// 返回: error 复杂度或取消错误
+func (r *xmlContentReader) visit(token xml.Token, node *xmlElement) error {
+	if err := checkContext(r.context); err != nil {
+		return err
+	}
+	if _, end := token.(xml.EndElement); !end {
+		r.count++
+		if r.count > r.limit {
+			return fmt.Errorf("%w: ordered XML token count", ErrLimit)
+		}
+	}
+	switch token := token.(type) {
+	case xml.StartElement:
+		if len(r.stack) != 0 {
+			parent := r.stack[len(r.stack)-1]
+			r.nodes[parent] = append(r.nodes[parent], xmlContent{element: node})
+		}
+		r.nodes[node] = nil
+		r.stack = append(r.stack, node)
+	case xml.EndElement:
+		r.stack = r.stack[:len(r.stack)-1]
+	case xml.ProcInst:
+		if token.Target == "xml" {
+			return nil
+		}
+		r.append(node, xml.CopyToken(token))
+	case xml.CharData, xml.Comment:
+		r.append(node, xml.CopyToken(token))
+	}
+	return nil
+}
+
+// append 将非元素词元加入所属元素的内容列表，忽略根外词元并保持相对位置
+// 入参: node 所属元素，根外词元为nil, token 独立词元
+func (r *xmlContentReader) append(node *xmlElement, token xml.Token) {
+	if node != nil {
+		r.nodes[node] = append(r.nodes[node], xmlContent{token: token})
+	}
+}
+
+// span 返回当前词元已经确认的UTF-8原文，仅供同步校验使用
+// 入参: start, end 解码器确认的字节范围
+// 返回: []byte 原始词元
+func (s *xmlTokenInput) span(start, end int64) []byte {
+	if s.data != nil {
+		return s.data[start:end]
+	}
+	return s.buffer[start-s.base : end-s.base]
+}
+
+// discard 丢弃已经提交的词元原文，保留解码器预读并待下次使用的字节
+// 入参: end 已经提交的UTF-8范围末尾
+func (s *xmlTokenInput) discard(end int64) {
+	if s.data != nil {
+		return
+	}
+	offset := int(end - s.base)
+	if offset >= len(s.buffer) {
+		s.buffer = s.buffer[:0]
+		s.base = end
+		return
+	}
+	remaining := copy(s.buffer, s.buffer[offset:])
+	s.buffer = s.buffer[:remaining]
+	s.base = end
+}
+
+// readRune 读取原编码中的完整字符，不把分片结束处的半个字符当作替代字符
+// 返回: rune Unicode字符, error 输入、代理对、编码、预算或结束信息
+func (s *xmlUTF8Stream) readRune() (rune, error) {
+	if s.encoding == "utf-8" {
+		character, count, err := s.reader.ReadRune()
+		s.consumed += int64(count)
+		if s.consumed > s.limit {
+			return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
+		}
+		if err != nil {
+			return 0, err
+		}
+		if character == utf8.RuneError && count == 1 {
+			return 0, fmt.Errorf("%w: invalid UTF-8", ErrInvalid)
+		}
+		return character, nil
+	}
+	first, err := s.readUnit()
+	if err != nil {
+		return 0, err
+	}
+	if first >= 0xdc00 && first <= 0xdfff {
+		return 0, fmt.Errorf("%w: unmatched UTF-16 low surrogate", ErrInvalid)
+	}
+	if first < 0xd800 || first > 0xdbff {
+		return rune(first), nil
+	}
+	second, err := s.readUnit()
+	if err != nil {
+		if errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return 0, err
+		}
+		return 0, fmt.Errorf("%w: UTF-16 surrogate pair: %w", ErrInvalid, err)
+	}
+	if second < 0xdc00 || second > 0xdfff {
+		return 0, fmt.Errorf("%w: invalid UTF-16 surrogate pair", ErrInvalid)
+	}
+	return utf16.DecodeRune(rune(first), rune(second)), nil
+}
+
+// readUnit 读取一个原始UTF-16编码单元并检查实际输入预算
+// 返回: uint16 编码单元, error 输入、截断、预算或结束信息
+func (s *xmlUTF8Stream) readUnit() (uint16, error) {
+	b0, err := s.reader.ReadByte()
+	if err != nil {
+		return 0, err
+	}
+	s.consumed++
+	if s.consumed > s.limit {
+		return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
+	}
+	b1, err := s.reader.ReadByte()
+	if err != nil {
+		if err == io.EOF {
+			return 0, io.ErrUnexpectedEOF
+		}
+		return 0, err
+	}
+	s.consumed++
+	if s.consumed > s.limit {
+		return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
+	}
+	if s.encoding == "utf-16le" {
+		return uint16(b0) | uint16(b1)<<8, nil
+	}
+	return uint16(b0)<<8 | uint16(b1), nil
+}
+
+// element 处理单个元素并移除不参与消费的包装
+// 入参: node 当前元素, inherited 祖先兼容性作用域
+// 返回: compatibilityFragment 过滤后的片段, error 错误信息
+func (p *compatibilityProcessor) element(node *xmlElement, inherited compatibilityScope) (compatibilityFragment, error) {
+	if err := checkContext(p.context); err != nil {
+		return compatibilityFragment{}, err
+	}
+	if node == nil {
+		return compatibilityFragment{}, fmt.Errorf("%w: nil XML element", ErrInvalid)
+	}
+	scope, err := p.rulesChecked(node, inherited, !p.ignorePreservation)
+	if err != nil {
+		return compatibilityFragment{}, err
+	}
+	if !p.understood[node.Name.Space] {
+		if !scope.ignorable[node.Name.Space] {
+			return compatibilityFragment{}, fmt.Errorf("%w: element namespace %q", ErrUnsupported, node.Name.Space)
+		}
+		if scope.processes(node.Name) {
+			if p.ignorePreservation {
+				if value, ok := node.attributeNS(mcNamespace, "MustUnderstand"); ok {
+					if err := p.checkMustUnderstand(node, value); err != nil {
+						return compatibilityFragment{}, err
+					}
+				}
+			}
+			if err := compatibilityNoXMLContext(node); err != nil {
+				return compatibilityFragment{}, err
+			}
+			if err := p.validateAttributes(node, scope, false); err != nil {
+				return compatibilityFragment{}, err
+			}
+			return p.contents(node, scope)
+		}
+		if !p.ignorePreservation && scope.preservesElement(node.Name) {
+			preserved, err := p.preserveElement(node, scope)
+			if err != nil {
+				return compatibilityFragment{}, err
+			}
+			result := compatibilityFragment{preserved: []*xmlElement{preserved}}
+			if p.content != nil && p.includePreserved {
+				result.ordered = []xmlContent{{element: preserved}}
+			}
+			return result, nil
+		}
+		return compatibilityFragment{}, nil
+	}
+	if p.ignorePreservation {
+		if value, ok := node.attributeNS(mcNamespace, "MustUnderstand"); ok {
+			if err := p.checkMustUnderstand(node, value); err != nil {
+				return compatibilityFragment{}, err
+			}
+		}
+	}
+	if node.Name.Space == mcNamespace {
+		if node.Name.Local != "AlternateContent" {
+			return compatibilityFragment{}, fmt.Errorf("%w: unexpected MCE element %s", ErrInvalid, node.Name.Local)
+		}
+		return p.alternate(node, scope)
+	}
+	attrs, preservedAttrs, err := p.attributesWithPreserved(node, scope)
+	if err != nil {
+		return compatibilityFragment{}, err
+	}
+	if len(node.PreservedAttributes) != 0 {
+		mergedAttrs := make([]xml.Attr, 0, len(node.PreservedAttributes)+len(preservedAttrs))
+		mergedAttrs = append(mergedAttrs, node.PreservedAttributes...)
+		mergedAttrs = append(mergedAttrs, preservedAttrs...)
+		preservedAttrs = mergedAttrs
+	}
+	content, err := p.contents(node, scope)
+	if err != nil {
+		return compatibilityFragment{}, err
+	}
+	var preservedElements []*xmlElement
+	if len(node.PreservedElements) != 0 || len(content.preserved) != 0 {
+		preservedElements = make([]*xmlElement, 0, len(node.PreservedElements)+len(content.preserved))
+		for _, item := range node.PreservedElements {
+			clonedItem, err := cloneXMLElement(item, p.context)
+			if err != nil {
+				return compatibilityFragment{}, err
+			}
+			preservedElements = append(preservedElements, clonedItem)
+		}
+		preservedElements = append(preservedElements, content.preserved...)
+	}
+	cloned := &xmlElement{
+		Name:                node.Name,
+		Attr:                attrs,
+		Children:            content.elements,
+		Text:                content.text,
+		Namespaces:          p.namespaceScope(node),
+		PreservedElements:   preservedElements,
+		PreservedAttributes: preservedAttrs,
+	}
+	result := compatibilityFragment{elements: []*xmlElement{cloned}}
+	if p.content != nil {
+		p.content[cloned] = content.ordered
+		result.ordered = []xmlContent{{element: cloned}}
+	}
+	return result, nil
+}
+
+// preserveElement 校验命中PreserveElements的元素属性及内部后代MustUnderstand与属性规则，返回独立深拷贝
+// 入参: node 命中的保留元素, scope 已解析的当前兼容性作用域
+// 返回: *xmlElement 校验并深拷贝后的保留元素, error 兼容性或取消错误
+func (p *compatibilityProcessor) preserveElement(node *xmlElement, scope compatibilityScope) (*xmlElement, error) {
+	if err := checkContext(p.context); err != nil {
+		return nil, err
+	}
+	if err := p.validateAttributes(node, scope, false); err != nil {
+		return nil, err
+	}
+	return p.clonePreservedSubtree(node, scope)
+}
+
+// clonePreservedSubtree 递归校验保留子树内部的MustUnderstand与属性规则并构造独立副本，同步映射有序内容索引
+// 入参: node 当前保留子树节点, scope 当前作用域
+// 返回: *xmlElement 独立副本, error 兼容性或取消错误
+func (p *compatibilityProcessor) clonePreservedSubtree(node *xmlElement, scope compatibilityScope) (*xmlElement, error) {
+	return p.clonePreservedChildren(node, func(child *xmlElement) (*xmlElement, error) {
+		return p.preserveDescendant(child, scope)
+	})
+}
+
+// clonePreservedRaw 深拷贝保留子树内无需评估后代规则的节点，并在启用有序内容索引时同步映射
+// 入参: node 原始节点
+// 返回: *xmlElement 独立副本, error 取消错误
+func (p *compatibilityProcessor) clonePreservedRaw(node *xmlElement) (*xmlElement, error) {
+	return p.clonePreservedChildren(node, p.clonePreservedRaw)
+}
+
+// clonePreservedChildren 按指定子节点克隆函数构造保留节点副本，并在启用有序内容索引时同步映射
+// 入参: node 原始节点, cloneChild 子节点克隆函数
+// 返回: *xmlElement 独立副本, error 兼容性或取消错误
+func (p *compatibilityProcessor) clonePreservedChildren(node *xmlElement, cloneChild func(*xmlElement) (*xmlElement, error)) (*xmlElement, error) {
+	if err := checkContext(p.context); err != nil {
+		return nil, err
+	}
+	if node == nil {
+		return nil, nil
+	}
+	cloned := &xmlElement{
+		Name:                node.Name,
+		Attr:                slices.Clone(node.Attr),
+		Text:                node.Text,
+		Namespaces:          maps.Clone(node.Namespaces),
+		PreservedAttributes: slices.Clone(node.PreservedAttributes),
+	}
+	childMap := make(map[*xmlElement]*xmlElement, len(node.Children)+len(node.PreservedElements))
+	if len(node.Children) != 0 {
+		cloned.Children = make([]*xmlElement, len(node.Children))
+		for i, child := range node.Children {
+			copyChild, err := cloneChild(child)
+			if err != nil {
+				return nil, err
+			}
+			cloned.Children[i] = copyChild
+			childMap[child] = copyChild
+		}
+	}
+	if len(node.PreservedElements) != 0 {
+		cloned.PreservedElements = make([]*xmlElement, len(node.PreservedElements))
+		for i, item := range node.PreservedElements {
+			copyItem, err := cloneChild(item)
+			if err != nil {
+				return nil, err
+			}
+			cloned.PreservedElements[i] = copyItem
+			childMap[item] = copyItem
+		}
+	}
+	if p.content != nil && p.includePreserved {
+		if items, ok := p.content[node]; ok {
+			mapped := make([]xmlContent, 0, len(items))
+			for _, item := range items {
+				if item.element != nil {
+					if copyChild, exists := childMap[item.element]; exists {
+						mapped = append(mapped, xmlContent{element: copyChild})
+					}
+					continue
+				}
+				mapped = append(mapped, item)
+			}
+			p.content[cloned] = mapped
+		}
+	}
+	return cloned, nil
+}
+
+// preserveDescendant 校验保留元素内部单个后代节点的MCE规则、控制属性及属性命名空间，返回深拷贝
+// 入参: node 后代元素, inherited 祖先兼容性作用域
+// 返回: *xmlElement 独立后代副本, error 兼容性或取消错误
+func (p *compatibilityProcessor) preserveDescendant(node *xmlElement, inherited compatibilityScope) (*xmlElement, error) {
+	if err := checkContext(p.context); err != nil {
+		return nil, err
+	}
+	if node == nil {
+		return nil, fmt.Errorf("%w: nil XML element", ErrInvalid)
+	}
+	isControl := node.Name.Space == mcNamespace
+	isBranch := isControl && (node.Name.Local == "Choice" || node.Name.Local == "Fallback")
+	scope, err := p.rulesChecked(node, inherited, !isBranch)
+	if err != nil {
+		return nil, err
+	}
+	if isControl && node.Name.Local != "AlternateContent" && !isBranch {
+		return nil, fmt.Errorf("%w: unexpected MCE element %s", ErrInvalid, node.Name.Local)
+	}
+	allowSelfSpace := !isControl && !p.understood[node.Name.Space] && node.Name.Space != ""
+	if err := p.validateAttributesMode(node, scope, isControl, allowSelfSpace); err != nil {
+		return nil, err
+	}
+	if isControl && node.Name.Local == "AlternateContent" {
+		if len(compatibilityWords(node.Text)) != 0 {
+			return nil, fmt.Errorf("%w: text directly inside AlternateContent", ErrInvalid)
+		}
+		var selection compatibilitySelection
+		for _, child := range node.Children {
+			if err := p.alternative(child, scope, &selection); err != nil {
+				return nil, err
+			}
+		}
+		if selection.choices == 0 {
+			return nil, fmt.Errorf("%w: AlternateContent requires a Choice", ErrInvalid)
+		}
+		return p.clonePreservedAlternate(node, scope, selection.selected, selection.scope)
+	}
+	return p.clonePreservedSubtree(node, scope)
+}
+
+// clonePreservedAlternate 克隆保留子树中的AlternateContent结构，仅对选中分支评估后代规则并对未选分支纯深拷贝
+// 入参: node AlternateContent或其ProcessContent包装元素, scope 当前作用域, selected 选中分支元素, selectedScope 选中分支作用域
+// 返回: *xmlElement 独立副本, error 兼容性或取消错误
+func (p *compatibilityProcessor) clonePreservedAlternate(node *xmlElement, scope compatibilityScope, selected *xmlElement, selectedScope compatibilityScope) (*xmlElement, error) {
+	return p.clonePreservedChildren(node, func(child *xmlElement) (*xmlElement, error) {
+		if child == selected {
+			return p.clonePreservedSubtree(child, selectedScope)
+		}
+		if child != nil && !p.understood[child.Name.Space] {
+			childScope, err := p.rulesChecked(child, scope, false)
+			if err != nil {
+				return nil, err
+			}
+			if childScope.ignorable[child.Name.Space] && childScope.processes(child.Name) {
+				return p.clonePreservedAlternate(child, childScope, selected, selectedScope)
+			}
+		}
+		return p.clonePreservedRaw(child)
+	})
+}
+
+// namespaceScope 为解析器标识的只读作用域创建独立副本，避免每个节点重复复制全部绑定
+// 入参: node 原始节点，解析完成后不得修改其命名空间作用域
+// 返回: map[string]string 本次处理的只读作用域，手工构造节点仍逐节点复制
+func (p *compatibilityProcessor) namespaceScope(node *xmlElement) map[string]string {
+	if node.namespaceOwner == nil {
+		return maps.Clone(node.Namespaces)
+	}
+	if p.namespaceCopies == nil {
+		p.namespaceCopies = make(map[*xmlElement]map[string]string)
+	}
+	if scope, present := p.namespaceCopies[node.namespaceOwner]; present {
+		return scope
+	}
+	scope := maps.Clone(node.Namespaces)
+	p.namespaceCopies[node.namespaceOwner] = scope
+	return scope
+}
+
+// contents 处理子元素并保留当前数据模型中的聚合文本
+// 入参: node 内容所属元素, scope 当前兼容性作用域
+// 返回: compatibilityFragment 已处理内容, error 错误信息
+func (p *compatibilityProcessor) contents(node *xmlElement, scope compatibilityScope) (compatibilityFragment, error) {
+	if p.content != nil {
+		return p.orderedContents(node, scope)
+	}
+	var result compatibilityFragment
+	var text strings.Builder
+	text.WriteString(node.Text)
+	for _, child := range node.Children {
+		fragment, err := p.element(child, scope)
+		if err != nil {
+			return compatibilityFragment{}, err
+		}
+		result.elements = append(result.elements, fragment.elements...)
+		result.preserved = append(result.preserved, fragment.preserved...)
+		text.WriteString(fragment.text)
+	}
+	result.text = text.String()
+	return result, nil
+}
+
+// rules 校验当前元素的兼容性属性并构造不会修改祖先的作用域
+// 入参: node 当前元素, inherited 祖先兼容性作用域
+// 返回: compatibilityScope 当前作用域, error 错误信息
+func (p *compatibilityProcessor) rules(node *xmlElement, inherited compatibilityScope) (compatibilityScope, error) {
+	return p.rulesChecked(node, inherited, true)
+}
+
+// rulesChecked 按需校验MustUnderstand并按写时复制构造不修改祖先的作用域，消除无用克隆分配
+// 入参: node 当前元素, inherited 祖先兼容性作用域, checkMustUnderstand 是否立即校验MustUnderstand
+// 返回: compatibilityScope 当前作用域, error 错误信息
+func (p *compatibilityProcessor) rulesChecked(node *xmlElement, inherited compatibilityScope, checkMustUnderstand bool) (compatibilityScope, error) {
+	scope := inherited
+	var local map[string]bool
+	processCloned, preserveElemCloned, preserveAttrCloned := false, false, false
+	resetRule := func(rules map[xml.Name]bool, cloned *bool) map[xml.Name]bool {
+		for name := range rules {
+			if local[name.Space] {
+				if !*cloned {
+					rules = maps.Clone(rules)
+					*cloned = true
+				}
+				delete(rules, name)
+			}
+		}
+		return rules
+	}
+	if value, ok := node.attributeNS(mcNamespace, "Ignorable"); ok {
+		uris, err := compatibilityPrefixes(node, value)
+		if err != nil {
+			return scope, err
+		}
+		if len(uris) > 0 {
+			local = make(map[string]bool, len(uris))
+			scope.ignorable = maps.Clone(inherited.ignorable)
+			if scope.ignorable == nil {
+				scope.ignorable = make(map[string]bool, len(uris))
+			}
+			for _, uri := range uris {
+				local[uri] = true
+				scope.ignorable[uri] = true
+			}
+			scope.process = resetRule(scope.process, &processCloned)
+			scope.preserveElements = resetRule(scope.preserveElements, &preserveElemCloned)
+			scope.preserveAttributes = resetRule(scope.preserveAttributes, &preserveAttrCloned)
+		}
+	}
+	for _, attr := range node.Attr {
+		if attr.Name.Space != mcNamespace {
+			continue
+		}
+		switch attr.Name.Local {
+		case "Ignorable":
+		case "MustUnderstand":
+			if checkMustUnderstand {
+				if err := p.checkMustUnderstand(node, attr.Value); err != nil {
+					return scope, err
+				}
+			}
+		case "ProcessContent", "PreserveElements", "PreserveAttributes":
+			for _, word := range compatibilityWords(attr.Value) {
+				name, err := compatibilityQName(node, word)
+				if err != nil {
+					return scope, err
+				}
+				if !local[name.Space] {
+					return scope, fmt.Errorf("%w: %s name %q requires Ignorable on the same element", ErrInvalid, attr.Name.Local, word)
+				}
+				switch attr.Name.Local {
+				case "ProcessContent":
+					if !processCloned {
+						scope.process = maps.Clone(scope.process)
+						if scope.process == nil {
+							scope.process = make(map[xml.Name]bool)
+						}
+						processCloned = true
+					}
+					scope.process[name] = true
+				case "PreserveElements":
+					if p.ignorePreservation {
+						continue
+					}
+					if !preserveElemCloned {
+						scope.preserveElements = maps.Clone(scope.preserveElements)
+						if scope.preserveElements == nil {
+							scope.preserveElements = make(map[xml.Name]bool)
+						}
+						preserveElemCloned = true
+					}
+					scope.preserveElements[name] = true
+				case "PreserveAttributes":
+					if p.ignorePreservation {
+						continue
+					}
+					if !preserveAttrCloned {
+						scope.preserveAttributes = maps.Clone(scope.preserveAttributes)
+						if scope.preserveAttributes == nil {
+							scope.preserveAttributes = make(map[xml.Name]bool)
+						}
+						preserveAttrCloned = true
+					}
+					scope.preserveAttributes[name] = true
+				}
+			}
+		default:
+			return scope, fmt.Errorf("%w: unknown MCE attribute %s", ErrInvalid, attr.Name.Local)
+		}
+	}
+	return scope, nil
+}
+
+// checkMustUnderstand 校验MustUnderstand属性中的前缀列表是否全部属于已理解命名空间
+// 入参: node 当前元素, value 前缀列表文本
+// 返回: error 未声明前缀或未理解命名空间错误
+func (p *compatibilityProcessor) checkMustUnderstand(node *xmlElement, value string) error {
+	uris, err := compatibilityPrefixes(node, value)
+	if err != nil {
+		return err
+	}
+	for _, uri := range uris {
+		if !p.understood[uri] {
+			return fmt.Errorf("%w: MustUnderstand namespace %q", ErrUnsupported, uri)
+		}
+	}
+	return nil
+}
+
+// processes 判断展开名称是否命中内容处理规则
+// 入参: name 元素展开名称
+// 返回: bool 是否处理被忽略元素的内容
+func (s compatibilityScope) processes(name xml.Name) bool {
+	return s.process[name] || s.process[xml.Name{Space: name.Space, Local: "*"}]
+}
+
+// preservesElement 判断被忽略元素是否命中保留规则
+// 入参: name 元素展开名称
+// 返回: bool 是否保留该扩展元素
+func (s compatibilityScope) preservesElement(name xml.Name) bool {
+	return s.preserveElements[name] || s.preserveElements[xml.Name{Space: name.Space, Local: "*"}]
+}
+
+// preservesAttribute 判断被忽略属性是否命中保留规则
+// 入参: name 属性展开名称
+// 返回: bool 是否保留该扩展属性
+func (s compatibilityScope) preservesAttribute(name xml.Name) bool {
+	return s.preserveAttributes[name] || s.preserveAttributes[xml.Name{Space: name.Space, Local: "*"}]
+}
+
+// validateAttributes 零分配校验属性命名空间与MCE控制元素属性规则
+// 入参: node 当前元素, scope 当前兼容性作用域, control 是否为MCE控制元素
+// 返回: error 错误信息
+func (p *compatibilityProcessor) validateAttributes(node *xmlElement, scope compatibilityScope, control bool) error {
+	return p.validateAttributesMode(node, scope, control, false)
+}
+
+// validateAttributesMode 按可选扩展自身命名空间放行模式校验元素属性规则
+// 入参: node 当前元素, scope 当前兼容性作用域, control 是否为MCE控制元素, allowSelfSpace 是否放行元素自身命名空间属性
+// 返回: error 错误信息
+func (p *compatibilityProcessor) validateAttributesMode(node *xmlElement, scope compatibilityScope, control, allowSelfSpace bool) error {
+	if control {
+		if err := compatibilityNoXMLContext(node); err != nil {
+			return err
+		}
+	}
+	for _, attr := range node.Attr {
+		if attr.Name.Space == xmlnsNamespace || attr.Name.Space == "" && attr.Name.Local == "xmlns" || attr.Name.Space == mcNamespace {
+			continue
+		}
+		if attr.Name.Space == "" {
+			if control && (node.Name.Local != "Choice" || attr.Name.Local != "Requires") {
+				return fmt.Errorf("%w: unqualified attribute %s on MCE %s", ErrInvalid, attr.Name.Local, node.Name.Local)
+			}
+		} else if control {
+			if !scope.ignorable[attr.Name.Space] {
+				if attr.Name.Space == xmlNamespace || p.understood[attr.Name.Space] {
+					return fmt.Errorf("%w: attribute {%s}%s on MCE %s", ErrInvalid, attr.Name.Space, attr.Name.Local, node.Name.Local)
+				}
+				return fmt.Errorf("%w: attribute namespace %q", ErrUnsupported, attr.Name.Space)
+			}
+		} else if !p.understood[attr.Name.Space] && !scope.ignorable[attr.Name.Space] && (!allowSelfSpace || attr.Name.Space != node.Name.Space) {
+			return fmt.Errorf("%w: attribute namespace %q", ErrUnsupported, attr.Name.Space)
+		}
+	}
+	return nil
+}
+
+// attributesWithPreserved 校验属性命名空间并分别返回消费属性副本与命中的保留扩展属性副本
+// 入参: node 当前元素, scope 当前兼容性作用域
+// 返回: []xml.Attr 消费属性副本, []xml.Attr 保留扩展属性副本, error 错误信息
+func (p *compatibilityProcessor) attributesWithPreserved(node *xmlElement, scope compatibilityScope) ([]xml.Attr, []xml.Attr, error) {
+	var result []xml.Attr
+	var preserved []xml.Attr
+	for _, attr := range node.Attr {
+		if attr.Name.Space == xmlnsNamespace || attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+			result = append(result, attr)
+			continue
+		}
+		if attr.Name.Space == mcNamespace {
+			continue
+		}
+		if attr.Name.Space != "" && !p.understood[attr.Name.Space] {
+			if scope.ignorable[attr.Name.Space] {
+				if !p.ignorePreservation && scope.preservesAttribute(attr.Name) {
+					preserved = append(preserved, attr)
+				}
+				continue
+			}
+			return nil, nil, fmt.Errorf("%w: attribute namespace %q", ErrUnsupported, attr.Name.Space)
+		}
+		result = append(result, attr)
+	}
+	return result, preserved, nil
+}
+
+// alternate 校验候选分支并处理首个可用选择或回退内容
+// 入参: node AlternateContent元素, scope 当前兼容性作用域
+// 返回: compatibilityFragment 被选择的内容，无可用分支时为空, error 错误信息
+func (p *compatibilityProcessor) alternate(node *xmlElement, scope compatibilityScope) (compatibilityFragment, error) {
+	if err := p.validateAttributes(node, scope, true); err != nil {
+		return compatibilityFragment{}, err
+	}
+	if len(compatibilityWords(node.Text)) != 0 {
+		return compatibilityFragment{}, fmt.Errorf("%w: text directly inside AlternateContent", ErrInvalid)
+	}
+	var selection compatibilitySelection
+	for _, child := range node.Children {
+		if err := p.alternative(child, scope, &selection); err != nil {
+			return compatibilityFragment{}, err
+		}
+	}
+	if selection.choices == 0 {
+		return compatibilityFragment{}, fmt.Errorf("%w: AlternateContent requires a Choice", ErrInvalid)
+	}
+	var result compatibilityFragment
+	if selection.selected != nil {
+		var err error
+		result, err = p.contents(selection.selected, selection.scope)
+		if err != nil {
+			return compatibilityFragment{}, err
+		}
+	}
+	if len(selection.preserved) != 0 {
+		preserved := make([]*xmlElement, 0, len(selection.preserved)+len(result.preserved))
+		preserved = append(preserved, selection.preserved...)
+		preserved = append(preserved, result.preserved...)
+		result.preserved = preserved
+		if p.content != nil && p.includePreserved {
+			ordered := make([]xmlContent, 0, len(selection.preserved)+len(result.ordered))
+			for _, item := range selection.preserved {
+				ordered = append(ordered, xmlContent{element: item})
+			}
+			ordered = append(ordered, result.ordered...)
+			result.ordered = ordered
+		}
+	}
+	return result, nil
+}
+
+// alternative 校验候选分支的属性与顺序，仅对选中分支校验MustUnderstand且不解释未选分支内部内容
+// 入参: node 当前候选或可忽略包装, inherited 祖先作用域, selection 选择状态
+// 返回: error 错误信息
+func (p *compatibilityProcessor) alternative(node *xmlElement, inherited compatibilityScope, selection *compatibilitySelection) error {
+	if node == nil {
+		return fmt.Errorf("%w: nil AlternateContent child", ErrInvalid)
+	}
+	branch := node.Name.Space == mcNamespace && (node.Name.Local == "Choice" || node.Name.Local == "Fallback")
+	scope, err := p.rulesChecked(node, inherited, !branch)
+	if err != nil {
+		return err
+	}
+	if !p.understood[node.Name.Space] {
+		if !scope.ignorable[node.Name.Space] {
+			return fmt.Errorf("%w: AlternateContent child namespace %q", ErrUnsupported, node.Name.Space)
+		}
+		if !scope.processes(node.Name) {
+			if !p.ignorePreservation && scope.preservesElement(node.Name) {
+				preserved, err := p.preserveElement(node, scope)
+				if err != nil {
+					return err
+				}
+				selection.preserved = append(selection.preserved, preserved)
+			}
+			return nil
+		}
+		if err := compatibilityNoXMLContext(node); err != nil {
+			return err
+		}
+		if err := p.validateAttributes(node, scope, false); err != nil {
+			return err
+		}
+		if len(compatibilityWords(node.Text)) != 0 {
+			return fmt.Errorf("%w: processed text directly inside AlternateContent", ErrInvalid)
+		}
+		for _, child := range node.Children {
+			if err := p.alternative(child, scope, selection); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if !branch {
+		return fmt.Errorf("%w: unexpected AlternateContent child %s", ErrInvalid, node.Name.Local)
+	}
+	selectable, err := p.checkAlternateBranch(node, scope, &selection.choices, &selection.fallback)
+	if err != nil {
+		return err
+	}
+	if selection.selected == nil && selectable {
+		if value, ok := node.attributeNS(mcNamespace, "MustUnderstand"); ok {
+			if err := p.checkMustUnderstand(node, value); err != nil {
+				return err
+			}
+		}
+		selection.selected = node
+		selection.scope = scope
+	}
+	return nil
+}
+
+// checkAlternateBranch 校验AlternateContent的Choice或Fallback分支属性顺序及Requires命名空间集合
+// 入参: node Choice或Fallback元素, scope 当前作用域, choices Choice计数指针, sawFallback Fallback状态指针
+// 返回: bool 当前分支是否可选, error 分支顺序、属性或前缀错误
+func (p *compatibilityProcessor) checkAlternateBranch(node *xmlElement, scope compatibilityScope, choices *int, sawFallback *bool) (bool, error) {
+	if err := p.validateAttributes(node, scope, true); err != nil {
+		return false, err
+	}
+	selectable := true
+	if node.Name.Local == "Choice" {
+		if *sawFallback {
+			return false, fmt.Errorf("%w: Choice follows Fallback", ErrInvalid)
+		}
+		*choices++
+		requires, ok := node.attributeNS("", "Requires")
+		if !ok {
+			return false, fmt.Errorf("%w: Choice requires an unqualified Requires attribute", ErrInvalid)
+		}
+		uris, err := compatibilityPrefixes(node, requires)
+		if err != nil {
+			return false, err
+		}
+		if len(uris) == 0 {
+			return false, fmt.Errorf("%w: empty Choice Requires", ErrInvalid)
+		}
+		for _, uri := range uris {
+			if !p.understood[uri] {
+				selectable = false
+			}
+		}
+	} else {
+		if *sawFallback || *choices == 0 {
+			return false, fmt.Errorf("%w: Fallback must occur once after all Choices", ErrInvalid)
+		}
+		*sawFallback = true
+	}
+	return selectable, nil
+}
+
+// orderedContents 在内容索引启用时保留MCE过滤后的词元顺序，不把包装中的文本移到其他元素前后
+// 入参: node 当前元素, scope 当前兼容性作用域
+// 返回: compatibilityFragment 过滤后的有序内容, error 索引或兼容性错误
+func (p *compatibilityProcessor) orderedContents(node *xmlElement, scope compatibilityScope) (compatibilityFragment, error) {
+	items, present := p.content[node]
+	if !present {
+		return compatibilityFragment{}, fmt.Errorf("%w: missing ordered XML content", ErrInvalid)
+	}
+	var result compatibilityFragment
+	var text strings.Builder
+	for _, item := range items {
+		if err := checkContext(p.context); err != nil {
+			return compatibilityFragment{}, err
+		}
+		if item.element == nil {
+			result.ordered = append(result.ordered, item)
+			if data, ok := item.token.(xml.CharData); ok {
+				text.Write(data)
+			}
+			continue
+		}
+		fragment, err := p.element(item.element, scope)
+		if err != nil {
+			return compatibilityFragment{}, err
+		}
+		result.elements = append(result.elements, fragment.elements...)
+		result.preserved = append(result.preserved, fragment.preserved...)
+		result.ordered = append(result.ordered, fragment.ordered...)
+		text.WriteString(fragment.text)
+	}
+	result.text = text.String()
+	return result, nil
+}
+
+// token 按已校验词元输出C14N1.0、Exclusive C14N1.0或C14N1.1，不将显示层的属性默认值或MCE改写用于摘要
+// 入参: token 保留原始前缀的词元, node 当前元素或词元所属元素
+// 返回: error 选择、命名空间、取消或输出错误
+func (w *canonicalWriter) token(token xml.Token, node *xmlElement) error {
+	if err := checkContext(w.options.context); err != nil {
+		return err
+	}
+	if _, end := token.(xml.EndElement); !end {
+		w.nodes++
+		if w.nodes > w.options.limits.MaxXMLNodes {
+			return fmt.Errorf("%w: canonical XML token count", ErrLimit)
+		}
+	}
+	switch token := token.(type) {
+	case xml.StartElement:
+		for _, attr := range token.Attr {
+			if attr.Name.Space != "xmlns" && attr.Name != (xml.Name{Local: "xmlns"}) {
+				continue
+			}
+			namespace := attr.Value
+			if namespace != "" {
+				uri, err := opcURI(namespace)
+				if err != nil || uri.Scheme == "" {
+					return fmt.Errorf("%w: relative or invalid canonical namespace", ErrInvalid)
+				}
+			}
+		}
+		w.path = append(w.path, node.Name)
+		selected := w.options.selectElement != nil && w.options.selectElement(node, w.path)
+		if selected {
+			if w.selected {
+				return fmt.Errorf("%w: multiple canonical elements", ErrInvalid)
+			}
+			w.selected, w.selectedDepth = true, len(w.path)
+		}
+		if w.options.selectElement == nil || w.selectedDepth != 0 {
+			if err := w.start(token, node, selected); err != nil {
+				return err
+			}
+		}
+		w.ancestors = append(w.ancestors, node)
+	case xml.EndElement:
+		if w.options.selectElement == nil || w.selectedDepth != 0 {
+			if err := w.write("</" + canonicalQName(token.Name) + ">"); err != nil {
+				return err
+			}
+			w.rendered = w.rendered[:len(w.rendered)-1]
+		}
+		if len(w.path) == w.selectedDepth {
+			w.selectedDepth = 0
+		}
+		if len(w.path) == 1 {
+			w.rootPassed = true
+		}
+		w.path = w.path[:len(w.path)-1]
+		w.ancestors = w.ancestors[:len(w.ancestors)-1]
+	case xml.CharData:
+		if len(w.path) != 0 && (w.options.selectElement == nil || w.selectedDepth != 0) {
+			return w.escaped(string(token), false)
+		}
+	case xml.Comment:
+		if w.options.comments && (w.options.selectElement == nil || w.selectedDepth != 0) {
+			return w.misc("<!--" + canonicalLineFeeds.Replace(string(token)) + "-->")
+		}
+	case xml.ProcInst:
+		if token.Target != "xml" && (w.options.selectElement == nil || w.selectedDepth != 0) {
+			value := "<?" + token.Target
+			if len(token.Inst) != 0 {
+				value += " " + canonicalLineFeeds.Replace(string(token.Inst))
+			}
+			return w.misc(value + "?>")
+		}
+	}
+	return nil
+}
+
+// start 按C14N1.0、Exclusive C14N1.0或C14N1.1规则输出起始标签、命名空间声明及排序属性
+// 入参: token 起始词元, node 当前元素, selected 是否为选定子树根
+// 返回: error 名称、URI合并或输出错误
+func (w *canonicalWriter) start(token xml.StartElement, node *xmlElement, selected bool) error {
+	if err := w.write("<" + canonicalQName(token.Name)); err != nil {
+		return err
+	}
+	var parent map[string]string
+	if len(w.rendered) != 0 {
+		parent = w.rendered[len(w.rendered)-1]
+	}
+	var prefixes []string
+	var nextRendered map[string]string
+	if w.options.exclusive {
+		visiblyUtilized := map[string]bool{token.Name.Space: true}
+		for _, attr := range token.Attr {
+			if attr.Name.Space != "" && attr.Name.Space != "xmlns" && attr.Name.Space != "xml" {
+				visiblyUtilized[attr.Name.Space] = true
+			}
+		}
+		nextRendered = make(map[string]string, len(parent)+len(node.Namespaces))
+		maps.Copy(nextRendered, parent)
+		if visiblyUtilized[""] || w.options.inclusive[""] {
+			defaultNS := node.Namespaces[""]
+			if defaultNS != parent[""] {
+				prefixes = append(prefixes, "")
+				nextRendered[""] = defaultNS
+			}
+		}
+		for prefix, namespace := range node.Namespaces {
+			if prefix == "" || prefix == "xml" {
+				continue
+			}
+			if (visiblyUtilized[prefix] || w.options.inclusive[prefix]) && namespace != parent[prefix] {
+				prefixes = append(prefixes, prefix)
+				nextRendered[prefix] = namespace
+			}
+		}
+	} else {
+		nextRendered = node.Namespaces
+		if parent[""] != "" && node.Namespaces[""] == "" {
+			prefixes = append(prefixes, "")
+		}
+		for prefix, namespace := range node.Namespaces {
+			if prefix == "" && namespace == "" {
+				continue
+			}
+			if prefix != "xml" && namespace != parent[prefix] {
+				prefixes = append(prefixes, prefix)
+			}
+		}
+	}
+	slices.Sort(prefixes)
+	for _, prefix := range prefixes {
+		name := xml.Name{Local: "xmlns"}
+		if prefix != "" {
+			name = xml.Name{Space: "xmlns", Local: prefix}
+		}
+		if err := w.attribute(name, nextRendered[prefix]); err != nil {
+			return err
+		}
+	}
+	var attributes []canonicalAttribute
+	inherited := make(map[string]string)
+	ancestorBase, hasBase := "", false
+	if selected && !w.options.exclusive {
+		for _, ancestor := range w.ancestors {
+			for _, attr := range ancestor.Attr {
+				if attr.Name.Space != xmlNamespace {
+					continue
+				}
+				if !w.options.version11 {
+					inherited[attr.Name.Local] = attr.Value
+					continue
+				}
+				switch attr.Name.Local {
+				case "lang", "space":
+					inherited[attr.Name.Local] = attr.Value
+				case "base":
+					var err error
+					ancestorBase, err = c14n11JoinURI(ancestorBase, attr.Value)
+					if err != nil {
+						return err
+					}
+					hasBase = true
+				}
+			}
+		}
+	}
+	for _, attr := range token.Attr {
+		if attr.Name.Space == "xmlns" || attr.Name == (xml.Name{Local: "xmlns"}) {
+			continue
+		}
+		name, err := xmlExpandedName(node.Namespaces, attr.Name, false)
+		if err != nil {
+			return err
+		}
+		value := attr.Value
+		if selected && !w.options.exclusive && w.options.version11 && name == (xml.Name{Space: xmlNamespace, Local: "base"}) && hasBase {
+			value, err = c14n11JoinURI(ancestorBase, value)
+			if err != nil {
+				return err
+			}
+			hasBase = false
+			if value == "" {
+				continue
+			}
+		}
+		attributes = append(attributes, canonicalAttribute{attr.Name, name, value})
+		if name.Space == xmlNamespace {
+			delete(inherited, name.Local)
+		}
+	}
+	if selected && !w.options.exclusive && w.options.version11 && hasBase && ancestorBase != "" {
+		attributes = append(attributes, canonicalAttribute{xml.Name{Space: "xml", Local: "base"}, xml.Name{Space: xmlNamespace, Local: "base"}, ancestorBase})
+	}
+	for local, value := range inherited {
+		attributes = append(attributes, canonicalAttribute{xml.Name{Space: "xml", Local: local}, xml.Name{Space: xmlNamespace, Local: local}, value})
+	}
+	slices.SortFunc(attributes, func(a, b canonicalAttribute) int {
+		if order := cmp.Compare(a.name.Space, b.name.Space); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.name.Local, b.name.Local)
+	})
+	for _, attr := range attributes {
+		if err := w.attribute(attr.raw, attr.value); err != nil {
+			return err
+		}
+	}
+	w.rendered = append(w.rendered, nextRendered)
+	return w.write(">")
+}
+
+// attribute 以双引号及C14N字符引用输出单个属性或命名空间声明
+// 入参: name 原始QName, value 已完成XML输入规范化的值
+// 返回: error 输出错误
+func (w *canonicalWriter) attribute(name xml.Name, value string) error {
+	if err := w.write(" " + canonicalQName(name) + "=\""); err != nil {
+		return err
+	}
+	if err := w.escaped(value, true); err != nil {
+		return err
+	}
+	return w.write("\"")
+}
+
+// escaped 按C14N规则逐段转义，输出超限前不分配完整扩张字符串
+// 入参: value XML解析后的内容, attribute 是否为属性值
+// 返回: error 输出或取消错误
+func (w *canonicalWriter) escaped(value string, attribute bool) error {
+	start := 0
+	for i := range len(value) {
+		escape := ""
+		switch value[i] {
+		case '&':
+			escape = "&amp;"
+		case '<':
+			escape = "&lt;"
+		case '>':
+			if !attribute {
+				escape = "&gt;"
+			}
+		case '"':
+			if attribute {
+				escape = "&quot;"
+			}
+		case '\t':
+			if attribute {
+				escape = "&#x9;"
+			}
+		case '\n':
+			if attribute {
+				escape = "&#xA;"
+			}
+		case '\r':
+			escape = "&#xD;"
+		}
+		if escape != "" {
+			if err := w.write(value[start:i]); err != nil {
+				return err
+			}
+			if err := w.write(escape); err != nil {
+				return err
+			}
+			start = i + 1
+		}
+	}
+	return w.write(value[start:])
+}
+
+// misc 按处理指令或注释相对文档根的位置添加规范化换行
+// 入参: value 完整标记
+// 返回: error 输出错误
+func (w *canonicalWriter) misc(value string) error {
+	if len(w.path) == 0 && w.rootPassed {
+		if err := w.write("\n"); err != nil {
+			return err
+		}
+	}
+	if err := w.write(value); err != nil {
+		return err
+	}
+	if len(w.path) == 0 && !w.rootPassed {
+		return w.write("\n")
+	}
+	return nil
+}
+
+// write 在统一输出预算及取消检查下写入规范化片段
+// 入参: value 输出片段
+// 返回: error 输出错误
+func (w *canonicalWriter) write(value string) error {
+	_, err := io.WriteString(&w.output, value)
+	return err
+}
+
+// internName 将元素或属性名字节映射为静态或文档内动态编号，动态编号超16位上限时返回false触发回退
+// 入参: b 名称字节切片
+// 返回: uint16 名称编号, bool 是否在16位编号容量内
+func (d *flatXMLDoc) internName(b []byte) (uint16, bool) {
+	if len(b) == 0 {
+		return flatNameEmpty, true
+	}
+	if id := flatStaticNameID(b); id != flatNameEmpty {
+		return id, true
+	}
+	for i, sp := range d.dynNames {
+		if int(sp.len) == len(b) && bytes.Equal(d.dynNameBuf[sp.off:sp.off+sp.len], b) {
+			return flatNameDynamicBase + uint16(i), true
+		}
+	}
+	idx := int(flatNameDynamicBase) + len(d.dynNames)
+	if idx >= 0xffff || len(d.dynNameBuf)+len(b) > math.MaxInt32 {
+		return 0, false
+	}
+	off := uint32(len(d.dynNameBuf))
+	d.dynNameBuf = append(d.dynNameBuf, b...)
+	d.dynNames = append(d.dynNames, flatXMLSpan{off: off, len: uint32(len(b))})
+	return uint16(idx), true
+}
+
+// internNS 将命名空间URI字节映射为静态或文档内动态编号，动态编号超16位上限时返回false触发回退
+// 入参: b 命名空间URI字节切片
+// 返回: uint16 命名空间编号, bool 是否在16位编号容量内
+func (d *flatXMLDoc) internNS(b []byte) (uint16, bool) {
+	if len(b) == 0 {
+		return flatNSEmpty, true
+	}
+	if id := flatStaticNSID(b); id != flatNSEmpty {
+		return id, true
+	}
+	for i, sp := range d.dynNS {
+		if int(sp.len) == len(b) && bytes.Equal(d.dynNSBuf[sp.off:sp.off+sp.len], b) {
+			return flatNSDynamicBase + uint16(i), true
+		}
+	}
+	idx := int(flatNSDynamicBase) + len(d.dynNS)
+	if idx >= 0xffff || len(d.dynNSBuf)+len(b) > math.MaxInt32 {
+		return 0, false
+	}
+	off := uint32(len(d.dynNSBuf))
+	d.dynNSBuf = append(d.dynNSBuf, b...)
+	d.dynNS = append(d.dynNS, flatXMLSpan{off: off, len: uint32(len(b))})
+	return uint16(idx), true
+}
+
+// nameString 将名称编号还原为独立安全的字符串
+// 入参: id 名称编号
+// 返回: string 名称字符串
+func (d *flatXMLDoc) nameString(id uint16) string {
+	if id < flatNameDynamicBase {
+		return flatStaticNameStrings[id]
+	}
+	sp := d.dynNames[id-flatNameDynamicBase]
+	return string(d.dynNameBuf[sp.off : sp.off+sp.len])
+}
+
+// nsString 将命名空间编号还原为独立安全的URI字符串
+// 入参: id 命名空间编号
+// 返回: string 命名空间URI字符串
+func (d *flatXMLDoc) nsString(id uint16) string {
+	if id < flatNSDynamicBase {
+		return flatStaticNSNames[id]
+	}
+	sp := d.dynNS[id-flatNSDynamicBase]
+	return string(d.dynNSBuf[sp.off : sp.off+sp.len])
+}
+
+// attrBytes 零拷贝返回属性规范化解码后的只读字节视图
+// 入参: a 扁平属性记录
+// 返回: []byte 属性值字节切片
+func (d *flatXMLDoc) attrBytes(a flatXMLAttr) []byte {
+	if a.valLen == 0 {
+		return nil
+	}
+	if a.flags&flatAttrInDecodeBuf != 0 {
+		return d.decodeBuf[a.valOff : a.valOff+a.valLen]
+	}
+	return d.src[a.valOff : a.valOff+a.valLen]
+}
+
+// attrView 返回仅限当前函数瞬时只读解析的非逃逸属性值string视图
+// 入参: a 扁平属性记录
+// 返回: string 非逃逸只读视图
+func (d *flatXMLDoc) attrView(a flatXMLAttr) string {
+	return bytesViewString(d.attrBytes(a))
+}
+
+// attrString 返回可安全逃逸存储的独立属性值字符串，高频固定布局常量零分配返回
+// 入参: a 扁平属性记录
+// 返回: string 独立属性值字符串
+func (d *flatXMLDoc) attrString(a flatXMLAttr) string {
+	return internFlatAttrConst(d.attrBytes(a))
+}
+
+// nodeTextBytes 零拷贝返回节点解码后的文本字节切片
+// 入参: n 扁平节点指针
+// 返回: []byte 文本字节切片
+func (d *flatXMLDoc) nodeTextBytes(n *flatXMLNode) []byte {
+	if n.textLen == 0 {
+		return nil
+	}
+	if n.flags&flatNodeTextInDecodeBuf != 0 {
+		return d.decodeBuf[n.textOff : n.textOff+n.textLen]
+	}
+	return d.src[n.textOff : n.textOff+n.textLen]
+}
+
+// findAttr 按展开后的静态命名空间编号与名称编号查找节点属性
+// 入参: nodeIdx 节点索引, spaceID 命名空间编号, localID 本地名编号
+// 返回: flatXMLAttr 匹配属性, bool 是否存在
+func (d *flatXMLDoc) findAttr(nodeIdx int32, spaceID, localID uint16) (flatXMLAttr, bool) {
+	node := &d.nodes[nodeIdx]
+	end := node.firstAttr + node.attrCount
+	for i := node.firstAttr; i < end; i++ {
+		a := d.attrs[i]
+		if a.spaceID == spaceID && a.localID == localID {
+			return a, true
+		}
+	}
+	return flatXMLAttr{}, false
+}
+
+// recordNS 记录文档中出现的命名空间并标记是否包含MCE扩展命名空间
+// 入参: nsID 命名空间编号
+func (d *flatXMLDoc) recordNS(nsID uint16) {
+	if nsID == flatNSMC {
+		d.hasMCE = true
+		return
+	}
+	if nsID == flatNSXML {
+		return
+	}
+	for _, existing := range d.seenNS {
+		if existing == nsID {
+			return
+		}
+	}
+	d.seenNS = append(d.seenNS, nsID)
+}
+
+// namespacesUnderstood 检查文档出现的全部命名空间编号是否均属于给定的一至两个允许命名空间
+// 入参: ns1 主命名空间编号, ns2 辅助命名空间编号（无辅助时传与ns1相同值）
+// 返回: bool 是否全部受理解
+func (d *flatXMLDoc) namespacesUnderstood(ns1, ns2 uint16) bool {
+	for _, item := range d.seenNS {
+		if item != ns1 && item != ns2 {
+			return false
+		}
+	}
+	return true
+}
+
+// lookupNS 沿无指针命名空间作用域链查找前缀对应的命名空间URI编号
+// 入参: scope 作用域链头索引, prefixID 前缀名称编号（0表示默认命名空间）
+// 返回: uint16 命名空间编号, bool 是否已声明
+func (d *flatXMLDoc) lookupNS(scope int32, prefixID uint16) (uint16, bool) {
+	for cur := scope; cur >= 0; cur = d.nsBindings[cur].prev {
+		b := d.nsBindings[cur]
+		if b.prefixID == prefixID {
+			return b.nsID, true
+		}
+	}
+	return flatNSEmpty, false
 }
 
 // buildScopeMap 从无指针命名空间作用域链还原Go字符串映射，供按需转换为xmlElement树时复用

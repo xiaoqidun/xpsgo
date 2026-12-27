@@ -1127,6 +1127,194 @@ func fontCmapSubtable(data []byte) ([]byte, uint32, bool, error) {
 	return data[:length], language, true, nil
 }
 
+// validateFontCmap14 校验Format 14变体序列子表的记录排序、偏移范围、有效标量及字形范围
+// 入参: data 完整Format 14子表, numGlyphs 字体字形数量
+// 返回: error 结构、排序、范围或字形越界错误
+func validateFontCmap14(data []byte, numGlyphs uint32) error {
+	if len(data) < 10 {
+		return fmt.Errorf("%w: truncated cmap format 14 header", ErrInvalid)
+	}
+	count := uint64(binary.BigEndian.Uint32(data[6:]))
+	recordsEnd := 10 + 11*count
+	if recordsEnd > uint64(len(data)) {
+		return fmt.Errorf("%w: truncated cmap format 14 records", ErrInvalid)
+	}
+	defaultDone := make(map[uint32]bool)
+	nonDefaultDone := make(map[uint32]bool)
+	pairDone := make(map[[2]uint32]bool)
+	var prevSelector uint32
+	for i := uint64(0); i < count; i++ {
+		pos := 10 + 11*i
+		selector := uint32(data[pos])<<16 | uint32(data[pos+1])<<8 | uint32(data[pos+2])
+		if !utf8.ValidRune(rune(selector)) || i != 0 && selector <= prevSelector {
+			return fmt.Errorf("%w: invalid cmap format 14 variation selector", ErrInvalid)
+		}
+		prevSelector = selector
+		defOff := binary.BigEndian.Uint32(data[pos+3:])
+		nonDefOff := binary.BigEndian.Uint32(data[pos+7:])
+		if defOff == 0 && nonDefOff == 0 {
+			return fmt.Errorf("%w: cmap format 14 empty variation selector record", ErrInvalid)
+		}
+		if defOff != 0 {
+			if uint64(defOff) < recordsEnd || uint64(defOff)+4 > uint64(len(data)) {
+				return fmt.Errorf("%w: cmap format 14 default UVS offset", ErrInvalid)
+			}
+			if !defaultDone[defOff] {
+				if err := validateFontCmap14Default(data[defOff:]); err != nil {
+					return err
+				}
+				defaultDone[defOff] = true
+			}
+		}
+		if nonDefOff != 0 {
+			if uint64(nonDefOff) < recordsEnd || uint64(nonDefOff)+4 > uint64(len(data)) {
+				return fmt.Errorf("%w: cmap format 14 non-default UVS offset", ErrInvalid)
+			}
+			if !nonDefaultDone[nonDefOff] {
+				if err := validateFontCmap14NonDefault(data[nonDefOff:], numGlyphs); err != nil {
+					return err
+				}
+				nonDefaultDone[nonDefOff] = true
+			}
+		}
+		if defOff != 0 && nonDefOff != 0 {
+			pair := [2]uint32{defOff, nonDefOff}
+			if !pairDone[pair] {
+				if err := validateFontCmap14Disjoint(data[defOff:], data[nonDefOff:]); err != nil {
+					return err
+				}
+				pairDone[pair] = true
+			}
+		}
+	}
+	return nil
+}
+
+// validateFontCmap14Default 校验Format 14默认变体表的区间边界、代理区回避与严格递增顺序
+// 入参: data 从defaultUVSOffset开始的子表数据
+// 返回: error 截断、越界或排序错误
+func validateFontCmap14Default(data []byte) error {
+	count := uint64(binary.BigEndian.Uint32(data))
+	if 4+4*count > uint64(len(data)) {
+		return fmt.Errorf("%w: truncated cmap format 14 default UVS ranges", ErrInvalid)
+	}
+	var prevEnd uint32
+	for i := uint64(0); i < count; i++ {
+		pos := 4 + 4*i
+		start := uint32(data[pos])<<16 | uint32(data[pos+1])<<8 | uint32(data[pos+2])
+		end := start + uint32(data[pos+3])
+		if end > 0x10ffff || start <= 0xdfff && end >= 0xd800 || i != 0 && start <= prevEnd {
+			return fmt.Errorf("%w: invalid cmap format 14 default UVS range", ErrInvalid)
+		}
+		prevEnd = end
+	}
+	return nil
+}
+
+// validateFontCmap14NonDefault 校验Format 14非默认变体表的标量排序与目标字形范围
+// 入参: data 从nonDefaultUVSOffset开始的子表数据, numGlyphs 字体字形数量
+// 返回: error 截断、排序或字形越界错误
+func validateFontCmap14NonDefault(data []byte, numGlyphs uint32) error {
+	count := uint64(binary.BigEndian.Uint32(data))
+	if 4+5*count > uint64(len(data)) {
+		return fmt.Errorf("%w: truncated cmap format 14 non-default UVS mappings", ErrInvalid)
+	}
+	var prev uint32
+	for i := uint64(0); i < count; i++ {
+		pos := 4 + 5*i
+		scalar := uint32(data[pos])<<16 | uint32(data[pos+1])<<8 | uint32(data[pos+2])
+		gid := binary.BigEndian.Uint16(data[pos+3:])
+		if !utf8.ValidRune(rune(scalar)) || i != 0 && scalar <= prev || uint32(gid) >= numGlyphs {
+			return fmt.Errorf("%w: invalid cmap format 14 non-default UVS mapping", ErrInvalid)
+		}
+		prev = scalar
+	}
+	return nil
+}
+
+// validateFontCmap14Disjoint 校验同一变体选择符的默认与非默认映射表不包含重叠标量
+// 入参: defData 已校验的默认UVS表数据, nonDefData 已校验的非默认UVS表数据
+// 返回: error 重叠标量错误
+func validateFontCmap14Disjoint(defData, nonDefData []byte) error {
+	defCount := uint64(binary.BigEndian.Uint32(defData))
+	nonCount := uint64(binary.BigEndian.Uint32(nonDefData))
+	for i, j := uint64(0), uint64(0); i < defCount && j < nonCount; {
+		dPos, nPos := 4+4*i, 4+5*j
+		start := uint32(defData[dPos])<<16 | uint32(defData[dPos+1])<<8 | uint32(defData[dPos+2])
+		end := start + uint32(defData[dPos+3])
+		scalar := uint32(nonDefData[nPos])<<16 | uint32(nonDefData[nPos+1])<<8 | uint32(nonDefData[nPos+2])
+		if scalar < start {
+			j++
+		} else if scalar > end {
+			i++
+		} else {
+			return fmt.Errorf("%w: overlapping cmap format 14 default and non-default UVS scalar", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// decodeFontCmapLegacy 解压列式差分编码的旧编码映射区间
+// 入参: data Base64编码的Deflate数据, count 区间总数, rawLen 解压字节数
+// 返回: []fontCmapLegacyRange 有序映射区间
+func decodeFontCmapLegacy(data string, count, rawLen int) []fontCmapLegacyRange {
+	reader := gfxgo.AcquireFlateReader(base64.NewDecoder(base64.RawStdEncoding, strings.NewReader(data)))
+	defer gfxgo.ReleaseFlateReader(reader)
+	raw := make([]byte, rawLen)
+	if _, err := io.ReadFull(reader, raw); err != nil {
+		panic(err)
+	}
+	ranges := make([]fontCmapLegacyRange, count)
+	pos := 0
+	prev := uint32(0x80)
+	hiOff := rawLen - 2*count
+	loOff := rawLen - count
+	for i := range ranges {
+		tag, n := binary.Uvarint(raw[pos:])
+		pos += n
+		df := uint32(tag >> 1)
+		var span uint32
+		if tag&1 != 0 {
+			extra, m := binary.Uvarint(raw[pos:])
+			pos += m
+			span = uint32(extra) + 1
+		}
+		first := prev + df
+		last := first + span
+		code := uint16(raw[hiOff+i])<<8 | uint16(raw[loOff+i])
+		ranges[i] = fontCmapLegacyRange{first: uint16(first), last: uint16(last), code: code}
+		prev = last + 1
+	}
+	return ranges
+}
+
+// fontCmapLegacyCode 将Unicode标量无损转换为指定Windows旧编码，不采用近似或替代字符
+// 入参: r Unicode标量, encoding 平台3的编码编号
+// 返回: uint32 单字节或高字节在前的双字节编码, bool 是否可无损映射
+func fontCmapLegacyCode(r rune, encoding uint16) (uint32, bool) {
+	if r < 0 || r > 0xffff || r >= 0xd800 && r <= 0xdfff || encoding < 2 || encoding > 5 {
+		return 0, false
+	}
+	if r < 0x80 {
+		return uint32(r), true
+	}
+	table := fontCmapLegacyTables[encoding-2].load()
+	scalar := uint16(r)
+	low, high := 0, len(table)
+	for low < high {
+		mid := int(uint(low+high) >> 1)
+		if table[mid].last < scalar {
+			low = mid + 1
+		} else {
+			high = mid
+		}
+	}
+	if low == len(table) || scalar < table[low].first {
+		return 0, false
+	}
+	return uint32(table[low].code) + uint32(scalar-table[low].first), true
+}
+
 // validate 校验选中cmap子表的全部结构与可达字形范围
 // 返回: error 子表结构或字形编号错误
 func (c *fontCmap) validate() error {
@@ -1345,133 +1533,6 @@ func (c *fontCmap) validateGroups() error {
 			}
 		}
 		previous = end
-	}
-	return nil
-}
-
-// validateFontCmap14 校验Format 14变体序列子表的记录排序、偏移范围、有效标量及字形范围
-// 入参: data 完整Format 14子表, numGlyphs 字体字形数量
-// 返回: error 结构、排序、范围或字形越界错误
-func validateFontCmap14(data []byte, numGlyphs uint32) error {
-	if len(data) < 10 {
-		return fmt.Errorf("%w: truncated cmap format 14 header", ErrInvalid)
-	}
-	count := uint64(binary.BigEndian.Uint32(data[6:]))
-	recordsEnd := 10 + 11*count
-	if recordsEnd > uint64(len(data)) {
-		return fmt.Errorf("%w: truncated cmap format 14 records", ErrInvalid)
-	}
-	defaultDone := make(map[uint32]bool)
-	nonDefaultDone := make(map[uint32]bool)
-	pairDone := make(map[[2]uint32]bool)
-	var prevSelector uint32
-	for i := uint64(0); i < count; i++ {
-		pos := 10 + 11*i
-		selector := uint32(data[pos])<<16 | uint32(data[pos+1])<<8 | uint32(data[pos+2])
-		if !utf8.ValidRune(rune(selector)) || i != 0 && selector <= prevSelector {
-			return fmt.Errorf("%w: invalid cmap format 14 variation selector", ErrInvalid)
-		}
-		prevSelector = selector
-		defOff := binary.BigEndian.Uint32(data[pos+3:])
-		nonDefOff := binary.BigEndian.Uint32(data[pos+7:])
-		if defOff == 0 && nonDefOff == 0 {
-			return fmt.Errorf("%w: cmap format 14 empty variation selector record", ErrInvalid)
-		}
-		if defOff != 0 {
-			if uint64(defOff) < recordsEnd || uint64(defOff)+4 > uint64(len(data)) {
-				return fmt.Errorf("%w: cmap format 14 default UVS offset", ErrInvalid)
-			}
-			if !defaultDone[defOff] {
-				if err := validateFontCmap14Default(data[defOff:]); err != nil {
-					return err
-				}
-				defaultDone[defOff] = true
-			}
-		}
-		if nonDefOff != 0 {
-			if uint64(nonDefOff) < recordsEnd || uint64(nonDefOff)+4 > uint64(len(data)) {
-				return fmt.Errorf("%w: cmap format 14 non-default UVS offset", ErrInvalid)
-			}
-			if !nonDefaultDone[nonDefOff] {
-				if err := validateFontCmap14NonDefault(data[nonDefOff:], numGlyphs); err != nil {
-					return err
-				}
-				nonDefaultDone[nonDefOff] = true
-			}
-		}
-		if defOff != 0 && nonDefOff != 0 {
-			pair := [2]uint32{defOff, nonDefOff}
-			if !pairDone[pair] {
-				if err := validateFontCmap14Disjoint(data[defOff:], data[nonDefOff:]); err != nil {
-					return err
-				}
-				pairDone[pair] = true
-			}
-		}
-	}
-	return nil
-}
-
-// validateFontCmap14Default 校验Format 14默认变体表的区间边界、代理区回避与严格递增顺序
-// 入参: data 从defaultUVSOffset开始的子表数据
-// 返回: error 截断、越界或排序错误
-func validateFontCmap14Default(data []byte) error {
-	count := uint64(binary.BigEndian.Uint32(data))
-	if 4+4*count > uint64(len(data)) {
-		return fmt.Errorf("%w: truncated cmap format 14 default UVS ranges", ErrInvalid)
-	}
-	var prevEnd uint32
-	for i := uint64(0); i < count; i++ {
-		pos := 4 + 4*i
-		start := uint32(data[pos])<<16 | uint32(data[pos+1])<<8 | uint32(data[pos+2])
-		end := start + uint32(data[pos+3])
-		if end > 0x10ffff || start <= 0xdfff && end >= 0xd800 || i != 0 && start <= prevEnd {
-			return fmt.Errorf("%w: invalid cmap format 14 default UVS range", ErrInvalid)
-		}
-		prevEnd = end
-	}
-	return nil
-}
-
-// validateFontCmap14NonDefault 校验Format 14非默认变体表的标量排序与目标字形范围
-// 入参: data 从nonDefaultUVSOffset开始的子表数据, numGlyphs 字体字形数量
-// 返回: error 截断、排序或字形越界错误
-func validateFontCmap14NonDefault(data []byte, numGlyphs uint32) error {
-	count := uint64(binary.BigEndian.Uint32(data))
-	if 4+5*count > uint64(len(data)) {
-		return fmt.Errorf("%w: truncated cmap format 14 non-default UVS mappings", ErrInvalid)
-	}
-	var prev uint32
-	for i := uint64(0); i < count; i++ {
-		pos := 4 + 5*i
-		scalar := uint32(data[pos])<<16 | uint32(data[pos+1])<<8 | uint32(data[pos+2])
-		gid := binary.BigEndian.Uint16(data[pos+3:])
-		if !utf8.ValidRune(rune(scalar)) || i != 0 && scalar <= prev || uint32(gid) >= numGlyphs {
-			return fmt.Errorf("%w: invalid cmap format 14 non-default UVS mapping", ErrInvalid)
-		}
-		prev = scalar
-	}
-	return nil
-}
-
-// validateFontCmap14Disjoint 校验同一变体选择符的默认与非默认映射表不包含重叠标量
-// 入参: defData 已校验的默认UVS表数据, nonDefData 已校验的非默认UVS表数据
-// 返回: error 重叠标量错误
-func validateFontCmap14Disjoint(defData, nonDefData []byte) error {
-	defCount := uint64(binary.BigEndian.Uint32(defData))
-	nonCount := uint64(binary.BigEndian.Uint32(nonDefData))
-	for i, j := uint64(0), uint64(0); i < defCount && j < nonCount; {
-		dPos, nPos := 4+4*i, 4+5*j
-		start := uint32(defData[dPos])<<16 | uint32(defData[dPos+1])<<8 | uint32(defData[dPos+2])
-		end := start + uint32(defData[dPos+3])
-		scalar := uint32(nonDefData[nPos])<<16 | uint32(nonDefData[nPos+1])<<8 | uint32(nonDefData[nPos+2])
-		if scalar < start {
-			j++
-		} else if scalar > end {
-			i++
-		} else {
-			return fmt.Errorf("%w: overlapping cmap format 14 default and non-default UVS scalar", ErrInvalid)
-		}
 	}
 	return nil
 }
@@ -1749,65 +1810,4 @@ func (t *fontCmapLegacyTable) load() []fontCmapLegacyRange {
 		t.ranges.Store(&decoded)
 	})
 	return *t.ranges.Load()
-}
-
-// decodeFontCmapLegacy 解压列式差分编码的旧编码映射区间
-// 入参: data Base64编码的Deflate数据, count 区间总数, rawLen 解压字节数
-// 返回: []fontCmapLegacyRange 有序映射区间
-func decodeFontCmapLegacy(data string, count, rawLen int) []fontCmapLegacyRange {
-	reader := gfxgo.AcquireFlateReader(base64.NewDecoder(base64.RawStdEncoding, strings.NewReader(data)))
-	defer gfxgo.ReleaseFlateReader(reader)
-	raw := make([]byte, rawLen)
-	if _, err := io.ReadFull(reader, raw); err != nil {
-		panic(err)
-	}
-	ranges := make([]fontCmapLegacyRange, count)
-	pos := 0
-	prev := uint32(0x80)
-	hiOff := rawLen - 2*count
-	loOff := rawLen - count
-	for i := range ranges {
-		tag, n := binary.Uvarint(raw[pos:])
-		pos += n
-		df := uint32(tag >> 1)
-		var span uint32
-		if tag&1 != 0 {
-			extra, m := binary.Uvarint(raw[pos:])
-			pos += m
-			span = uint32(extra) + 1
-		}
-		first := prev + df
-		last := first + span
-		code := uint16(raw[hiOff+i])<<8 | uint16(raw[loOff+i])
-		ranges[i] = fontCmapLegacyRange{first: uint16(first), last: uint16(last), code: code}
-		prev = last + 1
-	}
-	return ranges
-}
-
-// fontCmapLegacyCode 将Unicode标量无损转换为指定Windows旧编码，不采用近似或替代字符
-// 入参: r Unicode标量, encoding 平台3的编码编号
-// 返回: uint32 单字节或高字节在前的双字节编码, bool 是否可无损映射
-func fontCmapLegacyCode(r rune, encoding uint16) (uint32, bool) {
-	if r < 0 || r > 0xffff || r >= 0xd800 && r <= 0xdfff || encoding < 2 || encoding > 5 {
-		return 0, false
-	}
-	if r < 0x80 {
-		return uint32(r), true
-	}
-	table := fontCmapLegacyTables[encoding-2].load()
-	scalar := uint16(r)
-	low, high := 0, len(table)
-	for low < high {
-		mid := int(uint(low+high) >> 1)
-		if table[mid].last < scalar {
-			low = mid + 1
-		} else {
-			high = mid
-		}
-	}
-	if low == len(table) || scalar < table[low].first {
-		return 0, false
-	}
-	return uint32(table[low].code) + uint32(scalar-table[low].first), true
 }

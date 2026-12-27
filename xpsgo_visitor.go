@@ -317,6 +317,29 @@ func DefaultWalkOptions() WalkOptions {
 	}
 }
 
+// walkResourceBudgets 依据调用方Limits派生遍历与水印物化预算，零值回退默认且不压低调用方显式配置的更高上限
+// 入参: limits 归一化资源上限
+// 返回: int 元素上限, int 字形上限, int 最大字体面数, int64 字体总字节上限
+func walkResourceBudgets(limits Limits) (int, int, int, int64) {
+	elements := defaultWalkMaxElements
+	if limits.MaxXMLNodes > 0 {
+		elements = limits.MaxXMLNodes
+	}
+	glyphs := defaultWalkMaxGlyphs
+	if limits.MaxXMLNodes > glyphs {
+		glyphs = limits.MaxXMLNodes
+	}
+	fonts := defaultWalkMaxFonts
+	if limits.MaxPartCount > 0 {
+		fonts = limits.MaxPartCount
+	}
+	fontBytes := int64(defaultWalkMaxFontBytes)
+	if limits.MaxPackageBytes > 0 {
+		fontBytes = limits.MaxPackageBytes
+	}
+	return elements, glyphs, fonts, fontBytes
+}
+
 // newSceneWalker 创建单次遍历独占的场景遍历器状态
 // 入参: r 阅读器实例, visitor 事件回调集合, config 归一化配置
 // 返回: *sceneWalker 遍历器实例
@@ -324,8 +347,13 @@ func newSceneWalker(r *Reader, visitor *SceneVisitor, config walkConfiguration) 
 	if visitor == nil {
 		visitor = &SceneVisitor{}
 	}
-	fontBudget := min(int64(defaultWalkMaxFontBytes), config.limits.MaxPackageBytes)
+	elements, glyphs, maxFonts, fontBudget := walkResourceBudgets(config.limits)
 	boldDefaults := defaultSceneRenderOptions()
+	boldEdges := max(boldDefaults.edges, elements)
+	maxDepth := config.limits.MaxXMLDepth
+	if maxDepth <= 0 {
+		maxDepth = DefaultLimits().MaxXMLDepth
+	}
 	var warn func(Diagnostic)
 	if r != nil {
 		warn = r.warning
@@ -335,14 +363,14 @@ func newSceneWalker(r *Reader, visitor *SceneVisitor, config walkConfiguration) 
 		reader:             r,
 		visitor:            visitor,
 		config:             config,
-		remainingElements:  min(defaultWalkMaxElements, config.limits.MaxXMLNodes),
-		remainingGlyphs:    defaultWalkMaxGlyphs,
+		remainingElements:  elements,
+		remainingGlyphs:    glyphs,
 		remainingFontBytes: fontBudget,
-		remainingBoldEdges: boldDefaults.edges,
+		remainingBoldEdges: boldEdges,
 		remainingBoldWork:  boldDefaults.work,
 		remainingBoldExact: rasterMaxExact,
-		maxFonts:           defaultWalkMaxFonts,
-		maxDepth:           config.limits.MaxXMLDepth,
+		maxFonts:           maxFonts,
+		maxDepth:           maxDepth,
 		warnCollect:        warnCollect,
 		warnFlush:          warnFlush,
 	}
@@ -1274,12 +1302,14 @@ func (r *Reader) materializeWalkWatermarkCanvas(ctx context.Context, part string
 		return nil, PrintWatermarkLayerUnknown, err
 	}
 	defer release()
+	elements, glyphs, fonts, fontBytes := walkResourceBudgets(limits)
 	settings := defaultSceneRenderOptions()
 	settings.context = ctx
-	settings.elements = min(defaultWalkMaxElements, limits.MaxXMLNodes)
-	settings.glyphs = defaultWalkMaxGlyphs
-	settings.fonts = defaultWalkMaxFonts
-	settings.fontBytes = min(int64(defaultWalkMaxFontBytes), limits.MaxPackageBytes)
+	settings.elements = elements
+	settings.glyphs = glyphs
+	settings.fonts = fonts
+	settings.fontBytes = fontBytes
+	settings.edges = max(settings.edges, elements)
 	scoped := r.scopedWalkReaderWithPkg(pkg, limits)
 	scoped.warning = warning
 	view, flush := scoped.bufferedWarningView()

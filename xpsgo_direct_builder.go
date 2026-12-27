@@ -229,23 +229,6 @@ func ModelDirectBrush(brush *Brush) DirectBrush {
 	return DirectBrush{Kind: DirectBrushModel, Opacity: 1, Model: brush}
 }
 
-// NewDirectPageBuilder 创建绑定当前StreamWriter方言、资源上限、压缩策略与延迟字体视图的流式直写页面构建器
-// 入参: part 目标固定页面部件URI（须为非空合法OPC部件名，如/Documents/1/Pages/1.fpage）, width 页面96DPI宽度, height 页面96DPI高度, lang 页面xml:lang语言标签, options 可选页面级元数据，nil采用默认值
-// 返回: *DirectPageBuilder 流式直写页面构建器, error 参数、部件名、方言或预算错误
-func (w *StreamWriter) NewDirectPageBuilder(part string, width, height float64, lang string, options *DirectPageOptions) (*DirectPageBuilder, error) {
-	if w == nil || w.archive == nil {
-		return nil, fmt.Errorf("%w: nil stream writer", ErrInvalid)
-	}
-	if part == "" {
-		return nil, fmt.Errorf("%w: direct page builder requires explicit page part", ErrInvalid)
-	}
-	return newDirectPageBuilder(w, w.format, part, width, height, lang, options, &EncodeOptions{
-		Format:  w.format,
-		Limits:  w.limits,
-		Compact: w.compact,
-	})
-}
-
 // NewDirectPageBuilder 创建独立流式直写页面构建器，可产出FixedPage XML字节或预备页面
 // 入参: format 文档方言，FormatUnknown默认OpenXPS, part 目标页面部件URI，空字符串默认/Documents/1/Pages/1.fpage, width 页面96DPI宽度, height 页面96DPI高度, lang 页面xml:lang语言标签, options 可选页面级元数据, encodeOpts 可选编码选项
 // 返回: *DirectPageBuilder 流式直写页面构建器, error 参数、部件名、方言或预算错误
@@ -345,6 +328,92 @@ func newDirectPageBuilder(writer *StreamWriter, format Format, part string, widt
 		return nil, err
 	}
 	return pb, nil
+}
+
+// validateCaretStopsByUTF16Units 根据已统计的UTF-16码元总数校验CaretStops十六进制位串合法性
+// 入参: text CaretStops属性值, utf16Units 去转义文本的UTF-16码元总数
+// 返回: error 词法、长度或尾位填充错误
+func validateCaretStopsByUTF16Units(text string, utf16Units int) error {
+	if utf16Units == int(^uint(0)>>1) {
+		return fmt.Errorf("%w: caret position count exceeds int range", ErrLimit)
+	}
+	count := utf16Units + 1
+	trimmed := strings.Trim(text, " \t\r\n")
+	if trimmed == "" {
+		return fmt.Errorf("%w: CaretStops cannot be blank", ErrInvalid)
+	}
+	digits := count / 4
+	if count%4 != 0 {
+		digits++
+	}
+	if len(trimmed) > digits {
+		return fmt.Errorf("%w: CaretStops exceeds UnicodeString UTF-16 length plus one", ErrInvalid)
+	}
+	for i := range len(trimmed) {
+		n, ok := caretHexDigit(trimmed[i])
+		if !ok {
+			return fmt.Errorf("%w: CaretStops contains a non-hexadecimal byte at %d", ErrInvalid, i)
+		}
+		if i == digits-1 && count%4 != 0 && n&byte((1<<uint(4-count%4))-1) != 0 {
+			return fmt.Errorf("%w: CaretStops has nonzero trailing padding bits", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// mergeDirectDeferredGIDLists 合并直写阶段与WriteElement阶段采集的两组延迟字体GID位图切片
+// 入参: primary 直写阶段采集位图, extra WriteElement阶段采集位图
+// 返回: []preparedFontFaceGIDs 合并后的位图列表
+func mergeDirectDeferredGIDLists(primary, extra []preparedFontFaceGIDs) []preparedFontFaceGIDs {
+	if len(extra) == 0 {
+		return primary
+	}
+	if len(primary) == 0 {
+		return extra
+	}
+	indexByKey := make(map[fontCacheKey]int, len(primary)+len(extra))
+	for i := range primary {
+		indexByKey[fontCacheKey{part: primary[i].partKey, index: primary[i].faceIndex}] = i
+	}
+	out := primary
+	for _, item := range extra {
+		key := fontCacheKey{part: item.partKey, index: item.faceIndex}
+		idx, ok := indexByKey[key]
+		if !ok {
+			indexByKey[key] = len(out)
+			out = append(out, item)
+			continue
+		}
+		if item.missingCmap {
+			out[idx].missingCmap = true
+		}
+		if len(out[idx].words) < len(item.words) {
+			next := make([]uint64, len(item.words))
+			copy(next, out[idx].words)
+			out[idx].words = next
+		}
+		for i, w := range item.words {
+			out[idx].words[i] |= w
+		}
+	}
+	return out
+}
+
+// NewDirectPageBuilder 创建绑定当前StreamWriter方言、资源上限、压缩策略与延迟字体视图的流式直写页面构建器
+// 入参: part 目标固定页面部件URI（须为非空合法OPC部件名，如/Documents/1/Pages/1.fpage）, width 页面96DPI宽度, height 页面96DPI高度, lang 页面xml:lang语言标签, options 可选页面级元数据，nil采用默认值
+// 返回: *DirectPageBuilder 流式直写页面构建器, error 参数、部件名、方言或预算错误
+func (w *StreamWriter) NewDirectPageBuilder(part string, width, height float64, lang string, options *DirectPageOptions) (*DirectPageBuilder, error) {
+	if w == nil || w.archive == nil {
+		return nil, fmt.Errorf("%w: nil stream writer", ErrInvalid)
+	}
+	if part == "" {
+		return nil, fmt.Errorf("%w: direct page builder requires explicit page part", ErrInvalid)
+	}
+	return newDirectPageBuilder(w, w.format, part, width, height, lang, options, &EncodeOptions{
+		Format:  w.format,
+		Limits:  w.limits,
+		Compact: w.compact,
+	})
 }
 
 // writePageHeader 校验并直写FixedPage起始标签与可选根资源字典
@@ -1598,73 +1667,4 @@ func (b *DirectPageBuilder) acquireDeferredGIDTarget(fontRef directFontRef) (*pr
 		b.deferredGIDs = append(b.deferredGIDs, entry)
 	}
 	return &b.deferredGIDs[idx], cmap, numGlyphs, known
-}
-
-// validateCaretStopsByUTF16Units 根据已统计的UTF-16码元总数校验CaretStops十六进制位串合法性
-// 入参: text CaretStops属性值, utf16Units 去转义文本的UTF-16码元总数
-// 返回: error 词法、长度或尾位填充错误
-func validateCaretStopsByUTF16Units(text string, utf16Units int) error {
-	if utf16Units == int(^uint(0)>>1) {
-		return fmt.Errorf("%w: caret position count exceeds int range", ErrLimit)
-	}
-	count := utf16Units + 1
-	trimmed := strings.Trim(text, " \t\r\n")
-	if trimmed == "" {
-		return fmt.Errorf("%w: CaretStops cannot be blank", ErrInvalid)
-	}
-	digits := count / 4
-	if count%4 != 0 {
-		digits++
-	}
-	if len(trimmed) > digits {
-		return fmt.Errorf("%w: CaretStops exceeds UnicodeString UTF-16 length plus one", ErrInvalid)
-	}
-	for i := range len(trimmed) {
-		n, ok := caretHexDigit(trimmed[i])
-		if !ok {
-			return fmt.Errorf("%w: CaretStops contains a non-hexadecimal byte at %d", ErrInvalid, i)
-		}
-		if i == digits-1 && count%4 != 0 && n&byte((1<<uint(4-count%4))-1) != 0 {
-			return fmt.Errorf("%w: CaretStops has nonzero trailing padding bits", ErrInvalid)
-		}
-	}
-	return nil
-}
-
-// mergeDirectDeferredGIDLists 合并直写阶段与WriteElement阶段采集的两组延迟字体GID位图切片
-// 入参: primary 直写阶段采集位图, extra WriteElement阶段采集位图
-// 返回: []preparedFontFaceGIDs 合并后的位图列表
-func mergeDirectDeferredGIDLists(primary, extra []preparedFontFaceGIDs) []preparedFontFaceGIDs {
-	if len(extra) == 0 {
-		return primary
-	}
-	if len(primary) == 0 {
-		return extra
-	}
-	indexByKey := make(map[fontCacheKey]int, len(primary)+len(extra))
-	for i := range primary {
-		indexByKey[fontCacheKey{part: primary[i].partKey, index: primary[i].faceIndex}] = i
-	}
-	out := primary
-	for _, item := range extra {
-		key := fontCacheKey{part: item.partKey, index: item.faceIndex}
-		idx, ok := indexByKey[key]
-		if !ok {
-			indexByKey[key] = len(out)
-			out = append(out, item)
-			continue
-		}
-		if item.missingCmap {
-			out[idx].missingCmap = true
-		}
-		if len(out[idx].words) < len(item.words) {
-			next := make([]uint64, len(item.words))
-			copy(next, out[idx].words)
-			out[idx].words = next
-		}
-		for i, w := range item.words {
-			out[idx].words[i] |= w
-		}
-	}
-	return out
 }

@@ -343,29 +343,6 @@ type PreparedPage struct {
 	ready            bool
 }
 
-// String 返回逐行流式图像色彩模型的可读名称
-// 返回: string 色彩模型名称
-func (m StreamImageColorModel) String() string {
-	switch m {
-	case StreamColorUnknown:
-		return "unknown"
-	case StreamColorGray:
-		return "gray"
-	case StreamColorGrayAlpha:
-		return "grayalpha"
-	case StreamColorRGB:
-		return "rgb"
-	case StreamColorRGBA:
-		return "rgba"
-	case StreamColorCMYK:
-		return "cmyk"
-	case StreamColorBilevel:
-		return "bilevel"
-	default:
-		return fmt.Sprintf("StreamImageColorModel(%d)", m)
-	}
-}
-
 // DefaultStreamWriteOptions 返回前向流式写出器的默认配置
 // 返回: StreamWriteOptions 默认流式写出选项
 func DefaultStreamWriteOptions() StreamWriteOptions {
@@ -478,6 +455,823 @@ func NewStreamWriter(ctx context.Context, w io.Writer, format Format, options *S
 		}
 	}
 	return sw, nil
+}
+
+// buildStreamDeferredFont 预解析延迟字体的各面度量、cmap与子集化资格，供AddPage增量收集引用GID
+// 入参: data 独立原始字体字节, part 预分配部件URI, media 内容类型, obfuscate 是否混淆, isCollection 是否为集合, warning 非标准恢复警告回调
+// 返回: *streamDeferredFont 延迟字体状态, error 字体解析错误
+func buildStreamDeferredFont(data []byte, part, media string, obfuscate, isCollection bool, warning func(Diagnostic)) (*streamDeferredFont, error) {
+	count := uint32(1)
+	if isCollection {
+		count = binary.BigEndian.Uint32(data[8:12])
+	}
+	df := &streamDeferredFont{
+		part:        part,
+		media:       media,
+		obfuscate:   obfuscate,
+		data:        data,
+		usedGlyphs:  make(map[uint32]map[uint16]bool, count),
+		faceMetrics: make(map[uint32]*fontMetrics, count),
+		faceCmaps:   make(map[uint32]*fontCmap, count),
+		subsettable: make(map[uint32]bool, count),
+	}
+	for index := uint32(0); index < count; index++ {
+		face, err := parseFontFace(data, index)
+		if err != nil {
+			return nil, err
+		}
+		metrics, err := parseFontMetrics(face)
+		if err != nil {
+			return nil, err
+		}
+		df.faceMetrics[index] = metrics
+		if cmapRaw, err := face.table("cmap"); err == nil {
+			if parsed, cmapErr := parseFontCmapWithWarning(cmapRaw, uint32(metrics.numGlyphs), part, warning); cmapErr == nil {
+				df.faceCmaps[index] = parsed
+			}
+		}
+		canSubset := !isCollection && !fontIsBitmapOnly(face)
+		if canSubset && metrics.os2 != nil {
+			if rights, rErr := fontEmbeddingRights(metrics.os2); rErr != nil || rights&0x302 != 0 {
+				canSubset = false
+			}
+		}
+		if canSubset {
+			for _, unsupported := range []string{"CFF2", "fvar", "gvar", "COLR", "CPAL", "SVG "} {
+				if _, has := face.tables[unsupported]; has {
+					canSubset = false
+					break
+				}
+			}
+		}
+		df.subsettable[index] = canSubset
+	}
+	return df, nil
+}
+
+// setGIDBit 在紧凑uint64位图中置位指定字形编号
+// 入参: words 目标位图切片指针, gid 字形编号
+func setGIDBit(words *[]uint64, gid uint16) {
+	idx := int(gid >> 6)
+	if idx >= len(*words) {
+		next := make([]uint64, idx+1)
+		copy(next, *words)
+		*words = next
+	}
+	(*words)[idx] |= 1 << (gid & 63)
+}
+
+// collectDeferredGlyphBitsFromModel 无闭包将单条Glyphs的引用字形编号写入紧凑uint64位图
+// 入参: metrics 字体度量, cmap 可选字符映射, text 已去转义纯文本, indices 已解析字形簇切片, maxNodes 字形预算上限, dst 输出位图条目
+func collectDeferredGlyphBitsFromModel(metrics *fontMetrics, cmap *fontCmap, text string, indices []GlyphCluster, maxNodes int, dst *preparedFontFaceGIDs) {
+	numGlyphs := metrics.numGlyphs
+	remaining := text
+	hasText := text != ""
+	emitted := 0
+	for _, cluster := range indices {
+		var first rune
+		if hasText {
+			if remaining == "" {
+				hasText = false
+			} else if cluster.CodeUnitCount == 1 && remaining[0] < utf8.RuneSelf {
+				first = rune(remaining[0])
+				remaining = remaining[1:]
+			} else {
+				first, _ = utf8.DecodeRuneInString(remaining)
+				for units := cluster.CodeUnitCount; units > 0 && remaining != ""; {
+					if remaining[0] < utf8.RuneSelf {
+						units--
+						remaining = remaining[1:]
+						continue
+					}
+					r, size := utf8.DecodeRuneInString(remaining)
+					width := 1
+					if r > 0xffff {
+						width = 2
+					}
+					units -= width
+					remaining = remaining[size:]
+				}
+			}
+		}
+		for _, entry := range cluster.Glyphs {
+			emitted++
+			if emitted > maxNodes {
+				break
+			}
+			if entry.HasIndex {
+				if entry.Index < numGlyphs {
+					setGIDBit(&dst.words, entry.Index)
+				}
+				continue
+			}
+			if cmap == nil {
+				dst.missingCmap = true
+				continue
+			}
+			if gid, err := cmap.unicodeGlyph(first); err == nil && gid < numGlyphs {
+				setGIDBit(&dst.words, gid)
+			}
+		}
+	}
+	if len(remaining) > 0 {
+		if cmap == nil {
+			dst.missingCmap = true
+			return
+		}
+		for _, r := range remaining {
+			emitted++
+			if emitted > maxNodes {
+				break
+			}
+			if gid, err := cmap.unicodeGlyph(r); err == nil && gid < numGlyphs {
+				setGIDBit(&dst.words, gid)
+			}
+		}
+	}
+}
+
+// collectDeferredGlyphsFromNode 从单个Glyphs节点解析显式Indices或经UnicodeString查cmap收集目标字体面的引用GID
+// 入参: df 延迟字体状态, faceIdx 字体面索引, node Glyphs元素节点, maxNodes 最大允许的字形展开上限
+func collectDeferredGlyphsFromNode(df *streamDeferredFont, faceIdx uint32, node *xmlElement, maxNodes int) {
+	text, _ := node.attribute("UnicodeString")
+	if strings.HasPrefix(text, "{}") {
+		text = text[2:]
+	}
+	var indices []GlyphCluster
+	if rawIndices, has := node.attribute("Indices"); has && strings.TrimSpace(rawIndices) != "" {
+		if parsed, err := ParseGlyphIndices(rawIndices); err == nil {
+			indices = parsed
+		}
+	}
+	collectDeferredGlyphsFromModel(df, faceIdx, text, indices, maxNodes)
+}
+
+// collectDeferredGlyphsFromModel 直接根据Glyphs模型的原始文本与字形簇收集目标字体面的引用GID
+// 入参: df 延迟字体状态, faceIdx 字体面索引, text 原始Unicode文本, indices 已解析字形簇切片, maxNodes 最大允许的字形展开上限
+func collectDeferredGlyphsFromModel(df *streamDeferredFont, faceIdx uint32, text string, indices []GlyphCluster, maxNodes int) {
+	metrics := df.faceMetrics[faceIdx]
+	if metrics == nil {
+		return
+	}
+	used := df.usedGlyphs[faceIdx]
+	if used == nil {
+		used = map[uint16]bool{0: true}
+		df.usedGlyphs[faceIdx] = used
+	}
+	g := &Glyphs{Text: text, Indices: indices, FontRenderingEmSize: 1}
+	cmap := df.faceCmaps[faceIdx]
+	var lookup func(rune) (uint16, error)
+	if cmap != nil {
+		lookup = cmap.unicodeGlyph
+	}
+	if _, err := glyphRunCount(g, max(1, maxNodes)); err == nil {
+		missingCmap := false
+		_ = walkGlyphRun(g, func(entry GlyphIndex, r rune, _, _, _ int) error {
+			if !entry.HasIndex && lookup == nil {
+				missingCmap = true
+				return nil
+			}
+			gid, gErr := glyphRunIndex(entry, r, metrics.numGlyphs, lookup)
+			if gErr == nil {
+				used[gid] = true
+			}
+			return nil
+		})
+		if missingCmap {
+			df.subsettable[faceIdx] = false
+		}
+		return
+	}
+	if text != "" && cmap == nil {
+		df.subsettable[faceIdx] = false
+	}
+	for _, cluster := range indices {
+		for _, entry := range cluster.Glyphs {
+			if entry.HasIndex && entry.Index < metrics.numGlyphs {
+				used[entry.Index] = true
+			}
+		}
+	}
+	if cmap != nil {
+		for _, r := range text {
+			if gid, err := cmap.unicodeGlyph(r); err == nil && gid < metrics.numGlyphs {
+				used[gid] = true
+			}
+		}
+	}
+}
+
+// collectDeferredFaceGlyphList 合并紧凑GID位图与旧集合并按升序产出唯一字形编号列表（至少包含GID 0）
+// 入参: wordBits 紧凑位图切片, glyphSet 可选兼容集合
+// 返回: []uint16 升序唯一字形编号列表
+func collectDeferredFaceGlyphList(wordBits []uint64, glyphSet map[uint16]bool) []uint16 {
+	if len(glyphSet) == 0 {
+		if len(wordBits) == 0 {
+			return []uint16{0}
+		}
+		total := 0
+		for _, word := range wordBits {
+			total += bits.OnesCount64(word)
+		}
+		if total == 0 {
+			return []uint16{0}
+		}
+		glyphs := make([]uint16, 0, total+1)
+		if wordBits[0]&1 == 0 {
+			glyphs = append(glyphs, 0)
+		}
+		for i, word := range wordBits {
+			base := uint32(i) << 6
+			for word != 0 {
+				tz := bits.TrailingZeros64(word)
+				gid := base + uint32(tz)
+				if gid <= 0xffff {
+					glyphs = append(glyphs, uint16(gid))
+				}
+				word &= word - 1
+			}
+		}
+		return glyphs
+	}
+	merged := make([]uint64, len(wordBits))
+	copy(merged, wordBits)
+	setGIDBit(&merged, 0)
+	for gid := range glyphSet {
+		setGIDBit(&merged, gid)
+	}
+	return collectDeferredFaceGlyphList(merged, nil)
+}
+
+// validateStreamAddedFontPart 校验经AddPart直接写入的字体封装、全部面OS/2表及嵌入许可
+// 单面字体严格复用validateEmbeddedFontDataWithPolicy立即拦截禁止嵌入与未混淆限制，多面TTC逐面核验结构并放行至少含一合法可用面的集合
+// 入参: ctx 已规范化取消Context, data 原始未混淆字体字节, maxBytes 字节上限, obfuscated 是否以混淆媒体类型写入
+// 返回: []uint32 需标RestrictedFont的面索引, []uint32 未混淆时需混淆的面索引, []uint32 禁止嵌入的面索引, error 封装、许可、预算或取消错误
+func validateStreamAddedFontPart(ctx context.Context, data []byte, maxBytes int64, obfuscated bool) ([]uint32, []uint32, []uint32, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, nil, nil, err
+	}
+	if len(data) == 0 {
+		return nil, nil, nil, fmt.Errorf("%w: empty font data", ErrInvalid)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, nil, nil, fmt.Errorf("%w: font byte budget", ErrLimit)
+	}
+	firstFace, err := parseFontFace(data, 0)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if !firstFace.collection {
+		if _, _, err := validateEmbeddedFontDataWithPolicy(ctx, data, maxBytes, obfuscated, 0, false); err != nil {
+			return nil, nil, nil, err
+		}
+		restricted, err := collectRestrictedFontFaces(data)
+		return restricted, nil, nil, err
+	}
+	count := binary.BigEndian.Uint32(data[8:12])
+	var restricted []uint32
+	var needObf []uint32
+	var prohibited []uint32
+	usable := 0
+	for index := uint32(0); index < count; index++ {
+		if err := checkContext(ctx); err != nil {
+			return nil, nil, nil, err
+		}
+		face := firstFace
+		if index != 0 {
+			face, err = parseFontFace(data, index)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+		}
+		os2, err := parseFontOS2Metrics(face)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if os2 == nil {
+			return nil, nil, nil, fmt.Errorf("%w: producer font needs OS/2", ErrInvalid)
+		}
+		rights, err := fontEmbeddingRights(os2)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if rights&4 != 0 {
+			restricted = append(restricted, index)
+		}
+		if rights&2 != 0 || rights&0x200 != 0 && fontFaceHasVectorOutline(face) {
+			prohibited = append(prohibited, index)
+			continue
+		}
+		if rights&0x200 != 0 {
+			hasBitmap, err := fontFaceHasBitmapStrike(face)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if !hasBitmap {
+				return nil, nil, nil, fmt.Errorf("%w: bitmap-only font has no embedded bitmap", ErrInvalid)
+			}
+		}
+		if !obfuscated && rights&0x30c != 0 {
+			needObf = append(needObf, index)
+			continue
+		}
+		usable++
+	}
+	if usable == 0 {
+		if len(prohibited) != 0 {
+			return nil, nil, nil, fmt.Errorf("%w: font prohibits embedding", ErrRestricted)
+		}
+		return nil, nil, nil, fmt.Errorf("%w: font requires obfuscation", ErrRestricted)
+	}
+	return restricted, needObf, prohibited, nil
+}
+
+// collectRestrictedFontFaces 扫描原始SFNT/TTC字体数据并按fontEmbeddingRights语义返回带有预览与打印受限标志的面索引列表
+// 入参: data 原始未混淆字体字节
+// 返回: []uint32 需要标注RestrictedFont关系的字体面序号切片, error 字体解析或OS/2标志错误
+func collectRestrictedFontFaces(data []byte) ([]uint32, error) {
+	face, err := parseFontFace(data, 0)
+	if err != nil {
+		return nil, err
+	}
+	count := uint32(1)
+	if face.collection {
+		count = binary.BigEndian.Uint32(data[8:12])
+	}
+	var restricted []uint32
+	for index := uint32(0); index < count; index++ {
+		if index != 0 {
+			face, err = parseFontFace(data, index)
+			if err != nil {
+				return nil, err
+			}
+		}
+		os2, err := parseFontOS2Metrics(face)
+		if err != nil {
+			return nil, err
+		}
+		if os2 == nil {
+			continue
+		}
+		rights, err := fontEmbeddingRights(os2)
+		if err != nil {
+			return nil, err
+		}
+		if rights&4 != 0 {
+			restricted = append(restricted, index)
+		}
+	}
+	return restricted, nil
+}
+
+// validateStreamImageCommonOptions 校验逐行流式PNG/TIFF图像共用的尺寸、像素上限、DPI与ICC色彩空间一致性
+// 入参: ctx 已规范化取消Context, options 流式图像选项, maxPixels 像素总数上限, iccSpace 目标ICC四字节空间签名
+// 返回: float64 规范化水平DPI, float64 规范化垂直DPI, error 参数、配置或预算错误
+func validateStreamImageCommonOptions(ctx context.Context, options StreamImageRowOptions, maxPixels uint64, iccSpace string) (float64, float64, error) {
+	if options.Width < 1 || options.Height < 1 {
+		return 0, 0, fmt.Errorf("%w: invalid streaming image dimensions", ErrInvalid)
+	}
+	if options.Width > rasterMaxDimension || options.Height > rasterMaxDimension || uint64(options.Width) > maxPixels/uint64(options.Height) {
+		return 0, 0, fmt.Errorf("%w: image exceeds MaxImagePixels", ErrLimit)
+	}
+	dpix, dpiy := options.DPIX, options.DPIY
+	if dpix < 0 || dpiy < 0 || math.IsNaN(dpix) || math.IsInf(dpix, 0) || math.IsNaN(dpiy) || math.IsInf(dpiy, 0) {
+		return 0, 0, fmt.Errorf("%w: invalid image DPI", ErrInvalid)
+	}
+	if dpix > 0 && dpiy == 0 {
+		dpiy = dpix
+	} else if dpiy > 0 && dpix == 0 {
+		dpix = dpiy
+	}
+	if len(options.ICCProfile) != 0 {
+		parsed, err := validateCreatedICCProfile(options.ICCProfile, ctx)
+		if err != nil {
+			return 0, 0, err
+		}
+		if parsed.class == "link" || parsed.class == "abst" {
+			return 0, 0, fmt.Errorf("%w: ICC profile class cannot be embedded in an image", ErrInvalid)
+		}
+		if iccSpace == "" || parsed.space != iccSpace {
+			return 0, 0, fmt.Errorf("%w: ICC profile color space %q is incompatible with encoded %q image", ErrInvalid, parsed.space, iccSpace)
+		}
+	}
+	return dpix, dpiy, nil
+}
+
+// validateStreamPNGRowOptions 校验逐行流式PNG写入选项并返回规范化DPI、位深、PNG色彩类型与单行字节数
+// 入参: ctx 已规范化取消Context, options 流式图像选项, maxPixels 像素总数上限
+// 返回: float64 水平DPI, float64 垂直DPI, int 采样位深, uint8 PNG色彩类型, int 单行字节数, error 参数或预算错误
+func validateStreamPNGRowOptions(ctx context.Context, options StreamImageRowOptions, maxPixels uint64) (float64, float64, int, uint8, int, error) {
+	bitDepth := options.BitDepth
+	if bitDepth == 0 {
+		bitDepth = 8
+	}
+	if bitDepth != 8 && bitDepth != 16 {
+		return 0, 0, 0, 0, 0, fmt.Errorf("%w: unsupported streaming PNG bit depth %d", ErrInvalid, bitDepth)
+	}
+	var colorType uint8
+	var channels int
+	var iccSpace string
+	switch options.ColorModel {
+	case StreamColorGray:
+		colorType, channels, iccSpace = 0, 1, "GRAY"
+	case StreamColorGrayAlpha:
+		colorType, channels, iccSpace = 4, 2, "GRAY"
+	case StreamColorRGB:
+		colorType, channels, iccSpace = 2, 3, "RGB "
+	case StreamColorRGBA:
+		colorType, channels, iccSpace = 6, 4, "RGB "
+	default:
+		return 0, 0, 0, 0, 0, fmt.Errorf("%w: unsupported streaming PNG color model %s", ErrInvalid, options.ColorModel)
+	}
+	dpix, dpiy, err := validateStreamImageCommonOptions(ctx, options, maxPixels, iccSpace)
+	if err != nil {
+		return 0, 0, 0, 0, 0, err
+	}
+	if _, _, err := encodePNGPhysPixels(dpix, dpiy); err != nil {
+		return 0, 0, 0, 0, 0, err
+	}
+	rowBytes64 := int64(options.Width) * int64(channels) * int64(bitDepth/8)
+	if rowBytes64 <= 0 || rowBytes64 > int64(^uint(0)>>1) {
+		return 0, 0, 0, 0, 0, fmt.Errorf("%w: streaming PNG row length overflow", ErrLimit)
+	}
+	return dpix, dpiy, bitDepth, colorType, int(rowBytes64), nil
+}
+
+// validateStreamTIFFRowOptions 校验逐行流式TIFF写入选项并构造tiffStripSpec与单行字节数
+// 入参: ctx 已规范化取消Context, options 流式图像选项, maxPixels 像素总数上限
+// 返回: tiffStripSpec TIFF条带规格, int 单行字节数, error 参数或预算错误
+func validateStreamTIFFRowOptions(ctx context.Context, options StreamImageRowOptions, maxPixels uint64) (tiffStripSpec, int, error) {
+	if options.TIFFCompression > TIFFCompressionCCITTGroup4 {
+		return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF compression %d", ErrInvalid, options.TIFFCompression)
+	}
+	bitDepth := options.BitDepth
+	if bitDepth == 0 {
+		if options.ColorModel == StreamColorBilevel {
+			bitDepth = 1
+		} else {
+			bitDepth = 8
+		}
+	}
+	if options.TIFFCompression == TIFFCompressionCCITTGroup4 && (options.ColorModel != StreamColorBilevel || bitDepth != 1) {
+		return tiffStripSpec{}, 0, fmt.Errorf("%w: CCITT Group 4 TIFF requires 1-bit StreamColorBilevel", ErrInvalid)
+	}
+	spec := tiffStripSpec{
+		width:       options.Width,
+		height:      options.Height,
+		compression: options.TIFFCompression,
+		icc:         options.ICCProfile,
+	}
+	var iccSpace string
+	var rowBytes64 int64
+	switch options.ColorModel {
+	case StreamColorBilevel:
+		if bitDepth != 1 {
+			return tiffStripSpec{}, 0, fmt.Errorf("%w: StreamColorBilevel requires 1-bit depth", ErrInvalid)
+		}
+		spec.spp, spec.bps, spec.photometric, iccSpace = 1, 1, 0, "GRAY"
+		rowBytes64 = (int64(options.Width) + 7) / 8
+	case StreamColorGray:
+		if bitDepth != 8 && bitDepth != 16 {
+			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF gray bit depth %d", ErrInvalid, bitDepth)
+		}
+		spec.spp, spec.bps, spec.photometric, iccSpace = 1, uint16(bitDepth), 1, "GRAY"
+		rowBytes64 = int64(options.Width) * int64(bitDepth/8)
+	case StreamColorGrayAlpha:
+		if bitDepth != 8 && bitDepth != 16 {
+			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF gray alpha bit depth %d", ErrInvalid, bitDepth)
+		}
+		spec.spp, spec.bps, spec.photometric, spec.extraSample, spec.hasExtra, iccSpace = 2, uint16(bitDepth), 1, 2, true, "GRAY"
+		rowBytes64 = int64(options.Width) * 2 * int64(bitDepth/8)
+	case StreamColorRGB:
+		if bitDepth != 8 && bitDepth != 16 {
+			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF RGB bit depth %d", ErrInvalid, bitDepth)
+		}
+		spec.spp, spec.bps, spec.photometric, iccSpace = 3, uint16(bitDepth), 2, "RGB "
+		rowBytes64 = int64(options.Width) * 3 * int64(bitDepth/8)
+	case StreamColorRGBA:
+		if bitDepth != 8 && bitDepth != 16 {
+			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF RGBA bit depth %d", ErrInvalid, bitDepth)
+		}
+		spec.spp, spec.bps, spec.photometric, spec.extraSample, spec.hasExtra, iccSpace = 4, uint16(bitDepth), 2, 2, true, "RGB "
+		rowBytes64 = int64(options.Width) * 4 * int64(bitDepth/8)
+	case StreamColorCMYK:
+		if bitDepth != 8 && bitDepth != 16 {
+			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF CMYK bit depth %d", ErrInvalid, bitDepth)
+		}
+		spec.spp, spec.bps, spec.photometric, iccSpace = 4, uint16(bitDepth), 5, "CMYK"
+		rowBytes64 = int64(options.Width) * 4 * int64(bitDepth/8)
+	default:
+		return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported streaming TIFF color model %s", ErrInvalid, options.ColorModel)
+	}
+	dpix, dpiy, err := validateStreamImageCommonOptions(ctx, options, maxPixels, iccSpace)
+	if err != nil {
+		return tiffStripSpec{}, 0, err
+	}
+	spec.dpix, spec.dpiy = dpix, dpiy
+	if dpix > 0 && !(math.Round(dpix*1000) <= math.MaxUint32) || dpiy > 0 && !(math.Round(dpiy*1000) <= math.MaxUint32) {
+		return tiffStripSpec{}, 0, fmt.Errorf("%w: TIFF DPI exceeds rational range", ErrInvalid)
+	}
+	if rowBytes64 <= 0 || rowBytes64 > int64(^uint(0)>>1) {
+		return tiffStripSpec{}, 0, fmt.Errorf("%w: streaming TIFF row length overflow", ErrLimit)
+	}
+	return spec, int(rowBytes64), nil
+}
+
+// swapUint16Bytes 将16位采样行中的每对字节就地交换以在大端与小端字节序间转换
+// 入参: data 长度为偶数的16位采样字节切片
+func swapUint16Bytes(data []byte) {
+	for i := 0; i+1 < len(data); i += 2 {
+		data[i], data[i+1] = data[i+1], data[i]
+	}
+}
+
+// streamMaxPhysicalEntries 计算与逻辑MaxPartCount解耦的物理ZIP条目安全上限，避免交错分片与EarlyContentTypes多片提前耗尽逻辑部件配额
+// 入参: maxPartCount 逻辑部件数量上限
+// 返回: int 物理ZIP条目数量安全上限
+func streamMaxPhysicalEntries(maxPartCount int) int {
+	limit := int64(maxPartCount) * 64
+	if limit < 65536 {
+		limit = 65536
+	}
+	if limit > int64(^uint(0)>>1) {
+		return int(^uint(0) >> 1)
+	}
+	return int(limit)
+}
+
+// collectStreamNodeDependencies 统一复用resourceAttributeReferences扫描FixedPage或ResourceDictionary树收集直接资源依赖及字体面索引
+// 入参: sourcePart 当前XML所属规范部件URI, root XML根节点
+// 返回: []streamResourceRef 去重后的规范资源引用切片, error URI或引用语法错误
+func collectStreamNodeDependencies(sourcePart string, root *xmlElement) ([]streamResourceRef, error) {
+	type depKey struct {
+		part      string
+		kind      requiredResourceKind
+		faceIndex uint32
+		hasFace   bool
+	}
+	seen := make(map[depKey]bool)
+	var result []streamResourceRef
+	var walk func(*xmlElement) error
+	walk = func(node *xmlElement) error {
+		if node == nil {
+			return nil
+		}
+		for _, attr := range node.Attr {
+			refs, err := resourceAttributeReferences(node, attr)
+			if err != nil {
+				return err
+			}
+			var faceIndex uint32
+			hasFace := false
+			if node.Name.Local == "Glyphs" && attr.Name == (xml.Name{Local: "FontUri"}) && (node.Name.Space == xpsNamespace || node.Name.Space == openXPSNamespace) {
+				_, idx, _, err := ParseFontURI(strings.Trim(attr.Value, " \t\r\n"))
+				if err != nil {
+					return err
+				}
+				faceIndex, hasFace = idx, true
+			}
+			for _, ref := range refs {
+				target, err := resolvePart(sourcePart, ref.uri)
+				if err != nil {
+					return err
+				}
+				entry := streamResourceRef{part: target, kind: ref.kind}
+				if ref.kind == requiredFont && hasFace {
+					entry.faceIndex, entry.hasFace = faceIndex, true
+				}
+				key := depKey{part: strings.ToLower(target), kind: entry.kind, faceIndex: entry.faceIndex, hasFace: entry.hasFace}
+				if !seen[key] {
+					seen[key] = true
+					result = append(result, entry)
+				}
+			}
+		}
+		for _, child := range node.Children {
+			if err := walk(child); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(root); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// collectStreamNodeNavigateURIs 扫描页面或远程字典XML树中所有Canvas、Path、Glyphs元素的FixedPage.NavigateUri属性
+// 入参: root XML根节点
+// 返回: []string 原始NavigateUri属性值切片
+func collectStreamNodeNavigateURIs(root *xmlElement) []string {
+	var refs []string
+	var walk func(*xmlElement)
+	walk = func(node *xmlElement) {
+		if node.Name.Local == "Canvas" || node.Name.Local == "Path" || node.Name.Local == "Glyphs" {
+			if target, present := node.attribute("FixedPage.NavigateUri"); present {
+				refs = append(refs, target)
+			}
+		}
+		for _, child := range node.Children {
+			walk(child)
+		}
+	}
+	walk(root)
+	return refs
+}
+
+// collectStreamStoryNamedRefs 递归收集StoryFragment语义树中全部NamedElement与列表Marker引用的页面元素名称
+// 入参: content 故事语义结构节点切片, maxDepth 允许的最大递归深度
+// 返回: []string 引用的页面元素名称切片, error 深度超限错误
+func collectStreamStoryNamedRefs(content []ContentStructure, maxDepth int) ([]string, error) {
+	var refs []string
+	var walk func(nodes []ContentStructure, depth int) error
+	walk = func(nodes []ContentStructure, depth int) error {
+		if depth >= maxDepth {
+			return fmt.Errorf("%w: story link depth", ErrLimit)
+		}
+		for _, node := range nodes {
+			if node.Kind == StructureNamedElement {
+				refs = append(refs, node.NameReference)
+			} else if node.Marker != nil {
+				refs = append(refs, *node.Marker)
+			}
+			if len(node.Children) != 0 {
+				if err := walk(node.Children, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(content, 0); err != nil {
+		return nil, err
+	}
+	return refs, nil
+}
+
+// earlyStreamDefaultTypes 按OPC 10.1.2.2构建指定方言前置Default内容类型表，支持排除默认xml打印票据映射及合并用户自定义映射
+// 入参: format 文档方言, excludePrintTicket 是否不预声明默认xml打印票据映射, custom 可选用户扩展或覆写映射
+// 返回: map[string]string 小写扩展名到合法内容类型的映射, error 扩展名或内容类型非法错误
+func earlyStreamDefaultTypes(format Format, excludePrintTicket bool, custom map[string]string) (map[string]string, error) {
+	defaults := map[string]string{
+		"rels":     opcRelsType,
+		"fdseq":    fixedContentType("fixeddocumentsequence"),
+		"fdoc":     fixedContentType("fixeddocument"),
+		"fpage":    fixedContentType("fixedpage"),
+		"dict":     resourceDictionaryContentType,
+		"struct":   fixedContentType("documentstructure"),
+		"frag":     fixedContentType("storyfragments"),
+		"discard":  fixedContentType("discard-control"),
+		"psigdef":  signatureDefinitionsContentType(format),
+		"psigdefs": signatureDefinitionsContentType(format),
+		"xml":      printTicketType,
+		"psmdcp":   opcCoreType,
+		"png":      "image/png",
+		"jpg":      "image/jpeg",
+		"jpeg":     "image/jpeg",
+		"tif":      "image/tiff",
+		"tiff":     "image/tiff",
+		"wdp":      "image/vnd.ms-photo",
+		"jxr":      "image/vnd.ms-photo",
+		"hdp":      "image/vnd.ms-photo",
+		"ttf":      "application/vnd.ms-opentype",
+		"otf":      "application/vnd.ms-opentype",
+		"ttc":      "application/vnd.ms-opentype",
+		"otc":      "application/vnd.ms-opentype",
+		"odttf":    "application/vnd.ms-package.obfuscated-opentype",
+		"odttc":    "application/vnd.ms-package.obfuscated-opentype",
+		"icc":      "application/vnd.ms-color.iccprofile",
+		"icm":      "application/vnd.ms-color.iccprofile",
+	}
+	if format != FormatXPS {
+		defaults["x3d"] = "model/x3d+xml"
+		defaults["x3db"] = "model/x3d+binary"
+	}
+	if excludePrintTicket {
+		delete(defaults, "xml")
+	}
+	for _, rawExt := range slices.Sorted(maps.Keys(custom)) {
+		media := custom[rawExt]
+		ext, ok := opcNormalizeExtension(strings.TrimPrefix(rawExt, "."))
+		if !ok {
+			return nil, fmt.Errorf("%w: invalid early default extension %q", ErrInvalid, rawExt)
+		}
+		if err := validatePackageMediaForFormat(format, media); err != nil {
+			return nil, err
+		}
+		defaults[ext] = media
+	}
+	return defaults, nil
+}
+
+// matchEarlyDefaultContentType 按方言与OPC规则判断部件媒体类型是否与前置Default表声明一致，OpenXPS下放行带合法MIME参数的非禁参媒体类型
+// 入参: format 文档方言, media 待写部件实际媒体类型, expected 前置Default声明的媒体类型
+// 返回: bool 媒体类型是否兼容
+func matchEarlyDefaultContentType(format Format, media, expected string) bool {
+	if format == FormatOpenXPS && !strings.Contains(expected, ";") {
+		return matchStandardContentType(format, media, expected)
+	}
+	return strings.EqualFold(media, expected)
+}
+
+// encodeStreamChildXML 将单个标准子元素编码为继承父级默认命名空间的UTF-8 XML片段
+// 入参: ctx 已规范化取消Context, node 目标子元素节点, maxBytes 输出字节上限
+// 返回: []byte XML元素片段字节, error 编码、预算或取消错误
+func encodeStreamChildXML(ctx context.Context, node *xmlElement, maxBytes int64) ([]byte, error) {
+	var buf bytes.Buffer
+	if _, err := writeEncodedXMLNode(ctx, &buf, node, maxBytes); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// acquirePrecompBuffer 从对象池借用并重置预压缩输出缓冲区
+// 入参: limit 允许的最大输出字节数
+// 返回: *compressionBuffer 独立压缩缓冲区
+func acquirePrecompBuffer(limit int) *compressionBuffer {
+	cb := precompBufPool.Get().(*compressionBuffer)
+	cb.reset(limit)
+	return cb
+}
+
+// releasePrecompBuffer 将容量受控的预压缩输出缓冲区归还对象池
+// 入参: cb 待归还压缩缓冲区
+func releasePrecompBuffer(cb *compressionBuffer) {
+	if cb == nil || cb.Cap() > 2<<20 {
+		return
+	}
+	cb.reset(0)
+	precompBufPool.Put(cb)
+}
+
+// precompressPagePayload 使用池化高速Deflate写入器与压缩缓冲无锁预压缩单页数据并计算CRC32，供StreamWriter直接CreateRaw落盘
+// 入参: ctx 已规范化取消Context, data 未压缩FixedPage字节, mode 压缩策略
+// 返回: *compressionBuffer 仅在zip.Deflate时持有的池化缓冲, []byte 最终ZIP条目载荷, uint32 CRC32校验值, uint16 ZIP压缩方法, bool 是否成功预压缩, error 取消错误
+func precompressPagePayload(ctx context.Context, data []byte, mode Compression) (*compressionBuffer, []byte, uint32, uint16, bool, error) {
+	if mode != CompressionDeflate && mode != CompressionOptimize {
+		return nil, nil, 0, 0, false, nil
+	}
+	if len(data) > compressionBufferLimit {
+		return nil, nil, 0, 0, false, nil
+	}
+	crc, err := zipChunkedCRC32(ctx, data, 32<<10)
+	if err != nil {
+		return nil, nil, 0, 0, false, err
+	}
+	level := zipFlateDefaultLevel
+	if mode == CompressionOptimize {
+		level = gfxgo.FlateBestCompression
+	}
+	limit := compressionBufferLimit
+	if mode == CompressionOptimize && len(data) > 0 && len(data)-1 < limit {
+		limit = len(data) - 1
+	}
+	out := acquirePrecompBuffer(limit)
+	fw := gfxgo.AcquireFlateWriter(out, level)
+	writeErr := writeCompressionBytes(fw, data, 32<<10, ctx)
+	closeErr := fw.Close()
+	gfxgo.ReleaseFlateWriter(fw)
+	if err := checkContext(ctx); err != nil {
+		releasePrecompBuffer(out)
+		return nil, nil, 0, 0, false, err
+	}
+	if writeErr != nil || closeErr != nil {
+		releasePrecompBuffer(out)
+		if mode == CompressionOptimize {
+			return nil, data, crc, zip.Store, true, nil
+		}
+		return nil, nil, 0, 0, false, nil
+	}
+	compressed := out.Bytes()
+	if mode == CompressionOptimize && len(compressed) >= len(data) {
+		releasePrecompBuffer(out)
+		return nil, data, crc, zip.Store, true, nil
+	}
+	return out, compressed, crc, zip.Deflate, true, nil
+}
+
+// String 返回逐行流式图像色彩模型的可读名称
+// 返回: string 色彩模型名称
+func (m StreamImageColorModel) String() string {
+	switch m {
+	case StreamColorUnknown:
+		return "unknown"
+	case StreamColorGray:
+		return "gray"
+	case StreamColorGrayAlpha:
+		return "grayalpha"
+	case StreamColorRGB:
+		return "rgb"
+	case StreamColorRGBA:
+		return "rgba"
+	case StreamColorCMYK:
+		return "cmyk"
+	case StreamColorBilevel:
+		return "bilevel"
+	default:
+		return fmt.Sprintf("StreamImageColorModel(%d)", m)
+	}
 }
 
 // BytesWritten 返回当前已写入底层输出流的累计字节数
@@ -874,10 +1668,11 @@ func (w *StreamWriter) AddImageFromRows(ctx context.Context, info jxrgo.Info, re
 	}
 	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
 	if err := jxrgo.EncodeRows(ctx, sink, info, read, &cfg); err != nil {
+		mapped := jxrImageError(err)
 		if sink.touched {
-			w.failed = err
+			w.failed = mapped
 		}
-		return "", err
+		return "", mapped
 	}
 	if err := sink.finish(); err != nil {
 		if sink.touched {
@@ -1012,10 +1807,11 @@ func (w *StreamWriter) BeginJXRImage(ctx context.Context, info jxrgo.Info, optio
 	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
 	enc, err := jxrgo.NewRowEncoder(ctx, sink, info, &cfg)
 	if err != nil {
+		mapped := jxrImageError(err)
 		if sink.touched {
-			w.failed = err
+			w.failed = mapped
 		}
-		return nil, err
+		return nil, mapped
 	}
 	sink.ctx = nil
 	w.activeStreamPart = part
@@ -1185,12 +1981,13 @@ func (h *StreamJXRImageWriter) Close(ctx context.Context) error {
 		h.sink.ctx = nil
 	}()
 	if err := h.enc.CloseContext(ctx); err != nil {
+		mapped := jxrImageError(err)
 		h.rows = h.enc.WrittenRows()
 		h.enc = nil
 		if h.sink.touched {
-			h.writer.failed = err
+			h.writer.failed = mapped
 		}
-		h.closeErr = err
+		h.closeErr = mapped
 		return h.closeErr
 	}
 	h.rows = h.enc.WrittenRows()
@@ -2315,7 +3112,7 @@ func (w *StreamWriter) Close(ctx context.Context) error {
 	return w.closeErr
 }
 
-// Write 接收流式编码器输出的字节块，无分片Deflate直写、无分片Store/Optimize受控缓冲走CreateRaw、分片模式滞后冲刷上一满片消除0字节尾片
+// Write 接收流式编码器输出的字节块，无分片Deflate直写、无分片Store/Optimize受控缓冲走CreateRaw、分片模式滞后刷新上一满片消除0字节尾片
 // 入参: p 待写字节切片
 // 返回: int 已接收字节数, error 预算、取消或ZIP写出错误
 func (s *streamPieceSink) Write(p []byte) (int, error) {
@@ -2526,58 +3323,6 @@ func (w *StreamWriter) prepareEmbeddedFontLocked(ctx context.Context, data []byt
 	}, nil
 }
 
-// buildStreamDeferredFont 预解析延迟字体的各面度量、cmap与子集化资格，供AddPage增量收集引用GID
-// 入参: data 独立原始字体字节, part 预分配部件URI, media 内容类型, obfuscate 是否混淆, isCollection 是否为集合, warning 非标准恢复警告回调
-// 返回: *streamDeferredFont 延迟字体状态, error 字体解析错误
-func buildStreamDeferredFont(data []byte, part, media string, obfuscate, isCollection bool, warning func(Diagnostic)) (*streamDeferredFont, error) {
-	count := uint32(1)
-	if isCollection {
-		count = binary.BigEndian.Uint32(data[8:12])
-	}
-	df := &streamDeferredFont{
-		part:        part,
-		media:       media,
-		obfuscate:   obfuscate,
-		data:        data,
-		usedGlyphs:  make(map[uint32]map[uint16]bool, count),
-		faceMetrics: make(map[uint32]*fontMetrics, count),
-		faceCmaps:   make(map[uint32]*fontCmap, count),
-		subsettable: make(map[uint32]bool, count),
-	}
-	for index := uint32(0); index < count; index++ {
-		face, err := parseFontFace(data, index)
-		if err != nil {
-			return nil, err
-		}
-		metrics, err := parseFontMetrics(face)
-		if err != nil {
-			return nil, err
-		}
-		df.faceMetrics[index] = metrics
-		if cmapRaw, err := face.table("cmap"); err == nil {
-			if parsed, cmapErr := parseFontCmapWithWarning(cmapRaw, uint32(metrics.numGlyphs), part, warning); cmapErr == nil {
-				df.faceCmaps[index] = parsed
-			}
-		}
-		canSubset := !isCollection && !fontIsBitmapOnly(face)
-		if canSubset && metrics.os2 != nil {
-			if rights, rErr := fontEmbeddingRights(metrics.os2); rErr != nil || rights&0x302 != 0 {
-				canSubset = false
-			}
-		}
-		if canSubset {
-			for _, unsupported := range []string{"CFF2", "fvar", "gvar", "COLR", "CPAL", "SVG "} {
-				if _, has := face.tables[unsupported]; has {
-					canSubset = false
-					break
-				}
-			}
-		}
-		df.subsettable[index] = canSubset
-	}
-	return df, nil
-}
-
 // recordDeferredFontGlyphsLocked 扫描页面或远程资源字典XML中的Glyphs元素，增量记录其对已注册延迟字体的GID使用集合
 // 入参: sourcePart 所属页面或远程字典部件URI, root XML根节点
 func (w *StreamWriter) recordDeferredFontGlyphsLocked(sourcePart string, root *xmlElement) {
@@ -2716,88 +3461,6 @@ func (w *StreamWriter) mergePreparedDeferredGIDsLocked(items []preparedFontFaceG
 	}
 }
 
-// setGIDBit 在紧凑uint64位图中置位指定字形编号
-// 入参: words 目标位图切片指针, gid 字形编号
-func setGIDBit(words *[]uint64, gid uint16) {
-	idx := int(gid >> 6)
-	if idx >= len(*words) {
-		next := make([]uint64, idx+1)
-		copy(next, *words)
-		*words = next
-	}
-	(*words)[idx] |= 1 << (gid & 63)
-}
-
-// collectDeferredGlyphBitsFromModel 无闭包将单条Glyphs的引用字形编号写入紧凑uint64位图
-// 入参: metrics 字体度量, cmap 可选字符映射, text 已去转义纯文本, indices 已解析字形簇切片, maxNodes 字形预算上限, dst 输出位图条目
-func collectDeferredGlyphBitsFromModel(metrics *fontMetrics, cmap *fontCmap, text string, indices []GlyphCluster, maxNodes int, dst *preparedFontFaceGIDs) {
-	numGlyphs := metrics.numGlyphs
-	remaining := text
-	hasText := text != ""
-	emitted := 0
-	for _, cluster := range indices {
-		var first rune
-		if hasText {
-			if remaining == "" {
-				hasText = false
-			} else if cluster.CodeUnitCount == 1 && remaining[0] < utf8.RuneSelf {
-				first = rune(remaining[0])
-				remaining = remaining[1:]
-			} else {
-				first, _ = utf8.DecodeRuneInString(remaining)
-				for units := cluster.CodeUnitCount; units > 0 && remaining != ""; {
-					if remaining[0] < utf8.RuneSelf {
-						units--
-						remaining = remaining[1:]
-						continue
-					}
-					r, size := utf8.DecodeRuneInString(remaining)
-					width := 1
-					if r > 0xffff {
-						width = 2
-					}
-					units -= width
-					remaining = remaining[size:]
-				}
-			}
-		}
-		for _, entry := range cluster.Glyphs {
-			emitted++
-			if emitted > maxNodes {
-				break
-			}
-			if entry.HasIndex {
-				if entry.Index < numGlyphs {
-					setGIDBit(&dst.words, entry.Index)
-				}
-				continue
-			}
-			if cmap == nil {
-				dst.missingCmap = true
-				continue
-			}
-			if gid, err := cmap.unicodeGlyph(first); err == nil && gid < numGlyphs {
-				setGIDBit(&dst.words, gid)
-			}
-		}
-	}
-	if len(remaining) > 0 {
-		if cmap == nil {
-			dst.missingCmap = true
-			return
-		}
-		for _, r := range remaining {
-			emitted++
-			if emitted > maxNodes {
-				break
-			}
-			if gid, err := cmap.unicodeGlyph(r); err == nil && gid < numGlyphs {
-				setGIDBit(&dst.words, gid)
-			}
-		}
-	}
-}
-
 // recordDeferredFontGlyphUsagesLocked 直接依据单遍编码收集的Glyphs模型增量记录延迟字体的引用GID，避免解析Indices文本
 // 入参: usages 本页所有Glyphs元素的规范字体部件、面索引、原文与字形簇切片
 func (w *StreamWriter) recordDeferredFontGlyphUsagesLocked(usages []encodedGlyphUsage) {
@@ -2807,77 +3470,6 @@ func (w *StreamWriter) recordDeferredFontGlyphUsagesLocked(usages []encodedGlyph
 	for _, usage := range usages {
 		if df := w.deferredFonts[strings.ToLower(usage.fontPart)]; df != nil && !df.flushed {
 			collectDeferredGlyphsFromModel(df, usage.faceIndex, usage.text, usage.indices, w.limits.MaxXMLNodes)
-		}
-	}
-}
-
-// collectDeferredGlyphsFromNode 从单个Glyphs节点解析显式Indices或经UnicodeString查cmap收集目标字体面的引用GID
-// 入参: df 延迟字体状态, faceIdx 字体面索引, node Glyphs元素节点, maxNodes 最大允许的字形展开上限
-func collectDeferredGlyphsFromNode(df *streamDeferredFont, faceIdx uint32, node *xmlElement, maxNodes int) {
-	text, _ := node.attribute("UnicodeString")
-	if strings.HasPrefix(text, "{}") {
-		text = text[2:]
-	}
-	var indices []GlyphCluster
-	if rawIndices, has := node.attribute("Indices"); has && strings.TrimSpace(rawIndices) != "" {
-		if parsed, err := ParseGlyphIndices(rawIndices); err == nil {
-			indices = parsed
-		}
-	}
-	collectDeferredGlyphsFromModel(df, faceIdx, text, indices, maxNodes)
-}
-
-// collectDeferredGlyphsFromModel 直接根据Glyphs模型的原始文本与字形簇收集目标字体面的引用GID
-// 入参: df 延迟字体状态, faceIdx 字体面索引, text 原始Unicode文本, indices 已解析字形簇切片, maxNodes 最大允许的字形展开上限
-func collectDeferredGlyphsFromModel(df *streamDeferredFont, faceIdx uint32, text string, indices []GlyphCluster, maxNodes int) {
-	metrics := df.faceMetrics[faceIdx]
-	if metrics == nil {
-		return
-	}
-	used := df.usedGlyphs[faceIdx]
-	if used == nil {
-		used = map[uint16]bool{0: true}
-		df.usedGlyphs[faceIdx] = used
-	}
-	g := &Glyphs{Text: text, Indices: indices, FontRenderingEmSize: 1}
-	cmap := df.faceCmaps[faceIdx]
-	var lookup func(rune) (uint16, error)
-	if cmap != nil {
-		lookup = cmap.unicodeGlyph
-	}
-	if _, err := glyphRunCount(g, max(1, maxNodes)); err == nil {
-		missingCmap := false
-		_ = walkGlyphRun(g, func(entry GlyphIndex, r rune, _, _, _ int) error {
-			if !entry.HasIndex && lookup == nil {
-				missingCmap = true
-				return nil
-			}
-			gid, gErr := glyphRunIndex(entry, r, metrics.numGlyphs, lookup)
-			if gErr == nil {
-				used[gid] = true
-			}
-			return nil
-		})
-		if missingCmap {
-			df.subsettable[faceIdx] = false
-		}
-		return
-	}
-	if text != "" && cmap == nil {
-		df.subsettable[faceIdx] = false
-	}
-	for _, cluster := range indices {
-		for _, entry := range cluster.Glyphs {
-			if entry.HasIndex && entry.Index < metrics.numGlyphs {
-				used[entry.Index] = true
-			}
-		}
-	}
-	if cmap != nil {
-		for _, r := range text {
-			if gid, err := cmap.unicodeGlyph(r); err == nil && gid < metrics.numGlyphs {
-				used[gid] = true
-			}
 		}
 	}
 }
@@ -3021,47 +3613,6 @@ func (w *StreamWriter) flushDeferredFontsLocked(ctx context.Context, releasedOnl
 	return nil
 }
 
-// collectDeferredFaceGlyphList 合并紧凑GID位图与旧集合并按升序产出唯一字形编号列表（至少包含GID 0）
-// 入参: wordBits 紧凑位图切片, glyphSet 可选兼容集合
-// 返回: []uint16 升序唯一字形编号列表
-func collectDeferredFaceGlyphList(wordBits []uint64, glyphSet map[uint16]bool) []uint16 {
-	if len(glyphSet) == 0 {
-		if len(wordBits) == 0 {
-			return []uint16{0}
-		}
-		total := 0
-		for _, word := range wordBits {
-			total += bits.OnesCount64(word)
-		}
-		if total == 0 {
-			return []uint16{0}
-		}
-		glyphs := make([]uint16, 0, total+1)
-		if wordBits[0]&1 == 0 {
-			glyphs = append(glyphs, 0)
-		}
-		for i, word := range wordBits {
-			base := uint32(i) << 6
-			for word != 0 {
-				tz := bits.TrailingZeros64(word)
-				gid := base + uint32(tz)
-				if gid <= 0xffff {
-					glyphs = append(glyphs, uint16(gid))
-				}
-				word &= word - 1
-			}
-		}
-		return glyphs
-	}
-	merged := make([]uint64, len(wordBits))
-	copy(merged, wordBits)
-	setGIDBit(&merged, 0)
-	for gid := range glyphSet {
-		setGIDBit(&merged, gid)
-	}
-	return collectDeferredFaceGlyphList(merged, nil)
-}
-
 // recordRestrictedFaceIndicesLocked 按预扫描结果登记OS/2带有预览与打印限制标志的面索引
 // 入参: part 规范字体部件URI, indices 需要标注RestrictedFont关系的面序号切片
 func (w *StreamWriter) recordRestrictedFaceIndicesLocked(part string, indices []uint32) {
@@ -3081,127 +3632,6 @@ func (w *StreamWriter) recordFontFaceGuardsLocked(part string, needObf, prohibit
 	for _, index := range prohibited {
 		w.prohibitedFaces[fontCacheKey{part: partKey, index: index}] = true
 	}
-}
-
-// validateStreamAddedFontPart 校验经AddPart直接写入的字体封装、全部面OS/2表及嵌入许可
-// 单面字体严格复用validateEmbeddedFontDataWithPolicy立即拦截禁止嵌入与未混淆限制，多面TTC逐面核验结构并放行至少含一合法可用面的集合
-// 入参: ctx 已规范化取消Context, data 原始未混淆字体字节, maxBytes 字节上限, obfuscated 是否以混淆媒体类型写入
-// 返回: []uint32 需标RestrictedFont的面索引, []uint32 未混淆时需混淆的面索引, []uint32 禁止嵌入的面索引, error 封装、许可、预算或取消错误
-func validateStreamAddedFontPart(ctx context.Context, data []byte, maxBytes int64, obfuscated bool) ([]uint32, []uint32, []uint32, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, nil, nil, err
-	}
-	if len(data) == 0 {
-		return nil, nil, nil, fmt.Errorf("%w: empty font data", ErrInvalid)
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, nil, nil, fmt.Errorf("%w: font byte budget", ErrLimit)
-	}
-	firstFace, err := parseFontFace(data, 0)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	if !firstFace.collection {
-		if _, _, err := validateEmbeddedFontDataWithPolicy(ctx, data, maxBytes, obfuscated, 0, false); err != nil {
-			return nil, nil, nil, err
-		}
-		restricted, err := collectRestrictedFontFaces(data)
-		return restricted, nil, nil, err
-	}
-	count := binary.BigEndian.Uint32(data[8:12])
-	var restricted []uint32
-	var needObf []uint32
-	var prohibited []uint32
-	usable := 0
-	for index := uint32(0); index < count; index++ {
-		if err := checkContext(ctx); err != nil {
-			return nil, nil, nil, err
-		}
-		face := firstFace
-		if index != 0 {
-			face, err = parseFontFace(data, index)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-		}
-		os2, err := parseFontOS2Metrics(face)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		if os2 == nil {
-			return nil, nil, nil, fmt.Errorf("%w: producer font needs OS/2", ErrInvalid)
-		}
-		rights, err := fontEmbeddingRights(os2)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		if rights&4 != 0 {
-			restricted = append(restricted, index)
-		}
-		if rights&2 != 0 || rights&0x200 != 0 && fontFaceHasVectorOutline(face) {
-			prohibited = append(prohibited, index)
-			continue
-		}
-		if rights&0x200 != 0 {
-			hasBitmap, err := fontFaceHasBitmapStrike(face)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-			if !hasBitmap {
-				return nil, nil, nil, fmt.Errorf("%w: bitmap-only font has no embedded bitmap", ErrInvalid)
-			}
-		}
-		if !obfuscated && rights&0x30c != 0 {
-			needObf = append(needObf, index)
-			continue
-		}
-		usable++
-	}
-	if usable == 0 {
-		if len(prohibited) != 0 {
-			return nil, nil, nil, fmt.Errorf("%w: font prohibits embedding", ErrRestricted)
-		}
-		return nil, nil, nil, fmt.Errorf("%w: font requires obfuscation", ErrRestricted)
-	}
-	return restricted, needObf, prohibited, nil
-}
-
-// collectRestrictedFontFaces 扫描原始SFNT/TTC字体数据并按fontEmbeddingRights语义返回带有预览与打印受限标志的面索引列表
-// 入参: data 原始未混淆字体字节
-// 返回: []uint32 需要标注RestrictedFont关系的字体面序号切片, error 字体解析或OS/2标志错误
-func collectRestrictedFontFaces(data []byte) ([]uint32, error) {
-	face, err := parseFontFace(data, 0)
-	if err != nil {
-		return nil, err
-	}
-	count := uint32(1)
-	if face.collection {
-		count = binary.BigEndian.Uint32(data[8:12])
-	}
-	var restricted []uint32
-	for index := uint32(0); index < count; index++ {
-		if index != 0 {
-			face, err = parseFontFace(data, index)
-			if err != nil {
-				return nil, err
-			}
-		}
-		os2, err := parseFontOS2Metrics(face)
-		if err != nil {
-			return nil, err
-		}
-		if os2 == nil {
-			continue
-		}
-		rights, err := fontEmbeddingRights(os2)
-		if err != nil {
-			return nil, err
-		}
-		if rights&4 != 0 {
-			restricted = append(restricted, index)
-		}
-	}
-	return restricted, nil
 }
 
 // runWrite 在互斥锁保护下为推式JPEG XR句柄绑定本次调用Context并执行编码写入操作
@@ -3230,11 +3660,12 @@ func (h *StreamJXRImageWriter) runWrite(ctx context.Context, fn func(context.Con
 		h.sink.ctx = nil
 	}()
 	if err := fn(ctx); err != nil {
+		mapped := jxrImageError(err)
 		h.rows = h.enc.WrittenRows()
 		if h.sink.touched {
-			h.writer.failed = err
+			h.writer.failed = mapped
 		}
-		return err
+		return mapped
 	}
 	h.rows = h.enc.WrittenRows()
 	return nil
@@ -3287,168 +3718,6 @@ func (w *StreamWriter) prepareStreamImagePartLocked(ctx context.Context, pattern
 		return "", 0, fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
 	}
 	return part, maxPart, nil
-}
-
-// validateStreamImageCommonOptions 校验逐行流式PNG/TIFF图像共用的尺寸、像素上限、DPI与ICC色彩空间一致性
-// 入参: ctx 已规范化取消Context, options 流式图像选项, maxPixels 像素总数上限, iccSpace 目标ICC四字节空间签名
-// 返回: float64 规范化水平DPI, float64 规范化垂直DPI, error 参数、配置或预算错误
-func validateStreamImageCommonOptions(ctx context.Context, options StreamImageRowOptions, maxPixels uint64, iccSpace string) (float64, float64, error) {
-	if options.Width < 1 || options.Height < 1 {
-		return 0, 0, fmt.Errorf("%w: invalid streaming image dimensions", ErrInvalid)
-	}
-	if options.Width > rasterMaxDimension || options.Height > rasterMaxDimension || uint64(options.Width) > maxPixels/uint64(options.Height) {
-		return 0, 0, fmt.Errorf("%w: image exceeds MaxImagePixels", ErrLimit)
-	}
-	dpix, dpiy := options.DPIX, options.DPIY
-	if dpix < 0 || dpiy < 0 || math.IsNaN(dpix) || math.IsInf(dpix, 0) || math.IsNaN(dpiy) || math.IsInf(dpiy, 0) {
-		return 0, 0, fmt.Errorf("%w: invalid image DPI", ErrInvalid)
-	}
-	if dpix > 0 && dpiy == 0 {
-		dpiy = dpix
-	} else if dpiy > 0 && dpix == 0 {
-		dpix = dpiy
-	}
-	if len(options.ICCProfile) != 0 {
-		parsed, err := validateCreatedICCProfile(options.ICCProfile, ctx)
-		if err != nil {
-			return 0, 0, err
-		}
-		if parsed.class == "link" || parsed.class == "abst" {
-			return 0, 0, fmt.Errorf("%w: ICC profile class cannot be embedded in an image", ErrInvalid)
-		}
-		if iccSpace == "" || parsed.space != iccSpace {
-			return 0, 0, fmt.Errorf("%w: ICC profile color space %q is incompatible with encoded %q image", ErrInvalid, parsed.space, iccSpace)
-		}
-	}
-	return dpix, dpiy, nil
-}
-
-// validateStreamPNGRowOptions 校验逐行流式PNG写入选项并返回规范化DPI、位深、PNG色彩类型与单行字节数
-// 入参: ctx 已规范化取消Context, options 流式图像选项, maxPixels 像素总数上限
-// 返回: float64 水平DPI, float64 垂直DPI, int 采样位深, uint8 PNG色彩类型, int 单行字节数, error 参数或预算错误
-func validateStreamPNGRowOptions(ctx context.Context, options StreamImageRowOptions, maxPixels uint64) (float64, float64, int, uint8, int, error) {
-	bitDepth := options.BitDepth
-	if bitDepth == 0 {
-		bitDepth = 8
-	}
-	if bitDepth != 8 && bitDepth != 16 {
-		return 0, 0, 0, 0, 0, fmt.Errorf("%w: unsupported streaming PNG bit depth %d", ErrInvalid, bitDepth)
-	}
-	var colorType uint8
-	var channels int
-	var iccSpace string
-	switch options.ColorModel {
-	case StreamColorGray:
-		colorType, channels, iccSpace = 0, 1, "GRAY"
-	case StreamColorGrayAlpha:
-		colorType, channels, iccSpace = 4, 2, "GRAY"
-	case StreamColorRGB:
-		colorType, channels, iccSpace = 2, 3, "RGB "
-	case StreamColorRGBA:
-		colorType, channels, iccSpace = 6, 4, "RGB "
-	default:
-		return 0, 0, 0, 0, 0, fmt.Errorf("%w: unsupported streaming PNG color model %s", ErrInvalid, options.ColorModel)
-	}
-	dpix, dpiy, err := validateStreamImageCommonOptions(ctx, options, maxPixels, iccSpace)
-	if err != nil {
-		return 0, 0, 0, 0, 0, err
-	}
-	if _, _, err := encodePNGPhysPixels(dpix, dpiy); err != nil {
-		return 0, 0, 0, 0, 0, err
-	}
-	rowBytes64 := int64(options.Width) * int64(channels) * int64(bitDepth/8)
-	if rowBytes64 <= 0 || rowBytes64 > int64(^uint(0)>>1) {
-		return 0, 0, 0, 0, 0, fmt.Errorf("%w: streaming PNG row length overflow", ErrLimit)
-	}
-	return dpix, dpiy, bitDepth, colorType, int(rowBytes64), nil
-}
-
-// validateStreamTIFFRowOptions 校验逐行流式TIFF写入选项并构造tiffStripSpec与单行字节数
-// 入参: ctx 已规范化取消Context, options 流式图像选项, maxPixels 像素总数上限
-// 返回: tiffStripSpec TIFF条带规格, int 单行字节数, error 参数或预算错误
-func validateStreamTIFFRowOptions(ctx context.Context, options StreamImageRowOptions, maxPixels uint64) (tiffStripSpec, int, error) {
-	if options.TIFFCompression > TIFFCompressionCCITTGroup4 {
-		return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF compression %d", ErrInvalid, options.TIFFCompression)
-	}
-	bitDepth := options.BitDepth
-	if bitDepth == 0 {
-		if options.ColorModel == StreamColorBilevel {
-			bitDepth = 1
-		} else {
-			bitDepth = 8
-		}
-	}
-	if options.TIFFCompression == TIFFCompressionCCITTGroup4 && (options.ColorModel != StreamColorBilevel || bitDepth != 1) {
-		return tiffStripSpec{}, 0, fmt.Errorf("%w: CCITT Group 4 TIFF requires 1-bit StreamColorBilevel", ErrInvalid)
-	}
-	spec := tiffStripSpec{
-		width:       options.Width,
-		height:      options.Height,
-		compression: options.TIFFCompression,
-		icc:         options.ICCProfile,
-	}
-	var iccSpace string
-	var rowBytes64 int64
-	switch options.ColorModel {
-	case StreamColorBilevel:
-		if bitDepth != 1 {
-			return tiffStripSpec{}, 0, fmt.Errorf("%w: StreamColorBilevel requires 1-bit depth", ErrInvalid)
-		}
-		spec.spp, spec.bps, spec.photometric, iccSpace = 1, 1, 0, "GRAY"
-		rowBytes64 = (int64(options.Width) + 7) / 8
-	case StreamColorGray:
-		if bitDepth != 8 && bitDepth != 16 {
-			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF gray bit depth %d", ErrInvalid, bitDepth)
-		}
-		spec.spp, spec.bps, spec.photometric, iccSpace = 1, uint16(bitDepth), 1, "GRAY"
-		rowBytes64 = int64(options.Width) * int64(bitDepth/8)
-	case StreamColorGrayAlpha:
-		if bitDepth != 8 && bitDepth != 16 {
-			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF gray alpha bit depth %d", ErrInvalid, bitDepth)
-		}
-		spec.spp, spec.bps, spec.photometric, spec.extraSample, spec.hasExtra, iccSpace = 2, uint16(bitDepth), 1, 2, true, "GRAY"
-		rowBytes64 = int64(options.Width) * 2 * int64(bitDepth/8)
-	case StreamColorRGB:
-		if bitDepth != 8 && bitDepth != 16 {
-			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF RGB bit depth %d", ErrInvalid, bitDepth)
-		}
-		spec.spp, spec.bps, spec.photometric, iccSpace = 3, uint16(bitDepth), 2, "RGB "
-		rowBytes64 = int64(options.Width) * 3 * int64(bitDepth/8)
-	case StreamColorRGBA:
-		if bitDepth != 8 && bitDepth != 16 {
-			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF RGBA bit depth %d", ErrInvalid, bitDepth)
-		}
-		spec.spp, spec.bps, spec.photometric, spec.extraSample, spec.hasExtra, iccSpace = 4, uint16(bitDepth), 2, 2, true, "RGB "
-		rowBytes64 = int64(options.Width) * 4 * int64(bitDepth/8)
-	case StreamColorCMYK:
-		if bitDepth != 8 && bitDepth != 16 {
-			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF CMYK bit depth %d", ErrInvalid, bitDepth)
-		}
-		spec.spp, spec.bps, spec.photometric, iccSpace = 4, uint16(bitDepth), 5, "CMYK"
-		rowBytes64 = int64(options.Width) * 4 * int64(bitDepth/8)
-	default:
-		return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported streaming TIFF color model %s", ErrInvalid, options.ColorModel)
-	}
-	dpix, dpiy, err := validateStreamImageCommonOptions(ctx, options, maxPixels, iccSpace)
-	if err != nil {
-		return tiffStripSpec{}, 0, err
-	}
-	spec.dpix, spec.dpiy = dpix, dpiy
-	if dpix > 0 && !(math.Round(dpix*1000) <= math.MaxUint32) || dpiy > 0 && !(math.Round(dpiy*1000) <= math.MaxUint32) {
-		return tiffStripSpec{}, 0, fmt.Errorf("%w: TIFF DPI exceeds rational range", ErrInvalid)
-	}
-	if rowBytes64 <= 0 || rowBytes64 > int64(^uint(0)>>1) {
-		return tiffStripSpec{}, 0, fmt.Errorf("%w: streaming TIFF row length overflow", ErrLimit)
-	}
-	return spec, int(rowBytes64), nil
-}
-
-// swapUint16Bytes 将16位采样行中的每对字节就地交换以在大端与小端字节序间转换
-// 入参: data 长度为偶数的16位采样字节切片
-func swapUint16Bytes(data []byte) {
-	for i := 0; i+1 < len(data); i += 2 {
-		data[i], data[i+1] = data[i+1], data[i]
-	}
 }
 
 // writeDeduplicatedResourceLocked 在持有互斥锁时按可选SHA-256摘要去重并分配路径写入资源部件
@@ -4500,20 +4769,6 @@ func (w *StreamWriter) writeRawEntryLocked(ctx context.Context, part string, dat
 	return nil
 }
 
-// streamMaxPhysicalEntries 计算与逻辑MaxPartCount解耦的物理ZIP条目安全上限，避免交错分片与EarlyContentTypes多片提前耗尽逻辑部件配额
-// 入参: maxPartCount 逻辑部件数量上限
-// 返回: int 物理ZIP条目数量安全上限
-func streamMaxPhysicalEntries(maxPartCount int) int {
-	limit := int64(maxPartCount) * 64
-	if limit < 65536 {
-		limit = 65536
-	}
-	if limit > int64(^uint(0)>>1) {
-		return int(^uint(0) >> 1)
-	}
-	return int(limit)
-}
-
 // writeZIPPayloadLocked 写入单个物理ZIP条目，受控尺寸Deflate条目复用独占FlateWriter走预压缩CreateRaw以消除池竞争与尾条挂起延迟
 // 入参: ctx 取消Context, entryName 物理ZIP条目路径, data 未压缩载荷
 // 返回: error 条目计数、压缩、取消或写出错误
@@ -4604,116 +4859,6 @@ func (s *streamPieceSink) finish() error {
 	return err
 }
 
-// collectStreamNodeDependencies 统一复用resourceAttributeReferences扫描FixedPage或ResourceDictionary树收集直接资源依赖及字体面索引
-// 入参: sourcePart 当前XML所属规范部件URI, root XML根节点
-// 返回: []streamResourceRef 去重后的规范资源引用切片, error URI或引用语法错误
-func collectStreamNodeDependencies(sourcePart string, root *xmlElement) ([]streamResourceRef, error) {
-	type depKey struct {
-		part      string
-		kind      requiredResourceKind
-		faceIndex uint32
-		hasFace   bool
-	}
-	seen := make(map[depKey]bool)
-	var result []streamResourceRef
-	var walk func(*xmlElement) error
-	walk = func(node *xmlElement) error {
-		if node == nil {
-			return nil
-		}
-		for _, attr := range node.Attr {
-			refs, err := resourceAttributeReferences(node, attr)
-			if err != nil {
-				return err
-			}
-			var faceIndex uint32
-			hasFace := false
-			if node.Name.Local == "Glyphs" && attr.Name == (xml.Name{Local: "FontUri"}) && (node.Name.Space == xpsNamespace || node.Name.Space == openXPSNamespace) {
-				_, idx, _, err := ParseFontURI(strings.Trim(attr.Value, " \t\r\n"))
-				if err != nil {
-					return err
-				}
-				faceIndex, hasFace = idx, true
-			}
-			for _, ref := range refs {
-				target, err := resolvePart(sourcePart, ref.uri)
-				if err != nil {
-					return err
-				}
-				entry := streamResourceRef{part: target, kind: ref.kind}
-				if ref.kind == requiredFont && hasFace {
-					entry.faceIndex, entry.hasFace = faceIndex, true
-				}
-				key := depKey{part: strings.ToLower(target), kind: entry.kind, faceIndex: entry.faceIndex, hasFace: entry.hasFace}
-				if !seen[key] {
-					seen[key] = true
-					result = append(result, entry)
-				}
-			}
-		}
-		for _, child := range node.Children {
-			if err := walk(child); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := walk(root); err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-// collectStreamNodeNavigateURIs 扫描页面或远程字典XML树中所有Canvas、Path、Glyphs元素的FixedPage.NavigateUri属性
-// 入参: root XML根节点
-// 返回: []string 原始NavigateUri属性值切片
-func collectStreamNodeNavigateURIs(root *xmlElement) []string {
-	var refs []string
-	var walk func(*xmlElement)
-	walk = func(node *xmlElement) {
-		if node.Name.Local == "Canvas" || node.Name.Local == "Path" || node.Name.Local == "Glyphs" {
-			if target, present := node.attribute("FixedPage.NavigateUri"); present {
-				refs = append(refs, target)
-			}
-		}
-		for _, child := range node.Children {
-			walk(child)
-		}
-	}
-	walk(root)
-	return refs
-}
-
-// collectStreamStoryNamedRefs 递归收集StoryFragment语义树中全部NamedElement与列表Marker引用的页面元素名称
-// 入参: content 故事语义结构节点切片, maxDepth 允许的最大递归深度
-// 返回: []string 引用的页面元素名称切片, error 深度超限错误
-func collectStreamStoryNamedRefs(content []ContentStructure, maxDepth int) ([]string, error) {
-	var refs []string
-	var walk func(nodes []ContentStructure, depth int) error
-	walk = func(nodes []ContentStructure, depth int) error {
-		if depth >= maxDepth {
-			return fmt.Errorf("%w: story link depth", ErrLimit)
-		}
-		for _, node := range nodes {
-			if node.Kind == StructureNamedElement {
-				refs = append(refs, node.NameReference)
-			} else if node.Marker != nil {
-				refs = append(refs, *node.Marker)
-			}
-			if len(node.Children) != 0 {
-				if err := walk(node.Children, depth+1); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	if err := walk(content, 0); err != nil {
-		return nil, err
-	}
-	return refs, nil
-}
-
 // expandDependenciesRecursiveLocked 递归展开页面或远程字典的全部传递资源依赖并防环去重
 // 入参: direct 直接资源引用列表
 // 返回: []streamResourceRef 展开去重后的完整依赖列表
@@ -4754,71 +4899,6 @@ func (w *StreamWriter) expandDependenciesRecursiveLocked(direct []streamResource
 		}
 	}
 	return result
-}
-
-// earlyStreamDefaultTypes 按OPC 10.1.2.2构建指定方言前置Default内容类型表，支持排除默认xml打印票据映射及合并用户自定义映射
-// 入参: format 文档方言, excludePrintTicket 是否不预声明默认xml打印票据映射, custom 可选用户扩展或覆写映射
-// 返回: map[string]string 小写扩展名到合法内容类型的映射, error 扩展名或内容类型非法错误
-func earlyStreamDefaultTypes(format Format, excludePrintTicket bool, custom map[string]string) (map[string]string, error) {
-	defaults := map[string]string{
-		"rels":     opcRelsType,
-		"fdseq":    fixedContentType("fixeddocumentsequence"),
-		"fdoc":     fixedContentType("fixeddocument"),
-		"fpage":    fixedContentType("fixedpage"),
-		"dict":     resourceDictionaryContentType,
-		"struct":   fixedContentType("documentstructure"),
-		"frag":     fixedContentType("storyfragments"),
-		"discard":  fixedContentType("discard-control"),
-		"psigdef":  signatureDefinitionsContentType(format),
-		"psigdefs": signatureDefinitionsContentType(format),
-		"xml":      printTicketType,
-		"psmdcp":   opcCoreType,
-		"png":      "image/png",
-		"jpg":      "image/jpeg",
-		"jpeg":     "image/jpeg",
-		"tif":      "image/tiff",
-		"tiff":     "image/tiff",
-		"wdp":      "image/vnd.ms-photo",
-		"jxr":      "image/vnd.ms-photo",
-		"hdp":      "image/vnd.ms-photo",
-		"ttf":      "application/vnd.ms-opentype",
-		"otf":      "application/vnd.ms-opentype",
-		"ttc":      "application/vnd.ms-opentype",
-		"otc":      "application/vnd.ms-opentype",
-		"odttf":    "application/vnd.ms-package.obfuscated-opentype",
-		"odttc":    "application/vnd.ms-package.obfuscated-opentype",
-		"icc":      "application/vnd.ms-color.iccprofile",
-		"icm":      "application/vnd.ms-color.iccprofile",
-	}
-	if format != FormatXPS {
-		defaults["x3d"] = "model/x3d+xml"
-		defaults["x3db"] = "model/x3d+binary"
-	}
-	if excludePrintTicket {
-		delete(defaults, "xml")
-	}
-	for _, rawExt := range slices.Sorted(maps.Keys(custom)) {
-		media := custom[rawExt]
-		ext, ok := opcNormalizeExtension(strings.TrimPrefix(rawExt, "."))
-		if !ok {
-			return nil, fmt.Errorf("%w: invalid early default extension %q", ErrInvalid, rawExt)
-		}
-		if err := validatePackageMediaForFormat(format, media); err != nil {
-			return nil, err
-		}
-		defaults[ext] = media
-	}
-	return defaults, nil
-}
-
-// matchEarlyDefaultContentType 按方言与OPC规则判断部件媒体类型是否与前置Default表声明一致，OpenXPS下放行带合法MIME参数的非禁参媒体类型
-// 入参: format 文档方言, media 待写部件实际媒体类型, expected 前置Default声明的媒体类型
-// 返回: bool 媒体类型是否兼容
-func matchEarlyDefaultContentType(format Format, media, expected string) bool {
-	if format == FormatOpenXPS && !strings.Contains(expected, ";") {
-		return matchStandardContentType(format, media, expected)
-	}
-	return strings.EqualFold(media, expected)
 }
 
 // validateEarlyContentTypeLocked 校验EarlyContentTypes模式下目标部件扩展名与预声明Default类型一致
@@ -5522,17 +5602,6 @@ func (w *StreamWriter) flushStreamRelationsLocked(ctx context.Context, source st
 	return nil
 }
 
-// encodeStreamChildXML 将单个标准子元素编码为继承父级默认命名空间的UTF-8 XML片段
-// 入参: ctx 已规范化取消Context, node 目标子元素节点, maxBytes 输出字节上限
-// 返回: []byte XML元素片段字节, error 编码、预算或取消错误
-func encodeStreamChildXML(ctx context.Context, node *xmlElement, maxBytes int64) ([]byte, error) {
-	var buf bytes.Buffer
-	if _, err := writeEncodedXMLNode(ctx, &buf, node, maxBytes); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
 // canReserveRelationPartLocked 预检源部件对应伴生.rels路径是否尚未闭合、无OPC M1.11派生冲突且满足部件数量上限
 // 入参: source 源部件URI或/
 // 返回: error 已闭合、派生路径冲突或部件上限错误
@@ -5753,69 +5822,4 @@ func (p *PreparedPage) releasePrecomp() {
 		p.data = nil
 		p.precompressed = nil
 	}
-}
-
-// acquirePrecompBuffer 从对象池借用并重置预压缩输出缓冲区
-// 入参: limit 允许的最大输出字节数
-// 返回: *compressionBuffer 独立压缩缓冲区
-func acquirePrecompBuffer(limit int) *compressionBuffer {
-	cb := precompBufPool.Get().(*compressionBuffer)
-	cb.reset(limit)
-	return cb
-}
-
-// releasePrecompBuffer 将容量受控的预压缩输出缓冲区归还对象池
-// 入参: cb 待归还压缩缓冲区
-func releasePrecompBuffer(cb *compressionBuffer) {
-	if cb == nil || cb.Cap() > 2<<20 {
-		return
-	}
-	cb.reset(0)
-	precompBufPool.Put(cb)
-}
-
-// precompressPagePayload 使用池化高速Deflate写入器与压缩缓冲无锁预压缩单页数据并计算CRC32，供StreamWriter直接CreateRaw落盘
-// 入参: ctx 已规范化取消Context, data 未压缩FixedPage字节, mode 压缩策略
-// 返回: *compressionBuffer 仅在zip.Deflate时持有的池化缓冲, []byte 最终ZIP条目载荷, uint32 CRC32校验值, uint16 ZIP压缩方法, bool 是否成功预压缩, error 取消错误
-func precompressPagePayload(ctx context.Context, data []byte, mode Compression) (*compressionBuffer, []byte, uint32, uint16, bool, error) {
-	if mode != CompressionDeflate && mode != CompressionOptimize {
-		return nil, nil, 0, 0, false, nil
-	}
-	if len(data) > compressionBufferLimit {
-		return nil, nil, 0, 0, false, nil
-	}
-	crc, err := zipChunkedCRC32(ctx, data, 32<<10)
-	if err != nil {
-		return nil, nil, 0, 0, false, err
-	}
-	level := zipFlateDefaultLevel
-	if mode == CompressionOptimize {
-		level = gfxgo.FlateBestCompression
-	}
-	limit := compressionBufferLimit
-	if mode == CompressionOptimize && len(data) > 0 && len(data)-1 < limit {
-		limit = len(data) - 1
-	}
-	out := acquirePrecompBuffer(limit)
-	fw := gfxgo.AcquireFlateWriter(out, level)
-	writeErr := writeCompressionBytes(fw, data, 32<<10, ctx)
-	closeErr := fw.Close()
-	gfxgo.ReleaseFlateWriter(fw)
-	if err := checkContext(ctx); err != nil {
-		releasePrecompBuffer(out)
-		return nil, nil, 0, 0, false, err
-	}
-	if writeErr != nil || closeErr != nil {
-		releasePrecompBuffer(out)
-		if mode == CompressionOptimize {
-			return nil, data, crc, zip.Store, true, nil
-		}
-		return nil, nil, 0, 0, false, nil
-	}
-	compressed := out.Bytes()
-	if mode == CompressionOptimize && len(compressed) >= len(data) {
-		releasePrecompBuffer(out)
-		return nil, data, crc, zip.Store, true, nil
-	}
-	return out, compressed, crc, zip.Deflate, true, nil
 }

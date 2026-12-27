@@ -300,11 +300,11 @@ type losslessBits struct {
 // DefaultImageOptions 返回图像读取的默认字节上限及解码容量
 // 返回: ImageOptions 默认参数
 func DefaultImageOptions() ImageOptions {
-	return ImageOptions{MaxBytes: DefaultLimits().MaxPartBytes, MaxPixels: 1 << 24}
+	return ImageOptions{MaxBytes: DefaultLimits().MaxPartBytes, MaxPixels: 1 << 27}
 }
 
 // decodeRasterImageWithWarning 按警告回调检查取消状态并按内容类型解码，忽略JPEG EXIF和TIFF方向标签
-// 入参: ctx 取消Context, data 图像字节, media 声明内容类型, maxPixels 剩余RGBA64容量, maxBytes 图像字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
+// 入参: ctx 取消上下文, data 图像字节, media 声明内容类型, maxPixels 剩余RGBA64容量, maxBytes 图像字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: *rasterImage 原生图像, error 数据、能力、资源或取消错误
 func decodeRasterImageWithWarning(ctx context.Context, data []byte, media string, maxPixels, maxBytes uint64, part string, warning func(Diagnostic)) (*rasterImage, error) {
 	if err := checkContext(ctx); err != nil {
@@ -323,7 +323,7 @@ func decodeRasterImageWithWarning(ctx context.Context, data []byte, media string
 	case "image/jpeg":
 		metadata, err = jpegImageMetadataWithWarning(data, 64<<20, part, collect)
 		if err == nil && metadata.jpegProcess == 0xc3 {
-			res, err := decodeLosslessJPEGImage(data, metadata, maxPixels)
+			res, err := decodeLosslessJPEGImage(ctx, data, metadata, maxPixels)
 			if err != nil {
 				return nil, err
 			}
@@ -334,7 +334,7 @@ func decodeRasterImageWithWarning(ctx context.Context, data []byte, media string
 			config, err = jpeg.DecodeConfig(bytes.NewReader(data))
 		}
 	case "image/tiff":
-		return decodeTIFFImageWithWarning(data, maxPixels, part, warning)
+		return decodeTIFFImageWithWarning(ctx, data, maxPixels, part, warning)
 	case "image/vnd.ms-photo":
 		return decodeJXRImageWithWarning(ctx, data, maxPixels, maxBytes, part, warning)
 	default:
@@ -942,7 +942,7 @@ func decodePNGImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 		bitDepth:          metadata.bitDepth,
 		orientation:       1,
 	}
-	sampler, err := prepareImageConvertSampler(&ImageResource{source: rowRaster}, cfg, maxBytes)
+	sampler, err := prepareImageConvertSampler(ctx, &ImageResource{source: rowRaster}, cfg, maxBytes)
 	if err != nil {
 		return false, err
 	}
@@ -1311,9 +1311,9 @@ func imageEmbeddedProfileBytes(source *rasterImage, maxBytes uint64) ([]byte, er
 }
 
 // prepareImageConvertSampler 在源图像的浅拷贝只读视图上构建色彩管理采样器，不修改原ImageResource状态
-// 入参: r 只读图像资源, cfg 已校验转换选项, maxBytes 内存字节上限
+// 入参: ctx 取消上下文, r 只读图像资源, cfg 已校验转换选项, maxBytes 内存字节上限
 // 返回: *imageSampler 线性scRGB输出采样器, error 配置解析、通道不匹配或管线错误
-func prepareImageConvertSampler(r *ImageResource, cfg ImageConvertOptions, maxBytes uint64) (*imageSampler, error) {
+func prepareImageConvertSampler(ctx context.Context, r *ImageResource, cfg ImageConvertOptions, maxBytes uint64) (*imageSampler, error) {
 	view := *r.source
 	if !finite2(view.dpi.X, view.dpi.Y) || view.dpi.X <= 0 || view.dpi.Y <= 0 {
 		view.dpi = Point{96, 96}
@@ -1374,7 +1374,12 @@ func prepareImageConvertSampler(r *ImageResource, cfg ImageConvertOptions, maxBy
 		Viewbox:  Rect{Width: float64(bounds.Dx()) * 96 / view.dpi.X, Height: float64(bounds.Dy()) * 96 / view.dpi.Y},
 		Viewport: Rect{Width: float64(bounds.Dx()), Height: float64(bounds.Dy())},
 	}
-	return newImageSampler(&brush, &view, IdentityMatrix(), renderScRGB, false, cfg.Intent, cfg.HDRPeakNits)
+	sampler, err := newImageSampler(&brush, &view, IdentityMatrix(), renderScRGB, false, cfg.Intent, cfg.HDRPeakNits)
+	if err != nil {
+		return nil, err
+	}
+	sampler.ctx = normalizeContext(ctx)
+	return sampler, nil
 }
 
 // exportDirectCMYK 直接无损导出已方向纠正的原生CMYK样本为八位CMYK图像，支持JXR整数行快路径、透明清零与背景合成
@@ -1482,7 +1487,7 @@ func exportDirectCMYK(ctx context.Context, source *rasterImage, bounds image.Rec
 						return nil, err
 					}
 				}
-				alpha, err := jxrCache.sample(source.jxr, x, y, components[:], jxrSampleNative, jxrLinearKey{})
+				alpha, err := jxrCache.sample(ctx, source.jxr, x, y, components[:], jxrSampleNative, jxrLinearKey{})
 				if err != nil {
 					return nil, err
 				}
@@ -1730,7 +1735,7 @@ func inspectImageMetadata(ctx context.Context, data []byte, media string, maxPix
 		if maxProfileBytes > 0 {
 			profileLimit = uint64(maxProfileBytes)
 		}
-		spec, err := parseTIFFDecodeSpec(data, maxPixels, profileLimit, true, part, collect)
+		spec, err := parseTIFFDecodeSpec(ctx, data, maxPixels, profileLimit, true, part, collect)
 		if err != nil {
 			return inspectedImageMetadata{}, err
 		}
@@ -1813,8 +1818,9 @@ func validateLosslessJPEGHeader(frame []byte, metadata rasterMetadata, maxPixels
 	if width == 0 || height == 0 {
 		return fmt.Errorf("%w: lossless JPEG frame dimensions", ErrInvalid)
 	}
+	const losslessJPEGMaxSamples = uint64(1) << 30
 	pixels := uint64(width) * uint64(height)
-	if pixels > maxPixels || pixels > uint64(^uint(0)>>1)/8 || pixels > rasterMaxWork/uint64(components) {
+	if pixels > maxPixels || pixels > uint64(^uint(0)>>1)/8 || pixels > losslessJPEGMaxSamples/uint64(components) {
 		return fmt.Errorf("%w: lossless JPEG decoded pixels", ErrLimit)
 	}
 	var identities [256]bool
@@ -2347,14 +2353,20 @@ func losslessYCbCrToRGB16(y, cb, cr uint16, mid float64) (uint16, uint16, uint16
 	return clamp16(yf + 1.402*crf), clamp16(yf - 0.344136*cbf - 0.714136*crf), clamp16(yf + 1.772*cbf)
 }
 
-// convertLosslessJPEGColor 在全部扫描完成后按源色彩空间原地转换像素分量
-// 入参: out 解码目标图像, space 已判定的色彩空间, bits 帧样本精度
-func convertLosslessJPEGColor(out *rasterImage, space losslessJPEGColor, bits uint32) {
+// convertLosslessJPEGColor 在全部扫描完成后按源色彩空间原地转换像素分量并定期响应取消
+// 入参: ctx 取消上下文, out 解码目标图像, space 已判定的色彩空间, bits 帧样本精度
+// 返回: error 上下文取消错误
+func convertLosslessJPEGColor(ctx context.Context, out *rasterImage, space losslessJPEGColor, bits uint32) error {
 	mid := float64(uint32(1<<(bits-1)) * 65535 / ((1 << bits) - 1))
 	switch space {
 	case losslessColorYCbCr:
 		pixels := out.pixels.(*image.NRGBA64)
 		for at := 0; at < len(pixels.Pix); at += 8 {
+			if (at>>3)&4095 == 0 {
+				if err := checkContext(ctx); err != nil {
+					return err
+				}
+			}
 			yVal := binary.BigEndian.Uint16(pixels.Pix[at:])
 			cbVal := binary.BigEndian.Uint16(pixels.Pix[at+2:])
 			crVal := binary.BigEndian.Uint16(pixels.Pix[at+4:])
@@ -2366,22 +2378,37 @@ func convertLosslessJPEGColor(out *rasterImage, space losslessJPEGColor, bits ui
 	case losslessColorCMYK:
 		values := out.native.values
 		for i, v := range values {
+			if i&16383 == 0 {
+				if err := checkContext(ctx); err != nil {
+					return err
+				}
+			}
 			values[i] = 65535 - v
 		}
 	case losslessColorYCCK:
 		values := out.native.values
 		for at := 0; at < len(values); at += 4 {
+			if (at>>2)&4095 == 0 {
+				if err := checkContext(ctx); err != nil {
+					return err
+				}
+			}
 			c, m, y := losslessYCbCrToRGB16(values[at], values[at+1], values[at+2], mid)
 			values[at], values[at+1], values[at+2], values[at+3] = c, m, y, 65535-values[at+3]
 		}
 	}
+	return nil
 }
 
-// decodeLosslessJPEGImage 解码灰度、RGB、YCbCr、CMYK或YCCK无损JPEG，逐扫描保留原始精度与颜色配置文件
-// 入参: data 完整码流, metadata 图像元数据, maxPixels 剩余像素预算
-// 返回: *rasterImage 解码图像, error 数据、能力或资源错误
-func decodeLosslessJPEGImage(data []byte, metadata rasterMetadata, maxPixels uint64) (*rasterImage, error) {
-	if uint64(len(data)) > rasterMaxWork {
+// decodeLosslessJPEGImage 解码灰度、RGB、YCbCr、CMYK或YCCK无损JPEG，逐扫描保留原始精度与颜色配置文件并响应取消
+// 入参: ctx 取消上下文, data 完整码流, metadata 图像元数据, maxPixels 剩余像素预算
+// 返回: *rasterImage 解码图像, error 数据、能力、资源或取消错误
+func decodeLosslessJPEGImage(ctx context.Context, data []byte, metadata rasterMetadata, maxPixels uint64) (*rasterImage, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	const losslessJPEGMaxSamples = uint64(1) << 30
+	if uint64(len(data)) > min(uint64(^uint(0)>>1), losslessJPEGMaxSamples) {
 		return nil, fmt.Errorf("%w: lossless JPEG input budget", ErrLimit)
 	}
 	stream, err := normalizeTIFFJPEG(data, false, tiffJPEGTable{})
@@ -2401,6 +2428,9 @@ func decodeLosslessJPEGImage(data []byte, metadata rasterMetadata, maxPixels uin
 	var colorSpace losslessJPEGColor
 	var out *rasterImage
 	for pos := 2; pos < len(stream.data); {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
 		for pos < len(stream.data) && stream.data[pos] == 0xff {
 			pos++
 		}
@@ -2413,7 +2443,9 @@ func decodeLosslessJPEGImage(data []byte, metadata rasterMetadata, maxPixels uin
 			if out == nil || covered != uint8(1<<stream.components)-1 || pos != len(stream.data) {
 				return nil, fmt.Errorf("%w: incomplete lossless JPEG components", ErrInvalid)
 			}
-			convertLosslessJPEGColor(out, colorSpace, uint32(frame[0]))
+			if err := convertLosslessJPEGColor(ctx, out, colorSpace, uint32(frame[0])); err != nil {
+				return nil, err
+			}
 			return out, nil
 		}
 		if marker == 1 {
@@ -2438,7 +2470,7 @@ func decodeLosslessJPEGImage(data []byte, metadata rasterMetadata, maxPixels uin
 				return nil, fmt.Errorf("%w: lossless JPEG frame dimensions", ErrInvalid)
 			}
 			pixels := uint64(width) * uint64(height)
-			if pixels > maxPixels || pixels > uint64(^uint(0)>>1)/8 || pixels > rasterMaxWork/uint64(stream.components) {
+			if pixels > maxPixels || pixels > uint64(^uint(0)>>1)/8 || pixels > losslessJPEGMaxSamples/uint64(stream.components) {
 				return nil, fmt.Errorf("%w: lossless JPEG decoded pixels", ErrLimit)
 			}
 			var identities [256]bool
@@ -2502,7 +2534,7 @@ func decodeLosslessJPEGImage(data []byte, metadata rasterMetadata, maxPixels uin
 			if err != nil {
 				return nil, err
 			}
-			mask, err := decodeLosslessJPEGScan(out, frame, payload, stream.data[pos:end], huffman, restart, covered)
+			mask, err := decodeLosslessJPEGScan(ctx, out, frame, payload, stream.data[pos:end], huffman, restart, covered)
 			if err != nil {
 				return nil, err
 			}
@@ -2546,9 +2578,12 @@ func losslessJPEGEntropyEnd(data []byte, pos int) (int, error) {
 }
 
 // decodeLosslessJPEGScan 校验当前扫描的分量和码表，只更新对应颜色通道
-// 入参: out 目标图像, frame 帧定义, scan 扫描定义, data 熵编码, huffman 当前码表, restart 重启间隔, covered 已解码分量
-// 返回: uint8 本次分量标记, error 参数、重复分量或熵编码错误
-func decodeLosslessJPEGScan(out *rasterImage, frame, scan, data []byte, huffman [4]losslessHuffman, restart uint16, covered uint8) (uint8, error) {
+// 入参: ctx 取消上下文, out 目标图像, frame 帧定义, scan 扫描定义, data 熵编码, huffman 当前码表, restart 重启间隔, covered 已解码分量
+// 返回: uint8 本次分量标记, error 参数、重复分量、熵编码或取消错误
+func decodeLosslessJPEGScan(ctx context.Context, out *rasterImage, frame, scan, data []byte, huffman [4]losslessHuffman, restart uint16, covered uint8) (uint8, error) {
+	if err := checkContext(ctx); err != nil {
+		return 0, err
+	}
 	if out == nil || len(scan) < 4 || scan[0] == 0 || int(scan[0]) > out.channels || len(scan) != 4+2*int(scan[0]) {
 		return 0, fmt.Errorf("%w: lossless JPEG scan size", ErrInvalid)
 	}
@@ -2580,7 +2615,7 @@ func decodeLosslessJPEGScan(out *rasterImage, frame, scan, data []byte, huffman 
 		l.scanOrder[index] = byte(index)
 		l.predictor[index], l.point[index] = predictor, point
 	}
-	if err := l.losslessBlockDecode(out, data, out.bounds(), 1, components[:l.channels]); err != nil {
+	if err := l.losslessBlockDecode(ctx, out, data, out.bounds(), 1, components[:l.channels]); err != nil {
 		return 0, err
 	}
 	return mask, nil
@@ -3216,7 +3251,7 @@ func (r *ImageResource) ToNRGBA(ctx context.Context, opts *ImageConvertOptions) 
 		}
 		return out, nil
 	}
-	sampler, err := prepareImageConvertSampler(r, cfg, maxBytes)
+	sampler, err := prepareImageConvertSampler(ctx, r, cfg, maxBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -3259,7 +3294,7 @@ func (r *ImageResource) ToNRGBA64(ctx context.Context, opts *ImageConvertOptions
 		}
 		return out, nil
 	}
-	sampler, err := prepareImageConvertSampler(r, cfg, maxBytes)
+	sampler, err := prepareImageConvertSampler(ctx, r, cfg, maxBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -3353,7 +3388,7 @@ func (r *ImageResource) ToCMYK(ctx context.Context, opts *ImageConvertOptions) (
 		}
 		return out, directProfile, nil
 	}
-	sampler, err := prepareImageConvertSampler(r, cfg, maxBytes)
+	sampler, err := prepareImageConvertSampler(ctx, r, cfg, maxBytes)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -3408,7 +3443,7 @@ func (r *ImageResource) ToGray(ctx context.Context, opts *ImageConvertOptions) (
 	if err != nil {
 		return nil, err
 	}
-	sampler, err := prepareImageConvertSampler(r, cfg, maxBytes)
+	sampler, err := prepareImageConvertSampler(ctx, r, cfg, maxBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -3547,7 +3582,7 @@ func (r *ImageResource) Sample(x, y int, components []float64) (float64, error) 
 	}
 	source := r.source
 	if source.jxr != nil {
-		return source.jxr.sample(x, y, components)
+		return source.jxr.sample(nil, x, y, components)
 	}
 	if native := source.native; native != nil {
 		stride := native.channels
@@ -3729,7 +3764,7 @@ func (r *ImageResource) exportRowsNRGBA(ctx context.Context, cfg ImageConvertOpt
 	if hasBG {
 		bgLinear, bgAlpha, _ = imageConvertBackground(cfg.Background)
 	}
-	sampler, err := prepareImageConvertSampler(r, cfg, maxBytes)
+	sampler, err := prepareImageConvertSampler(ctx, r, cfg, maxBytes)
 	if err != nil {
 		return err
 	}

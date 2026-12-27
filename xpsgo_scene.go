@@ -53,7 +53,7 @@ var sceneArenaPool sync.Pool
 // renderStandardSRGBProfile 缓存用于打印色彩计划预览输出的标准sRGB ICC配置字节
 var renderStandardSRGBProfile = buildRenderStandardSRGBICCProfile()
 
-// 确保Reader、StreamPrintSheet与streamPageSceneSource实现SceneSource Interface
+// 确保Reader、StreamPrintSheet与streamPageSceneSource实现SceneSource接口
 var (
 	_ SceneSource = (*Reader)(nil)
 	_ SceneSource = (*StreamPrintSheet)(nil)
@@ -357,7 +357,7 @@ type SceneSource interface {
 	RenderBrushTileWithState(ctx context.Context, brush *Brush, basePart string, state WalkState, options *RenderOptions) (*image.NRGBA, Rect, error)
 }
 
-// streamPageSceneSource 将单页流式视图适配为统一的SceneSource Interface
+// streamPageSceneSource 将单页流式视图适配为统一的SceneSource接口
 type streamPageSceneSource struct {
 	*StreamPage
 }
@@ -982,6 +982,7 @@ func releaseSceneWorker(state *sceneWorkerState) {
 	state.imageCache.sampler = nil
 	state.imageCache.valid = false
 	state.imageCache.jxr.source = nil
+	state.imageCache.jxr.ctx = nil
 	state.imageCache.jxr.valid = [2]bool{}
 	sceneWorkerPool.Put(state)
 }
@@ -989,7 +990,7 @@ func releaseSceneWorker(state *sceneWorkerState) {
 // defaultSceneRenderOptions 返回有界图块绘制的默认参数
 // 返回: sceneRenderOptions 八倍线性采样及资源上限
 func defaultSceneRenderOptions() sceneRenderOptions {
-	return sceneRenderOptions{samples: 8, tolerance: 0.025, space: renderSRGB, pixels: 1 << 26, elements: 1 << 20, edges: 1 << 20, work: 1 << 30, glyphs: 1 << 20, fonts: 256, fontBytes: 64 << 20, format: FormatOpenXPS, images: 256, imagePixels: 1 << 24, imageBytes: 64 << 20, profiles: 256, profileBytes: 64 << 20, context: context.Background()}
+	return sceneRenderOptions{samples: 8, tolerance: 0.025, space: renderSRGB, pixels: rasterMaxPixels, elements: 1 << 20, edges: 1 << 20, work: 1 << 30, glyphs: 1 << 20, fonts: 256, fontBytes: 64 << 20, format: FormatOpenXPS, images: 256, imagePixels: DefaultImageOptions().MaxPixels, imageBytes: DefaultLimits().MaxPartBytes, profiles: 256, profileBytes: 64 << 20, context: context.Background()}
 }
 
 // defaultScaledSceneWork 按输出像素面积与超采样率扩展默认工作量预算，不低于基准值且受安全上界约束
@@ -1266,7 +1267,10 @@ func runPreparedTiles[S any](r *sceneRenderer, nodes []*sceneNode, bounds image.
 		x := bounds.Min.X + tx*tileEdge
 		y := bounds.Min.Y + ty*tileEdge
 		tile := image.Rect(x, y, min(x+tileEdge, bounds.Max.X), min(y+tileEdge, bounds.Max.Y))
-		if err := render(surfaces[slot], tile, states[slot]); err != nil {
+		states[slot].imageCache.jxr.ctx = runCtx
+		err := render(surfaces[slot], tile, states[slot])
+		states[slot].imageCache.jxr.ctx = nil
+		if err != nil {
 			r.cancelled.Store(true)
 			return err
 		}
@@ -2102,7 +2106,7 @@ func (r *Reader) renderLoadedElementsPrintPreview(elements []Element, transform 
 }
 
 // SceneSource 返回当前流式页面视图的统一SceneSource适配器，仅在OnPage回调期间可用
-// 返回: SceneSource 统一场景资源访问Interface
+// 返回: SceneSource 统一场景资源访问接口
 func (p *StreamPage) SceneSource() SceneSource {
 	return &streamPageSceneSource{StreamPage: p}
 }
@@ -5545,6 +5549,8 @@ func (r *sceneRenderer) brushMode(brush *Brush, transform Matrix, aliased bool, 
 		if !effectiveMask && sampler.hdrNominalPeak > 0 {
 			r.recordHDRPeakNits(sampler.hdrNominalPeak)
 		}
+		sampler.ctx = normalizeContext(r.options.context)
+		sampler.filterMaxWork, sampler.filterMaxCache = deriveImageFilterLimits(r.options)
 		sampler.charge = r.charge
 		sampler.reserve = r.reservePixels
 		sampler.release = r.releaseLive

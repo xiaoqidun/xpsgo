@@ -432,19 +432,6 @@ type streamXMLInput struct {
 	beforeNeed func() error
 }
 
-// String 返回流式打印票据等待策略的可读名称
-// 返回: string 策略名称
-func (p StreamTicketPolicy) String() string {
-	switch p {
-	case StreamTicketsStrict:
-		return "strict"
-	case StreamTicketsInterleaved:
-		return "interleaved"
-	default:
-		return fmt.Sprintf("StreamTicketPolicy(%d)", p)
-	}
-}
-
 // DefaultStreamReadOptions 返回默认流式读取选项
 // 返回: StreamReadOptions 流式读取选项
 func DefaultStreamReadOptions() StreamReadOptions {
@@ -542,6 +529,415 @@ func Read(ctx context.Context, input io.Reader, options *StreamReadOptions) (*Re
 // 返回: error 输入、封装、结构、存储、回调、预算或取消错误
 func ConsumeStream(ctx context.Context, input io.Reader, options *StreamReadOptions) error {
 	return consumeStreamInternal(ctx, input, options, nil)
+}
+
+// normalizeStreamReadOptions 合并并校验前向流读取参数，确保预算与策略合法
+// 入参: ctx 取消Context, input 前向输入, options 调用方选项，nil采用默认值
+// 返回: context.Context 规范化Context, StreamReadOptions 合并后选项, error 参数或取消错误
+func normalizeStreamReadOptions(ctx context.Context, input io.Reader, options *StreamReadOptions) (context.Context, StreamReadOptions, error) {
+	ctx = normalizeContext(ctx)
+	configuration := StreamReadOptions{Limits: DefaultLimits()}
+	if options != nil {
+		configuration = *options
+		configuration.Limits = mergeLimits(DefaultLimits(), options.Limits)
+		configuration.Warning = wrapWarning(options.Warning)
+	}
+	if configuration.MaxInputBytes == 0 {
+		configuration.MaxInputBytes = configuration.Limits.MaxPackageBytes
+	}
+	if configuration.MaxMemoryBytes == 0 {
+		configuration.MaxMemoryBytes = configuration.MaxInputBytes
+	}
+	if configuration.MaxCacheBytes == 0 {
+		configuration.MaxCacheBytes = streamCacheBytes
+	}
+	if configuration.MaxXMLStreams == 0 {
+		configuration.MaxXMLStreams = streamXMLSlots
+	}
+	if input == nil || configuration.MaxInputBytes < 1 || configuration.MaxMemoryBytes < 1 || configuration.MaxCacheBytes < 0 || configuration.MaxXMLStreams < 1 || configuration.OnDiscard != nil && configuration.OnPage == nil || configuration.TicketPolicy != StreamTicketsStrict && configuration.TicketPolicy != StreamTicketsInterleaved {
+		return nil, StreamReadOptions{}, fmt.Errorf("%w: stream read parameters", ErrInvalid)
+	}
+	if err := validateLimits(configuration.Limits); err != nil {
+		return nil, StreamReadOptions{}, err
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, StreamReadOptions{}, err
+	}
+	return ctx, configuration, nil
+}
+
+// hasStreamReadCallbacks 判断流式读取选项是否注册了任意流中增量回调
+// 入参: o 已规范化的流式读取选项
+// 返回: bool 是否至少注册了一项流中回调
+func hasStreamReadCallbacks(o StreamReadOptions) bool {
+	return o.OnPart != nil || o.OnPage != nil || o.OnDiscard != nil || o.OnXML != nil || o.OnCoreProperties != nil || o.OnDocumentStructure != nil || o.OnStoryFragments != nil || o.OnJobPrintTicket != nil || o.OnDocumentStart != nil || o.OnDocumentEnd != nil
+}
+
+// consumeStreamInternal 执行纯前向流式消费并在消费期间维护外部预锁定部件、部件就绪钩子与流收尾完成钩子
+// 入参: ctx 取消Context, input 前向输入, options 读取选项, hooks 可选内部钩子与预锁定部件配置
+// 返回: error 输入、封装、结构、存储、回调、预算或取消错误
+func consumeStreamInternal(ctx context.Context, input io.Reader, options *StreamReadOptions, hooks *streamConsumeHooks) error {
+	ctx, configuration, err := normalizeStreamReadOptions(ctx, input, options)
+	if err != nil {
+		return err
+	}
+	topFlush := func() {}
+	if configuration.Warning != nil && !hasStreamReadCallbacks(configuration) && hooks == nil {
+		var topCollect func(Diagnostic)
+		topCollect, topFlush = newWarningBuffer(configuration.Warning)
+		configuration.Warning = topCollect
+	}
+	var owned *streamMemory
+	storage := configuration.Storage
+	pendingCap := streamBufferBytes
+	if storage == nil {
+		owned = &streamMemory{limit: min(configuration.MaxMemoryBytes, configuration.MaxInputBytes), reclaim: true}
+		storage = owned
+		defer owned.Close()
+		capLimit := min(int64(streamBufferBytes), max(owned.limit/4, 1))
+		if int64(pendingCap) > capLimit {
+			pendingCap = int(capLimit)
+		}
+	}
+	inputBytes := configuration.MaxInputBytes
+	if inputBytes < math.MaxInt64 {
+		inputBytes++
+	}
+	feed := &streamInput{reader: bufio.NewReaderSize(io.LimitReader(input, inputBytes), streamBufferBytes), storage: storage, ownedMemory: owned, context: ctx, limit: configuration.MaxInputBytes, pending: make([]byte, 0, pendingCap)}
+	p := streamPackage{input: feed, options: configuration, context: ctx, consumeOnly: true, ownedMemory: owned, parts: make(map[string]*streamPart), seen: make(map[string]bool)}
+	if hooks != nil {
+		p.onPartReady = hooks.onPartReady
+		p.onConsumeFinish = hooks.onFinish
+		for _, key := range hooks.pinParts {
+			p.pinPart(key)
+		}
+		defer func() {
+			for _, key := range hooks.pinParts {
+				p.unpinPart(key)
+			}
+		}()
+	}
+	if owned != nil {
+		feed.onLimit = p.reclaimPendingStorage
+	}
+	defer p.closeXML()
+	if configuration.OnPage != nil {
+		p.cache = &streamResourceCache{limit: min(configuration.MaxCacheBytes, configuration.Limits.MaxPartBytes, configuration.Limits.MaxPackageBytes)}
+		defer p.cache.clear()
+		p.discard = &streamDiscardState{started: make(map[string]bool), waiting: make(map[string][]int)}
+	}
+	if err := p.consume(); err != nil {
+		return normalizeStreamError(ctx, err)
+	}
+	if p.centralVerified {
+		if err := p.finishConsume(); err != nil {
+			return err
+		}
+		topFlush()
+		return nil
+	}
+	if p.reclaimed {
+		return fmt.Errorf("%w: streamed input requires random access after memory reclamation", ErrUnsupported)
+	}
+	if err := feed.flush(); err != nil {
+		return err
+	}
+	readerCollect, readerFlush := newWarningBuffer(configuration.Warning)
+	r, err := NewReader(ctx, storage, feed.count, &ReaderOptions{Limits: configuration.Limits, Warning: readerCollect})
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if err := p.finalizeRandomAccess(r); err != nil {
+		return err
+	}
+	if err := p.verifyFallbackConsume(r); err != nil {
+		return err
+	}
+	if p.onConsumeFinish != nil {
+		if err := p.onConsumeFinish(r, true); err != nil {
+			return err
+		}
+	}
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	readerFlush()
+	topFlush()
+	return nil
+}
+
+// normalizeStreamError 还原被本地条目读取包装的Context取消错误，避免误判为文档结构无效
+// 入参: ctx 流读取Context, err 原始错误
+// 返回: error 规范化错误
+func normalizeStreamError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctxErr := checkContext(ctx); ctxErr != nil {
+		if errors.Is(err, ctxErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) {
+			return ctxErr
+		}
+	}
+	return err
+}
+
+// validStreamNextZIPSignature 检查紧随数据描述符之后的4字节是否为合法ZIP结构头签名
+// 入参: sig 小端读取的4字节签名值
+// 返回: bool 是否为合法后续ZIP签名
+func validStreamNextZIPSignature(sig uint32) bool {
+	return sig == packageZIPLocalSignature || sig == packageZIPCentralSignature || sig == packageZIPEndSignature || sig == packageZIP64EndSignature || sig == packageZIPDigitalSignature
+}
+
+// validateStreamPayload 校验延迟处理的压缩范围、实际尺寸及CRC，拒绝Deflate结束后的尾随载荷
+// 入参: record 已确认物理范围, storage 原压缩存储, buffer 复用解压缓冲, ctx 取消Context
+// 返回: error 解压、尾随载荷、尺寸、CRC、存储或取消错误
+func validateStreamPayload(record packageZIPLocal, storage StreamStorage, buffer []byte, ctx context.Context) error {
+	raw := bufio.NewReaderSize(io.NewSectionReader(storage, record.data, record.end-record.data), streamBufferBytes)
+	var source io.Reader = raw
+	if record.file.Method == zip.Deflate {
+		decoder := openExactPooledFlateReader(raw)
+		defer decoder.Close()
+		source = decoder
+	}
+	checksum := crc32.NewIEEE()
+	var count uint64
+	for {
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		n, err := source.Read(buffer)
+		if uint64(n) > record.file.UncompressedSize64-count {
+			return fmt.Errorf("%w: streamed deferred payload size", ErrInvalid)
+		}
+		count += uint64(n)
+		_, _ = checksum.Write(buffer[:n])
+		if err != nil {
+			if err != io.EOF {
+				return fmt.Errorf("%w: streamed deferred payload: %w", ErrInvalid, err)
+			}
+			break
+		}
+		if n == 0 {
+			return io.ErrNoProgress
+		}
+	}
+	if count != record.file.UncompressedSize64 || checksum.Sum32() != record.file.CRC32 {
+		return fmt.Errorf("%w: streamed deferred payload CRC or size", ErrInvalid)
+	}
+	if _, err := raw.ReadByte(); err != io.EOF {
+		if err != nil {
+			return fmt.Errorf("%w: streamed deferred payload boundary: %w", ErrInvalid, err)
+		}
+		return fmt.Errorf("%w: streamed deferred compressed tail", ErrInvalid)
+	}
+	return checkContext(ctx)
+}
+
+// newStreamXMLParser 启动单个有界XML解析状态，按批量词元切片回传并复用批次缓冲，wantNamespaces控制是否为所有词元深拷贝命名空间快照
+// 入参: limits XML复杂度及字节上限, ctx 取消Context, wantNamespaces 是否为每个词元生成独立命名空间快照
+// 返回: *streamXMLParser 持续解析状态
+func newStreamXMLParser(limits Limits, ctx context.Context, wantNamespaces bool) *streamXMLParser {
+	ctx, cancel := context.WithCancel(normalizeContext(ctx))
+	p := &streamXMLParser{context: ctx, cancel: cancel, chunks: make(chan streamXMLChunk), events: make(chan streamXMLEvent), recycle: make(chan []StreamXMLToken, 2), stop: make(chan struct{}), done: make(chan struct{})}
+	go func() {
+		defer close(p.done)
+		defer p.cancel()
+		allocBatch := func() []StreamXMLToken {
+			select {
+			case reused := <-p.recycle:
+				return reused[:0]
+			default:
+				return make([]StreamXMLToken, 0, streamXMLBatchSize)
+			}
+		}
+		batch := allocBatch()
+		flushBatch := func() error {
+			if len(batch) == 0 {
+				return nil
+			}
+			out := batch
+			batch = allocBatch()
+			select {
+			case <-p.stop:
+				return ErrClosed
+			case <-p.context.Done():
+				return p.context.Err()
+			default:
+			}
+			select {
+			case p.events <- streamXMLEvent{tokens: out}:
+				return nil
+			case <-p.stop:
+				return ErrClosed
+			case <-p.context.Done():
+				return p.context.Err()
+			}
+		}
+		input := &streamXMLInput{parser: p, beforeNeed: flushBatch}
+		defer input.Close()
+		depth := 0
+		var ownerStack []*xmlElement
+		var nsStack []map[string]string
+		err := scanXMLReader(input, limits, ctx, func(token xml.Token, node *xmlElement, start, end int64) error {
+			var event StreamXMLToken
+			if wantNamespaces {
+				event = streamXMLToken(token, node, depth, start, end)
+				if _, begin := token.(xml.StartElement); begin {
+					depth++
+				} else if _, finish := token.(xml.EndElement); finish {
+					depth--
+					event.Depth = depth
+				}
+			} else {
+				var ns map[string]string
+				if _, begin := token.(xml.StartElement); begin {
+					if node != nil {
+						if len(ownerStack) > 0 && ownerStack[len(ownerStack)-1] == node.namespaceOwner {
+							ns = nsStack[len(nsStack)-1]
+						} else {
+							ns = maps.Clone(node.Namespaces)
+						}
+						ownerStack = append(ownerStack, node.namespaceOwner)
+						nsStack = append(nsStack, ns)
+					}
+					event = streamXMLTokenWithNS(token, node, depth, start, end, ns)
+					depth++
+				} else if _, finish := token.(xml.EndElement); finish {
+					if len(ownerStack) > 0 {
+						ownerStack[len(ownerStack)-1] = nil
+						ownerStack = ownerStack[:len(ownerStack)-1]
+						nsStack[len(nsStack)-1] = nil
+						nsStack = nsStack[:len(nsStack)-1]
+					}
+					depth--
+					event = streamXMLTokenWithNS(token, node, depth, start, end, nil)
+				} else {
+					event = streamXMLTokenWithNS(token, node, depth, start, end, nil)
+				}
+			}
+			batch = append(batch, event)
+			if len(batch) >= streamXMLBatchSize {
+				return flushBatch()
+			}
+			return nil
+		})
+		if len(batch) != 0 && !errors.Is(err, ErrClosed) && checkContext(p.context) == nil {
+			if flushErr := flushBatch(); flushErr != nil && err == nil {
+				err = flushErr
+			}
+		}
+		select {
+		case p.events <- streamXMLEvent{err: err}:
+		case <-p.stop:
+		case <-p.context.Done():
+		}
+	}()
+	return p
+}
+
+// streamXMLToken 复制校验后的词元、属性和命名空间，不向消费线程暴露正在增长的XML树
+// 入参: token 已校验词元, node 所属元素, depth 当前层级, start, end UTF-8范围
+// 返回: StreamXMLToken 独立词元
+func streamXMLToken(token xml.Token, node *xmlElement, depth int, start, end int64) StreamXMLToken {
+	var ns map[string]string
+	if node != nil {
+		ns = make(map[string]string, len(node.Namespaces))
+		maps.Copy(ns, node.Namespaces)
+	}
+	return streamXMLTokenWithNS(token, node, depth, start, end, ns)
+}
+
+// streamXMLTokenWithNS 按给定命名空间映射构造独立词元，避免内部元数据消费逐词元复制整张命名空间表
+// 入参: token 已校验词元, node 所属元素, depth 当前层级, start, end UTF-8范围, namespaces 关联命名空间映射
+// 返回: StreamXMLToken 独立词元
+func streamXMLTokenWithNS(token xml.Token, node *xmlElement, depth int, start, end int64, namespaces map[string]string) StreamXMLToken {
+	result := StreamXMLToken{Token: xml.CopyToken(token), Namespaces: namespaces, Depth: depth, Start: start, End: end}
+	if node == nil {
+		return result
+	}
+	switch token := result.Token.(type) {
+	case xml.StartElement:
+		token.Name, token.Attr = node.Name, append([]xml.Attr(nil), node.Attr...)
+		result.Token = token
+	case xml.EndElement:
+		token.Name = node.Name
+		result.Token = token
+	}
+	return result
+}
+
+// xmlMedia 判断已声明媒体类型是否为XML，自动剥离合法MIME参数，不按文件扩展名猜测输入内容
+// 入参: media 声明媒体类型
+// 返回: bool 是否应进入XML词元处理
+func xmlMedia(media string) bool {
+	media = strings.ToLower(opcMediaTypeBase(media))
+	return strings.HasSuffix(media, "+xml") || media == "application/xml" || media == "text/xml"
+}
+
+// decodeStreamPrintTicket 在取消检查下解码PrintTicket并复用共享打印设置解析与输出命名空间审计
+// 入参: ctx 取消Context, data 原始票据XML字节, configuration 归一化打印设置解析参数
+// 返回: *PrintSettings 解析后的打印设置, error 解码、结构、命名空间或取消错误
+func decodeStreamPrintTicket(ctx context.Context, data []byte, configuration printSettingsConfig) (*PrintSettings, error) {
+	root, err := decodeXMLVisit(data, configuration.Limits, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
+	if err != nil {
+		return nil, err
+	}
+	settings, err := parsePrintSettings(root, configuration)
+	if err != nil {
+		return nil, err
+	}
+	if err := xmlNamespaceTreeOutput(root, ctx); err != nil {
+		return nil, err
+	}
+	return settings, nil
+}
+
+// streamTicketScopeBit 返回打印票据作用域对应的校验位掩码，未知作用域返回零
+// 入参: scope 打印票据作用域
+// 返回: uint8 作用域位掩码
+func streamTicketScopeBit(scope PrintScope) uint8 {
+	switch scope {
+	case PrintScopeJob:
+		return 1 << 0
+	case PrintScopeDocument:
+		return 1 << 1
+	case PrintScopePage:
+		return 1 << 2
+	default:
+		return 0
+	}
+}
+
+// verifyStreamRelationshipPrefix 核对最终完整关系列表与流式增量阶段记录的关系前缀完全一致
+// 入参: part 关系部件状态, items 完整解析的关系列表
+// 返回: error 前缀长度或内容冲突错误
+func verifyStreamRelationshipPrefix(part *streamPart, items []Relationship) error {
+	if part.relations == nil || part.relations.deferred {
+		return nil
+	}
+	if len(items) < len(part.relations.items) {
+		return fmt.Errorf("%w: streamed relationship prefix length", ErrInvalid)
+	}
+	for index, item := range part.relations.items {
+		if items[index] != item {
+			return fmt.Errorf("%w: streamed relationship prefix conflict", ErrInvalid)
+		}
+	}
+	return nil
+}
+
+// String 返回流式打印票据等待策略的可读名称
+// 返回: string 策略名称
+func (p StreamTicketPolicy) String() string {
+	switch p {
+	case StreamTicketsStrict:
+		return "strict"
+	case StreamTicketsInterleaved:
+		return "interleaved"
+	default:
+		return fmt.Sprintf("StreamTicketPolicy(%d)", p)
+	}
 }
 
 // Read 消费当前载荷的已声明字节，达到边界后返回EOF
@@ -952,142 +1348,6 @@ func (p *streamXMLParser) Close() {
 		close(p.stop)
 	})
 	<-p.done
-}
-
-// normalizeStreamReadOptions 合并并校验前向流读取参数，确保预算与策略合法
-// 入参: ctx 取消Context, input 前向输入, options 调用方选项，nil采用默认值
-// 返回: context.Context 规范化Context, StreamReadOptions 合并后选项, error 参数或取消错误
-func normalizeStreamReadOptions(ctx context.Context, input io.Reader, options *StreamReadOptions) (context.Context, StreamReadOptions, error) {
-	ctx = normalizeContext(ctx)
-	configuration := StreamReadOptions{Limits: DefaultLimits()}
-	if options != nil {
-		configuration = *options
-		configuration.Limits = mergeLimits(DefaultLimits(), options.Limits)
-		configuration.Warning = wrapWarning(options.Warning)
-	}
-	if configuration.MaxInputBytes == 0 {
-		configuration.MaxInputBytes = configuration.Limits.MaxPackageBytes
-	}
-	if configuration.MaxMemoryBytes == 0 {
-		configuration.MaxMemoryBytes = configuration.MaxInputBytes
-	}
-	if configuration.MaxCacheBytes == 0 {
-		configuration.MaxCacheBytes = streamCacheBytes
-	}
-	if configuration.MaxXMLStreams == 0 {
-		configuration.MaxXMLStreams = streamXMLSlots
-	}
-	if input == nil || configuration.MaxInputBytes < 1 || configuration.MaxMemoryBytes < 1 || configuration.MaxCacheBytes < 0 || configuration.MaxXMLStreams < 1 || configuration.OnDiscard != nil && configuration.OnPage == nil || configuration.TicketPolicy != StreamTicketsStrict && configuration.TicketPolicy != StreamTicketsInterleaved {
-		return nil, StreamReadOptions{}, fmt.Errorf("%w: stream read parameters", ErrInvalid)
-	}
-	if err := validateLimits(configuration.Limits); err != nil {
-		return nil, StreamReadOptions{}, err
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, StreamReadOptions{}, err
-	}
-	return ctx, configuration, nil
-}
-
-// hasStreamReadCallbacks 判断流式读取选项是否注册了任意流中增量回调
-// 入参: o 已规范化的流式读取选项
-// 返回: bool 是否至少注册了一项流中回调
-func hasStreamReadCallbacks(o StreamReadOptions) bool {
-	return o.OnPart != nil || o.OnPage != nil || o.OnDiscard != nil || o.OnXML != nil || o.OnCoreProperties != nil || o.OnDocumentStructure != nil || o.OnStoryFragments != nil || o.OnJobPrintTicket != nil || o.OnDocumentStart != nil || o.OnDocumentEnd != nil
-}
-
-// consumeStreamInternal 执行纯前向流式消费并在消费期间维护外部预锁定部件、部件就绪钩子与流收尾完成钩子
-// 入参: ctx 取消Context, input 前向输入, options 读取选项, hooks 可选内部钩子与预锁定部件配置
-// 返回: error 输入、封装、结构、存储、回调、预算或取消错误
-func consumeStreamInternal(ctx context.Context, input io.Reader, options *StreamReadOptions, hooks *streamConsumeHooks) error {
-	ctx, configuration, err := normalizeStreamReadOptions(ctx, input, options)
-	if err != nil {
-		return err
-	}
-	topFlush := func() {}
-	if configuration.Warning != nil && !hasStreamReadCallbacks(configuration) && hooks == nil {
-		var topCollect func(Diagnostic)
-		topCollect, topFlush = newWarningBuffer(configuration.Warning)
-		configuration.Warning = topCollect
-	}
-	var owned *streamMemory
-	storage := configuration.Storage
-	pendingCap := streamBufferBytes
-	if storage == nil {
-		owned = &streamMemory{limit: min(configuration.MaxMemoryBytes, configuration.MaxInputBytes), reclaim: true}
-		storage = owned
-		defer owned.Close()
-		capLimit := min(int64(streamBufferBytes), max(owned.limit/4, 1))
-		if int64(pendingCap) > capLimit {
-			pendingCap = int(capLimit)
-		}
-	}
-	inputBytes := configuration.MaxInputBytes
-	if inputBytes < math.MaxInt64 {
-		inputBytes++
-	}
-	feed := &streamInput{reader: bufio.NewReaderSize(io.LimitReader(input, inputBytes), streamBufferBytes), storage: storage, ownedMemory: owned, context: ctx, limit: configuration.MaxInputBytes, pending: make([]byte, 0, pendingCap)}
-	p := streamPackage{input: feed, options: configuration, context: ctx, consumeOnly: true, ownedMemory: owned, parts: make(map[string]*streamPart), seen: make(map[string]bool)}
-	if hooks != nil {
-		p.onPartReady = hooks.onPartReady
-		p.onConsumeFinish = hooks.onFinish
-		for _, key := range hooks.pinParts {
-			p.pinPart(key)
-		}
-		defer func() {
-			for _, key := range hooks.pinParts {
-				p.unpinPart(key)
-			}
-		}()
-	}
-	if owned != nil {
-		feed.onLimit = p.reclaimPendingStorage
-	}
-	defer p.closeXML()
-	if configuration.OnPage != nil {
-		p.cache = &streamResourceCache{limit: min(configuration.MaxCacheBytes, configuration.Limits.MaxPartBytes, configuration.Limits.MaxPackageBytes)}
-		defer p.cache.clear()
-		p.discard = &streamDiscardState{started: make(map[string]bool), waiting: make(map[string][]int)}
-	}
-	if err := p.consume(); err != nil {
-		return normalizeStreamError(ctx, err)
-	}
-	if p.centralVerified {
-		if err := p.finishConsume(); err != nil {
-			return err
-		}
-		topFlush()
-		return nil
-	}
-	if p.reclaimed {
-		return fmt.Errorf("%w: streamed input requires random access after memory reclamation", ErrUnsupported)
-	}
-	if err := feed.flush(); err != nil {
-		return err
-	}
-	readerCollect, readerFlush := newWarningBuffer(configuration.Warning)
-	r, err := NewReader(ctx, storage, feed.count, &ReaderOptions{Limits: configuration.Limits, Warning: readerCollect})
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	if err := p.finalizeRandomAccess(r); err != nil {
-		return err
-	}
-	if err := p.verifyFallbackConsume(r); err != nil {
-		return err
-	}
-	if p.onConsumeFinish != nil {
-		if err := p.onConsumeFinish(r, true); err != nil {
-			return err
-		}
-	}
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	readerFlush()
-	topFlush()
-	return nil
 }
 
 // finalizeRandomAccess 在随机访问回退构造Reader后完成目录核对、关系与XML校验及剩余回调收尾
@@ -1613,21 +1873,6 @@ func (p *streamPackage) streamInputError(label string, err error) error {
 	return fmt.Errorf("%w: %s: %w", ErrInvalid, label, err)
 }
 
-// normalizeStreamError 还原被本地条目读取包装的Context取消错误，避免误判为文档结构无效
-// 入参: ctx 流读取Context, err 原始错误
-// 返回: error 规范化错误
-func normalizeStreamError(ctx context.Context, err error) error {
-	if err == nil {
-		return nil
-	}
-	if ctxErr := checkContext(ctx); ctxErr != nil {
-		if errors.Is(err, ctxErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.ErrClosedPipe) {
-			return ctxErr
-		}
-	}
-	return err
-}
-
 // get 借用只读缓存字节并更新使用顺序，调用方不得修改返回数据
 // 入参: key 规范化部件键
 // 返回: []byte 只读资源, bool 是否命中
@@ -2139,13 +2384,6 @@ func (p *streamPackage) readEntry(offset int64, buffer []byte) (*streamEntry, bo
 	entry.finish = p.input.count
 	entry.header.CRC32, entry.header.CompressedSize64, entry.header.UncompressedSize64 = actualCRC, actualCompressed, count
 	return entry, false, nil
-}
-
-// validStreamNextZIPSignature 检查紧随数据描述符之后的4字节是否为合法ZIP结构头签名
-// 入参: sig 小端读取的4字节签名值
-// 返回: bool 是否为合法后续ZIP签名
-func validStreamNextZIPSignature(sig uint32) bool {
-	return sig == packageZIPLocalSignature || sig == packageZIPCentralSignature || sig == packageZIPEndSignature || sig == packageZIP64EndSignature || sig == packageZIPDigitalSignature
 }
 
 // allowRandomAccess 判断当前流式消费状态是否仍保留全部物理字节以允许回退至随机访问解析
@@ -2817,51 +3055,6 @@ func (p *streamPackage) reconcile(r *Reader) error {
 		}
 	}
 	return nil
-}
-
-// validateStreamPayload 校验延迟处理的压缩范围、实际尺寸及CRC，拒绝Deflate结束后的尾随载荷
-// 入参: record 已确认物理范围, storage 原压缩存储, buffer 复用解压缓冲, ctx 取消Context
-// 返回: error 解压、尾随载荷、尺寸、CRC、存储或取消错误
-func validateStreamPayload(record packageZIPLocal, storage StreamStorage, buffer []byte, ctx context.Context) error {
-	raw := bufio.NewReaderSize(io.NewSectionReader(storage, record.data, record.end-record.data), streamBufferBytes)
-	var source io.Reader = raw
-	if record.file.Method == zip.Deflate {
-		decoder := openExactPooledFlateReader(raw)
-		defer decoder.Close()
-		source = decoder
-	}
-	checksum := crc32.NewIEEE()
-	var count uint64
-	for {
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
-		n, err := source.Read(buffer)
-		if uint64(n) > record.file.UncompressedSize64-count {
-			return fmt.Errorf("%w: streamed deferred payload size", ErrInvalid)
-		}
-		count += uint64(n)
-		_, _ = checksum.Write(buffer[:n])
-		if err != nil {
-			if err != io.EOF {
-				return fmt.Errorf("%w: streamed deferred payload: %w", ErrInvalid, err)
-			}
-			break
-		}
-		if n == 0 {
-			return io.ErrNoProgress
-		}
-	}
-	if count != record.file.UncompressedSize64 || checksum.Sum32() != record.file.CRC32 {
-		return fmt.Errorf("%w: streamed deferred payload CRC or size", ErrInvalid)
-	}
-	if _, err := raw.ReadByte(); err != io.EOF {
-		if err != nil {
-			return fmt.Errorf("%w: streamed deferred payload boundary: %w", ErrInvalid, err)
-		}
-		return fmt.Errorf("%w: streamed deferred compressed tail", ErrInvalid)
-	}
-	return checkContext(ctx)
 }
 
 // emitRemaining 在目录核对完成后回调尚未发出的部件，不重复早期已回调的身份
@@ -4460,139 +4653,6 @@ func (p *streamPackage) verifyFallbackConsume(r *Reader) error {
 	return nil
 }
 
-// newStreamXMLParser 启动单个有界XML解析状态，按批量词元切片回传并复用批次缓冲，wantNamespaces控制是否为所有词元深拷贝命名空间快照
-// 入参: limits XML复杂度及字节上限, ctx 取消Context, wantNamespaces 是否为每个词元生成独立命名空间快照
-// 返回: *streamXMLParser 持续解析状态
-func newStreamXMLParser(limits Limits, ctx context.Context, wantNamespaces bool) *streamXMLParser {
-	ctx, cancel := context.WithCancel(normalizeContext(ctx))
-	p := &streamXMLParser{context: ctx, cancel: cancel, chunks: make(chan streamXMLChunk), events: make(chan streamXMLEvent), recycle: make(chan []StreamXMLToken, 2), stop: make(chan struct{}), done: make(chan struct{})}
-	go func() {
-		defer close(p.done)
-		defer p.cancel()
-		allocBatch := func() []StreamXMLToken {
-			select {
-			case reused := <-p.recycle:
-				return reused[:0]
-			default:
-				return make([]StreamXMLToken, 0, streamXMLBatchSize)
-			}
-		}
-		batch := allocBatch()
-		flushBatch := func() error {
-			if len(batch) == 0 {
-				return nil
-			}
-			out := batch
-			batch = allocBatch()
-			select {
-			case <-p.stop:
-				return ErrClosed
-			case <-p.context.Done():
-				return p.context.Err()
-			default:
-			}
-			select {
-			case p.events <- streamXMLEvent{tokens: out}:
-				return nil
-			case <-p.stop:
-				return ErrClosed
-			case <-p.context.Done():
-				return p.context.Err()
-			}
-		}
-		input := &streamXMLInput{parser: p, beforeNeed: flushBatch}
-		defer input.Close()
-		depth := 0
-		var ownerStack []*xmlElement
-		var nsStack []map[string]string
-		err := scanXMLReader(input, limits, ctx, func(token xml.Token, node *xmlElement, start, end int64) error {
-			var event StreamXMLToken
-			if wantNamespaces {
-				event = streamXMLToken(token, node, depth, start, end)
-				if _, begin := token.(xml.StartElement); begin {
-					depth++
-				} else if _, finish := token.(xml.EndElement); finish {
-					depth--
-					event.Depth = depth
-				}
-			} else {
-				var ns map[string]string
-				if _, begin := token.(xml.StartElement); begin {
-					if node != nil {
-						if len(ownerStack) > 0 && ownerStack[len(ownerStack)-1] == node.namespaceOwner {
-							ns = nsStack[len(nsStack)-1]
-						} else {
-							ns = maps.Clone(node.Namespaces)
-						}
-						ownerStack = append(ownerStack, node.namespaceOwner)
-						nsStack = append(nsStack, ns)
-					}
-					event = streamXMLTokenWithNS(token, node, depth, start, end, ns)
-					depth++
-				} else if _, finish := token.(xml.EndElement); finish {
-					if len(ownerStack) > 0 {
-						ownerStack[len(ownerStack)-1] = nil
-						ownerStack = ownerStack[:len(ownerStack)-1]
-						nsStack[len(nsStack)-1] = nil
-						nsStack = nsStack[:len(nsStack)-1]
-					}
-					depth--
-					event = streamXMLTokenWithNS(token, node, depth, start, end, nil)
-				} else {
-					event = streamXMLTokenWithNS(token, node, depth, start, end, nil)
-				}
-			}
-			batch = append(batch, event)
-			if len(batch) >= streamXMLBatchSize {
-				return flushBatch()
-			}
-			return nil
-		})
-		if len(batch) != 0 && !errors.Is(err, ErrClosed) && checkContext(p.context) == nil {
-			if flushErr := flushBatch(); flushErr != nil && err == nil {
-				err = flushErr
-			}
-		}
-		select {
-		case p.events <- streamXMLEvent{err: err}:
-		case <-p.stop:
-		case <-p.context.Done():
-		}
-	}()
-	return p
-}
-
-// streamXMLToken 复制校验后的词元、属性和命名空间，不向消费线程暴露正在增长的XML树
-// 入参: token 已校验词元, node 所属元素, depth 当前层级, start, end UTF-8范围
-// 返回: StreamXMLToken 独立词元
-func streamXMLToken(token xml.Token, node *xmlElement, depth int, start, end int64) StreamXMLToken {
-	var ns map[string]string
-	if node != nil {
-		ns = make(map[string]string, len(node.Namespaces))
-		maps.Copy(ns, node.Namespaces)
-	}
-	return streamXMLTokenWithNS(token, node, depth, start, end, ns)
-}
-
-// streamXMLTokenWithNS 按给定命名空间映射构造独立词元，避免内部元数据消费逐词元复制整张命名空间表
-// 入参: token 已校验词元, node 所属元素, depth 当前层级, start, end UTF-8范围, namespaces 关联命名空间映射
-// 返回: StreamXMLToken 独立词元
-func streamXMLTokenWithNS(token xml.Token, node *xmlElement, depth int, start, end int64, namespaces map[string]string) StreamXMLToken {
-	result := StreamXMLToken{Token: xml.CopyToken(token), Namespaces: namespaces, Depth: depth, Start: start, End: end}
-	if node == nil {
-		return result
-	}
-	switch token := result.Token.(type) {
-	case xml.StartElement:
-		token.Name, token.Attr = node.Name, append([]xml.Attr(nil), node.Attr...)
-		result.Token = token
-	case xml.EndElement:
-		token.Name = node.Name
-		result.Token = token
-	}
-	return result
-}
-
 // recycleBatch 清零已消费词元批次并尝试非阻塞归还给解析Goroutine复用
 // 入参: batch 已处理完毕的词元切片
 func (p *streamXMLParser) recycleBatch(batch []StreamXMLToken) {
@@ -4604,14 +4664,6 @@ func (p *streamXMLParser) recycleBatch(batch []StreamXMLToken) {
 	case p.recycle <- batch[:0]:
 	default:
 	}
-}
-
-// xmlMedia 判断已声明媒体类型是否为XML，自动剥离合法MIME参数，不按文件扩展名猜测输入内容
-// 入参: media 声明媒体类型
-// 返回: bool 是否应进入XML词元处理
-func xmlMedia(media string) bool {
-	media = strings.ToLower(opcMediaTypeBase(media))
-	return strings.HasSuffix(media, "+xml") || media == "application/xml" || media == "text/xml"
 }
 
 // deliverXML 在调用线程交付词元，仅当订阅OnXML时累计全包词元及命名空间快照预算
@@ -4915,40 +4967,6 @@ func (p *streamPackage) finishXML(r *Reader) error {
 	return nil
 }
 
-// decodeStreamPrintTicket 在取消检查下解码PrintTicket并复用共享打印设置解析与输出命名空间审计
-// 入参: ctx 取消Context, data 原始票据XML字节, configuration 归一化打印设置解析参数
-// 返回: *PrintSettings 解析后的打印设置, error 解码、结构、命名空间或取消错误
-func decodeStreamPrintTicket(ctx context.Context, data []byte, configuration printSettingsConfig) (*PrintSettings, error) {
-	root, err := decodeXMLVisit(data, configuration.Limits, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
-	if err != nil {
-		return nil, err
-	}
-	settings, err := parsePrintSettings(root, configuration)
-	if err != nil {
-		return nil, err
-	}
-	if err := xmlNamespaceTreeOutput(root, ctx); err != nil {
-		return nil, err
-	}
-	return settings, nil
-}
-
-// streamTicketScopeBit 返回打印票据作用域对应的校验位掩码，未知作用域返回零
-// 入参: scope 打印票据作用域
-// 返回: uint8 作用域位掩码
-func streamTicketScopeBit(scope PrintScope) uint8 {
-	switch scope {
-	case PrintScopeJob:
-		return 1 << 0
-	case PrintScopeDocument:
-		return 1 << 1
-	case PrintScopePage:
-		return 1 << 2
-	default:
-		return 0
-	}
-}
-
 // selectedRelationships 对页面或元数据消费者启用规范关系部件的语义，不按媒体类型解释一般附加XML
 // 入参: name 规范部件URI, media 声明类型
 // 返回: bool 是否处理关系语义
@@ -5222,24 +5240,6 @@ func (p *streamPackage) rootRelationshipsPending() bool {
 	}
 	_, complete := p.pagePkg.parts["/_rels/.rels"]
 	return !complete
-}
-
-// verifyStreamRelationshipPrefix 核对最终完整关系列表与流式增量阶段记录的关系前缀完全一致
-// 入参: part 关系部件状态, items 完整解析的关系列表
-// 返回: error 前缀长度或内容冲突错误
-func verifyStreamRelationshipPrefix(part *streamPart, items []Relationship) error {
-	if part.relations == nil || part.relations.deferred {
-		return nil
-	}
-	if len(items) < len(part.relations.items) {
-		return fmt.Errorf("%w: streamed relationship prefix length", ErrInvalid)
-	}
-	for index, item := range part.relations.items {
-		if items[index] != item {
-			return fmt.Errorf("%w: streamed relationship prefix conflict", ErrInvalid)
-		}
-	}
-	return nil
 }
 
 // finishRelationships 用完整索引校验前向关系结果及源存在性，较晚的关系错误不能被早期页面掩盖

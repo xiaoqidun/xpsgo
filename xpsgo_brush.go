@@ -277,6 +277,7 @@ type imageSampleCache struct {
 // imageSampler 保存图像画刷的设备逆变换、物理坐标、色彩编码及颜色采样状态
 type imageSampler struct {
 	image          *rasterImage
+	ctx            context.Context
 	inverse        Matrix
 	viewbox        Rect
 	viewport       Rect
@@ -286,6 +287,8 @@ type imageSampler struct {
 	alphaOnly      bool
 	filterX        bool
 	filterY        bool
+	filterMaxWork  uint64
+	filterMaxCache int
 	charge         func(uint64) error
 	reserve        func(int) error
 	release        func(int)
@@ -1653,6 +1656,21 @@ func makeImageByteToUnit() [256]float64 {
 	return table
 }
 
+// deriveImageFilterLimits 依据场景绘制配置派生图像画刷均值滤波的工作量与缓存槽位上限，零值回退至默认保底值
+// 入参: options 场景绘制资源配置
+// 返回: uint64 滤波最大工作量, int 滤波最大缓存槽位数
+func deriveImageFilterLimits(options sceneRenderOptions) (uint64, int) {
+	maxWork := uint64(imageBrushFilterMaxWork)
+	if options.work > 0 {
+		maxWork = options.work
+	}
+	maxCache := imageBrushFilterMaxCache
+	if options.pixels > 0 {
+		maxCache = options.pixels
+	}
+	return maxWork, maxCache
+}
+
 // newImageSampler 按渲染意图与HDR峰值亮度构建图像画刷采样器，统一处理JXR三模式、PNG CICP、gAMA/cHRM与色调映射
 // 入参: brush 图像画刷, source 图像资源, transform 所属元素的设备变换, space 合成空间, alphaOnly 是否仅读取透明度, jxrIntent 显式源渲染意图, hdrPeakNits 可选HDR参考峰值亮度
 // 返回: *imageSampler 本次绘制独占的采样器, error 属性、能力或数值错误
@@ -1804,6 +1822,7 @@ func newImageSampler(brush *Brush, source *rasterImage, transform Matrix, space 
 	}
 	sampler := &imageSampler{
 		image:          source,
+		ctx:            context.Background(),
 		inverse:        inverse,
 		viewbox:        brush.Viewbox,
 		viewport:       brush.Viewport,
@@ -2035,7 +2054,7 @@ func imagePixel(source image.Image, x, y int) color.NRGBA64 {
 }
 
 // imageStraightColor 直接保留非预乘颜色值，避免调色板等非预乘条目经RGBA预乘量化失真
-// 入参: value 源颜色Interface值
+// 入参: value 源颜色接口值
 // 返回: color.NRGBA64 非预乘16位颜色
 func imageStraightColor(value color.Color) color.NRGBA64 {
 	if value == nil {
@@ -3885,17 +3904,18 @@ func (s *imageSampler) sampleSourceComponents(x, y int, jxrCache *jxrRowCache) (
 	var components [iccMaxChannels]float64
 	alpha, channels, jxrLinear, colorLinear := 1.0, imageColorChannels(s.image), false, false
 	if source := s.image.jxr; source != nil {
+		ctx := s.context()
 		var err error
 		if jxrCache != nil && source.direct == nil {
-			alpha, err = jxrCache.sample(source, x, y, components[:], s.jxrMode, s.jxrKey)
+			alpha, err = jxrCache.sample(ctx, source, x, y, components[:], s.jxrMode, s.jxrKey)
 		} else {
 			switch s.jxrMode {
 			case jxrSampleLinear:
-				alpha, err = source.sampleLinear(x, y, components[:], s.jxrKey)
+				alpha, err = source.sampleLinear(ctx, x, y, components[:], s.jxrKey)
 			case jxrSampleRGB:
-				alpha, err = source.sampleRGB(x, y, components[:])
+				alpha, err = source.sampleRGB(ctx, x, y, components[:])
 			default:
-				alpha, err = source.sample(x, y, components[:])
+				alpha, err = source.sample(ctx, x, y, components[:])
 			}
 		}
 		if err != nil {
@@ -4193,14 +4213,42 @@ func (s *imageSampler) pixelColorWithCache(x, y int, jxrCache *jxrRowCache) (ren
 	return imageRGBToRenderColor(components[0], components[1], components[2], alpha, space, s.space, s.toneMapPeak)
 }
 
-// imageFilterCharge 在分配及积分前扣除共享工作量，并限制独立采样器的累计工作量
+// context 返回图像采样器绑定的非空取消上下文
+// 返回: context.Context 取消上下文
+func (s *imageSampler) context() context.Context {
+	if s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
+}
+
+// effectiveFilterMaxWork 返回图像画刷均值滤波生效的工作量上限，零值回退至默认保底上限
+// 返回: uint64 滤波最大工作量
+func (s *imageSampler) effectiveFilterMaxWork() uint64 {
+	if s.filterMaxWork > 0 {
+		return s.filterMaxWork
+	}
+	return imageBrushFilterMaxWork
+}
+
+// effectiveFilterMaxCache 返回图像画刷均值滤波生效的单轴缓存槽位上限，零值回退至默认保底上限
+// 返回: int 滤波最大缓存槽位数
+func (s *imageSampler) effectiveFilterMaxCache() int {
+	if s.filterMaxCache > 0 {
+		return s.filterMaxCache
+	}
+	return imageBrushFilterMaxCache
+}
+
+// imageFilterCharge 在分配及积分前扣除共享工作量，并按生效上限限制采样器累计滤波工作量
 // 入参: amount 本次工作量，零值仅检查取消状态
-// 返回: error 共享预算、取消或内部工作上限错误
+// 返回: error 共享预算、取消或滤波工作上限错误
 func (s *imageSampler) imageFilterCharge(amount uint64) error {
+	maxWork := s.effectiveFilterMaxWork()
 	if amount > 0 {
 		for {
 			cur := s.filterWork.Load()
-			if amount > imageBrushFilterMaxWork-cur {
+			if cur > maxWork || amount > maxWork-cur {
 				return fmt.Errorf("%w: image brush filter work", ErrLimit)
 			}
 			if s.filterWork.CompareAndSwap(cur, cur+amount) {
@@ -4260,7 +4308,9 @@ func (s *imageSampler) buildImageFilter() (*imageBrushFilter, error) {
 	if nx == 0 || ny == 0 {
 		first, count = 0, 1
 	}
-	if count > imageBrushFilterMaxCache || ny != 0 && nx > imageBrushFilterMaxWork/ny {
+	maxWork := s.effectiveFilterMaxWork()
+	maxCache := s.effectiveFilterMaxCache()
+	if count > maxCache || ny != 0 && nx > maxWork/ny {
 		return nil, fmt.Errorf("%w: image brush filter cache", ErrLimit)
 	}
 	if err := s.imageFilterCharge(nx*ny + uint64(count)*4); err != nil {

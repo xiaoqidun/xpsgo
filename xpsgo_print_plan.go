@@ -105,6 +105,22 @@ const (
 	PrintBindingTrim
 )
 
+// printPlanDefaultMaxSheets 等常量定义打印作业计划与拼版纸面绘制的默认预算门槛
+const (
+	// printPlanDefaultMaxSheets 定义打印计划默认最大纸张数
+	printPlanDefaultMaxSheets = 1 << 16
+	// printPlanDefaultMaxPlacements 定义打印计划默认最大页面放置数
+	printPlanDefaultMaxPlacements = 1 << 18
+	// printPlanDefaultMaxWork 定义打印计划默认最大编排工作步数
+	printPlanDefaultMaxWork = uint64(1 << 28)
+	// printRenderDefaultMaxPages 定义单面拼版绘制默认最大页面放置数
+	printRenderDefaultMaxPages = 1 << 16
+	// printRenderDefaultMaxPageBytes 定义单面拼版绘制默认最大页面XML字节预算
+	printRenderDefaultMaxPageBytes = int64(64 << 20)
+	// printRenderDefaultMaxResourceBytes 定义单面拼版绘制默认最大远程资源字典字节预算
+	printRenderDefaultMaxResourceBytes = int64(64 << 20)
+)
+
 // ErrPrintSignature 表示打印签名策略拒绝输出
 var ErrPrintSignature = errors.New("print signature policy rejected job")
 
@@ -346,7 +362,7 @@ type PrintPlan struct {
 	Signatures        *PrintSignatureReport
 }
 
-// PrintPlanOptions 设置有效票据、介质与作业编排预算，零值预算采用默认上限
+// PrintPlanOptions 设置有效票据、介质与作业编排预算，零值预算采用默认上限，有符号字段负值表示不限制（仅保留平台切片可寻址防溢出检查）
 // MaxSheets和MaxPlacements限制纸张与页面放置数，MaxWork限制票据与编排步骤，忽略策略统一由Print.IgnoreUnsupportedFeatures配置
 // Signatures设置整包签名检查，需要错误报告时须提供包内报告页并在末尾追加独立单面纸
 type PrintPlanOptions struct {
@@ -674,7 +690,31 @@ type PrintFinishing struct {
 // DefaultPrintPlanOptions 返回默认的打印作业计划参数
 // 返回: PrintPlanOptions 打印计划参数
 func DefaultPrintPlanOptions() PrintPlanOptions {
-	return PrintPlanOptions{Print: DefaultPrintLayoutOptions(), MaxSheets: 1 << 16, MaxPlacements: 1 << 18, MaxWork: 1 << 28}
+	return PrintPlanOptions{Print: DefaultPrintLayoutOptions(), MaxSheets: printPlanDefaultMaxSheets, MaxPlacements: printPlanDefaultMaxPlacements, MaxWork: printPlanDefaultMaxWork}
+}
+
+// normalizePrintPlanOptions 规范化打印作业计划预算，零值回退默认上限，负值放开为平台可寻址不限上限
+// 入参: options 可选打印计划参数
+// 返回: PrintPlanOptions 规范化后的打印计划参数
+func normalizePrintPlanOptions(options *PrintPlanOptions) PrintPlanOptions {
+	configuration := DefaultPrintPlanOptions()
+	if options != nil {
+		configuration = *options
+		if configuration.MaxSheets == 0 {
+			configuration.MaxSheets = printPlanDefaultMaxSheets
+		} else if configuration.MaxSheets < 0 {
+			configuration.MaxSheets = renderUnlimitedInt
+		}
+		if configuration.MaxPlacements == 0 {
+			configuration.MaxPlacements = printPlanDefaultMaxPlacements
+		} else if configuration.MaxPlacements < 0 {
+			configuration.MaxPlacements = renderUnlimitedInt
+		}
+		if configuration.MaxWork == 0 {
+			configuration.MaxWork = printPlanDefaultMaxWork
+		}
+	}
+	return configuration
 }
 
 // AnalyzePrintStreamCapability 分析给定打印票据的流式拼版可行性，判定纯前向直通、滑动窗口或整作业随机访问模式并给出建议窗口页数与原因
@@ -1862,20 +1902,8 @@ func (r *Reader) PrintPlan(ctx context.Context, options *PrintPlanOptions) (*Pri
 		return nil, err
 	}
 	defer r.mu.RUnlock()
-	configuration := DefaultPrintPlanOptions()
-	if options != nil {
-		configuration = *options
-		if configuration.MaxSheets == 0 {
-			configuration.MaxSheets = 1 << 16
-		}
-		if configuration.MaxPlacements == 0 {
-			configuration.MaxPlacements = 1 << 18
-		}
-		if configuration.MaxWork == 0 {
-			configuration.MaxWork = 1 << 28
-		}
-	}
-	if configuration.MaxSheets < 1 || configuration.MaxPlacements < 1 || configuration.Print.Settings.Scope != PrintScopeUnknown {
+	configuration := normalizePrintPlanOptions(options)
+	if configuration.Print.Settings.Scope != PrintScopeUnknown {
 		return nil, fmt.Errorf("%w: print plan options", ErrInvalid)
 	}
 	if err := validatePrintMedia(configuration.Print.Media); err != nil {
@@ -1886,6 +1914,9 @@ func (r *Reader) PrintPlan(ctx context.Context, options *PrintPlanOptions) (*Pri
 		return nil, err
 	}
 	settings.ignoreUnsupported = configuration.Print.IgnoreUnsupportedFeatures
+	if options != nil && (options.MaxSheets < 0 || options.MaxPlacements < 0) && options.Print.Settings.Limits.MaxPageCount == 0 && len(r.pages) > settings.Limits.MaxPageCount {
+		settings.Limits.MaxPageCount = len(r.pages)
+	}
 	if len(r.pages) > settings.Limits.MaxPageCount {
 		return nil, fmt.Errorf("%w: print plan input page count", ErrLimit)
 	}
@@ -1973,23 +2004,35 @@ func (r *Reader) renderPrintSide(ctx context.Context, side *PrintSide, options *
 	if r.closed {
 		return nil, ErrClosed
 	}
-	configuration := PrintRenderOptions{MaxPages: 4096, MaxPageBytes: 64 << 20, MaxResourceBytes: 64 << 20, MaxXMLNodes: r.limits.MaxXMLNodes}
+	configuration := PrintRenderOptions{MaxPages: printRenderDefaultMaxPages, MaxPageBytes: printRenderDefaultMaxPageBytes, MaxResourceBytes: printRenderDefaultMaxResourceBytes, MaxXMLNodes: r.limits.MaxXMLNodes}
+	unlimitedPageBytes, unlimitedResourceBytes, unlimitedXMLNodes := false, false, false
 	if options != nil {
 		configuration = *options
 		if configuration.MaxPages == 0 {
-			configuration.MaxPages = 4096
+			configuration.MaxPages = printRenderDefaultMaxPages
+		} else if configuration.MaxPages < 0 {
+			configuration.MaxPages = renderUnlimitedInt
 		}
 		if configuration.MaxPageBytes == 0 {
-			configuration.MaxPageBytes = 64 << 20
+			configuration.MaxPageBytes = printRenderDefaultMaxPageBytes
+		} else if configuration.MaxPageBytes < 0 {
+			configuration.MaxPageBytes = renderUnlimitedBytes
+			unlimitedPageBytes = true
 		}
 		if configuration.MaxResourceBytes == 0 {
-			configuration.MaxResourceBytes = 64 << 20
+			configuration.MaxResourceBytes = printRenderDefaultMaxResourceBytes
+		} else if configuration.MaxResourceBytes < 0 {
+			configuration.MaxResourceBytes = renderUnlimitedBytes
+			unlimitedResourceBytes = true
 		}
 		if configuration.MaxXMLNodes == 0 {
 			configuration.MaxXMLNodes = r.limits.MaxXMLNodes
+		} else if configuration.MaxXMLNodes < 0 {
+			configuration.MaxXMLNodes = renderUnlimitedInt
+			unlimitedXMLNodes = true
 		}
 	}
-	if side == nil || configuration.MaxPages < 1 || configuration.MaxPageBytes < 1 || configuration.MaxResourceBytes < 1 || configuration.MaxXMLNodes < 1 || configuration.Render.Transform != nil || !finite2(side.Width, side.Height) || side.Width <= 0 || side.Height <= 0 {
+	if side == nil || configuration.Render.Transform != nil || !finite2(side.Width, side.Height) || side.Width <= 0 || side.Height <= 0 {
 		return nil, fmt.Errorf("%w: print side options or media", ErrInvalid)
 	}
 	if len(side.Pages) > configuration.MaxPages {
@@ -2061,10 +2104,15 @@ func (r *Reader) renderPrintSide(ctx context.Context, side *PrintSide, options *
 	if configuration.Render.Limits.MaxWork == 0 {
 		settings.work = defaultScaledSceneWork(bounds, settings.samples, settings.work)
 	}
+	xmlNodes := min(configuration.MaxXMLNodes, r.limits.MaxXMLNodes)
+	if unlimitedXMLNodes {
+		xmlNodes = configuration.MaxXMLNodes
+	}
 	loader := printSideXMLLoader{
 		reader: r, context: settings.context,
 		pageBytes: configuration.MaxPageBytes, resourceBytes: configuration.MaxResourceBytes,
-		totalBytes: r.limits.MaxPackageBytes, nodes: min(configuration.MaxXMLNodes, r.limits.MaxXMLNodes),
+		totalBytes: r.limits.MaxPackageBytes, nodes: xmlNodes,
+		unlimitedPageBytes: unlimitedPageBytes, unlimitedResourceBytes: unlimitedResourceBytes, unlimitedNodes: unlimitedXMLNodes,
 		dictionaries: make(map[string]*xmlElement),
 	}
 	remainingNodes := settings.elements - 1

@@ -73,6 +73,673 @@ type extractionLinkScope struct {
 	count int
 }
 
+// validateThumbnailPayloadWithWarning 按警告回调校验原始缩略图图像的字节预算与像素解码
+// 入参: ctx 已规范化取消Context, data 原始缩略图图像字节, media 已识别的图像媒体类型, maxPartBytes 单部件字节上限, maxImagePixels 最大解码像素预算, part 所属缩略图部件URI, warning 非标准恢复警告回调
+// 返回: error 预算、解码或取消错误
+func validateThumbnailPayloadWithWarning(ctx context.Context, data []byte, media string, maxPartBytes int64, maxImagePixels uint64, part string, warning func(Diagnostic)) error {
+	if int64(len(data)) > maxPartBytes {
+		return fmt.Errorf("%w: thumbnail byte budget", ErrLimit)
+	}
+	_, err := decodeRasterImageWithWarning(ctx, data, media, maxImagePixels, 0, part, warning)
+	return err
+}
+
+// validatePrintTicketPayload 按方言、作用域与资源预算校验原始打印票据媒体类型及标准PrintTicket结构，供Package与StreamWriter共用
+// 入参: ctx 已规范化取消Context, format 文档方言, scope 目标打印作用域, contentType 声明媒体类型，空值采用标准PrintTicket类型, data 原始票据载荷, limits 资源限制
+// 返回: string 规范化后的媒体类型, error 载荷为空、媒体类型、Framework结构、预算或取消错误
+func validatePrintTicketPayload(ctx context.Context, format Format, scope PrintScope, contentType string, data []byte, limits Limits) (string, error) {
+	if len(data) == 0 {
+		return "", fmt.Errorf("%w: empty print ticket data", ErrInvalid)
+	}
+	if contentType == "" {
+		contentType = printTicketType
+	}
+	if err := validatePackageMediaForFormat(format, contentType); err != nil {
+		return "", err
+	}
+	if format == FormatXPS && !matchStandardContentType(FormatXPS, contentType, printTicketType) {
+		return "", fmt.Errorf("%w: XPS print ticket content type", ErrInvalid)
+	}
+	baseType := opcMediaTypeBase(contentType)
+	known, capabilities := printResourceMedia(baseType)
+	if known && !capabilities {
+		if int64(len(data)) > min(limits.MaxMetadataBytes, limits.MaxPartBytes) {
+			return "", fmt.Errorf("%w: print ticket byte budget", ErrLimit)
+		}
+		cfg, err := printSettingsOptions(ctx, &PrintSettingsOptions{Limits: limits, Scope: scope})
+		if err != nil {
+			return "", err
+		}
+		root, err := decodeXML(data, cfg.Limits)
+		if err != nil {
+			return "", err
+		}
+		if _, err := parsePrintSettings(root, cfg); err != nil {
+			return "", err
+		}
+		if err := xmlNamespaceTreeOutput(root, ctx); err != nil {
+			return "", err
+		}
+	}
+	return contentType, nil
+}
+
+// appendValidationError 将底层错误拆解并追加至诊断切片，遇取消错误时立即上抛
+// 入参: list 诊断切片指针, part 默认部件URI, element 默认元素名, attr 默认属性名, err 待记录错误
+// 返回: error 若为ctx取消错误则返回该取消错误
+func appendValidationError(list *[]Diagnostic, part, element, attr string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var partErr *PartError
+	if errors.As(err, &partErr) {
+		if partErr.Part != "" {
+			part = partErr.Part
+		}
+		if partErr.Element != "" {
+			element = partErr.Element
+		}
+	}
+	*list = append(*list, Diagnostic{Part: part, Element: element, Attribute: attr, Message: err.Error()})
+	return nil
+}
+
+// relationshipIdentity 计算模型关系的类型及包内部件身份，不把不同URI拼写误判为不同资源
+// 入参: source 来源部件, relation 包内模型关系
+// 返回: string 类型与目标组成的键, error 关系目标错误
+func relationshipIdentity(source string, relation Relationship) (string, error) {
+	if relation.TargetMode != "" && relation.TargetMode != TargetModeInternal {
+		return "", fmt.Errorf("%w: external model relationship", ErrInvalid)
+	}
+	part, err := resolvePart(source, relation.Target)
+	if err != nil {
+		return "", err
+	}
+	return relation.Type + "\n" + strings.ToLower(part), nil
+}
+
+// relationshipSource 根据已校验的关系部件名还原源部件，不通过文件系统解析路径
+// 入参: part 关系部件名
+// 返回: string 源部件或包根/
+func relationshipSource(part string) string {
+	if strings.EqualFold(part, "/_rels/.rels") {
+		return "/"
+	}
+	slash := strings.LastIndexByte(part, '/')
+	return part[:slash-len("/_rels")] + "/" + part[slash+1:len(part)-len(".rels")]
+}
+
+// appendRelationshipMarkup 向原关系XML追加消费分支的标准关系，移除忽略内容并保留输入编码
+// 入参: source 源部件或包根, original 原XML, relations 新增关系, limits 资源上限, ctx 取消Context
+// 返回: []byte 更新后的关系XML, error XML、编码、资源或取消错误
+func appendRelationshipMarkup(source string, original []byte, relations []Relationship, limits Limits, ctx context.Context) ([]byte, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	maximum := min(limits.MaxMetadataBytes, limits.MaxPartBytes)
+	if int64(len(original)) > maximum {
+		return nil, fmt.Errorf("%w: relationship XML byte budget", ErrLimit)
+	}
+	previous, err := parseRelationshipMarkup(source, original, limits, ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(relations) == 0 {
+		return bytes.Clone(original), nil
+	}
+	if len(relations) >= limits.MaxXMLNodes-len(previous) {
+		return nil, fmt.Errorf("%w: relationship XML complexity", ErrLimit)
+	}
+	data, err := createdRelationshipMarkup(append(previous, relations...), limits, ctx)
+	if err != nil {
+		return nil, err
+	}
+	data, err = restoreXMLEncoding(original, data, maximum, ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := parseRelationshipMarkup(source, data, limits, ctx); err != nil {
+		return nil, err
+	}
+	return data, checkContext(ctx)
+}
+
+// parseRelationshipMarkup 沿用OPC关系与兼容性校验，使用独立索引读取指定关系标记
+// 入参: source 已规范化源部件或包根, data 完整关系XML, limits 资源上限, ctx 取消Context
+// 返回: []Relationship 当前消费分支的关系, error 标记或取消错误
+func parseRelationshipMarkup(source string, data []byte, limits Limits, ctx context.Context) ([]Relationship, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	name := createdRelationshipPart(source)
+	key := strings.ToLower(name)
+	pkg := &packageReader{parts: map[string][]*zip.File{strings.ToLower(source): nil, key: nil}, names: map[string]string{key: name}, data: map[string][]byte{key: data}, limits: limits}
+	relations, err := pkg.relationshipsContext(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+	return relations, checkContext(ctx)
+}
+
+// storyStructures 统计结构部件所有者，只为待编辑文档解析独立模型
+// 入参: r 当前结构索引, affected 待编辑文档序号
+// 返回: []*DocumentStructure 待编辑文档对应结构, map[string]int 部件使用次数, error 读取或结构错误
+func storyStructures(r *Reader, affected ...int) ([]*DocumentStructure, map[string]int, error) {
+	result := make([]*DocumentStructure, len(r.documents))
+	owners := make(map[string]int)
+	graph := createdStoryGraph{reader: r, backend: r.pkg, work: r.limits.MaxXMLNodes, relations: make(map[string][]Relationship)}
+	for _, document := range r.documents {
+		part, err := graph.target(document.Part, "documentstructure")
+		if err != nil {
+			return nil, nil, err
+		}
+		if part != "" {
+			owners[strings.ToLower(part)]++
+		}
+	}
+	seen := make(map[int]bool, len(affected))
+	for _, index := range affected {
+		if seen[index] {
+			continue
+		}
+		value, err := r.readDocumentStructure(index)
+		if err != nil {
+			return nil, nil, err
+		}
+		result[index] = value
+		seen[index] = true
+	}
+	return result, owners, nil
+}
+
+// remapStoryPages 按页面部件身份更新一基页码，删除已移出文档的引用及因此变空的故事
+// 入参: value 文档结构, previous 原页面顺序, current 新页面顺序
+// 返回: bool 是否改变结构, error 原引用不在原文档范围内
+func remapStoryPages(value *DocumentStructure, previous, current []PageReference) (bool, error) {
+	if value == nil {
+		return false, nil
+	}
+	positions := make(map[string]int, len(current))
+	for index, page := range current {
+		positions[strings.ToLower(page.Part)] = index + 1
+	}
+	changed := false
+	stories := value.Stories[:0]
+	for _, story := range value.Stories {
+		fragments := story.Fragments[:0]
+		for _, reference := range story.Fragments {
+			if reference.PageNumber < 1 || reference.PageNumber > len(previous) {
+				return false, fmt.Errorf("%w: story page outside previous document", ErrInvalid)
+			}
+			page, present := positions[strings.ToLower(previous[reference.PageNumber-1].Part)]
+			if !present {
+				changed = true
+				continue
+			}
+			if int64(page) > 1<<31-1 {
+				return false, fmt.Errorf("%w: story page exceeds XML integer range", ErrInvalid)
+			}
+			changed = changed || reference.PageNumber != page
+			reference.PageNumber = page
+			fragments = append(fragments, reference)
+		}
+		if len(fragments) == 0 {
+			changed = true
+			continue
+		}
+		story.Fragments = fragments
+		stories = append(stories, story)
+	}
+	value.Stories = stories
+	return changed, nil
+}
+
+// uniqueStoryName 为迁入故事分配文档内独立名称，不把同名的两个故事静默合并
+// 入参: original 原故事名称, used 目标文档已用名称
+// 返回: string 独立故事名称
+func uniqueStoryName(original string, used map[string]bool) string {
+	if !used[original] {
+		used[original] = true
+		return original
+	}
+	for index := 2; ; index++ {
+		name := original + " (" + strconv.Itoa(index) + ")"
+		if !used[name] {
+			used[name] = true
+			return name
+		}
+	}
+}
+
+// createdDocumentStructure 编码文档目录和有序故事定义，不输出模型的部件定位信息
+// 入参: value 已解析的结构模型, format 输出方言, limits 资源上限, ctx 取消Context
+// 返回: []byte 结构XML, error 模型、预算或取消错误
+func createdDocumentStructure(value *DocumentStructure, format Format, limits Limits, ctx context.Context) ([]byte, error) {
+	p, err := newCreatedStoryEncoder(format, limits, ctx)
+	if err != nil {
+		return nil, err
+	}
+	if value == nil {
+		return nil, fmt.Errorf("%w: missing document structure", ErrInvalid)
+	}
+	root, err := p.node("DocumentStructure", 1)
+	if err != nil {
+		return nil, err
+	}
+	if value.Outline != nil {
+		container, err := p.node("DocumentStructure.Outline", 2)
+		if err != nil {
+			return nil, err
+		}
+		outline, err := p.node("DocumentOutline", 3)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.attribute(outline, xml.Name{Space: xmlNamespace, Local: "lang"}, value.Outline.Language); err != nil {
+			return nil, err
+		}
+		for _, entry := range value.Outline.Entries {
+			child, err := p.node("OutlineEntry", 4)
+			if err != nil {
+				return nil, err
+			}
+			if entry.Level < 0 {
+				return nil, fmt.Errorf("%w: invalid outline level %d", ErrInvalid, entry.Level)
+			}
+			if entry.Level > 0 {
+				if err := p.attr(child, "OutlineLevel", strconv.FormatInt(int64(entry.Level), 10)); err != nil {
+					return nil, err
+				}
+			}
+			for _, attr := range []struct{ name, value string }{
+				{"OutlineTarget", entry.Target}, {"Description", entry.Description},
+			} {
+				if err := p.attr(child, attr.name, attr.value); err != nil {
+					return nil, err
+				}
+			}
+			if entry.Language != nil {
+				if err := p.attribute(child, xml.Name{Space: xmlNamespace, Local: "lang"}, *entry.Language); err != nil {
+					return nil, err
+				}
+			}
+			outline.Children = append(outline.Children, child)
+		}
+		container.Children = append(container.Children, outline)
+		root.Children = append(root.Children, container)
+	}
+	for _, story := range value.Stories {
+		child, err := p.node("Story", 2)
+		if err != nil {
+			return nil, err
+		}
+		if err := p.attr(child, "StoryName", story.Name); err != nil {
+			return nil, err
+		}
+		for _, reference := range story.Fragments {
+			node, err := p.node("StoryFragmentReference", 3)
+			if err != nil {
+				return nil, err
+			}
+			if err := p.attr(node, "Page", strconv.Itoa(reference.PageNumber)); err != nil {
+				return nil, err
+			}
+			if reference.FragmentName != nil {
+				if err := p.attr(node, "FragmentName", *reference.FragmentName); err != nil {
+					return nil, err
+				}
+			}
+			child.Children = append(child.Children, node)
+		}
+		root.Children = append(root.Children, child)
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if _, err := parseDocumentStructure(root, p.namespace, math.MaxInt32); err != nil {
+		return nil, err
+	}
+	return p.markup(root)
+}
+
+// createdStoryFragments 编码片段、首尾断点和语义树，保留可选名称的存在性
+// 入参: value 已解析的片段模型, format 输出方言, limits 资源上限, ctx 取消Context
+// 返回: []byte 片段XML, error 模型、预算或取消错误
+func createdStoryFragments(value *StoryFragments, format Format, limits Limits, ctx context.Context) ([]byte, error) {
+	p, err := newCreatedStoryEncoder(format, limits, ctx)
+	if err != nil {
+		return nil, err
+	}
+	if value == nil {
+		return nil, fmt.Errorf("%w: missing story fragments", ErrInvalid)
+	}
+	root, err := p.node("StoryFragments", 1)
+	if err != nil {
+		return nil, err
+	}
+	for _, fragment := range value.Fragments {
+		child, err := p.node("StoryFragment", 2)
+		if err != nil {
+			return nil, err
+		}
+		var kind string
+		switch fragment.Type {
+		case FragmentContent:
+			kind = "Content"
+		case FragmentHeader:
+			kind = "Header"
+		case FragmentFooter:
+			kind = "Footer"
+		default:
+			return nil, fmt.Errorf("%w: invalid fragment type", ErrInvalid)
+		}
+		if err := p.attr(child, "FragmentType", kind); err != nil {
+			return nil, err
+		}
+		for _, attr := range []struct {
+			name  string
+			value *string
+		}{{"StoryName", fragment.StoryName}, {"FragmentName", fragment.FragmentName}} {
+			if attr.value != nil {
+				if err := p.attr(child, attr.name, *attr.value); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if fragment.BreakBefore {
+			node, err := p.node("StoryBreak", 3)
+			if err != nil {
+				return nil, err
+			}
+			child.Children = append(child.Children, node)
+		}
+		for index := range fragment.Content {
+			node, err := p.content(&fragment.Content[index], 3)
+			if err != nil {
+				return nil, err
+			}
+			child.Children = append(child.Children, node)
+		}
+		if fragment.BreakAfter {
+			node, err := p.node("StoryBreak", 3)
+			if err != nil {
+				return nil, err
+			}
+			child.Children = append(child.Children, node)
+		}
+		root.Children = append(root.Children, child)
+	}
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if _, err := parseStoryFragments(root, p.namespace, limits.MaxXMLDepth); err != nil {
+		return nil, err
+	}
+	return p.markup(root)
+}
+
+// newCreatedStoryEncoder 校验方言和显式上限，预留根命名空间声明的字节
+// 入参: format 输出方言, limits 资源上限, ctx 取消Context
+// 返回: *createdStoryEncoder 编码状态, error 参数、预算或取消错误
+func newCreatedStoryEncoder(format Format, limits Limits, ctx context.Context) (*createdStoryEncoder, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if err := validateLimits(limits); err != nil {
+		return nil, err
+	}
+	namespace := structureNamespace(format)
+	if namespace == "" {
+		return nil, fmt.Errorf("%w: invalid structure format", ErrInvalid)
+	}
+	limits.MaxPartBytes = min(limits.MaxPartBytes, limits.MaxPackageBytes)
+	p := &createdStoryEncoder{namespace: namespace, limits: limits, context: ctx}
+	if err := p.reserve(int64(len(namespace) + 9)); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// remapOutlineTargets 按页面移动或删除结果同步文档目录目标，移除指向已删页面的条目
+// 入参: value 文档结构, sequence 文档序列部件名, previous 编辑前文档列表, current 编辑后文档列表
+// 返回: bool 是否改变目录, error 相对路径计算错误
+func remapOutlineTargets(value *DocumentStructure, sequence string, previous, current []Document) (bool, error) {
+	if value == nil || value.Outline == nil || len(value.Outline.Entries) == 0 {
+		return false, nil
+	}
+	var oldGlobalPages []string
+	oldPageDoc := make(map[string]int)
+	oldDocTargets := make(map[string]map[string]string)
+	oldSeqTargets := make(map[string]bool)
+	for docIdx, doc := range previous {
+		docKey := strings.ToLower(doc.Part)
+		targets := make(map[string]string)
+		for _, page := range doc.Pages {
+			pageKey := strings.ToLower(page.Part)
+			oldGlobalPages = append(oldGlobalPages, page.Part)
+			oldPageDoc[pageKey] = docIdx
+			for _, name := range page.LinkTargets {
+				oldSeqTargets[name] = true
+				if _, exists := targets[name]; !exists {
+					targets[name] = pageKey
+				}
+			}
+		}
+		oldDocTargets[docKey] = targets
+	}
+	newGlobalPos := make(map[string]int)
+	newPageDoc := make(map[string]int)
+	newDocTargets := make(map[string]map[string]bool)
+	newSeqTargets := make(map[string]bool)
+	global := 0
+	for docIdx, doc := range current {
+		docKey := strings.ToLower(doc.Part)
+		targets := make(map[string]bool)
+		for _, page := range doc.Pages {
+			global++
+			pageKey := strings.ToLower(page.Part)
+			newGlobalPos[pageKey] = global
+			newPageDoc[pageKey] = docIdx
+			for _, name := range page.LinkTargets {
+				newSeqTargets[name] = true
+				targets[name] = true
+			}
+		}
+		newDocTargets[docKey] = targets
+	}
+	base := value.Part
+	if base == "" {
+		base = "/"
+	}
+	changed := false
+	entries := make([]OutlineEntry, 0, len(value.Outline.Entries))
+	for _, entry := range value.Outline.Entries {
+		normalized := structureURI(entry.Target)
+		if linkExternal(normalized) {
+			entries = append(entries, entry)
+			continue
+		}
+		uri, err := url.Parse(normalized)
+		if err != nil || uri.RawQuery != "" || uri.ForceQuery || uri.Path == "" {
+			entries = append(entries, entry)
+			continue
+		}
+		targetPart, err := resolvePart(base, uri.EscapedPath())
+		if err != nil {
+			entries = append(entries, entry)
+			continue
+		}
+		targetKey := strings.ToLower(targetPart)
+		if strings.EqualFold(targetPart, sequence) {
+			if linkPageNumber(uri.Fragment) {
+				number, parseErr := strconv.ParseUint(uri.Fragment, 10, 64)
+				if parseErr == nil && number >= 1 && number <= uint64(len(oldGlobalPages)) {
+					pageKey := strings.ToLower(oldGlobalPages[number-1])
+					newNumber, present := newGlobalPos[pageKey]
+					if !present {
+						changed = true
+						continue
+					}
+					if newNumber != int(number) {
+						path, _, _ := strings.Cut(normalized, "#")
+						entry.Target = path + "#" + strconv.Itoa(newNumber)
+						changed = true
+					}
+				}
+			} else if uri.Fragment != "" && oldSeqTargets[uri.Fragment] && !newSeqTargets[uri.Fragment] {
+				changed = true
+				continue
+			}
+		} else if _, wasPage := oldPageDoc[targetKey]; wasPage {
+			if _, present := newGlobalPos[targetKey]; !present {
+				changed = true
+				continue
+			}
+		} else if docTargets, wasDoc := oldDocTargets[targetKey]; wasDoc {
+			_, docExists := newDocTargets[targetKey]
+			named := uri.Fragment != "" && !linkPageNumber(uri.Fragment)
+			firstPageKey, existed := docTargets[uri.Fragment]
+			if !docExists || named && existed && !newDocTargets[targetKey][uri.Fragment] {
+				if named && existed {
+					if newDocIdx, stillExists := newPageDoc[firstPageKey]; stillExists {
+						_, rawFragment, _ := strings.Cut(normalized, "#")
+						newPath := current[newDocIdx].Part
+						if !strings.HasPrefix(normalized, "/") {
+							newPath, err = relativePart(base, current[newDocIdx].Part)
+							if err != nil {
+								return false, err
+							}
+						}
+						entry.Target = newPath + "#" + rawFragment
+						changed = true
+						entries = append(entries, entry)
+						continue
+					}
+				}
+				changed = true
+				continue
+			}
+		}
+		entries = append(entries, entry)
+	}
+	if !changed {
+		return false, nil
+	}
+	if len(entries) == 0 {
+		value.Outline = nil
+	} else {
+		value.Outline.Entries = entries
+	}
+	return true, nil
+}
+
+// storyTargetNames 保留目标文档中已声明或已用于页面片段的名称，避免意外合并未定义的故事
+// 入参: r 原结构索引, document 目标文档序号, value 目标文档结构
+// 返回: map[string]bool 已用名称, error 片段读取或结构错误
+func storyTargetNames(r *Reader, document int, value *DocumentStructure) (map[string]bool, error) {
+	used := make(map[string]bool)
+	for _, story := range value.Stories {
+		used[story.Name] = true
+	}
+	first := 0
+	for index := 0; index < document; index++ {
+		first += len(r.documents[index].Pages)
+	}
+	graph := createdStoryGraph{reader: r, backend: r.pkg, work: r.limits.MaxXMLNodes, relations: make(map[string][]Relationship), fragments: make(map[string]*StoryFragments)}
+	seen := make(map[string]bool)
+	for index := range r.documents[document].Pages {
+		fragments, err := graph.pageFragments(first + index)
+		if err != nil {
+			return nil, err
+		}
+		if fragments == nil {
+			continue
+		}
+		key := strings.ToLower(fragments.Part)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		for _, fragment := range fragments.Fragments {
+			if err := graph.step(1); err != nil {
+				return nil, err
+			}
+			if fragment.StoryName != nil {
+				used[*fragment.StoryName] = true
+			}
+		}
+	}
+	return used, nil
+}
+
+// storyFragmentOwners 统计指向同一片段部件的页面，每个页面只计一次
+// 入参: r 原结构索引, part 片段部件
+// 返回: int 页面使用次数, error 关系读取或目标错误
+func storyFragmentOwners(r *Reader, part string) (int, error) {
+	count := 0
+	for _, page := range r.pages {
+		relations, err := r.pkg.relationships(page.Part)
+		if err != nil {
+			return 0, err
+		}
+		for _, relation := range relations {
+			if relation.Type != formatNamespace(r.format)+"/storyfragments" || relation.TargetMode != TargetModeInternal {
+				continue
+			}
+			target, err := resolvePart(page.Part, relation.Target)
+			if err != nil {
+				return 0, err
+			}
+			if strings.EqualFold(target, part) {
+				count++
+				break
+			}
+		}
+	}
+	return count, nil
+}
+
+// rewriteExtractMarkup 在词元级MCE作用域过滤下按属性顺序改写XML逻辑值，跳过被忽略或保留扩展子树并保留原编码
+// 入参: data 原始XML, limits 资源上限, ctx 取消Context, filter 可选词元级跳过回调, rewrite 属性改写函数
+// 返回: []byte 独立的原编码结果，失败为nil, error XML、作用域、回调、资源或取消错误
+func rewriteExtractMarkup(data []byte, limits Limits, ctx context.Context, filter func(xml.Token, *xmlElement) (bool, error), rewrite func(*xmlElement, xml.Attr) (string, bool, error)) ([]byte, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
+	}
+	if rewrite == nil {
+		return nil, fmt.Errorf("%w: missing extraction markup rewriter", ErrInvalid)
+	}
+	bindingLimit := limits.MaxXMLBindings
+	if bindingLimit == 0 {
+		bindingLimit = DefaultLimits().MaxXMLBindings
+	}
+	bindings := 0
+	var source, snapshot *xmlElement
+	output, _, err := rewriteXMLAttributes(data, limits, ctx, nil, filter, func(node *xmlElement, attribute xml.Attr) (string, bool, error) {
+		if source != node {
+			if len(node.Namespaces) > bindingLimit-bindings {
+				return "", false, fmt.Errorf("%w: extraction markup namespace copy budget", ErrLimit)
+			}
+			bindings += len(node.Namespaces)
+			snapshot = &xmlElement{Name: node.Name, Attr: slices.Clone(node.Attr), Namespaces: maps.Clone(node.Namespaces)}
+			snapshot.namespaceOwner = snapshot
+			source = node
+		}
+		value, changed, err := rewrite(snapshot, attribute)
+		if err != nil {
+			return "", false, err
+		}
+		if err := checkContext(ctx); err != nil {
+			return "", false, err
+		}
+		return value, changed, nil
+	})
+	return output, err
+}
+
 // SetPage 替换指定页面的类型化内容并更新链接目标，保留原部件名和附属关系
 // 入参: ctx 取消Context，nil采用Background, docIndex 文档序号, pageIndex 文档内页面序号, page 页面模型，Part须为空或与原名称等价
 // 返回: error 序号、模型、故事绑定、取消或资源预算错误
@@ -1315,80 +1982,6 @@ func (p *Package) printTicketScope(source string) PrintScope {
 	return layoutPartScope(p.sequence, p.documents, source)
 }
 
-// validateThumbnailPayloadWithWarning 按警告回调校验原始缩略图图像的字节预算与像素解码
-// 入参: ctx 已规范化取消Context, data 原始缩略图图像字节, media 已识别的图像媒体类型, maxPartBytes 单部件字节上限, maxImagePixels 最大解码像素预算, part 所属缩略图部件URI, warning 非标准恢复警告回调
-// 返回: error 预算、解码或取消错误
-func validateThumbnailPayloadWithWarning(ctx context.Context, data []byte, media string, maxPartBytes int64, maxImagePixels uint64, part string, warning func(Diagnostic)) error {
-	if int64(len(data)) > maxPartBytes {
-		return fmt.Errorf("%w: thumbnail byte budget", ErrLimit)
-	}
-	_, err := decodeRasterImageWithWarning(ctx, data, media, maxImagePixels, 0, part, warning)
-	return err
-}
-
-// validatePrintTicketPayload 按方言、作用域与资源预算校验原始打印票据媒体类型及标准PrintTicket结构，供Package与StreamWriter共用
-// 入参: ctx 已规范化取消Context, format 文档方言, scope 目标打印作用域, contentType 声明媒体类型，空值采用标准PrintTicket类型, data 原始票据载荷, limits 资源限制
-// 返回: string 规范化后的媒体类型, error 载荷为空、媒体类型、Framework结构、预算或取消错误
-func validatePrintTicketPayload(ctx context.Context, format Format, scope PrintScope, contentType string, data []byte, limits Limits) (string, error) {
-	if len(data) == 0 {
-		return "", fmt.Errorf("%w: empty print ticket data", ErrInvalid)
-	}
-	if contentType == "" {
-		contentType = printTicketType
-	}
-	if err := validatePackageMediaForFormat(format, contentType); err != nil {
-		return "", err
-	}
-	if format == FormatXPS && !matchStandardContentType(FormatXPS, contentType, printTicketType) {
-		return "", fmt.Errorf("%w: XPS print ticket content type", ErrInvalid)
-	}
-	baseType := opcMediaTypeBase(contentType)
-	known, capabilities := printResourceMedia(baseType)
-	if known && !capabilities {
-		if int64(len(data)) > min(limits.MaxMetadataBytes, limits.MaxPartBytes) {
-			return "", fmt.Errorf("%w: print ticket byte budget", ErrLimit)
-		}
-		cfg, err := printSettingsOptions(ctx, &PrintSettingsOptions{Limits: limits, Scope: scope})
-		if err != nil {
-			return "", err
-		}
-		root, err := decodeXML(data, cfg.Limits)
-		if err != nil {
-			return "", err
-		}
-		if _, err := parsePrintSettings(root, cfg); err != nil {
-			return "", err
-		}
-		if err := xmlNamespaceTreeOutput(root, ctx); err != nil {
-			return "", err
-		}
-	}
-	return contentType, nil
-}
-
-// appendValidationError 将底层错误拆解并追加至诊断切片，遇取消错误时立即上抛
-// 入参: list 诊断切片指针, part 默认部件URI, element 默认元素名, attr 默认属性名, err 待记录错误
-// 返回: error 若为ctx取消错误则返回该取消错误
-func appendValidationError(list *[]Diagnostic, part, element, attr string, err error) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	var partErr *PartError
-	if errors.As(err, &partErr) {
-		if partErr.Part != "" {
-			part = partErr.Part
-		}
-		if partErr.Element != "" {
-			element = partErr.Element
-		}
-	}
-	*list = append(*list, Diagnostic{Part: part, Element: element, Attribute: attr, Message: err.Error()})
-	return nil
-}
-
 // modelRelationship 判断关系是否由固定布局和资源闭包管理，只匹配当前文档格式
 // 入参: relation 关系
 // 返回: bool 是否为模型管理关系
@@ -1512,20 +2105,6 @@ func (p *Package) composeRelationships(pkg *packageReader, source string, wanted
 	return err
 }
 
-// relationshipIdentity 计算模型关系的类型及包内部件身份，不把不同URI拼写误判为不同资源
-// 入参: source 来源部件, relation 包内模型关系
-// 返回: string 类型与目标组成的键, error 关系目标错误
-func relationshipIdentity(source string, relation Relationship) (string, error) {
-	if relation.TargetMode != "" && relation.TargetMode != TargetModeInternal {
-		return "", fmt.Errorf("%w: external model relationship", ErrInvalid)
-	}
-	part, err := resolvePart(source, relation.Target)
-	if err != nil {
-		return "", err
-	}
-	return relation.Type + "\n" + strings.ToLower(part), nil
-}
-
 // originalTypes 检查逻辑部件集合和内容类型未改变时是否可以保留原类型流
 // 入参: pkg 已构造部件索引
 // 返回: []byte 原类型流，无可保留内容时为nil
@@ -1584,17 +2163,6 @@ func (p *packageReader) importItems(key string, data []byte) ([]packageItem, err
 		return nil, fmt.Errorf("%w: imported ZIP piece size", ErrInvalid)
 	}
 	return result, nil
-}
-
-// relationshipSource 根据已校验的关系部件名还原源部件，不通过文件系统解析路径
-// 入参: part 关系部件名
-// 返回: string 源部件或包根/
-func relationshipSource(part string) string {
-	if strings.EqualFold(part, "/_rels/.rels") {
-		return "/"
-	}
-	slash := strings.LastIndexByte(part, '/')
-	return part[:slash-len("/_rels")] + "/" + part[slash+1:len(part)-len(".rels")]
 }
 
 // protectImported 检查导入文档的预览打印字体关系，将受限文档及其传递引用资源纳入写保护
@@ -1799,41 +2367,6 @@ func (p *Package) setRelationships(source string, relations []Relationship) erro
 	return nil
 }
 
-// appendRelationshipMarkup 向原关系XML追加消费分支的标准关系，移除忽略内容并保留输入编码
-// 入参: source 源部件或包根, original 原XML, relations 新增关系, limits 资源上限, ctx 取消Context
-// 返回: []byte 更新后的关系XML, error XML、编码、资源或取消错误
-func appendRelationshipMarkup(source string, original []byte, relations []Relationship, limits Limits, ctx context.Context) ([]byte, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	maximum := min(limits.MaxMetadataBytes, limits.MaxPartBytes)
-	if int64(len(original)) > maximum {
-		return nil, fmt.Errorf("%w: relationship XML byte budget", ErrLimit)
-	}
-	previous, err := parseRelationshipMarkup(source, original, limits, ctx)
-	if err != nil {
-		return nil, err
-	}
-	if len(relations) == 0 {
-		return bytes.Clone(original), nil
-	}
-	if len(relations) >= limits.MaxXMLNodes-len(previous) {
-		return nil, fmt.Errorf("%w: relationship XML complexity", ErrLimit)
-	}
-	data, err := createdRelationshipMarkup(append(previous, relations...), limits, ctx)
-	if err != nil {
-		return nil, err
-	}
-	data, err = restoreXMLEncoding(original, data, maximum, ctx)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := parseRelationshipMarkup(source, data, limits, ctx); err != nil {
-		return nil, err
-	}
-	return data, checkContext(ctx)
-}
-
 // setRelationshipMarkup 保存已校验的完整关系标记并同步显式关系索引，调用方须持有包写锁
 // 入参: source 源部件或包根, data 原编码关系XML, ctx 取消Context
 // 返回: error 来源、标记、名称、编辑许可或资源错误，失败时不改变包
@@ -1900,23 +2433,6 @@ func (p *Package) setRelationshipMarkup(source string, data []byte, ctx context.
 		p.registerName(name)
 	}
 	return nil
-}
-
-// parseRelationshipMarkup 沿用OPC关系与兼容性校验，使用独立索引读取指定关系标记
-// 入参: source 已规范化源部件或包根, data 完整关系XML, limits 资源上限, ctx 取消Context
-// 返回: []Relationship 当前消费分支的关系, error 标记或取消错误
-func parseRelationshipMarkup(source string, data []byte, limits Limits, ctx context.Context) ([]Relationship, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	name := createdRelationshipPart(source)
-	key := strings.ToLower(name)
-	pkg := &packageReader{parts: map[string][]*zip.File{strings.ToLower(source): nil, key: nil}, names: map[string]string{key: name}, data: map[string][]byte{key: data}, limits: limits}
-	relations, err := pkg.relationshipsContext(ctx, source)
-	if err != nil {
-		return nil, err
-	}
-	return relations, checkContext(ctx)
 }
 
 // hasDiscardControl 检查包根关系是否关联了当前方言的释放提示部件
@@ -2346,79 +2862,6 @@ func (p *Package) setStoryPage(document, index int, page *Page, ctx context.Cont
 	return nil
 }
 
-// storyStructures 统计结构部件所有者，只为待编辑文档解析独立模型
-// 入参: r 当前结构索引, affected 待编辑文档序号
-// 返回: []*DocumentStructure 待编辑文档对应结构, map[string]int 部件使用次数, error 读取或结构错误
-func storyStructures(r *Reader, affected ...int) ([]*DocumentStructure, map[string]int, error) {
-	result := make([]*DocumentStructure, len(r.documents))
-	owners := make(map[string]int)
-	graph := createdStoryGraph{reader: r, backend: r.pkg, work: r.limits.MaxXMLNodes, relations: make(map[string][]Relationship)}
-	for _, document := range r.documents {
-		part, err := graph.target(document.Part, "documentstructure")
-		if err != nil {
-			return nil, nil, err
-		}
-		if part != "" {
-			owners[strings.ToLower(part)]++
-		}
-	}
-	seen := make(map[int]bool, len(affected))
-	for _, index := range affected {
-		if seen[index] {
-			continue
-		}
-		value, err := r.readDocumentStructure(index)
-		if err != nil {
-			return nil, nil, err
-		}
-		result[index] = value
-		seen[index] = true
-	}
-	return result, owners, nil
-}
-
-// remapStoryPages 按页面部件身份更新一基页码，删除已移出文档的引用及因此变空的故事
-// 入参: value 文档结构, previous 原页面顺序, current 新页面顺序
-// 返回: bool 是否改变结构, error 原引用不在原文档范围内
-func remapStoryPages(value *DocumentStructure, previous, current []PageReference) (bool, error) {
-	if value == nil {
-		return false, nil
-	}
-	positions := make(map[string]int, len(current))
-	for index, page := range current {
-		positions[strings.ToLower(page.Part)] = index + 1
-	}
-	changed := false
-	stories := value.Stories[:0]
-	for _, story := range value.Stories {
-		fragments := story.Fragments[:0]
-		for _, reference := range story.Fragments {
-			if reference.PageNumber < 1 || reference.PageNumber > len(previous) {
-				return false, fmt.Errorf("%w: story page outside previous document", ErrInvalid)
-			}
-			page, present := positions[strings.ToLower(previous[reference.PageNumber-1].Part)]
-			if !present {
-				changed = true
-				continue
-			}
-			if int64(page) > 1<<31-1 {
-				return false, fmt.Errorf("%w: story page exceeds XML integer range", ErrInvalid)
-			}
-			changed = changed || reference.PageNumber != page
-			reference.PageNumber = page
-			fragments = append(fragments, reference)
-		}
-		if len(fragments) == 0 {
-			changed = true
-			continue
-		}
-		story.Fragments = fragments
-		stories = append(stories, story)
-	}
-	value.Stories = stories
-	return changed, nil
-}
-
 // writeStoryStructure 更新已改变的文档结构，共享部件使用独立副本以免影响其他文档
 // 入参: document 文档序号, value 待写结构, owners 原结构部件使用次数
 // 返回: error 编码、编辑限制、关联或资源错误
@@ -2490,212 +2933,6 @@ func (p *Package) replaceStoryRelationship(source, kind, target string) error {
 	}
 	result = append(result, Relationship{ID: id, Type: typ, Target: target, TargetMode: TargetModeInternal})
 	return p.setRelationships(source, result)
-}
-
-// uniqueStoryName 为迁入故事分配文档内独立名称，不把同名的两个故事静默合并
-// 入参: original 原故事名称, used 目标文档已用名称
-// 返回: string 独立故事名称
-func uniqueStoryName(original string, used map[string]bool) string {
-	if !used[original] {
-		used[original] = true
-		return original
-	}
-	for index := 2; ; index++ {
-		name := original + " (" + strconv.Itoa(index) + ")"
-		if !used[name] {
-			used[name] = true
-			return name
-		}
-	}
-}
-
-// createdDocumentStructure 编码文档目录和有序故事定义，不输出模型的部件定位信息
-// 入参: value 已解析的结构模型, format 输出方言, limits 资源上限, ctx 取消Context
-// 返回: []byte 结构XML, error 模型、预算或取消错误
-func createdDocumentStructure(value *DocumentStructure, format Format, limits Limits, ctx context.Context) ([]byte, error) {
-	p, err := newCreatedStoryEncoder(format, limits, ctx)
-	if err != nil {
-		return nil, err
-	}
-	if value == nil {
-		return nil, fmt.Errorf("%w: missing document structure", ErrInvalid)
-	}
-	root, err := p.node("DocumentStructure", 1)
-	if err != nil {
-		return nil, err
-	}
-	if value.Outline != nil {
-		container, err := p.node("DocumentStructure.Outline", 2)
-		if err != nil {
-			return nil, err
-		}
-		outline, err := p.node("DocumentOutline", 3)
-		if err != nil {
-			return nil, err
-		}
-		if err := p.attribute(outline, xml.Name{Space: xmlNamespace, Local: "lang"}, value.Outline.Language); err != nil {
-			return nil, err
-		}
-		for _, entry := range value.Outline.Entries {
-			child, err := p.node("OutlineEntry", 4)
-			if err != nil {
-				return nil, err
-			}
-			if entry.Level < 0 {
-				return nil, fmt.Errorf("%w: invalid outline level %d", ErrInvalid, entry.Level)
-			}
-			if entry.Level > 0 {
-				if err := p.attr(child, "OutlineLevel", strconv.FormatInt(int64(entry.Level), 10)); err != nil {
-					return nil, err
-				}
-			}
-			for _, attr := range []struct{ name, value string }{
-				{"OutlineTarget", entry.Target}, {"Description", entry.Description},
-			} {
-				if err := p.attr(child, attr.name, attr.value); err != nil {
-					return nil, err
-				}
-			}
-			if entry.Language != nil {
-				if err := p.attribute(child, xml.Name{Space: xmlNamespace, Local: "lang"}, *entry.Language); err != nil {
-					return nil, err
-				}
-			}
-			outline.Children = append(outline.Children, child)
-		}
-		container.Children = append(container.Children, outline)
-		root.Children = append(root.Children, container)
-	}
-	for _, story := range value.Stories {
-		child, err := p.node("Story", 2)
-		if err != nil {
-			return nil, err
-		}
-		if err := p.attr(child, "StoryName", story.Name); err != nil {
-			return nil, err
-		}
-		for _, reference := range story.Fragments {
-			node, err := p.node("StoryFragmentReference", 3)
-			if err != nil {
-				return nil, err
-			}
-			if err := p.attr(node, "Page", strconv.Itoa(reference.PageNumber)); err != nil {
-				return nil, err
-			}
-			if reference.FragmentName != nil {
-				if err := p.attr(node, "FragmentName", *reference.FragmentName); err != nil {
-					return nil, err
-				}
-			}
-			child.Children = append(child.Children, node)
-		}
-		root.Children = append(root.Children, child)
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if _, err := parseDocumentStructure(root, p.namespace, math.MaxInt32); err != nil {
-		return nil, err
-	}
-	return p.markup(root)
-}
-
-// createdStoryFragments 编码片段、首尾断点和语义树，保留可选名称的存在性
-// 入参: value 已解析的片段模型, format 输出方言, limits 资源上限, ctx 取消Context
-// 返回: []byte 片段XML, error 模型、预算或取消错误
-func createdStoryFragments(value *StoryFragments, format Format, limits Limits, ctx context.Context) ([]byte, error) {
-	p, err := newCreatedStoryEncoder(format, limits, ctx)
-	if err != nil {
-		return nil, err
-	}
-	if value == nil {
-		return nil, fmt.Errorf("%w: missing story fragments", ErrInvalid)
-	}
-	root, err := p.node("StoryFragments", 1)
-	if err != nil {
-		return nil, err
-	}
-	for _, fragment := range value.Fragments {
-		child, err := p.node("StoryFragment", 2)
-		if err != nil {
-			return nil, err
-		}
-		var kind string
-		switch fragment.Type {
-		case FragmentContent:
-			kind = "Content"
-		case FragmentHeader:
-			kind = "Header"
-		case FragmentFooter:
-			kind = "Footer"
-		default:
-			return nil, fmt.Errorf("%w: invalid fragment type", ErrInvalid)
-		}
-		if err := p.attr(child, "FragmentType", kind); err != nil {
-			return nil, err
-		}
-		for _, attr := range []struct {
-			name  string
-			value *string
-		}{{"StoryName", fragment.StoryName}, {"FragmentName", fragment.FragmentName}} {
-			if attr.value != nil {
-				if err := p.attr(child, attr.name, *attr.value); err != nil {
-					return nil, err
-				}
-			}
-		}
-		if fragment.BreakBefore {
-			node, err := p.node("StoryBreak", 3)
-			if err != nil {
-				return nil, err
-			}
-			child.Children = append(child.Children, node)
-		}
-		for index := range fragment.Content {
-			node, err := p.content(&fragment.Content[index], 3)
-			if err != nil {
-				return nil, err
-			}
-			child.Children = append(child.Children, node)
-		}
-		if fragment.BreakAfter {
-			node, err := p.node("StoryBreak", 3)
-			if err != nil {
-				return nil, err
-			}
-			child.Children = append(child.Children, node)
-		}
-		root.Children = append(root.Children, child)
-	}
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if _, err := parseStoryFragments(root, p.namespace, limits.MaxXMLDepth); err != nil {
-		return nil, err
-	}
-	return p.markup(root)
-}
-
-// newCreatedStoryEncoder 校验方言和显式上限，预留根命名空间声明的字节
-// 入参: format 输出方言, limits 资源上限, ctx 取消Context
-// 返回: *createdStoryEncoder 编码状态, error 参数、预算或取消错误
-func newCreatedStoryEncoder(format Format, limits Limits, ctx context.Context) (*createdStoryEncoder, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if err := validateLimits(limits); err != nil {
-		return nil, err
-	}
-	namespace := structureNamespace(format)
-	if namespace == "" {
-		return nil, fmt.Errorf("%w: invalid structure format", ErrInvalid)
-	}
-	limits.MaxPartBytes = min(limits.MaxPartBytes, limits.MaxPackageBytes)
-	p := &createdStoryEncoder{namespace: namespace, limits: limits, context: ctx}
-	if err := p.reserve(int64(len(namespace) + 9)); err != nil {
-		return nil, err
-	}
-	return p, nil
 }
 
 // node 在分配元素及其两个命名空间绑定前检查深度、节点和字节预算
@@ -2863,139 +3100,6 @@ func (p *createdStoryEncoder) markup(root *xmlElement) ([]byte, error) {
 		return nil, err
 	}
 	return data, nil
-}
-
-// remapOutlineTargets 按页面移动或删除结果同步文档目录目标，移除指向已删页面的条目
-// 入参: value 文档结构, sequence 文档序列部件名, previous 编辑前文档列表, current 编辑后文档列表
-// 返回: bool 是否改变目录, error 相对路径计算错误
-func remapOutlineTargets(value *DocumentStructure, sequence string, previous, current []Document) (bool, error) {
-	if value == nil || value.Outline == nil || len(value.Outline.Entries) == 0 {
-		return false, nil
-	}
-	var oldGlobalPages []string
-	oldPageDoc := make(map[string]int)
-	oldDocTargets := make(map[string]map[string]string)
-	oldSeqTargets := make(map[string]bool)
-	for docIdx, doc := range previous {
-		docKey := strings.ToLower(doc.Part)
-		targets := make(map[string]string)
-		for _, page := range doc.Pages {
-			pageKey := strings.ToLower(page.Part)
-			oldGlobalPages = append(oldGlobalPages, page.Part)
-			oldPageDoc[pageKey] = docIdx
-			for _, name := range page.LinkTargets {
-				oldSeqTargets[name] = true
-				if _, exists := targets[name]; !exists {
-					targets[name] = pageKey
-				}
-			}
-		}
-		oldDocTargets[docKey] = targets
-	}
-	newGlobalPos := make(map[string]int)
-	newPageDoc := make(map[string]int)
-	newDocTargets := make(map[string]map[string]bool)
-	newSeqTargets := make(map[string]bool)
-	global := 0
-	for docIdx, doc := range current {
-		docKey := strings.ToLower(doc.Part)
-		targets := make(map[string]bool)
-		for _, page := range doc.Pages {
-			global++
-			pageKey := strings.ToLower(page.Part)
-			newGlobalPos[pageKey] = global
-			newPageDoc[pageKey] = docIdx
-			for _, name := range page.LinkTargets {
-				newSeqTargets[name] = true
-				targets[name] = true
-			}
-		}
-		newDocTargets[docKey] = targets
-	}
-	base := value.Part
-	if base == "" {
-		base = "/"
-	}
-	changed := false
-	entries := make([]OutlineEntry, 0, len(value.Outline.Entries))
-	for _, entry := range value.Outline.Entries {
-		normalized := structureURI(entry.Target)
-		if linkExternal(normalized) {
-			entries = append(entries, entry)
-			continue
-		}
-		uri, err := url.Parse(normalized)
-		if err != nil || uri.RawQuery != "" || uri.ForceQuery || uri.Path == "" {
-			entries = append(entries, entry)
-			continue
-		}
-		targetPart, err := resolvePart(base, uri.EscapedPath())
-		if err != nil {
-			entries = append(entries, entry)
-			continue
-		}
-		targetKey := strings.ToLower(targetPart)
-		if strings.EqualFold(targetPart, sequence) {
-			if linkPageNumber(uri.Fragment) {
-				number, parseErr := strconv.ParseUint(uri.Fragment, 10, 64)
-				if parseErr == nil && number >= 1 && number <= uint64(len(oldGlobalPages)) {
-					pageKey := strings.ToLower(oldGlobalPages[number-1])
-					newNumber, present := newGlobalPos[pageKey]
-					if !present {
-						changed = true
-						continue
-					}
-					if newNumber != int(number) {
-						path, _, _ := strings.Cut(normalized, "#")
-						entry.Target = path + "#" + strconv.Itoa(newNumber)
-						changed = true
-					}
-				}
-			} else if uri.Fragment != "" && oldSeqTargets[uri.Fragment] && !newSeqTargets[uri.Fragment] {
-				changed = true
-				continue
-			}
-		} else if _, wasPage := oldPageDoc[targetKey]; wasPage {
-			if _, present := newGlobalPos[targetKey]; !present {
-				changed = true
-				continue
-			}
-		} else if docTargets, wasDoc := oldDocTargets[targetKey]; wasDoc {
-			_, docExists := newDocTargets[targetKey]
-			named := uri.Fragment != "" && !linkPageNumber(uri.Fragment)
-			firstPageKey, existed := docTargets[uri.Fragment]
-			if !docExists || named && existed && !newDocTargets[targetKey][uri.Fragment] {
-				if named && existed {
-					if newDocIdx, stillExists := newPageDoc[firstPageKey]; stillExists {
-						_, rawFragment, _ := strings.Cut(normalized, "#")
-						newPath := current[newDocIdx].Part
-						if !strings.HasPrefix(normalized, "/") {
-							newPath, err = relativePart(base, current[newDocIdx].Part)
-							if err != nil {
-								return false, err
-							}
-						}
-						entry.Target = newPath + "#" + rawFragment
-						changed = true
-						entries = append(entries, entry)
-						continue
-					}
-				}
-				changed = true
-				continue
-			}
-		}
-		entries = append(entries, entry)
-	}
-	if !changed {
-		return false, nil
-	}
-	if len(entries) == 0 {
-		value.Outline = nil
-	} else {
-		value.Outline.Entries = entries
-	}
-	return true, nil
 }
 
 // moveStoryPage 在独立候选中迁移故事引用并同步文档目录，跨文档同名故事保持独立身份
@@ -3287,45 +3391,6 @@ func (p *Package) transferPageStories(previous *Package, r *Reader, structures [
 	return changed, nil
 }
 
-// storyTargetNames 保留目标文档中已声明或已用于页面片段的名称，避免意外合并未定义的故事
-// 入参: r 原结构索引, document 目标文档序号, value 目标文档结构
-// 返回: map[string]bool 已用名称, error 片段读取或结构错误
-func storyTargetNames(r *Reader, document int, value *DocumentStructure) (map[string]bool, error) {
-	used := make(map[string]bool)
-	for _, story := range value.Stories {
-		used[story.Name] = true
-	}
-	first := 0
-	for index := 0; index < document; index++ {
-		first += len(r.documents[index].Pages)
-	}
-	graph := createdStoryGraph{reader: r, backend: r.pkg, work: r.limits.MaxXMLNodes, relations: make(map[string][]Relationship), fragments: make(map[string]*StoryFragments)}
-	seen := make(map[string]bool)
-	for index := range r.documents[document].Pages {
-		fragments, err := graph.pageFragments(first + index)
-		if err != nil {
-			return nil, err
-		}
-		if fragments == nil {
-			continue
-		}
-		key := strings.ToLower(fragments.Part)
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		for _, fragment := range fragments.Fragments {
-			if err := graph.step(1); err != nil {
-				return nil, err
-			}
-			if fragment.StoryName != nil {
-				used[*fragment.StoryName] = true
-			}
-		}
-	}
-	return used, nil
-}
-
 // renamePageStories 更新迁移页面中的故事归属，共享片段部件采用独立副本
 // 入参: r 原结构索引, page 迁移页面部件, renames 原故事名与目标独立名称
 // 返回: error 片段、绑定、编码、关联或资源错误
@@ -3387,33 +3452,6 @@ func (p *Package) renamePageStories(r *Reader, page string, renames map[string]s
 		p.commitName(page[:strings.LastIndexByte(page, '/')+1]+"Structure/%d.frag", part)
 	}
 	return nil
-}
-
-// storyFragmentOwners 统计指向同一片段部件的页面，每个页面只计一次
-// 入参: r 原结构索引, part 片段部件
-// 返回: int 页面使用次数, error 关系读取或目标错误
-func storyFragmentOwners(r *Reader, part string) (int, error) {
-	count := 0
-	for _, page := range r.pages {
-		relations, err := r.pkg.relationships(page.Part)
-		if err != nil {
-			return 0, err
-		}
-		for _, relation := range relations {
-			if relation.Type != formatNamespace(r.format)+"/storyfragments" || relation.TargetMode != TargetModeInternal {
-				continue
-			}
-			target, err := resolvePart(page.Part, relation.Target)
-			if err != nil {
-				return 0, err
-			}
-			if strings.EqualFold(target, part) {
-				count++
-				break
-			}
-		}
-	}
-	return count, nil
 }
 
 // step 在扩展引用或解析属性前扣除工作量，并检查取消状态
@@ -3756,42 +3794,4 @@ func (s *documentExtraction) namedTarget(part, name string, scope extractionLink
 		return page, nil
 	}
 	return scope.first, nil
-}
-
-// rewriteExtractMarkup 在词元级MCE作用域过滤下按属性顺序改写XML逻辑值，跳过被忽略或保留扩展子树并保留原编码
-// 入参: data 原始XML, limits 资源上限, ctx 取消Context, filter 可选词元级跳过回调, rewrite 属性改写函数
-// 返回: []byte 独立的原编码结果，失败为nil, error XML、作用域、回调、资源或取消错误
-func rewriteExtractMarkup(data []byte, limits Limits, ctx context.Context, filter func(xml.Token, *xmlElement) (bool, error), rewrite func(*xmlElement, xml.Attr) (string, bool, error)) ([]byte, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if rewrite == nil {
-		return nil, fmt.Errorf("%w: missing extraction markup rewriter", ErrInvalid)
-	}
-	bindingLimit := limits.MaxXMLBindings
-	if bindingLimit == 0 {
-		bindingLimit = DefaultLimits().MaxXMLBindings
-	}
-	bindings := 0
-	var source, snapshot *xmlElement
-	output, _, err := rewriteXMLAttributes(data, limits, ctx, nil, filter, func(node *xmlElement, attribute xml.Attr) (string, bool, error) {
-		if source != node {
-			if len(node.Namespaces) > bindingLimit-bindings {
-				return "", false, fmt.Errorf("%w: extraction markup namespace copy budget", ErrLimit)
-			}
-			bindings += len(node.Namespaces)
-			snapshot = &xmlElement{Name: node.Name, Attr: slices.Clone(node.Attr), Namespaces: maps.Clone(node.Namespaces)}
-			snapshot.namespaceOwner = snapshot
-			source = node
-		}
-		value, changed, err := rewrite(snapshot, attribute)
-		if err != nil {
-			return "", false, err
-		}
-		if err := checkContext(ctx); err != nil {
-			return "", false, err
-		}
-		return value, changed, nil
-	})
-	return output, err
 }
