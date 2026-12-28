@@ -130,7 +130,7 @@ type pageRefTarget struct {
 	rel    string
 }
 
-// encodedGlyphUsage 保存直写编码阶段收集的字形运行模型引用，免去延迟字体子集对Indices的反解析
+// encodedGlyphUsage 保存直写编码阶段收集的字形序列模型引用，免去延迟字体子集对Indices的反解析
 type encodedGlyphUsage struct {
 	fontPart  string
 	faceIndex uint32
@@ -935,7 +935,7 @@ func appendDecimal(dst []byte, value float64) []byte {
 }
 
 // appendFixed6 尝试将(-1000000,1000000)内的有限实数按整数或最多6位小数零分配追加至目标缓冲，并将负零规范为零
-// 入参: dst 目标缓冲, value 有限数值, minFrac 允许6位小数快路的最小绝对值下界
+// 入参: dst 目标缓冲, value 有限数值, minFrac 允许6位小数快路径的最小绝对值下界
 // 返回: []byte 追加后的缓冲, bool 是否命中快速路径
 func appendFixed6(dst []byte, value, minFrac float64) ([]byte, bool) {
 	neg := value < 0
@@ -4403,7 +4403,7 @@ func (p *pageEncoder) prescanBrush(value *Brush, depth int) error {
 	return err
 }
 
-// getStepFn 懒初始化并返回pageEncoder缓存的工作量计费函数，兼容未显式初始化stepFn的结构体构造
+// getStepFn 惰性初始化并返回pageEncoder缓存的工作量计费函数，兼容未显式初始化stepFn的结构体构造
 // 返回: func(int) error 计费回调
 func (p *pageEncoder) getStepFn() func(int) error {
 	if p.stepFn == nil {

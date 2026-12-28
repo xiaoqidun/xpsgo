@@ -3007,7 +3007,7 @@ func requiredICCTags(p *iccProfile) error {
 }
 
 // iccMultiColorSpace 判断ICC的多色分量标识，不把RGB或CMYK误当作自定义色料列表
-// 入参: space 已解析的颜色空间标识
+// 入参: space 已解析的色彩空间标识
 // 返回: bool 是否采用xCLR标识
 func iccMultiColorSpace(space string) bool {
 	return len(space) == 4 && space[1:] == "CLR" && iccColorChannels(space) != 0

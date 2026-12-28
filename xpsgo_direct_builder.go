@@ -1324,7 +1324,7 @@ func (b *DirectPageBuilder) FinishBytes(ctx context.Context) ([]byte, error) {
 	return out, nil
 }
 
-// Close 幂等归还构建器借用的池化编码器与字节缓冲区，建议搭配Defer确保异常退出无泄漏
+// Close 幂等归还构建器借用的池化编码器与字节缓冲区，建议搭配defer确保异常退出无泄漏
 func (b *DirectPageBuilder) Close() {
 	if b == nil || b.closed {
 		return
@@ -1467,7 +1467,7 @@ func (b *DirectPageBuilder) writeDirectCommonAttrs(elemName string, opacity floa
 	return clipElem, clipAllowAbbrev, opacityMaskElem, nil
 }
 
-// writeDirectBrushAttr 按零分配快路写出纯色简写属性或指示改用属性元素
+// writeDirectBrushAttr 按零分配快路径写出纯色简写属性或指示改用属性元素
 // 入参: attrName 属性名, elemName 所属元素名, brush 流式画刷值指针, scope 资源作用域
 // 返回: bool 是否需作为属性元素写出, error 校验或预算错误
 func (b *DirectPageBuilder) writeDirectBrushAttr(attrName, elemName string, brush *DirectBrush, scope *directResourceScope) (bool, error) {

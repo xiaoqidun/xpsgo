@@ -1609,7 +1609,7 @@ func (c *fontCmap) unicodeGlyph(r rune) (uint16, error) {
 
 // unicodeVariationGlyph 按Format 14变体序列子表查询Unicode码点与变体选择符对应的字形编号，支持默认与非默认UVS
 // 入参: r 基础Unicode标量, selector 变体选择符Unicode标量
-// 返回: uint16 命中的字形编号, bool 是否命中Format 14 UVS记录, error 非法标量、未初始化映射或默认回落查表错误
+// 返回: uint16 命中的字形编号, bool 是否命中Format 14 UVS记录, error 非法标量、未初始化映射或默认回退查表错误
 func (c *fontCmap) unicodeVariationGlyph(r, selector rune) (uint16, bool, error) {
 	if !utf8.ValidRune(r) || !utf8.ValidRune(selector) {
 		return 0, false, fmt.Errorf("%w: invalid Unicode variation sequence (%U, %U)", ErrInvalid, r, selector)

@@ -209,8 +209,8 @@ func jxrImageCICP(encoding *jxrgo.ColorEncoding) *imageCICP {
 	}
 }
 
-// jxrImageColorSpace 将JXRGo颜色空间枚举映射为公开图像源色彩空间类别
-// 入参: space JXRGo颜色空间标识
+// jxrImageColorSpace 将JXRGo色彩空间枚举映射为公开图像源色彩空间类别
+// 入参: space JXRGo色彩空间标识
 // 返回: ImageColorSpace 公开图像源色彩空间
 func jxrImageColorSpace(space jxrgo.ColorSpace) ImageColorSpace {
 	switch space {
@@ -684,7 +684,7 @@ func jxrRowCacheBytes(source *jxrImage, mode jxrSampleMode) uint64 {
 	return uint64(width) * (planes*8 + 4) * 2
 }
 
-// jxrImageError 将底层JPEG XR编解码器错误映射到文档引擎分类，优先透传上下文取消及已有引擎哨兵并保留原始错误链
+// jxrImageError 将底层JPEG XR编解码器错误映射到文档引擎分类，优先透传Context取消及已有引擎哨兵并保留原始错误链
 // 入参: err 底层编解码错误
 // 返回: error 文档层错误
 func jxrImageError(err error) error {
@@ -711,6 +711,33 @@ func jxrImageError(err error) error {
 		return err
 	}
 	return fmt.Errorf("%w: JPEG XR: %w", category, err)
+}
+
+// gfxImageError 将底层gfxgo图像编解码与重采样错误映射到文档引擎分类，优先透传Context取消及已有引擎哨兵并保留原始错误链
+// 入参: err 底层编解码或重采样错误
+// 返回: error 文档层错误
+func gfxImageError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrRestricted) {
+		return err
+	}
+	var category error
+	switch {
+	case errors.Is(err, gfxgo.ErrInvalid):
+		category = ErrInvalid
+	case errors.Is(err, gfxgo.ErrUnsupported):
+		category = ErrUnsupported
+	case errors.Is(err, gfxgo.ErrLimit):
+		category = ErrLimit
+	default:
+		return err
+	}
+	return fmt.Errorf("%w: gfxgo: %w", category, err)
 }
 
 // readJXRImageInfoWithWarning 按警告回调零拷贝解析JPEG XR字节切片主图文件头元数据
@@ -1886,7 +1913,7 @@ func areaDownsampleNRGBA(ctx context.Context, src *image.NRGBA, dstW, dstH int, 
 		}
 		resized, err := gfxgo.ResizeImageContext(ctx, src, dstW, dstH, gfxgo.FilterAuto)
 		if err != nil {
-			return nil, err
+			return nil, gfxImageError(err)
 		}
 		return &image.NRGBA{Pix: resized.Pix, Stride: resized.Stride, Rect: resized.Rect}, nil
 	}
@@ -2212,8 +2239,8 @@ func recompressImageLossy(ctx context.Context, media string, data []byte, maxPix
 	return encoded, targetMedia, nil
 }
 
-// getLinearReader 线程安全地按参数键复用或懒创建JXRGo线性读取器
-// 入参: ctx 取消上下文, key 线性读取配置键
+// getLinearReader 线程安全地按参数键复用或惰性创建JXRGo线性读取器
+// 入参: ctx 取消Context, key 线性读取配置键
 // 返回: *jxrgo.LinearReader 只读并发安全的线性读取器, error 构建或取消错误
 func (source *jxrImage) getLinearReader(ctx context.Context, key jxrLinearKey) (*jxrgo.LinearReader, error) {
 	ctx = normalizeContext(ctx)
@@ -2251,8 +2278,8 @@ func (source *jxrImage) getLinearReader(ctx context.Context, key jxrLinearKey) (
 	return reader, nil
 }
 
-// getRGBReader 线程安全地复用或懒创建JXRGo设备域非线性RGB读取器
-// 入参: ctx 取消上下文
+// getRGBReader 线程安全地复用或惰性创建JXRGo设备域非线性RGB读取器
+// 入参: ctx 取消Context
 // 返回: *jxrgo.RGBReader 只读并发安全的设备RGB读取器, error 构建或取消错误
 func (source *jxrImage) getRGBReader(ctx context.Context) (*jxrgo.RGBReader, error) {
 	ctx = normalizeContext(ctx)
@@ -2285,7 +2312,7 @@ func (source *jxrImage) getRGBReader(ctx context.Context) (*jxrgo.RGBReader, err
 }
 
 // sampleRow4 复用对象池行缓冲经指定行读取函数提取单像素三通道与透明度
-// 入参: ctx 取消上下文, read 行读取回调, x, y 像素坐标, components 至少三通道输出缓冲
+// 入参: ctx 取消Context, read 行读取回调, x, y 像素坐标, components 至少三通道输出缓冲
 // 返回: float64 有限且归一化的透明度, error 读取、取消或非有限数值错误
 func (source *jxrImage) sampleRow4(ctx context.Context, read func(context.Context, int, []float64) error, x, y int, components []float64) (float64, error) {
 	ctx = normalizeContext(ctx)
@@ -2321,7 +2348,7 @@ func (source *jxrImage) sampleRow4(ctx context.Context, read func(context.Contex
 }
 
 // sampleLinear 经缓存线性读取器按单行采样YCC或CICP线性scRGB颜色及透明度
-// 入参: ctx 取消上下文, x, y 像素位置, components 至少三通道颜色缓冲区, key 线性读取配置键
+// 入参: ctx 取消Context, x, y 像素位置, components 至少三通道颜色缓冲区, key 线性读取配置键
 // 返回: float64 有限且归一化的透明度, error 取样、取消或数值错误
 func (source *jxrImage) sampleLinear(ctx context.Context, x, y int, components []float64, key jxrLinearKey) (float64, error) {
 	reader, err := source.getLinearReader(ctx, key)
@@ -2332,7 +2359,7 @@ func (source *jxrImage) sampleLinear(ctx context.Context, x, y int, components [
 }
 
 // sampleRGB 经缓存设备RGB读取器按单行采样YCC解码后的非线性设备RGB颜色及透明度
-// 入参: ctx 取消上下文, x, y 像素位置, components 至少三通道颜色缓冲区
+// 入参: ctx 取消Context, x, y 像素位置, components 至少三通道颜色缓冲区
 // 返回: float64 有限且归一化的透明度, error 取样、取消或数值错误
 func (source *jxrImage) sampleRGB(ctx context.Context, x, y int, components []float64) (float64, error) {
 	reader, err := source.getRGBReader(ctx)
@@ -2343,7 +2370,7 @@ func (source *jxrImage) sampleRGB(ctx context.Context, x, y int, components []fl
 }
 
 // readRow4 经四分量行读取器批量读取整行颜色与透明度并原地校验有限性及钳位透明度
-// 入参: ctx 取消上下文, read 行读取回调, y 图像行坐标, buf 可复用行缓冲
+// 入参: ctx 取消Context, read 行读取回调, y 图像行坐标, buf 可复用行缓冲
 // 返回: error 行读取、取消或非有限数值错误
 func (source *jxrImage) readRow4(ctx context.Context, read func(context.Context, int, []float64) error, y int, buf *jxrRowBuffer) error {
 	ctx = normalizeContext(ctx)
@@ -2375,7 +2402,7 @@ func (source *jxrImage) readRow4(ctx context.Context, read func(context.Context,
 }
 
 // sample 忠实读取源空间原生分量并展开预乘，子采样YCC按源相位上采样，不套用ICC或显示颜色转换
-// 入参: ctx 取消上下文, x, y 像素位置, components 颜色分量缓冲区
+// 入参: ctx 取消Context, x, y 像素位置, components 颜色分量缓冲区
 // 返回: float64 有限且归一化的透明度, error 取样、取消或数值错误
 func (source *jxrImage) sample(ctx context.Context, x, y int, components []float64) (float64, error) {
 	if err := checkContext(ctx); err != nil {
@@ -2483,7 +2510,7 @@ func (source *jxrImage) sample(ctx context.Context, x, y int, components []float
 }
 
 // readRow 批量读取整行原生分量并执行非预乘展开与十六位舍入，结果与逐像素sample一致
-// 入参: ctx 取消上下文, y 图像行坐标, buf 调用方独占的可复用行缓冲
+// 入参: ctx 取消Context, y 图像行坐标, buf 调用方独占的可复用行缓冲
 // 返回: error 行读取、取消或非有限颜色及透明度错误
 func (source *jxrImage) readRow(ctx context.Context, y int, buf *jxrRowBuffer) error {
 	if err := checkContext(ctx); err != nil {
@@ -2650,7 +2677,7 @@ func (source *jxrImage) readRow(ctx context.Context, y int, buf *jxrRowBuffer) e
 }
 
 // sample 优先从两行滑动缓存返回整行批量读取的结果，支持原生、设备域RGB及线性scRGB三种模式
-// 入参: ctx 取消上下文, source 只读JPEG XR视图, x, y 像素坐标, components 输出颜色分量缓冲区, mode 采样模式, key 线性读取配置键
+// 入参: ctx 取消Context, source 只读JPEG XR视图, x, y 像素坐标, components 输出颜色分量缓冲区, mode 采样模式, key 线性读取配置键
 // 返回: float64 有限且归一化的透明度, error 取样、取消或数值错误
 func (cache *jxrRowCache) sample(ctx context.Context, source *jxrImage, x, y int, components []float64, mode jxrSampleMode, key jxrLinearKey) (float64, error) {
 	if cache != nil && cache.ctx != nil {

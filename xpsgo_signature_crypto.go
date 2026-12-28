@@ -60,6 +60,7 @@ const (
 	signatureMaxKeyBits = 32768
 )
 
+// SignatureUnknown 等常量表示数字签名验证结果状态枚举
 const (
 	// SignatureUnknown 表示尚未完成数字签名状态判断
 	SignatureUnknown SignatureStatus = iota
@@ -1254,8 +1255,8 @@ func signatureTransformsCacheKey(transforms []SignatureTransform) string {
 	return b.String()
 }
 
-// computePartDigestStateless 计算单个包部件引用在指定上下文与共享配额扣减回调下的实际摘要，支持并发与跨签名共享缓存
-// 入参: ctx 取消上下文, graph 共享签名图与缓存, limits 校验上限, charge 共享工作字节配额扣减回调, reference 已校验包部件引用
+// computePartDigestStateless 计算单个包部件引用在指定Context与共享配额扣减回调下的实际摘要，支持并发与跨签名共享缓存
+// 入参: ctx 取消Context, graph 共享签名图与缓存, limits 校验上限, charge 共享工作字节配额扣减回调, reference 已校验包部件引用
 // 返回: []byte 实际摘要字节, error 读取、算法、变换、预算或取消错误
 func computePartDigestStateless(ctx context.Context, graph *signaturePartGraph, limits Limits, charge func(context.Context, int64) error, reference SignatureReference) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
@@ -2819,7 +2820,7 @@ func (r *Reader) signatureDefinitionParts(ctx context.Context) (map[string]bool,
 }
 
 // charge 原子检查取消并从并发共享配额中扣减工作字节，防止多部件并发校验放大处理预算
-// 入参: ctx 取消上下文, size 待扣减工作字节数
+// 入参: ctx 取消Context, size 待扣减工作字节数
 // 返回: error 取消或配额不足错误
 func (b *signatureWorkBudget) charge(ctx context.Context, size int64) error {
 	if err := checkContext(ctx); err != nil {

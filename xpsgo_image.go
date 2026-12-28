@@ -36,6 +36,7 @@ import (
 	"github.com/xiaoqidun/jxrgo"
 )
 
+// ImageColorUnknown 等常量表示解码图像的源色彩空间类别枚举
 const (
 	// ImageColorUnknown 表示未知图像源色彩空间
 	ImageColorUnknown ImageColorSpace = iota
@@ -233,7 +234,7 @@ type inspectedImageMetadata struct {
 	profileCompressed bool
 }
 
-// rasterMetadata 保存图像分辨率、原生通道数、颜色空间、位深、透明度及颜色提示元数据
+// rasterMetadata 保存图像分辨率、原生通道数、色彩空间、位深、透明度及颜色提示元数据
 type rasterMetadata struct {
 	dpi                Point
 	channels           int
@@ -263,7 +264,7 @@ type pngCompressionSink struct {
 	full   bool
 }
 
-// pngCompressedReader 顺序读取已校验的连续IDAT载荷，不合并分配原压缩数据或吞掉zlib末尾字节
+// pngCompressedReader 顺序读取已校验的连续IDAT载荷，不合并分配原压缩数据或丢弃zlib末尾字节
 type pngCompressedReader struct {
 	data  []byte
 	start int
@@ -304,7 +305,7 @@ func DefaultImageOptions() ImageOptions {
 }
 
 // decodeRasterImageWithWarning 按警告回调检查取消状态并按内容类型解码，忽略JPEG EXIF和TIFF方向标签
-// 入参: ctx 取消上下文, data 图像字节, media 声明内容类型, maxPixels 剩余RGBA64容量, maxBytes 图像字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
+// 入参: ctx 取消Context, data 图像字节, media 声明内容类型, maxPixels 剩余RGBA64容量, maxBytes 图像字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: *rasterImage 原生图像, error 数据、能力、资源或取消错误
 func decodeRasterImageWithWarning(ctx context.Context, data []byte, media string, maxPixels, maxBytes uint64, part string, warning func(Diagnostic)) (*rasterImage, error) {
 	if err := checkContext(ctx); err != nil {
@@ -371,15 +372,19 @@ func decodeRasterImageWithWarning(ctx context.Context, data []byte, media string
 			decoded, err = png.Decode(bytes.NewReader(data))
 		}
 	} else {
-		if metadata.jpegProcess == 0xc0 && (metadata.channels == 1 || metadata.channels == 3) && !(metadata.jpegAdobe && metadata.jpegAdobeTransform == 0) {
+		if metadata.jpegProcess == 0xc0 && (metadata.channels == 1 || metadata.channels == 3) {
 			jWorkers, _ := ctx.Value(jxrDecodeWorkersKey{}).(int)
-			if surf, gerr := gfxgo.DecodeJPEGToSurfaceContext(ctx, data, gfxgo.JPEGDecodeOptions{Workers: jWorkers}); gerr == nil {
+			var surf *gfxgo.Surface
+			surf, err = gfxgo.DecodeJPEGToSurfaceContext(ctx, data, gfxgo.JPEGDecodeOptions{Workers: jWorkers})
+			if err == nil {
 				decoded = gfxSurfaceToImage(surf)
+				if decoded == nil {
+					decoded, err = jpeg.Decode(bytes.NewReader(data))
+				}
 			} else if ctxErr := checkContext(ctx); ctxErr != nil {
 				return nil, ctxErr
 			}
-		}
-		if decoded == nil {
+		} else {
 			decoded, err = jpeg.Decode(bytes.NewReader(data))
 		}
 	}
@@ -974,9 +979,14 @@ func decodePNGImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 		if _, err := io.ReadFull(zr, curRow); err != nil {
 			return true, fmt.Errorf("%w: truncated PNG scanline data: %w", ErrInvalid, err)
 		}
-		if err := pngUnfilterRow(filterBuf[0], curRow, prevRow, bpp); err != nil {
-			return true, err
+		if filterBuf[0] > 4 {
+			return true, fmt.Errorf("%w: PNG filter type %d", ErrInvalid, filterBuf[0])
 		}
+		var prevParam []byte
+		if y > 0 {
+			prevParam = prevRow
+		}
+		gfxgo.UnfilterPNGRow(filterBuf[0], curRow, prevParam, bpp)
 		if err := pngUnpackRowToNRGBA64(curRow, rowOut, w, state.colorType, state.rawBitDepth, state.palette, state.trns); err != nil {
 			return true, err
 		}
@@ -1003,69 +1013,6 @@ func decodePNGImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 	}
 	flush()
 	return true, nil
-}
-
-// pngUnfilterRow 按ISO/IEC 15948 9标准算法原地还原单条PNG过滤扫描行
-// 入参: filter 滤镜类型0至4, cur 当前行缓冲, prev 上一行缓冲（首行全零）, bpp 像素字节步长
-// 返回: error 未知滤镜类型错误
-func pngUnfilterRow(filter byte, cur, prev []byte, bpp int) error {
-	switch filter {
-	case 0:
-		return nil
-	case 1:
-		for i := bpp; i < len(cur); i++ {
-			cur[i] += cur[i-bpp]
-		}
-	case 2:
-		for i := range cur {
-			cur[i] += prev[i]
-		}
-	case 3:
-		for i := range cur {
-			a := 0
-			if i >= bpp {
-				a = int(cur[i-bpp])
-			}
-			cur[i] += byte((a + int(prev[i])) >> 1)
-		}
-	case 4:
-		for i := range cur {
-			a, b, c := 0, int(prev[i]), 0
-			if i >= bpp {
-				a, c = int(cur[i-bpp]), int(prev[i-bpp])
-			}
-			cur[i] += byte(pngPaethPredictor(a, b, c))
-		}
-	default:
-		return fmt.Errorf("%w: PNG filter type %d", ErrInvalid, filter)
-	}
-	return nil
-}
-
-// pngPaethPredictor 按ISO/IEC 15948 9.4计算Paeth滤镜预测值
-// 入参: a 左侧字节, b 上方字节, c 左上字节
-// 返回: int Paeth预测值
-func pngPaethPredictor(a, b, c int) int {
-	p := a + b - c
-	pa := p - a
-	if pa < 0 {
-		pa = -pa
-	}
-	pb := p - b
-	if pb < 0 {
-		pb = -pb
-	}
-	pc := p - c
-	if pc < 0 {
-		pc = -pc
-	}
-	if pa <= pb && pa <= pc {
-		return a
-	}
-	if pb <= pc {
-		return b
-	}
-	return c
 }
 
 // pngUnpackRowToNRGBA64 将已解滤的PNG单行原始样本精确解包写入1行16位NRGBA64缓冲，支持全部标准色彩类型、位深、调色板与tRNS透明色键
@@ -1311,7 +1258,7 @@ func imageEmbeddedProfileBytes(source *rasterImage, maxBytes uint64) ([]byte, er
 }
 
 // prepareImageConvertSampler 在源图像的浅拷贝只读视图上构建色彩管理采样器，不修改原ImageResource状态
-// 入参: ctx 取消上下文, r 只读图像资源, cfg 已校验转换选项, maxBytes 内存字节上限
+// 入参: ctx 取消Context, r 只读图像资源, cfg 已校验转换选项, maxBytes 内存字节上限
 // 返回: *imageSampler 线性scRGB输出采样器, error 配置解析、通道不匹配或管线错误
 func prepareImageConvertSampler(ctx context.Context, r *ImageResource, cfg ImageConvertOptions, maxBytes uint64) (*imageSampler, error) {
 	view := *r.source
@@ -1952,9 +1899,9 @@ func exifImageMetadata(data []byte, part string, warning func(Diagnostic)) (Poin
 	return dpi, true, true, nil
 }
 
-// exifImageColor 校验EXIF颜色空间声明，未校准颜色由ICC或像素格式解释
+// exifImageColor 校验EXIF色彩空间声明，未校准颜色由ICC或像素格式解释
 // 入参: data TIFF数据, order 字节序, offset EXIF目录偏移
-// 返回: error EXIF目录或颜色空间标签格式错误
+// 返回: error EXIF目录或色彩空间标签格式错误
 func exifImageColor(data []byte, order binary.ByteOrder, offset uint64) error {
 	if len(data) < 2 || offset < 8 || offset > uint64(len(data))-2 {
 		return fmt.Errorf("%w: EXIF color directory offset", ErrInvalid)
@@ -2354,8 +2301,8 @@ func losslessYCbCrToRGB16(y, cb, cr uint16, mid float64) (uint16, uint16, uint16
 }
 
 // convertLosslessJPEGColor 在全部扫描完成后按源色彩空间原地转换像素分量并定期响应取消
-// 入参: ctx 取消上下文, out 解码目标图像, space 已判定的色彩空间, bits 帧样本精度
-// 返回: error 上下文取消错误
+// 入参: ctx 取消Context, out 解码目标图像, space 已判定的色彩空间, bits 帧样本精度
+// 返回: error Context取消错误
 func convertLosslessJPEGColor(ctx context.Context, out *rasterImage, space losslessJPEGColor, bits uint32) error {
 	mid := float64(uint32(1<<(bits-1)) * 65535 / ((1 << bits) - 1))
 	switch space {
@@ -2401,7 +2348,7 @@ func convertLosslessJPEGColor(ctx context.Context, out *rasterImage, space lossl
 }
 
 // decodeLosslessJPEGImage 解码灰度、RGB、YCbCr、CMYK或YCCK无损JPEG，逐扫描保留原始精度与颜色配置文件并响应取消
-// 入参: ctx 取消上下文, data 完整码流, metadata 图像元数据, maxPixels 剩余像素预算
+// 入参: ctx 取消Context, data 完整码流, metadata 图像元数据, maxPixels 剩余像素预算
 // 返回: *rasterImage 解码图像, error 数据、能力、资源或取消错误
 func decodeLosslessJPEGImage(ctx context.Context, data []byte, metadata rasterMetadata, maxPixels uint64) (*rasterImage, error) {
 	if err := checkContext(ctx); err != nil {
@@ -2578,7 +2525,7 @@ func losslessJPEGEntropyEnd(data []byte, pos int) (int, error) {
 }
 
 // decodeLosslessJPEGScan 校验当前扫描的分量和码表，只更新对应颜色通道
-// 入参: ctx 取消上下文, out 目标图像, frame 帧定义, scan 扫描定义, data 熵编码, huffman 当前码表, restart 重启间隔, covered 已解码分量
+// 入参: ctx 取消Context, out 目标图像, frame 帧定义, scan 扫描定义, data 熵编码, huffman 当前码表, restart 重启间隔, covered 已解码分量
 // 返回: uint8 本次分量标记, error 参数、重复分量、熵编码或取消错误
 func decodeLosslessJPEGScan(ctx context.Context, out *rasterImage, frame, scan, data []byte, huffman [4]losslessHuffman, restart uint16, covered uint8) (uint8, error) {
 	if err := checkContext(ctx); err != nil {

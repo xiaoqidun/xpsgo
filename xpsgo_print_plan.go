@@ -30,6 +30,7 @@ import (
 	"unicode/utf8"
 )
 
+// PrintSimplex 等常量表示打印作业的单双面翻页模式枚举
 const (
 	// PrintSimplex 表示单面打印模式
 	PrintSimplex PrintDuplex = iota
@@ -42,6 +43,7 @@ const (
 // printWatermarkTextLimit 为Print Schema公共字符串参数允许的最大字符数
 const printWatermarkTextLimit = 65535
 
+// PrintWatermarkLayerUnknown 等常量表示打印水印的叠放层级枚举
 const (
 	// PrintWatermarkLayerUnknown 表示未指定水印叠放层级
 	PrintWatermarkLayerUnknown PrintWatermarkLayer = iota
@@ -51,6 +53,7 @@ const (
 	PrintWatermarkUnderlay
 )
 
+// PrintSignatureFromTicket 等常量表示打印流程对数字签名的处理策略枚举
 const (
 	// PrintSignatureFromTicket 表示按有效作业打印票据决定签名策略
 	PrintSignatureFromTicket PrintSignaturePolicy = iota
@@ -62,6 +65,7 @@ const (
 	PrintSignatureRequireValid
 )
 
+// PrintStreamPassthrough 等常量表示流式打印规划所需的页面缓存模式枚举
 const (
 	// PrintStreamPassthrough 表示单页纯前向直通输出，无需跨页缓存
 	PrintStreamPassthrough PrintStreamMode = iota
@@ -74,6 +78,7 @@ const (
 // printMicronUnit 定义微米到96DPI固定页坐标单位的换算系数
 const printMicronUnit = 96.0 / 25400
 
+// PrintBindingNone 等常量表示打印装订与印后整理方式枚举
 const (
 	// PrintBindingNone 表示不执行装订
 	PrintBindingNone PrintBinding = iota
@@ -5381,7 +5386,7 @@ func (b *printSideGeometryBudget) remember(node *xmlElement, value *Geometry) {
 	}
 }
 
-// resource 在资源外壳及画刷停止点物化前计费，不扫描或展开其他资源定义
+// resource 在资源外壳及画刷色标物化前计费，不扫描或展开其他资源定义
 // 入参: node 即将解析的资源或绘制节点
 // 返回: error 预算不足或取消错误
 func (b *printSideGeometryBudget) resource(node *xmlElement) error {

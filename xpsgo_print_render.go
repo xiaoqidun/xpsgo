@@ -38,6 +38,7 @@ const (
 	printResourceContent
 )
 
+// PrintColorOriginal 等常量表示打印输出的目标纸面色彩模式枚举
 const (
 	// PrintColorOriginal 表示票据未指定目标纸面颜色模式
 	PrintColorOriginal PrintColorMode = iota
@@ -49,6 +50,7 @@ const (
 	PrintColorMonochrome
 )
 
+// PrintColorManagementNone 等常量定义打印票据色彩管理、源配置、目标模式与混合空间标准关键字
 const (
 	// PrintColorManagementNone 表示不启用额外色彩管理
 	PrintColorManagementNone = "None"
@@ -1425,14 +1427,16 @@ func (l *printSideXMLLoader) read(part string, dictionary bool) (*xmlElement, er
 	if err != nil {
 		return nil, err
 	}
-	l.nodes -= nodes
+	if !l.unlimitedNodes {
+		l.nodes -= nodes
+	}
 	if !unlimitedBytes {
 		l.totalBytes -= int64(size)
-	}
-	if dictionary {
-		l.resourceBytes -= int64(size)
-	} else {
-		l.pageBytes -= int64(size)
+		if dictionary {
+			l.resourceBytes -= int64(size)
+		} else {
+			l.pageBytes -= int64(size)
+		}
 	}
 	return root, nil
 }
@@ -2731,7 +2735,7 @@ func (c *printColorRuntime) brush(brush *Brush, transform Matrix, aliased bool, 
 	}
 }
 
-// gradient 在已选工作空间逐通道插值，几何与停止点边界沿用共用渐变采样器
+// gradient 在已选工作空间逐通道插值，几何与色标边界沿用共用渐变采样器
 // 入参: brush 渐变画刷, transform 使用位置变换
 // 返回: printNativeSample 高精度渐变, error 颜色、几何或预算错误
 func (c *printColorRuntime) gradient(brush *Brush, transform Matrix) (printNativeSample, error) {

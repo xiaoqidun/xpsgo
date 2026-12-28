@@ -2962,7 +2962,7 @@ func (f *FontResource) GlyphAdvance(glyph uint16) (float64, error) {
 	return float64(advance) / float64(f.UnitsPerEm), nil
 }
 
-// GlyphVerticalAdvance 返回指定字形以em为单位归一化的竖向步进高度，缺vmtx表时回落至OS/2或hhea升降部之和
+// GlyphVerticalAdvance 返回指定字形以em为单位归一化的竖向步进高度，缺vmtx表时回退至OS/2或hhea升降部之和
 // 入参: glyph 字形编号
 // 返回: float64 归一化竖向步进高度，即原始设计步进除以UnitsPerEm, error 空资源、字形越界或无效度量错误
 func (f *FontResource) GlyphVerticalAdvance(glyph uint16) (float64, error) {
@@ -3373,7 +3373,7 @@ func (m *fontMetrics) verticalOrigin(gid uint16, glyphYMax float64) (Point, erro
 	return origin, nil
 }
 
-// verticalAdvance 计算默认竖向步进高度，优先采用vmtx，否则采用非零OS/2排版上下行高度，若OS/2缺失或sTypoAscender与sTypoDescender均为零则回落hhea且不计行间距
+// verticalAdvance 计算默认竖向步进高度，优先采用vmtx，否则采用非零OS/2排版上下行高度，若OS/2缺失或sTypoAscender与sTypoDescender均为零则回退hhea且不计行间距
 // 入参: gid 字形索引
 // 返回: uint16 字体设计单位的步进高度, error 字形范围或负步进高度错误
 func (m *fontMetrics) verticalAdvance(gid uint16) (uint16, error) {

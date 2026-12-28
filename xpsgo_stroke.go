@@ -2274,7 +2274,7 @@ func strokeCurveAffineAxis(a, c, e, x, y, ex, ey float64) (float64, float64) {
 	return value, bound
 }
 
-// fastHypot 在安全浮点范围内直接通过硬件开方计算欧氏范数，仅在超大、极小或零值边界回落math.Hypot
+// fastHypot 在安全浮点范围内直接通过硬件开方计算欧氏范数，仅在超大、极小或零值边界回退math.Hypot
 // 入参: x 第一直角边, y 第二直角边
 // 返回: float64 欧氏范数，NaN与Inf语义与math.Hypot一致
 func fastHypot(x, y float64) float64 {

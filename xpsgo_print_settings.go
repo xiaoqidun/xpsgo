@@ -30,6 +30,7 @@ import (
 	"unicode/utf8"
 )
 
+// PrintSelectionUnknown 等常量表示Print Schema Feature的选项选择模式枚举
 const (
 	// PrintSelectionUnknown 表示未知的Feature选择方式
 	PrintSelectionUnknown PrintSelection = iota
@@ -39,6 +40,7 @@ const (
 	PrintSelectionMany
 )
 
+// PrintScopeUnknown 等常量表示打印票据的作用域层级枚举
 const (
 	// PrintScopeUnknown 表示未知打印票据作用域
 	PrintScopeUnknown PrintScope = iota
@@ -50,6 +52,7 @@ const (
 	PrintScopePage
 )
 
+// printFrameworkNS 等常量定义Print Schema框架、关键字、值类型命名空间及票据内容类型
 const (
 	// printFrameworkNS 定义Print Schema Framework 1.0命名空间
 	printFrameworkNS = "http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework"
@@ -73,6 +76,7 @@ const (
 	printBuilderNS = "http://schemas.xpsgo.dev/printing/keywords"
 )
 
+// PrintSettingUnknown 等常量表示Print Schema框架节点元素类型枚举
 const (
 	// PrintSettingUnknown 表示未知的Print Schema框架元素类型
 	PrintSettingUnknown PrintSettingKind = iota
@@ -94,6 +98,7 @@ const (
 	PrintSettingParameterDef
 )
 
+// PrintConstraintUnknown 等常量表示PrintCapabilities选项约束状态枚举
 const (
 	// PrintConstraintUnknown 表示未声明选项约束状态
 	PrintConstraintUnknown PrintConstraint = iota
@@ -107,6 +112,7 @@ const (
 	PrintConstraintDevice
 )
 
+// printDocumentTicket 等常量表示打印设置XML文档的内部类别枚举
 const (
 	// printDocumentTicket 表示打印票据文档类别
 	printDocumentTicket printDocumentMode = iota
@@ -122,6 +128,7 @@ var printSettingNames = [...]string{"", "Feature", "Option", "ParameterInit", "P
 // printConstraintNames 保存约束枚举对应的关键字名称，Unknown表示未声明
 var printConstraintNames = [...]string{"", "None", "PrintTicketSettings", "AdminSettings", "DeviceSettings"}
 
+// printAllowedOrientations 等变量保存Print Schema各标准特性允许的公共关键字白名单
 var (
 	// printAllowedOrientations 保存允许的页面方向关键字白名单
 	printAllowedOrientations = []string{"Portrait", "Landscape", "ReversePortrait", "ReverseLandscape"}

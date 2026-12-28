@@ -58,7 +58,7 @@ const (
 	StreamColorBilevel
 )
 
-// streamEarlyAutoPieceBytes 定义EarlyContentTypes且未显式分片的Deflate流式图像自动分片字节数以消除尾条挂起
+// streamEarlyAutoPieceBytes 定义EarlyContentTypes且未显式分片的Deflate流式图像自动分片字节数以消除尾条目阻塞
 const streamEarlyAutoPieceBytes = 64 << 10
 
 // precompBufPool 复用无锁预压缩阶段使用的压缩输出缓冲区，降低并发PreparePage堆分配压力
@@ -1729,7 +1729,7 @@ func (w *StreamWriter) AddPNGFromRows(ctx context.Context, options StreamImageRo
 }
 
 // AddTIFFFromRows 通过逐行扫描回调将图像按多Strip编码为Little-Endian Baseline TIFF并写入底层ZIP流
-// 无压缩模式采用恒定单条带内存直接前向流式落盘，压缩模式逐条带压缩并直写流式通道，落盘前失败不毒化写出器
+// 无压缩模式采用恒定单条带内存直接前向流式落盘，压缩模式逐条带压缩并直写流式通道，落盘前失败不标记失效写出器
 // 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、压缩方式、分辨率与ICC配置, readRow 按零基行号填充单行原始像素的回调，16位样本按大端字节序
 // 返回: string 图像部件URI, error 参数、回调、编码、预算、取消或写出错误
 func (w *StreamWriter) AddTIFFFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
@@ -2004,7 +2004,7 @@ func (h *StreamJXRImageWriter) Close(ctx context.Context) error {
 	return nil
 }
 
-// Abort 幂等中止推式JPEG XR图像写入句柄并释放活跃锁；未触碰底层ZIP流时不毒化宿主StreamWriter，已落盘部分数据时标记宿主失败
+// Abort 幂等中止推式JPEG XR图像写入句柄并释放活跃锁；未触碰底层ZIP流时不标记失效宿主StreamWriter，已落盘部分数据时标记宿主失败
 // 返回: error 恒返回nil
 func (h *StreamJXRImageWriter) Abort() error {
 	if h == nil || h.writer == nil {
@@ -2187,7 +2187,7 @@ func (h *StreamPNGImageWriter) Close(ctx context.Context) error {
 	return nil
 }
 
-// Abort 幂等中止推式PNG图像写入句柄并释放活跃锁；未触碰底层ZIP流时不毒化宿主StreamWriter，已落盘部分数据时标记宿主失败
+// Abort 幂等中止推式PNG图像写入句柄并释放活跃锁；未触碰底层ZIP流时不标记失效宿主StreamWriter，已落盘部分数据时标记宿主失败
 // 返回: error 恒返回nil
 func (h *StreamPNGImageWriter) Abort() error {
 	if h == nil || h.writer == nil {
@@ -3350,9 +3350,9 @@ func (w *StreamWriter) recordDeferredFontGlyphsLocked(sourcePart string, root *x
 	walk(root)
 }
 
-// collectPreparedDeferredGIDs 在无锁PreparePage阶段将已知延迟字体的字形引用编译为紧凑GID位图，未登记字体保留待锁内兜底
+// collectPreparedDeferredGIDs 在无锁PreparePage阶段将已知延迟字体的字形引用编译为紧凑GID位图，未登记字体保留待锁内补全
 // 入参: usages 本页所有Glyphs元素的字体与字形引用列表
-// 返回: []preparedFontFaceGIDs 已编译位图列表, []encodedGlyphUsage 尚未在deferredMeta中登记的兜底列表
+// 返回: []preparedFontFaceGIDs 已编译位图列表, []encodedGlyphUsage 尚未在deferredMeta中登记的回退列表
 func (w *StreamWriter) collectPreparedDeferredGIDs(usages []encodedGlyphUsage) ([]preparedFontFaceGIDs, []encodedGlyphUsage) {
 	if len(usages) == 0 {
 		return nil, nil
@@ -4769,7 +4769,7 @@ func (w *StreamWriter) writeRawEntryLocked(ctx context.Context, part string, dat
 	return nil
 }
 
-// writeZIPPayloadLocked 写入单个物理ZIP条目，受控尺寸Deflate条目复用独占FlateWriter走预压缩CreateRaw以消除池竞争与尾条挂起延迟
+// writeZIPPayloadLocked 写入单个物理ZIP条目，受控尺寸Deflate条目复用独占FlateWriter走预压缩CreateRaw以消除池竞争与尾条目阻塞延迟
 // 入参: ctx 取消Context, entryName 物理ZIP条目路径, data 未压缩载荷
 // 返回: error 条目计数、压缩、取消或写出错误
 func (w *StreamWriter) writeZIPPayloadLocked(ctx context.Context, entryName string, data []byte) error {
@@ -4821,7 +4821,7 @@ func (w *StreamWriter) writeZIPPayloadLocked(ctx context.Context, entryName stri
 	return writeZIPBufferEntry(ctx, w.archive, header, data, w.compression, w.optimizer, &w.candidate, w.copyBuf)
 }
 
-// pieceSize 返回流式输出通道使用的物理分片字节数，EarlyContentTypes下无显式分片的Deflate自动启用受控分片以消除尾条挂起
+// pieceSize 返回流式输出通道使用的物理分片字节数，EarlyContentTypes下无显式分片的Deflate自动启用受控分片以消除尾条目阻塞
 // 返回: int64 物理分片字节上限，0表示不分片
 func (s *streamPieceSink) pieceSize() int64 {
 	if s.writer.interleaveBytes > 0 {
@@ -5081,7 +5081,7 @@ func (w *StreamWriter) flushEarlyDiscardsForNextPageLocked(ctx context.Context, 
 	return nil
 }
 
-// failLocked 在已触碰底层ZIP流或持久状态后记录首个失败错误以毒化写出器，防止半残流继续写入
+// failLocked 在已触碰底层ZIP流或持久状态后记录首个失败错误以标记失效写出器，防止半残流继续写入
 // 入参: err 操作返回的错误
 // 返回: error 原样透传的错误
 func (w *StreamWriter) failLocked(err error) error {

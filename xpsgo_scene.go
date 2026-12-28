@@ -239,7 +239,7 @@ type sceneBrushMeta struct {
 	sampleCached sceneSampleCached
 }
 
-// sceneAxisRect 保存轴对齐单矩形区域在采样空间的解析边界，供直填与裁剪快路免掩模使用
+// sceneAxisRect 保存轴对齐单矩形区域在采样空间的解析边界，供直填与裁剪快路径免掩模使用
 type sceneAxisRect struct {
 	xLo   float64
 	xHi   float64
@@ -1642,14 +1642,6 @@ func sceneRegionEdgeCost(region rasterRegion, minY, maxY float64) uint64 {
 		}
 	}
 	return count
-}
-
-// sceneRegionEdgeCostIndexed 借助可选预建Y轴区间索引统计落入当前图块纵范围的非水平边数
-// 入参: region 采样空间区域, idx 可选Y轴区间索引, minY 图块纵范围下界, maxY 图块纵范围上界
-// 返回: uint64 落入当前图块纵范围的边数
-func sceneRegionEdgeCostIndexed(region rasterRegion, idx *rasterRegionYIndex, minY, maxY float64) uint64 {
-	cost, _ := sceneRegionEdgeCostAndSpan(region, idx, minY, maxY)
-	return cost
 }
 
 // sceneRegionEdgeCostAndSpan 单次内联二分同时统计落入图块纵范围的边数并返回可复用的Y索引切片边界

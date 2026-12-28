@@ -3209,7 +3209,7 @@ func xmlNumber(text string) (float64, error) {
 	return value, nil
 }
 
-// xmlNCName 校验XML 1.0第四版NCName，纯ASCII走字节快路，非ASCII走零分配Unicode区间表校验，不执行空白规范化
+// xmlNCName 校验XML 1.0第四版NCName，纯ASCII走字节快路径，非ASCII走零分配Unicode区间表校验，不执行空白规范化
 // 入参: value 待校验名称
 // 返回: bool 是否为合法名称
 func xmlNCName(value string) bool {
@@ -5248,7 +5248,7 @@ func (b *xmlRewriteBuffer) Write(data []byte) (int, error) {
 	return b.Buffer.Write(data)
 }
 
-// Read 为标准库XML解码器提供批量字节读取能力，彻底消除逐字节虚函数调用与上下文检查
+// Read 为标准库XML解码器提供批量字节读取能力，彻底消除逐字节虚函数调用与Context检查
 // 入参: output 接收缓冲
 // 返回: int 已读字节数, error 输入、编码或结束信息
 func (s *xmlTokenInput) Read(output []byte) (int, error) {

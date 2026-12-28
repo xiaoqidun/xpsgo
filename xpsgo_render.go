@@ -136,7 +136,7 @@ type DeviceColorTarget struct {
 
 // DeviceImage 保存目标ICC编码的非预乘十六位分量图像，不实现image.Image
 // 每像素依次存储Channels个设备分量与一个线性alpha，Stride以uint16计，Rect保留设备坐标，全透明像素各项为零
-// Space为四字节ICC颜色空间标识，Profile为目标ICC独立副本，Diagnostics记录打印颜色执行诊断
+// Space为四字节ICC色彩空间标识，Profile为目标ICC独立副本，Diagnostics记录打印颜色执行诊断
 type DeviceImage struct {
 	Pix         []uint16
 	Stride      int
@@ -289,24 +289,6 @@ type boldScratch struct {
 	roundBuf    []Point
 	cancelItems []boldCancelItem
 	cancelKeep  []int8
-}
-
-// boldBoundary 汇总实心梯形的有向边，消除内部共边及水平边的部分重合
-type boldBoundary struct {
-	lines      map[geometryEdge][]boldBoundaryEvent
-	horizontal map[float64][]boldBoundaryEvent
-	edgeX      map[boldEdgeY]float64
-	conflicts  map[boldEdgeY]struct{}
-	count      int
-	limit      int
-}
-
-// boldBoundaryEvent 保存有向区间的排序坐标、几何端点、来源斜边及变化量
-type boldBoundaryEvent struct {
-	value float64
-	point Point
-	delta int
-	line  geometryEdge
 }
 
 // rasterRegion 保存设备空间闭合边集及其独立填充规则
@@ -549,15 +531,6 @@ func validateRenderSurface(bounds image.Rectangle, space renderColorSpace, maxPi
 		return 0, fmt.Errorf("%w: surface pixel budget", ErrLimit)
 	}
 	return int(count), nil
-}
-
-// allocRenderSurface 按已校验尺寸从对象池或堆分配清零的隔离渲染表面
-// 入参: bounds 像素坐标范围, space 合成空间, count 已校验的表面像素总数
-// 返回: *renderSurface 独立透明表面
-func allocRenderSurface(bounds image.Rectangle, space renderColorSpace, count int) *renderSurface {
-	surface := allocRenderSurfaceRaw(bounds, space, count)
-	clear(surface.pixels)
-	return surface
 }
 
 // allocRenderSurfaceRaw 按已校验尺寸从对象池或堆分配未预清零渲染表面，调用方须以resetUniform初始化后再读写
@@ -1493,13 +1466,6 @@ func boldFlatContours(sc *boldScratch, exactPos map[float64]rasterBandPosition, 
 	return contours, nil
 }
 
-// boldCancelEdges 抵消完全重合的反向边，保留绕数及稳定的输出顺序，不焊接近似坐标
-// 入参: edges 有限有向边, charge 工作量及取消检查函数
-// 返回: []geometryEdge 复用原缓冲区的边, error 预算或取消错误
-func boldCancelEdges(edges []geometryEdge, charge func(uint64) error) ([]geometryEdge, error) {
-	return boldCancelEdgesScratch(edges, charge, nil)
-}
-
 // boldCancelEdgesScratch 使用扁平排序与可选工作缓冲抵消完全重合的反向边，消除大哈希表分配与哈希开销
 // 入参: edges 有限有向边, charge 工作量及取消检查函数, sc 可选复用工作缓冲
 // 返回: []geometryEdge 复用原缓冲区的边, error 预算或取消错误
@@ -1619,13 +1585,6 @@ func rasterFillOnes(dst []byte) {
 	for offset := 0; offset < len(dst); offset += len(rasterFullMaskRow) {
 		copy(dst[offset:], rasterFullMaskRow[:])
 	}
-}
-
-// rasterRegionsCoverageBudget 按调用方预算与整数溢出防线执行区域扫描，允许显式提高像素和边数上限
-// 入参: regions 非空独立区域列表, bounds 输出像素范围, aliased 是否禁用抗锯齿, required 所需命中区域数, maxPixels 最大像素预算, maxEdges 最大边数预算, maxWork 最大扫描工作量, dst 可选复用输出掩模, scratch 可选复用工作区
-// 返回: *image.Alpha 覆盖率图像, error 参数、闭合性或资源限制错误，失败时不返回部分图像
-func rasterRegionsCoverageBudget(regions []rasterRegion, bounds image.Rectangle, aliased bool, required int, maxPixels uint64, maxEdges int, maxWork uint64, dst *image.Alpha, scratch *rasterScratch) (*image.Alpha, error) {
-	return rasterRegionsCoverageBudgetIndexed(regions, nil, nil, bounds, aliased, required, maxPixels, maxEdges, maxWork, dst, scratch)
 }
 
 // rasterRegionIndexBounds 以内联无闭包二分查找计算Y轴排序索引在半开区间[minY,maxY)上的候选边范围
@@ -3380,9 +3339,7 @@ func (o RenderOptions) settings(ctx context.Context) (sceneRenderOptions, Matrix
 	default:
 		return settings, Matrix{}, fmt.Errorf("%w: render blend color space", ErrInvalid)
 	}
-	if err := o.Limits.apply(&settings); err != nil {
-		return settings, Matrix{}, err
-	}
+	o.Limits.apply(&settings)
 	bg := o.Background
 	if bg == nil {
 		bg = color.White
@@ -3414,8 +3371,7 @@ func (o RenderOptions) settings(ctx context.Context) (sceneRenderOptions, Matrix
 
 // apply 将公开资源上限应用到独立绘制配置，零值保留默认值，有符号负值映射为平台可寻址不限上限
 // 入参: options 内部绘制配置
-// 返回: error 无效资源上限错误
-func (limits RenderLimits) apply(options *sceneRenderOptions) error {
+func (limits RenderLimits) apply(options *sceneRenderOptions) {
 	for _, field := range []struct {
 		value     int
 		to        *int
@@ -3455,7 +3411,6 @@ func (limits RenderLimits) apply(options *sceneRenderOptions) error {
 	if limits.MaxImagePixels != 0 {
 		options.imagePixels = limits.MaxImagePixels
 	}
-	return nil
 }
 
 // printDiagnostic 在单次设备输出中按元素及内容去重有限种颜色政策诊断
@@ -6890,157 +6845,6 @@ func (b *strokeOutlineBuilder) boldOutline(points []Point) error {
 		center = end
 	}
 	return nil
-}
-
-// recordEdgeX 记录斜边在指定纵坐标处的交点横坐标，若同边同纵坐标因近似与精确分支产生差异则统一升级为精确有理数交点
-// 入参: edge 扫描边, pos 扫描带纵坐标, y 浮点纵坐标, x 当前横坐标, exact 精确有理数预算
-// 返回: error 精确计算预算不足错误
-func (b *boldBoundary) recordEdgeX(edge rasterEdge, pos rasterBandPosition, y, x float64, exact *int) error {
-	key := boldEdgeY{line: geometryEdge{edge.start, edge.end}, y: y}
-	prev, ok := b.edgeX[key]
-	if !ok {
-		b.edgeX[key] = x
-		return nil
-	}
-	if prev == x {
-		return nil
-	}
-	if b.conflicts == nil {
-		b.conflicts = make(map[boldEdgeY]struct{})
-	}
-	if _, resolved := b.conflicts[key]; !resolved {
-		exactX, err := rasterBandExactFloat(edge, pos, exact)
-		if err != nil {
-			return err
-		}
-		b.edgeX[key] = boldCanonicalZero(exactX)
-		b.conflicts[key] = struct{}{}
-	}
-	return nil
-}
-
-// add 加入实心梯形边界，沿同一原始直线保留端点事件，避免扫描带引入额外转角
-// 入参: lo 上端纵坐标, hi 下端纵坐标, left 左侧有向原边及交点, right 右侧有向原边及交点
-// 返回: error 中间边数超限错误
-func (b *boldBoundary) add(lo, hi float64, left, right rasterBandEdge) error {
-	if b.count > b.limit-4 {
-		return fmt.Errorf("%w: bold boundary edge budget", ErrLimit)
-	}
-	b.count += 4
-	leftLine := geometryEdge{left.edge.start, left.edge.end}
-	rightLine := geometryEdge{right.edge.start, right.edge.end}
-	b.horizontal[lo] = append(b.horizontal[lo], boldBoundaryEvent{value: left.lo, point: Point{left.lo, lo}, delta: 1, line: leftLine}, boldBoundaryEvent{value: right.lo, point: Point{right.lo, lo}, delta: -1, line: rightLine})
-	b.horizontal[hi] = append(b.horizontal[hi], boldBoundaryEvent{value: left.hi, point: Point{left.hi, hi}, delta: -1, line: leftLine}, boldBoundaryEvent{value: right.hi, point: Point{right.hi, hi}, delta: 1, line: rightLine})
-	b.lines[leftLine] = append(b.lines[leftLine], boldBoundaryEvent{value: lo, point: Point{left.lo, lo}, delta: -1, line: leftLine}, boldBoundaryEvent{value: hi, point: Point{left.hi, hi}, delta: 1, line: leftLine})
-	b.lines[rightLine] = append(b.lines[rightLine], boldBoundaryEvent{value: lo, point: Point{right.lo, lo}, delta: 1, line: rightLine}, boldBoundaryEvent{value: hi, point: Point{right.hi, hi}, delta: -1, line: rightLine})
-	return nil
-}
-
-// contours 将消除内部边后的有向边连接为闭合轮廓，分支按左侧实心区域选取转向
-// 入参: charge 工作量及取消检查函数
-// 返回: [][]Point 闭合轮廓，不重复末尾首点, error 边界、预算或取消错误
-func (b *boldBoundary) contours(charge func(uint64) error) ([][]Point, error) {
-	if len(b.conflicts) != 0 {
-		for line, events := range b.lines {
-			for i := range events {
-				key := boldEdgeY{line: line, y: events[i].value}
-				if _, hit := b.conflicts[key]; hit {
-					events[i].point.X = b.edgeX[key]
-				}
-			}
-		}
-		for y, events := range b.horizontal {
-			for i := range events {
-				key := boldEdgeY{line: events[i].line, y: y}
-				if _, hit := b.conflicts[key]; hit {
-					cx := b.edgeX[key]
-					events[i].value = cx
-					events[i].point.X = cx
-				}
-			}
-		}
-	}
-	outgoing := make(map[Point][]Point)
-	add := func(a, c Point, direction int) {
-		if direction < 0 {
-			a, c = c, a
-		}
-		outgoing[a] = append(outgoing[a], c)
-	}
-	collect := func(events []boldBoundaryEvent) error {
-		if err := charge(uint64(len(events)) * uint64(1+bits.Len(uint(len(events))))); err != nil {
-			return err
-		}
-		slices.SortFunc(events, func(a, c boldBoundaryEvent) int { return cmp.Compare(a.value, c.value) })
-		winding := 0
-		var start Point
-		for i := 0; i < len(events); {
-			value, point, before := events[i].value, events[i].point, winding
-			for i < len(events) && events[i].value == value {
-				winding += events[i].delta
-				i++
-			}
-			if winding != before {
-				if before != 0 {
-					add(start, point, before)
-				}
-				start = point
-			}
-		}
-		if winding != 0 {
-			return fmt.Errorf("%w: open bold boundary interval", ErrInvalid)
-		}
-		return nil
-	}
-	for _, events := range b.lines {
-		if err := collect(events); err != nil {
-			return nil, err
-		}
-	}
-	for _, events := range b.horizontal {
-		if err := collect(events); err != nil {
-			return nil, err
-		}
-	}
-	var contours [][]Point
-	for start, next := range outgoing {
-		for len(next) != 0 {
-			if err := charge(1); err != nil {
-				return nil, err
-			}
-			previous, current := start, next[len(next)-1]
-			outgoing[start] = next[:len(next)-1]
-			points := []Point{start}
-			for current != start {
-				points = append(points, current)
-				candidates := outgoing[current]
-				if err := charge(uint64(len(candidates) + 1)); err != nil {
-					return nil, err
-				}
-				if len(candidates) == 0 {
-					return nil, fmt.Errorf("%w: open bold boundary", ErrInvalid)
-				}
-				chosen, angle := 0, math.Inf(-1)
-				incoming := strokeOutlineDirection(previous, current)
-				for i, candidate := range candidates {
-					direction := strokeOutlineDirection(current, candidate)
-					turn := math.Atan2(incoming.X*direction.Y-incoming.Y*direction.X, incoming.X*direction.X+incoming.Y*direction.Y)
-					if turn > angle {
-						chosen, angle = i, turn
-					}
-				}
-				following := candidates[chosen]
-				candidates[chosen] = candidates[len(candidates)-1]
-				outgoing[current] = candidates[:len(candidates)-1]
-				previous, current = current, following
-			}
-			if len(points) >= 3 {
-				contours = append(contours, points)
-			}
-			next = outgoing[start]
-		}
-	}
-	return contours, nil
 }
 
 // add 包围两个区间的和

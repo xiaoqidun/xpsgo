@@ -20,7 +20,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"image"
 	"image/color"
 	"image/draw"
@@ -68,9 +67,6 @@ const (
 // tiffTargetStripBytes 定义多Strip TIFF写出时单条带的目标未压缩字节数
 const tiffTargetStripBytes = 64 << 10
 
-// pngStreamIDATChunk 定义逐行流式PNG编码器的单个IDAT块目标载荷长度
-const pngStreamIDATChunk = 32 << 10
-
 // ColorCMYK16Model 表示每通道16位无符号CMYK图像的标准颜色转换模型
 var ColorCMYK16Model color.Model = color.ModelFunc(cmyk16Model)
 
@@ -111,7 +107,7 @@ var tiffFaxBlackEncode = buildTIFFFaxEncodeTable([]string{
 // xpsgoPNGEncoder 并发安全共享gfxgo无损PNG编码器池，彻底消除反复分配DEFLATE压缩器
 var xpsgoPNGEncoder = gfxgo.NewPNGEncoder()
 
-// xpsgoZlibWriterPool 池化复用默认级别zlib.Writer，服务iCCP压缩、逐行PNG与TIFF Deflate
+// xpsgoZlibWriterPool 池化复用默认级别zlib.Writer，服务TIFF Deflate压缩
 var xpsgoZlibWriterPool = sync.Pool{
 	New: func() any {
 		return zlib.NewWriter(io.Discard)
@@ -283,18 +279,9 @@ type tiffBitWriter struct {
 	limit int64
 }
 
-// pngIDATWriter 将zlib压缩流分块封装为标准PNG IDAT数据块写入底层输出流
-type pngIDATWriter struct {
-	w   io.Writer
-	buf []byte
-}
-
-// pngRowEncoder 逐行接收原始扫描行并流式写出合规PNG字节流，不缓冲整幅未压缩图像
+// pngRowEncoder 逐行接收原始扫描行并委托gfxgo流式写出合规PNG字节流，不缓冲整幅未压缩图像
 type pngRowEncoder struct {
-	w        io.Writer
-	idat     pngIDATWriter
-	zw       *zlib.Writer
-	pooled   bool
+	stream   *gfxgo.PNGStreamEncoder
 	height   int
 	rowBytes int
 	rows     int
@@ -906,53 +893,37 @@ func encodeGoImagePNG(ctx context.Context, img image.Image, dpix, dpiy float64, 
 	return encodeGoImagePNGLevel(ctx, img, 0, dpix, dpiy, icc, maxBytes)
 }
 
-// encodeGoImagePNGLevel 按指定压缩级别通过gfxgo池化编码器输出标准PNG并注入pHYs与iCCP块
+// encodeGoImagePNGLevel 按指定压缩级别通过gfxgo池化编码器单遍输出标准PNG，并原生写入pHYs与iCCP块
 // 入参: ctx 取消Context, img 源Go图像, level 压缩级别，0使用gfxgo默认级别5, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节, maxBytes 字节上限
 // 返回: []byte PNG字节, error 编码、预算或取消错误
 func encodeGoImagePNGLevel(ctx context.Context, img image.Image, level int, dpix, dpiy float64, icc []byte, maxBytes int64) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	if _, _, err := encodePNGPhysPixels(dpix, dpiy); err != nil {
+	if img == nil {
+		return nil, fmt.Errorf("%w: nil image", ErrInvalid)
+	}
+	if img.Bounds().Empty() {
+		return nil, fmt.Errorf("%w: empty image", ErrInvalid)
+	}
+	px, py, err := encodePNGPhysPixels(dpix, dpiy)
+	if err != nil {
 		return nil, err
 	}
-	if len(icc) != 0 && !goImageIsGray(img) {
-		return encodeGoImagePNGForceColor(ctx, img, level, dpix, dpiy, icc, maxBytes)
-	}
-	var raw bytes.Buffer
-	counted := packageOutput{writer: &raw, context: ctx, limit: maxBytes}
-	if err := gfxgo.EncodePNGContext(ctx, &counted, img, gfxgo.PNGEncodeOptions{
-		CompressionLevel: level,
-		Workers:          1,
-		Encoder:          xpsgoPNGEncoder,
-	}); err != nil {
-		return nil, err
-	}
-	data := raw.Bytes()
 	if dpix == 0 && dpiy == 0 && len(icc) == 0 {
-		return data, nil
+		var raw bytes.Buffer
+		counted := packageOutput{writer: &raw, context: ctx, limit: maxBytes}
+		if err := gfxgo.EncodePNGContext(ctx, &counted, img, gfxgo.PNGEncodeOptions{
+			CompressionLevel: level,
+			Workers:          1,
+			Encoder:          xpsgoPNGEncoder,
+		}); err != nil {
+			return nil, gfxImageError(err)
+		}
+		return raw.Bytes(), nil
 	}
-	if len(data) < 33 {
-		return nil, fmt.Errorf("%w: truncated encoded PNG", ErrInvalid)
-	}
-	ihdrLen := binary.BigEndian.Uint32(data[8:12])
-	insertPos := 8 + 12 + int(ihdrLen)
-	if insertPos > len(data) {
-		return nil, fmt.Errorf("%w: malformed encoded PNG IHDR", ErrInvalid)
-	}
-	var out bytes.Buffer
-	out.Grow(len(data) + len(icc) + 64)
-	outCounted := packageOutput{writer: &out, context: ctx, limit: maxBytes}
-	if _, err := outCounted.Write(data[:insertPos]); err != nil {
-		return nil, err
-	}
-	if err := encodePNGMetaChunks(&outCounted, dpix, dpiy, icc); err != nil {
-		return nil, err
-	}
-	if _, err := outCounted.Write(data[insertPos:]); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
+	forceColor := len(icc) != 0 && !goImageIsGray(img)
+	return encodeGoImagePNGStream(ctx, img, level, px, py, icc, maxBytes, forceColor)
 }
 
 // goImageIsGray 判断源Go图像是否为原生单通道灰度图像类型
@@ -962,70 +933,255 @@ func goImageIsGray(img image.Image) bool {
 	switch img.(type) {
 	case *image.Gray, *image.Gray16:
 		return true
-	default:
+	}
+	model := img.ColorModel()
+	return model == color.GrayModel || model == color.Gray16Model
+}
+
+// validGoImagePix 校验标准Go图像像素切片起始偏移、行跨度与总长度不越界
+// 入参: pix 像素字节切片, off 首像素偏移, stride 行字节跨度, rowBytes 单行有效字节数, height 图像高度
+// 返回: bool 像素缓冲是否合法可安全切片
+func validGoImagePix(pix []byte, off, stride, rowBytes, height int) bool {
+	if off < 0 || rowBytes <= 0 || height <= 0 || stride < rowBytes || off > len(pix) {
 		return false
+	}
+	need := uint64(height-1)*uint64(stride) + uint64(rowBytes)
+	return uint64(len(pix)-off) >= need
+}
+
+// pngStreamColorType 将标准PNG色彩类型字节映射为gfxgo流式编码色彩枚举与通道数
+// 入参: colorType PNG色彩类型（0、2、4或6）
+// 返回: gfxgo.PNGColorType 流式色彩枚举, int 通道数, error 不支持的色彩类型错误
+func pngStreamColorType(colorType uint8) (gfxgo.PNGColorType, int, error) {
+	switch colorType {
+	case 0:
+		return gfxgo.PNGColorGray, 1, nil
+	case 2:
+		return gfxgo.PNGColorRGB, 3, nil
+	case 4:
+		return gfxgo.PNGColorGrayAlpha, 2, nil
+	case 6:
+		return gfxgo.PNGColorRGBA, 4, nil
+	default:
+		return gfxgo.PNGColorAuto, 0, fmt.Errorf("%w: unsupported streaming PNG color type %d", ErrInvalid, colorType)
 	}
 }
 
-// encodeGoImagePNGForceColor 在携带彩色ICC配置时以RGB或RGBA色彩类型编码PNG，防止全灰像素触发灰度降格导致ICC通道不匹配
-// 入参: ctx 取消Context, img 源Go图像, level 压缩级别，0采用默认压缩级别, dpix 水平DPI, dpiy 垂直DPI, icc ICC配置字节, maxBytes 字节上限
+// encodeGoImagePNGStream 通过gfxgo.NewPNGStreamEncoder单遍写出带pHYs、iCCP或强制RGB/RGBA约束的PNG字节
+// 入参: ctx 取消Context, img 源Go图像, level 压缩级别，0使用gfxgo默认级别5, px 水平每米像素数, py 垂直每米像素数, icc 可选ICC配置字节, maxBytes 字节上限, forceColor 是否强制RGB/RGBA色彩类型
 // 返回: []byte PNG字节, error 编码、预算或取消错误
-func encodeGoImagePNGForceColor(ctx context.Context, img image.Image, level int, dpix, dpiy float64, icc []byte, maxBytes int64) ([]byte, error) {
+func encodeGoImagePNGStream(ctx context.Context, img image.Image, level int, px, py uint32, icc []byte, maxBytes int64, forceColor bool) ([]byte, error) {
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
-	opaque := goImageIsOpaque(img)
-	bitDepth := uint8(8)
-	switch img.(type) {
-	case *image.NRGBA64, *image.RGBA64:
-		bitDepth = 16
+	var phys *gfxgo.PNGPhys
+	if px > 0 && py > 0 {
+		phys = &gfxgo.PNGPhys{PixelsPerUnitX: px, PixelsPerUnitY: py, Unit: 1}
 	}
-	colorType := uint8(6)
-	channels := 4
-	if opaque {
-		colorType = 2
-		channels = 3
+	iccpName := ""
+	if len(icc) != 0 {
+		iccpName = "ICC Profile"
+	}
+	opts := gfxgo.PNGStreamOptions{
+		Width:            w,
+		Height:           h,
+		BitDepth:         8,
+		ICCP:             icc,
+		ICCPName:         iccpName,
+		Phys:             phys,
+		CompressionLevel: level,
+		Encoder:          xpsgoPNGEncoder,
 	}
 	var out bytes.Buffer
 	counted := packageOutput{writer: &out, context: ctx, limit: maxBytes}
-	enc, err := newPNGRowEncoderLevel(ctx, &counted, w, h, bitDepth, colorType, level, dpix, dpiy, icc)
-	if err != nil {
-		return nil, err
+	writeDirect := func(ct gfxgo.PNGColorType, bd int, pal []color.NRGBA, writeFn func(*gfxgo.PNGStreamEncoder) error) ([]byte, error) {
+		opts.ColorType = ct
+		opts.BitDepth = bd
+		opts.Palette = pal
+		enc, err := gfxgo.NewPNGStreamEncoder(&counted, opts)
+		if err != nil {
+			return nil, gfxImageError(err)
+		}
+		if err := writeFn(enc); err != nil {
+			_ = enc.Close()
+			return nil, gfxImageError(err)
+		}
+		if err := enc.Close(); err != nil {
+			return nil, gfxImageError(err)
+		}
+		return out.Bytes(), nil
 	}
-	row := make([]byte, w*channels*int(bitDepth/8))
-	for y := range h {
-		sy := bounds.Min.Y + y
-		if bitDepth == 16 {
-			for x := range w {
-				c := imagePixel(img, bounds.Min.X+x, sy)
-				off := x * channels * 2
-				binary.BigEndian.PutUint16(row[off:], c.R)
-				binary.BigEndian.PutUint16(row[off+2:], c.G)
-				binary.BigEndian.PutUint16(row[off+4:], c.B)
-				if channels == 4 {
-					binary.BigEndian.PutUint16(row[off+6:], c.A)
+	switch src := img.(type) {
+	case *image.Gray:
+		off := src.PixOffset(bounds.Min.X, bounds.Min.Y)
+		if !validGoImagePix(src.Pix, off, src.Stride, w, h) {
+			return nil, fmt.Errorf("%w: invalid gray image pixel buffer", ErrInvalid)
+		}
+		if !forceColor {
+			return writeDirect(gfxgo.PNGColorGray, 8, nil, func(enc *gfxgo.PNGStreamEncoder) error {
+				return enc.WritePackedRows(ctx, src.Pix[off:], src.Stride, h)
+			})
+		}
+	case *image.Gray16:
+		off := src.PixOffset(bounds.Min.X, bounds.Min.Y)
+		if !validGoImagePix(src.Pix, off, src.Stride, w*2, h) {
+			return nil, fmt.Errorf("%w: invalid gray16 image pixel buffer", ErrInvalid)
+		}
+		if !forceColor {
+			return writeDirect(gfxgo.PNGColorGray, 16, nil, func(enc *gfxgo.PNGStreamEncoder) error {
+				return enc.WritePackedRows(ctx, src.Pix[off:], src.Stride, h)
+			})
+		}
+	case *image.Paletted:
+		off := src.PixOffset(bounds.Min.X, bounds.Min.Y)
+		if !validGoImagePix(src.Pix, off, src.Stride, w, h) {
+			return nil, fmt.Errorf("%w: invalid paletted image pixel buffer", ErrInvalid)
+		}
+		if !forceColor && len(src.Palette) > 0 && len(src.Palette) <= 256 {
+			pal := make([]color.NRGBA, len(src.Palette))
+			for i, c := range src.Palette {
+				pal[i] = color.NRGBAModel.Convert(c).(color.NRGBA)
+			}
+			return writeDirect(gfxgo.PNGColorIndexed, 8, pal, func(enc *gfxgo.PNGStreamEncoder) error {
+				return enc.WritePackedRows(ctx, src.Pix[off:], src.Stride, h)
+			})
+		}
+	case *image.NRGBA:
+		off := src.PixOffset(bounds.Min.X, bounds.Min.Y)
+		if !validGoImagePix(src.Pix, off, src.Stride, w*4, h) {
+			return nil, fmt.Errorf("%w: invalid NRGBA image pixel buffer", ErrInvalid)
+		}
+		ct := gfxgo.PNGColorRGBA
+		if goImageIsOpaque(src) {
+			ct = gfxgo.PNGColorRGB
+		}
+		return writeDirect(ct, 8, nil, func(enc *gfxgo.PNGStreamEncoder) error {
+			return enc.WriteRGBARows(ctx, src.Pix[off:], src.Stride, h, false)
+		})
+	case *image.RGBA:
+		off := src.PixOffset(bounds.Min.X, bounds.Min.Y)
+		if !validGoImagePix(src.Pix, off, src.Stride, w*4, h) {
+			return nil, fmt.Errorf("%w: invalid RGBA image pixel buffer", ErrInvalid)
+		}
+		ct := gfxgo.PNGColorRGBA
+		if goImageIsOpaque(src) {
+			ct = gfxgo.PNGColorRGB
+		}
+		return writeDirect(ct, 8, nil, func(enc *gfxgo.PNGStreamEncoder) error {
+			return enc.WriteRGBARows(ctx, src.Pix[off:], src.Stride, h, true)
+		})
+	case *image.NRGBA64:
+		off := src.PixOffset(bounds.Min.X, bounds.Min.Y)
+		if !validGoImagePix(src.Pix, off, src.Stride, w*8, h) {
+			return nil, fmt.Errorf("%w: invalid NRGBA64 image pixel buffer", ErrInvalid)
+		}
+		if !goImageIsOpaque(src) {
+			return writeDirect(gfxgo.PNGColorRGBA, 16, nil, func(enc *gfxgo.PNGStreamEncoder) error {
+				return enc.WritePackedRows(ctx, src.Pix[off:], src.Stride, h)
+			})
+		}
+		return writeDirect(gfxgo.PNGColorRGB, 16, nil, func(enc *gfxgo.PNGStreamEncoder) error {
+			row := make([]byte, w*6)
+			for y := range h {
+				srcRow := src.Pix[off+y*src.Stride : off+y*src.Stride+w*8]
+				for x := range w {
+					si, di := x*8, x*6
+					copy(row[di:di+6], srcRow[si:si+6])
+				}
+				if err := enc.WritePackedRows(ctx, row, len(row), 1); err != nil {
+					return err
 				}
 			}
-		} else {
-			for x := range w {
-				c := imagePixel(img, bounds.Min.X+x, sy)
-				off := x * channels
-				row[off] = uint8(c.R >> 8)
-				row[off+1] = uint8(c.G >> 8)
-				row[off+2] = uint8(c.B >> 8)
-				if channels == 4 {
-					row[off+3] = uint8(c.A >> 8)
+			return nil
+		})
+	case *image.RGBA64:
+		off := src.PixOffset(bounds.Min.X, bounds.Min.Y)
+		if !validGoImagePix(src.Pix, off, src.Stride, w*8, h) {
+			return nil, fmt.Errorf("%w: invalid RGBA64 image pixel buffer", ErrInvalid)
+		}
+		ct := gfxgo.PNGColorRGBA
+		channels := 4
+		if goImageIsOpaque(src) {
+			ct = gfxgo.PNGColorRGB
+			channels = 3
+		}
+		return writeDirect(ct, 16, nil, func(enc *gfxgo.PNGStreamEncoder) error {
+			row := make([]byte, w*channels*2)
+			for y := range h {
+				sy := bounds.Min.Y + y
+				for x := range w {
+					c := imagePixel(src, bounds.Min.X+x, sy)
+					di := x * channels * 2
+					binary.BigEndian.PutUint16(row[di:], c.R)
+					binary.BigEndian.PutUint16(row[di+2:], c.G)
+					binary.BigEndian.PutUint16(row[di+4:], c.B)
+					if channels == 4 {
+						binary.BigEndian.PutUint16(row[di+6:], c.A)
+					}
+				}
+				if err := enc.WritePackedRows(ctx, row, len(row), 1); err != nil {
+					return err
 				}
 			}
-		}
-		if err := enc.writeRow(ctx, row); err != nil {
-			_ = enc.close(ctx)
-			return nil, err
+			return nil
+		})
+	}
+	if !forceColor {
+		if model := img.ColorModel(); model == color.GrayModel {
+			return writeDirect(gfxgo.PNGColorGray, 8, nil, func(enc *gfxgo.PNGStreamEncoder) error {
+				row := make([]byte, w)
+				for y := range h {
+					sy := bounds.Min.Y + y
+					for x := range w {
+						row[x] = color.GrayModel.Convert(img.At(bounds.Min.X+x, sy)).(color.Gray).Y
+					}
+					if err := enc.WritePackedRows(ctx, row, len(row), 1); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		} else if model == color.Gray16Model {
+			return writeDirect(gfxgo.PNGColorGray, 16, nil, func(enc *gfxgo.PNGStreamEncoder) error {
+				row := make([]byte, w*2)
+				for y := range h {
+					sy := bounds.Min.Y + y
+					for x := range w {
+						binary.BigEndian.PutUint16(row[x*2:], color.Gray16Model.Convert(img.At(bounds.Min.X+x, sy)).(color.Gray16).Y)
+					}
+					if err := enc.WritePackedRows(ctx, row, len(row), 1); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
 		}
 	}
-	if err := enc.close(ctx); err != nil {
-		return nil, err
+	ct := gfxgo.PNGColorRGBA
+	channels := 4
+	if goImageIsOpaque(img) {
+		ct = gfxgo.PNGColorRGB
+		channels = 3
 	}
-	return out.Bytes(), nil
+	return writeDirect(ct, 8, nil, func(enc *gfxgo.PNGStreamEncoder) error {
+		row := make([]byte, w*channels)
+		for y := range h {
+			sy := bounds.Min.Y + y
+			for x := range w {
+				c := imagePixel(img, bounds.Min.X+x, sy)
+				di := x * channels
+				row[di] = uint8(c.R >> 8)
+				row[di+1] = uint8(c.G >> 8)
+				row[di+2] = uint8(c.B >> 8)
+				if channels == 4 {
+					row[di+3] = uint8(c.A >> 8)
+				}
+			}
+			if err := enc.WritePackedRows(ctx, row, len(row), 1); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // encodePNGPhysPixels 校验并将浮点DPI换算为PNG pHYs块使用的每米像素数
@@ -1050,47 +1206,6 @@ func encodePNGPhysPixels(dpix, dpiy float64) (uint32, uint32, error) {
 	return px, py, nil
 }
 
-// encodePNGMetaChunks 按标准块顺序向输出流写入可选的iCCP色彩配置块与pHYs物理分辨率块
-// 入参: w 输出流, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节
-// 返回: error 压缩、校验或写出错误
-func encodePNGMetaChunks(w io.Writer, dpix, dpiy float64, icc []byte) error {
-	if len(icc) != 0 {
-		var compressed bytes.Buffer
-		zw := acquireZlibWriter(&compressed)
-		if _, err := zw.Write(icc); err != nil {
-			_ = zw.Close()
-			releaseZlibWriter(zw)
-			return err
-		}
-		if err := zw.Close(); err != nil {
-			releaseZlibWriter(zw)
-			return err
-		}
-		releaseZlibWriter(zw)
-		payload := make([]byte, 0, 13+compressed.Len())
-		payload = append(payload, []byte("ICC Profile")...)
-		payload = append(payload, 0, 0)
-		payload = append(payload, compressed.Bytes()...)
-		if err := writePNGChunk(w, "iCCP", payload); err != nil {
-			return err
-		}
-	}
-	if dpix > 0 && dpiy > 0 {
-		px, py, err := encodePNGPhysPixels(dpix, dpiy)
-		if err != nil {
-			return err
-		}
-		var phys [9]byte
-		binary.BigEndian.PutUint32(phys[0:4], px)
-		binary.BigEndian.PutUint32(phys[4:8], py)
-		phys[8] = 1
-		if err := writePNGChunk(w, "pHYs", phys[:]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // newPNGRowEncoder 初始化默认压缩级别的逐行流式PNG编码器并写出PNG文件签名、IHDR及可选iCCP和pHYs块
 // 入参: ctx 取消Context, w 目标输出流, width 图像宽度, height 图像高度, bitDepth 采样位深，支持8或16, colorType PNG色彩类型，支持0、2、4或6, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节
 // 返回: *pngRowEncoder 逐行PNG编码器, error 参数、预算、取消或写出错误
@@ -1098,8 +1213,8 @@ func newPNGRowEncoder(ctx context.Context, w io.Writer, width, height int, bitDe
 	return newPNGRowEncoderLevel(ctx, w, width, height, bitDepth, colorType, 0, dpix, dpiy, icc)
 }
 
-// newPNGRowEncoderLevel 按指定压缩级别初始化逐行流式PNG编码器并写出PNG文件签名、IHDR及可选iCCP和pHYs块
-// 入参: ctx 取消Context, w 目标输出流, width 图像宽度, height 图像高度, bitDepth 采样位深，支持8或16, colorType PNG色彩类型，支持0、2、4或6, level 压缩级别，非正数复用默认池化级别, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节
+// newPNGRowEncoderLevel 按指定压缩级别通过gfxgo流式编码器初始化逐行PNG编码器并写出PNG签名、IHDR及可选iCCP和pHYs块
+// 入参: ctx 取消Context, w 目标输出流, width 图像宽度, height 图像高度, bitDepth 采样位深，支持8或16, colorType PNG色彩类型，支持0、2、4或6, level 压缩级别，非正数使用gfxgo默认级别5, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节
 // 返回: *pngRowEncoder 逐行PNG编码器, error 参数、预算、取消或写出错误
 func newPNGRowEncoderLevel(ctx context.Context, w io.Writer, width, height int, bitDepth, colorType uint8, level int, dpix, dpiy float64, icc []byte) (*pngRowEncoder, error) {
 	if err := checkContext(ctx); err != nil {
@@ -1111,79 +1226,45 @@ func newPNGRowEncoderLevel(ctx context.Context, w io.Writer, width, height int, 
 	if bitDepth != 8 && bitDepth != 16 {
 		return nil, fmt.Errorf("%w: unsupported streaming PNG bit depth %d", ErrInvalid, bitDepth)
 	}
-	var channels int
-	switch colorType {
-	case 0:
-		channels = 1
-	case 2:
-		channels = 3
-	case 4:
-		channels = 2
-	case 6:
-		channels = 4
-	default:
-		return nil, fmt.Errorf("%w: unsupported streaming PNG color type %d", ErrInvalid, colorType)
+	ct, channels, err := pngStreamColorType(colorType)
+	if err != nil {
+		return nil, err
 	}
 	rowBytes64 := int64(width) * int64(channels) * int64(bitDepth/8)
 	if rowBytes64 <= 0 || rowBytes64 > int64(^uint(0)>>1) {
 		return nil, fmt.Errorf("%w: streaming PNG row length overflow", ErrLimit)
 	}
-	if _, _, err := encodePNGPhysPixels(dpix, dpiy); err != nil {
+	px, py, err := encodePNGPhysPixels(dpix, dpiy)
+	if err != nil {
 		return nil, err
 	}
-	if _, err := w.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}); err != nil {
-		return nil, err
+	var phys *gfxgo.PNGPhys
+	if px > 0 && py > 0 {
+		phys = &gfxgo.PNGPhys{PixelsPerUnitX: px, PixelsPerUnitY: py, Unit: 1}
 	}
-	var ihdr [13]byte
-	binary.BigEndian.PutUint32(ihdr[0:4], uint32(width))
-	binary.BigEndian.PutUint32(ihdr[4:8], uint32(height))
-	ihdr[8] = bitDepth
-	ihdr[9] = colorType
-	if err := writePNGChunk(w, "IHDR", ihdr[:]); err != nil {
-		return nil, err
+	iccpName := ""
+	if len(icc) != 0 {
+		iccpName = "ICC Profile"
 	}
-	if err := encodePNGMetaChunks(w, dpix, dpiy, icc); err != nil {
-		return nil, err
+	stream, err := gfxgo.NewPNGStreamEncoder(w, gfxgo.PNGStreamOptions{
+		Width:            width,
+		Height:           height,
+		ColorType:        ct,
+		BitDepth:         int(bitDepth),
+		ICCP:             icc,
+		ICCPName:         iccpName,
+		Phys:             phys,
+		CompressionLevel: level,
+		Encoder:          xpsgoPNGEncoder,
+	})
+	if err != nil {
+		return nil, gfxImageError(err)
 	}
-	enc := &pngRowEncoder{
-		w:        w,
-		idat:     pngIDATWriter{w: w, buf: make([]byte, 0, pngStreamIDATChunk)},
+	return &pngRowEncoder{
+		stream:   stream,
 		height:   height,
 		rowBytes: int(rowBytes64),
-	}
-	if level <= 0 {
-		enc.zw = acquireZlibWriter(&enc.idat)
-		enc.pooled = true
-	} else {
-		zw, err := zlib.NewWriterLevel(&enc.idat, min(level, zlib.BestCompression))
-		if err != nil {
-			return nil, err
-		}
-		enc.zw = zw
-	}
-	return enc, nil
-}
-
-// writePNGChunk 写入带长度、类型标识与CRC32的标准PNG数据块
-// 入参: w 输出流, chunkType 四字节块类型, payload 块载荷
-// 返回: error 写入错误
-func writePNGChunk(w io.Writer, chunkType string, payload []byte) error {
-	var header [8]byte
-	binary.BigEndian.PutUint32(header[0:4], uint32(len(payload)))
-	copy(header[4:8], chunkType)
-	if _, err := w.Write(header[:]); err != nil {
-		return err
-	}
-	if _, err := w.Write(payload); err != nil {
-		return err
-	}
-	sum := crc32.NewIEEE()
-	_, _ = sum.Write(header[4:8])
-	_, _ = sum.Write(payload)
-	var tail [4]byte
-	binary.BigEndian.PutUint32(tail[:], sum.Sum32())
-	_, err := w.Write(tail[:])
-	return err
+	}, nil
 }
 
 // encodeGoImageJPEG 编码标准JPEG并按需写入APP0 JFIF分辨率与APP2 ICC_PROFILE分段
@@ -1230,13 +1311,17 @@ func encodeGoImageJPEG(ctx context.Context, img image.Image, quality int, dpix, 
 		quality = 90
 	}
 	src := img
-	if _, isCMYK := img.(*image.CMYK); isCMYK {
-		bounds := img.Bounds()
+	if cmyk, isCMYK := img.(*image.CMYK); isCMYK {
+		bounds := cmyk.Bounds()
+		off := cmyk.PixOffset(bounds.Min.X, bounds.Min.Y)
+		if !validGoImagePix(cmyk.Pix, off, cmyk.Stride, bounds.Dx()*4, bounds.Dy()) {
+			return nil, fmt.Errorf("%w: invalid CMYK image pixel buffer", ErrInvalid)
+		}
 		rgba := image.NewRGBA(bounds)
-		draw.Draw(rgba, bounds, img, bounds.Min, draw.Src)
+		draw.Draw(rgba, bounds, cmyk, bounds.Min, draw.Src)
 		src = rgba
 	}
-	if len(icc) != 0 && !goImageIsGray(src) {
+	if len(icc) != 0 && src != nil && !goImageIsGray(src) {
 		src = jpegForceRGBImage{src}
 	}
 	var out bytes.Buffer
@@ -1246,7 +1331,7 @@ func encodeGoImageJPEG(ctx context.Context, img image.Image, quality int, dpix, 
 		Workers:       1,
 		ExtraSegments: extraSegments,
 	}); err != nil {
-		return nil, err
+		return nil, gfxImageError(err)
 	}
 	return out.Bytes(), nil
 }
@@ -1530,7 +1615,7 @@ func encodeTIFFStrips(ctx context.Context, spec tiffStripSpec, strips [][]byte, 
 	}
 	pad := cursor & 1
 	ifdOffset := cursor + pad
-	if ifdOffset > math.MaxUint32 {
+	if ifdOffset > math.MaxUint32 || ifdOffset > int64(^uint(0)>>1) {
 		return nil, fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
 	}
 	ifdBytes, err := encodeTIFFIFD(spec, offsets, counts, uint32(ifdOffset))
@@ -1538,7 +1623,7 @@ func encodeTIFFStrips(ctx context.Context, spec tiffStripSpec, strips [][]byte, 
 		return nil, err
 	}
 	total := ifdOffset + int64(len(ifdBytes))
-	if total > maxBytes || total > math.MaxUint32 {
+	if total > maxBytes || total > math.MaxUint32 || total > int64(^uint(0)>>1) {
 		return nil, fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
 	}
 	out := make([]byte, int(total))
@@ -1663,7 +1748,7 @@ func encodeTIFFIFD(spec tiffStripSpec, stripOffsets, stripCounts []uint32, ifdOf
 			total += int64(len(entry.extra) + (len(entry.extra) & 1))
 		}
 	}
-	if int64(ifdOffset)+total > math.MaxUint32 {
+	if int64(ifdOffset)+total > math.MaxUint32 || total > int64(^uint(0)>>1) {
 		return nil, fmt.Errorf("%w: encoded TIFF IFD exceeds offset limit", ErrLimit)
 	}
 	out := make([]byte, int(total))
@@ -3225,26 +3310,6 @@ func (b *StoryFragmentsBuilder) Build() (*StoryFragments, error) {
 	return out, nil
 }
 
-// Write 接收zlib压缩数据并在缓冲达到块上限时封装为标准IDAT块写出
-// 入参: p 压缩数据切片
-// 返回: int 已接收字节数, error 写出错误
-func (w *pngIDATWriter) Write(p []byte) (int, error) {
-	total := len(p)
-	for len(p) > 0 {
-		space := cap(w.buf) - len(w.buf)
-		if space == 0 {
-			if err := w.flush(); err != nil {
-				return total - len(p), err
-			}
-			space = cap(w.buf)
-		}
-		take := min(len(p), space)
-		w.buf = append(w.buf, p[:take]...)
-		p = p[take:]
-	}
-	return total, nil
-}
-
 // ensureDefaults 为零值OutlineBuilder补齐默认语言、目标路径与锚点映射表
 func (b *OutlineBuilder) ensureDefaults() {
 	if b.language == "" {
@@ -3351,18 +3416,7 @@ func (b *GlyphsBuilder) initGlyphs(origin Point, options *GlyphsBuildOptions) (*
 	return glyphs, opts, nil
 }
 
-// flush 将缓冲区中尚未落盘的压缩字节写出为单个IDAT块
-// 返回: error 写出错误
-func (w *pngIDATWriter) flush() error {
-	if len(w.buf) == 0 {
-		return nil
-	}
-	err := writePNGChunk(w.w, "IDAT", w.buf)
-	w.buf = w.buf[:0]
-	return err
-}
-
-// writeRow 写入单条未滤波扫描行并推进流式zlib压缩
+// writeRow 写入单条原始扫描行并推进gfxgo流式自适应滤波与DEFLATE压缩
 // 入参: ctx 取消Context, row 原始扫描行字节，长度必须等于rowBytes
 // 返回: error 行数、长度、取消或写出错误
 func (e *pngRowEncoder) writeRow(ctx context.Context, row []byte) error {
@@ -3378,18 +3432,14 @@ func (e *pngRowEncoder) writeRow(ctx context.Context, row []byte) error {
 	if len(row) != e.rowBytes {
 		return fmt.Errorf("%w: streaming PNG row length mismatch: got %d want %d", ErrInvalid, len(row), e.rowBytes)
 	}
-	var filter [1]byte
-	if _, err := e.zw.Write(filter[:]); err != nil {
-		return err
-	}
-	if _, err := e.zw.Write(row); err != nil {
-		return err
+	if err := e.stream.WritePackedRows(ctx, row, e.rowBytes, 1); err != nil {
+		return gfxImageError(err)
 	}
 	e.rows++
 	return nil
 }
 
-// close 校验已写入行数与高度匹配、刷新尾块IDAT并写出IEND结束块
+// close 校验已写入行数与高度匹配、刷出尾块IDAT与IEND并归还池化资源
 // 入参: ctx 取消Context
 // 返回: error 行数不足、压缩、取消或写出错误
 func (e *pngRowEncoder) close(ctx context.Context) error {
@@ -3397,40 +3447,24 @@ func (e *pngRowEncoder) close(ctx context.Context) error {
 		return nil
 	}
 	e.closed = true
-	zw := e.zw
-	pooled := e.pooled
-	e.zw = nil
-	e.pooled = false
-	release := func() {
-		if pooled {
-			releaseZlibWriter(zw)
-		}
-	}
+	stream := e.stream
+	e.stream = nil
 	if err := checkContext(ctx); err != nil {
-		if zw != nil {
-			_ = zw.Close()
-			release()
+		if stream != nil {
+			_ = stream.Close()
 		}
 		return err
 	}
 	if e.rows != e.height {
-		if zw != nil {
-			_ = zw.Close()
-			release()
+		if stream != nil {
+			_ = stream.Close()
 		}
 		return fmt.Errorf("%w: streaming PNG wrote %d of %d rows", ErrInvalid, e.rows, e.height)
 	}
-	if zw != nil {
-		err := zw.Close()
-		release()
-		if err != nil {
-			return err
-		}
+	if stream != nil {
+		return gfxImageError(stream.Close())
 	}
-	if err := e.idat.flush(); err != nil {
-		return err
-	}
-	return writePNGChunk(e.w, "IEND", nil)
+	return nil
 }
 
 // writeBits 将无符号整数的低length位按MSB优先写入有界字节流

@@ -110,6 +110,7 @@ type readerFontCall struct {
 	source     *fontSource
 	obfuscated bool
 	err        error
+	panicked   bool
 }
 
 // readerFontCache 为Reader提供受RWMutex与singleflight保护的有界字节预算LRU只读字体缓存
@@ -149,9 +150,10 @@ type namedLinkPageEntry struct {
 
 // namedLinkPageCall 协调并发解析同一页面命名锚点的singleflight单次执行状态
 type namedLinkPageCall struct {
-	done  chan struct{}
-	entry *namedLinkPageEntry
-	err   error
+	done     chan struct{}
+	entry    *namedLinkPageEntry
+	err      error
+	panicked bool
 }
 
 // readerLinkCache 为Reader提供受RWMutex与singleflight保护的按页命名锚点并发缓存
@@ -571,7 +573,7 @@ func checkContext(ctx context.Context) error {
 	return nil
 }
 
-// normalizeContext 将nil Context回落为context.Background
+// normalizeContext 将nil Context回退为context.Background
 // 入参: ctx 可选Context
 // 返回: context.Context 非空Context
 func normalizeContext(ctx context.Context) context.Context {
@@ -826,7 +828,7 @@ func (m *mergedContext) Err() error {
 	}
 }
 
-// Value 优先从主Context读取键值，未命中时回落副Context
+// Value 优先从主Context读取键值，未命中时回退副Context
 // 入参: key 查询键
 // 返回: any 对应键值
 func (m *mergedContext) Value(key any) any {
@@ -1070,7 +1072,7 @@ func (r *Reader) releaseMemRead() {
 	}
 }
 
-// readLock 校验阅读器状态并获取读锁，成功返回后调用方须立即通过Defer释放读锁
+// readLock 校验阅读器状态并获取读锁，成功返回后调用方须立即通过defer释放读锁
 // 返回: error 空、已关闭或未初始化错误
 func (r *Reader) readLock() error {
 	if r == nil {
@@ -1196,7 +1198,10 @@ func (r *Reader) loadCachedFontSourceMode(ctx context.Context, part string, inde
 			case <-ctx.Done():
 				return nil, false, ctx.Err()
 			}
-			if existing.err == nil {
+			if existing.panicked {
+				return nil, false, existing.err
+			}
+			if existing.err == nil && existing.source != nil {
 				if maxBytes >= 0 && int64(len(existing.source.face.data)) > maxBytes {
 					return nil, false, wrapPartError(canonical, "", fmt.Errorf("%w: font byte budget", ErrLimit))
 				}
@@ -1220,14 +1225,26 @@ func (r *Reader) loadCachedFontSourceMode(ctx context.Context, part string, inde
 		var loadedSrc *fontSource
 		var loadedObf bool
 		var loadErr error
+		done := false
 		func() {
 			defer func() {
 				cache.mu.Lock()
 				delete(cache.inflight, key)
-				if loadErr == nil && loadedSrc != nil && !cache.closed {
-					cache.storeLocked(partKey, key, loadedSrc, loadedObf)
+				if !done {
+					if loadErr == nil {
+						call.panicked = true
+						call.err = errCacheSingleflightPanicked
+					} else {
+						call.err = loadErr
+					}
+				} else if loadErr == nil && loadedSrc != nil {
+					if !cache.closed {
+						cache.storeLocked(partKey, key, loadedSrc, loadedObf)
+					}
+					call.source, call.obfuscated = loadedSrc, loadedObf
+				} else {
+					call.err = loadErr
 				}
-				call.source, call.obfuscated, call.err = loadedSrc, loadedObf, loadErr
 				close(call.done)
 				cache.mu.Unlock()
 			}()
@@ -1252,6 +1269,7 @@ func (r *Reader) loadCachedFontSourceMode(ctx context.Context, part string, inde
 					loadedSrc.deferCmapWarn = true
 				}
 				loadedObf = cachedData.obfuscated
+				done = true
 				return
 			}
 			if locked {
@@ -1259,6 +1277,7 @@ func (r *Reader) loadCachedFontSourceMode(ctx context.Context, part string, inde
 			} else {
 				loadedSrc, loadedObf, loadErr = r.loadUncachedFontSource(ctx, canonical, index, maxBytes, cache.warning, key.lenient)
 			}
+			done = true
 		}()
 		if loadErr != nil {
 			return nil, false, loadErr

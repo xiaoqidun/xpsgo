@@ -32,6 +32,7 @@ import (
 	"github.com/xiaoqidun/gfxgo"
 )
 
+// tiffFaxVertical 等常量表示CCITT传真二维压缩模式及行结束标记枚举
 const (
 	// tiffFaxVertical 表示CCITT传真二维垂直模式
 	tiffFaxVertical = iota
@@ -360,7 +361,7 @@ func tiffJPEGSampleBufferWithLimit(region image.Rectangle, channels int, maxPixe
 }
 
 // decodeTIFFPackBitsContext 在取消检查下按行解码字节游程，不允许游程跨越行边界
-// 入参: ctx 取消上下文, dst 目标字节, src 条带字节, rowBytes 每行字节数
+// 入参: ctx 取消Context, dst 目标字节, src 条带字节, rowBytes 每行字节数
 // 返回: error 游程、长度或取消错误
 func decodeTIFFPackBitsContext(ctx context.Context, dst, src []byte, rowBytes int) error {
 	if err := checkContext(ctx); err != nil {
@@ -413,7 +414,7 @@ func decodeTIFFPackBitsContext(ctx context.Context, dst, src []byte, rowBytes in
 }
 
 // decodeTIFFLZWContext 在取消检查下解码高位优先的TIFF变长码，按提前扩位规则维护有界字典
-// 入参: ctx 取消上下文, dst 目标字节, src 条带字节
+// 入参: ctx 取消Context, dst 目标字节, src 条带字节
 // 返回: error 码字、字典、长度或取消错误
 func decodeTIFFLZWContext(ctx context.Context, dst, src []byte) error {
 	if err := checkContext(ctx); err != nil {
@@ -500,7 +501,7 @@ func decodeTIFFLZWContext(ctx context.Context, dst, src []byte) error {
 }
 
 // decodeTIFFDeflateContext 在取消检查下按TIFF补充规范解压zlib流，拒绝截断、超长或尾部冗余字节
-// 入参: ctx 取消上下文, dst 目标字节, src 压缩条带或图块字节
+// 入参: ctx 取消Context, dst 目标字节, src 压缩条带或图块字节
 // 返回: error zlib解压、校验、长度或取消错误
 func decodeTIFFDeflateContext(ctx context.Context, dst, src []byte) error {
 	if err := checkContext(ctx); err != nil {
@@ -548,7 +549,7 @@ func decodeTIFFDeflateContext(ctx context.Context, dst, src []byte) error {
 }
 
 // faxStripContext 在取消检查下解码独立的MH、T.4或T.6条带，输出逻辑游程位图后由TIFF解释黑白极性
-// 入参: ctx 取消上下文, dst 限定尺寸的位图, src 编码条带, width 有效列数, compression 压缩标识, fillOrder 编码位顺序, options T.4或T.6选项
+// 入参: ctx 取消Context, dst 限定尺寸的位图, src 编码条带, width 有效列数, compression 压缩标识, fillOrder 编码位顺序, options T.4或T.6选项
 // 返回: error 尺寸、码流、能力、资源或取消错误
 func faxStripContext(ctx context.Context, dst, src []byte, width int, compression, fillOrder, options uint32) error {
 	if err := checkContext(ctx); err != nil {
@@ -1019,7 +1020,7 @@ func readTIFFImageInfoAtWithWarning(ctx context.Context, ra io.ReaderAt, size in
 
 // parseTIFFDecodeSpec 统一校验TIFF目录样本布局、ICC配置、预测器、传真、YCbCr与JPEG参数及全部块偏移，供整图与流式解码共用
 // 当allowJPEG为false且遇到JPEG压缩时返回nil规格与nil错误，提示流式路径平滑回退整图解码
-// 入参: ctx 取消上下文, data 完整TIFF字节, maxPixels 像素容量上限, profileLimit ICC配置字节上限，零采用64MiB, allowJPEG 是否允许JPEG压缩, part 所属图像部件URI, warning 非标准恢复警告回调
+// 入参: ctx 取消Context, data 完整TIFF字节, maxPixels 像素容量上限, profileLimit ICC配置字节上限，零采用64MiB, allowJPEG 是否允许JPEG压缩, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: *tiffDecodeSpec 已校验解码规格, error 结构、能力、资源或取消错误
 func parseTIFFDecodeSpec(ctx context.Context, data []byte, maxPixels, profileLimit uint64, allowJPEG bool, part string, warning func(Diagnostic)) (*tiffDecodeSpec, error) {
 	if err := checkContext(ctx); err != nil {
@@ -1238,8 +1239,8 @@ func parseTIFFDecodeSpec(ctx context.Context, data []byte, maxPixels, profileLim
 	}, nil
 }
 
-// decodeTIFFImageWithWarning 按警告回调解码首个目录的条带或分块图像，保持16位颜色及独立透明度并响应上下文取消
-// 入参: ctx 取消上下文, data 图像字节, maxPixels 剩余像素预算, part 所属图像部件URI, warning 非标准恢复警告回调
+// decodeTIFFImageWithWarning 按警告回调解码首个目录的条带或分块图像，保持16位颜色及独立透明度并响应Context取消
+// 入参: ctx 取消Context, data 图像字节, maxPixels 剩余像素预算, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: *rasterImage 图像与分辨率, error 数据、能力、资源或取消错误
 func decodeTIFFImageWithWarning(ctx context.Context, data []byte, maxPixels uint64, part string, warning func(Diagnostic)) (*rasterImage, error) {
 	if err := checkContext(ctx); err != nil {
@@ -1407,7 +1408,7 @@ func decodeTIFFImageWithWarning(ctx context.Context, data []byte, maxPixels uint
 }
 
 // decodeTIFFBlockPlanes 在取消检查下解压单个条带或图块的全部平面到复用缓冲并记录各平面偏移及解包后位反转标记
-// 入参: ctx 取消上下文, buffer 复用解压缓冲, data 完整TIFF字节, d 目录, layout 存储布局, blockIdx 平面内块号, region 块矩形, compression 压缩标识, fillOrder 位序标识, fax 是否传真压缩, faxOptions 传真选项, reverseScratch 可复用位反转临时缓冲
+// 入参: ctx 取消Context, buffer 复用解压缓冲, data 完整TIFF字节, d 目录, layout 存储布局, blockIdx 平面内块号, region 块矩形, compression 压缩标识, fillOrder 位序标识, fax 是否传真压缩, faxOptions 传真选项, reverseScratch 可复用位反转临时缓冲
 // 返回: [5]int 各平面起始偏移, [5]bool 各平面是否需逐行反转位序, error 解码或取消错误
 func decodeTIFFBlockPlanes(ctx context.Context, buffer, data []byte, d *tiffDirectory, layout tiffLayout, blockIdx int, region image.Rectangle, compression, fillOrder uint32, fax bool, faxOptions uint32, reverseScratch *[]byte) ([5]int, [5]bool, error) {
 	var offsets [5]int
@@ -1438,7 +1439,7 @@ func decodeTIFFBlockPlanes(ctx context.Context, buffer, data []byte, d *tiffDire
 }
 
 // decodeTIFFImageRowsWithWarning 按警告回调增量流式解码非JPEG压缩TIFF并逐行色彩管理输出
-// 入参: ctx 已规范化取消上下文, data 完整TIFF字节, maxPixels 像素容量上限, profileBudget 色彩配置字节上限, stripBudget 显式收紧的解压带内存上限，零表示跟随像素解码预算, cfg 已校验色彩转换选项, part 所属图像部件URI, warning 非标准恢复警告回调, fn 逐行消费回调
+// 入参: ctx 已规范化取消Context, data 完整TIFF字节, maxPixels 像素容量上限, profileBudget 色彩配置字节上限, stripBudget 显式收紧的解压带内存上限，零表示跟随像素解码预算, cfg 已校验色彩转换选项, part 所属图像部件URI, warning 非标准恢复警告回调, fn 逐行消费回调
 // 返回: bool 是否已由流式路径处理, error 解码、色彩、预算、回调或取消错误
 func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, profileBudget, stripBudget uint64, cfg ImageConvertOptions, part string, warning func(Diagnostic), fn func(y int, nrgba []byte) error) (bool, error) {
 	if err := checkContext(ctx); err != nil {
@@ -1733,7 +1734,7 @@ func reverseTIFFBits(row []byte) {
 }
 
 // decodeTIFFBlockPayload 在取消检查下解压非传真TIFF块载荷，1-bit低位优先压缩流同时兼容标准像素位序与libtiff流位反转编码
-// 入参: ctx 取消上下文, dst 目标字节, src 压缩块字节, compression 压缩标识, fillOrder 位序标识, rowBytes 每行字节数, reverseScratch 可复用位反转临时缓冲
+// 入参: ctx 取消Context, dst 目标字节, src 压缩块字节, compression 压缩标识, fillOrder 位序标识, rowBytes 每行字节数, reverseScratch 可复用位反转临时缓冲
 // 返回: bool 解压后像素行是否仍需执行reverseTIFFBits, error 数据、能力或取消错误
 func decodeTIFFBlockPayload(ctx context.Context, dst, src []byte, compression, fillOrder uint32, rowBytes int, reverseScratch *[]byte) (bool, error) {
 	if fillOrder != 2 || compression == 1 {
@@ -1762,7 +1763,7 @@ func decodeTIFFBlockPayload(ctx context.Context, dst, src []byte, compression, f
 }
 
 // decodeTIFFStrip 在取消检查下将条带解压到已限定大小的缓冲区，未压缩条带允许尾部对齐填充，拒绝不足的数据
-// 入参: ctx 取消上下文, dst 目标字节, src 条带字节, compression 压缩标识, rowBytes 每行字节数
+// 入参: ctx 取消Context, dst 目标字节, src 条带字节, compression 压缩标识, rowBytes 每行字节数
 // 返回: error 数据、能力或取消错误
 func decodeTIFFStrip(ctx context.Context, dst, src []byte, compression uint32, rowBytes int) error {
 	switch compression {
@@ -1784,20 +1785,6 @@ func decodeTIFFStrip(ctx context.Context, dst, src []byte, compression uint32, r
 	default:
 		return fmt.Errorf("%w: TIFF compression %d", ErrUnsupported, compression)
 	}
-}
-
-// decodeTIFFPackBits 按行解码字节游程，不允许游程跨越行边界
-// 入参: dst 目标字节, src 条带字节, rowBytes 每行字节数
-// 返回: error 游程或长度错误
-func decodeTIFFPackBits(dst, src []byte, rowBytes int) error {
-	return decodeTIFFPackBitsContext(context.Background(), dst, src, rowBytes)
-}
-
-// decodeTIFFLZW 解码高位优先的TIFF变长码，按提前扩位规则维护有界字典
-// 入参: dst 目标字节, src 条带字节
-// 返回: error 码字、字典或长度错误
-func decodeTIFFLZW(dst, src []byte) error {
-	return decodeTIFFLZWContext(context.Background(), dst, src)
 }
 
 // readTIFFLegacyHeader 读取已规范化码流的基线头，保留码表视图用于跨字段一致性检查
@@ -1977,13 +1964,6 @@ func tiffFaxPaint(row []byte, start, end int, black bool) {
 	}
 }
 
-// faxStrip 解码独立的MH、T.4或T.6条带，输出逻辑游程位图后由TIFF解释黑白极性
-// 入参: dst 限定尺寸的位图, src 编码条带, width 有效列数, compression 压缩标识, fillOrder 编码位顺序, options T.4或T.6选项
-// 返回: error 尺寸、码流、能力或资源错误
-func faxStrip(dst, src []byte, width int, compression, fillOrder, options uint32) error {
-	return faxStripContext(context.Background(), dst, src, width, compression, fillOrder, options)
-}
-
 // acquireTIFFZlibBytesReader 从复用池获取或新建绑定字节切片的zlib解码器
 // 入参: data 压缩输入字节切片
 // 返回: *tiffPooledZlibReader 池化解码包装, error 头部或初始化错误
@@ -2018,13 +1998,6 @@ func releaseTIFFZlibBytesReader(p *tiffPooledZlibReader) {
 		p.src.Reset(nil)
 		tiffZlibReaderPool.Put(p)
 	}
-}
-
-// decodeTIFFDeflate 按TIFF补充规范解压zlib流，拒绝截断、超长或尾部冗余字节
-// 入参: dst 目标字节, src 压缩条带或图块字节
-// 返回: error zlib解压、校验或长度错误
-func decodeTIFFDeflate(dst, src []byte) error {
-	return decodeTIFFDeflateContext(context.Background(), dst, src)
 }
 
 // tiffJPEGBaselineLayout 判断TIFF内嵌JPEG块是否符合gfxgo原生Baseline SIMD解码条件并解析子采样比例与MCU倍率
@@ -2142,15 +2115,8 @@ func tiffJPEGDecodeError(err error) error {
 	return fmt.Errorf("%w: TIFF JPEG decode: %w", ErrInvalid, err)
 }
 
-// tiffJPEGSampleBuffer 为独立JPEG块分配有界原始样本，不提前解释颜色或透明度
-// 入参: region 块存储矩形, channels 包含附加样本的分量数
-// 返回: *rasterImage 块内原始分量, error 布局或容量错误
-func tiffJPEGSampleBuffer(region image.Rectangle, channels int) (*rasterImage, error) {
-	return tiffJPEGSampleBufferWithLimit(region, channels, 0)
-}
-
 // decodeTIFFJPEGPlanes 在取消检查下将顺序DCT扫描拆为独立灰度码流，复用标准库的反量化和IDCT
-// 入参: ctx 取消上下文, out 原始分量缓冲, stream 已规范化的JPEG流
+// 入参: ctx 取消Context, out 原始分量缓冲, stream 已规范化的JPEG流
 // 返回: error 帧、扫描、熵编码、容量或取消错误
 func decodeTIFFJPEGPlanes(ctx context.Context, out *imageComponents, stream tiffJPEGTable) error {
 	if err := checkContext(ctx); err != nil {
@@ -2691,7 +2657,7 @@ func tiffJPEGSlots(data []byte, marker byte) (uint16, uint16, error) {
 }
 
 // decodeTIFFLosslessJPEG 在取消检查下解码压缩7的独立SOF3块，按扫描应用当前码表与预测参数并遵循TIFF颜色顺序
-// 入参: ctx 取消上下文, out 目标图像, stream 已校验并载入共享码表的JPEG流, region 存储矩形, photo TIFF颜色解释
+// 入参: ctx 取消Context, out 目标图像, stream 已校验并载入共享码表的JPEG流, region 存储矩形, photo TIFF颜色解释
 // 返回: error 帧、扫描、熵编码、能力或取消错误
 func decodeTIFFLosslessJPEG(ctx context.Context, out *rasterImage, stream tiffJPEGTable, region image.Rectangle, photo uint32) error {
 	if err := checkContext(ctx); err != nil {
@@ -4554,7 +4520,7 @@ func (d *tiffDirectory) rationalDefaults(tag uint16, expected [][2]uint32) error
 }
 
 // jpegBlock 在取消检查下解码独立JPEG压缩块，按TIFF颜色解释读取原始分量并裁去边界填充
-// 入参: ctx 取消上下文, out 目标图像, data JPEG压缩块, tables 共享码表, previous 前一块的帧参数, region 存储矩形, tiled 是否采用图块组织, photo TIFF颜色标识, bits 样本位数, maxPixels 像素容量上限
+// 入参: ctx 取消Context, out 目标图像, data JPEG压缩块, tables 共享码表, previous 前一块的帧参数, region 存储矩形, tiled 是否采用图块组织, photo TIFF颜色标识, bits 样本位数, maxPixels 像素容量上限
 // 返回: error 码流、布局、颜色能力或取消错误
 func (d *tiffDirectory) jpegBlock(ctx context.Context, out *rasterImage, data []byte, tables tiffJPEGTable, previous *tiffJPEGTable, region image.Rectangle, tiled bool, photo, bits uint32, maxPixels uint64) error {
 	if err := checkContext(ctx); err != nil {
@@ -4763,15 +4729,8 @@ func (d *tiffDirectory) jpegBlock(ctx context.Context, out *rasterImage, data []
 	return nil
 }
 
-// decodeTIFFBaselineJPEGSIMD 优先通过gfxgo SIMD解码TIFF内嵌Baseline JPEG块，遇不支持或错误码流返回false回退标准库
-// 入参: out 目标图像, stream 已规范化的JPEG块, region 存储矩形, tiled 是否采用图块组织, photo TIFF颜色标识
-// 返回: bool 是否已由SIMD路径接管处理, error 布局或MCU对齐错误
-func (d *tiffDirectory) decodeTIFFBaselineJPEGSIMD(out *rasterImage, stream tiffJPEGTable, region image.Rectangle, tiled bool, photo uint32) (bool, error) {
-	return d.decodeTIFFBaselineJPEGSIMDContext(context.Background(), out, stream, region, tiled, photo)
-}
-
 // decodeTIFFBaselineJPEGSIMDContext 在取消检查下优先通过gfxgo SIMD解码TIFF内嵌Baseline JPEG块
-// 入参: ctx 取消上下文, out 目标图像, stream 已规范化的JPEG块, region 存储矩形, tiled 是否采用图块组织, photo TIFF颜色标识
+// 入参: ctx 取消Context, out 目标图像, stream 已规范化的JPEG块, region 存储矩形, tiled 是否采用图块组织, photo TIFF颜色标识
 // 返回: bool 是否已由SIMD路径接管处理, error 布局、MCU对齐或取消错误
 func (d *tiffDirectory) decodeTIFFBaselineJPEGSIMDContext(ctx context.Context, out *rasterImage, stream tiffJPEGTable, region image.Rectangle, tiled bool, photo uint32) (bool, error) {
 	if err := checkContext(ctx); err != nil {
@@ -4798,7 +4757,7 @@ func (d *tiffDirectory) decodeTIFFBaselineJPEGSIMDContext(ctx context.Context, o
 			if ctxErr := checkContext(ctx); ctxErr != nil {
 				return true, ctxErr
 			}
-			return false, nil
+			return true, tiffJPEGDecodeError(err)
 		}
 		defer cmyk.Release()
 		if cmyk.Width != region.Dx() || cmyk.Height != region.Dy() {
@@ -4857,7 +4816,7 @@ func (d *tiffDirectory) decodeTIFFBaselineJPEGSIMDContext(ctx context.Context, o
 		if ctxErr := checkContext(ctx); ctxErr != nil {
 			return true, ctxErr
 		}
-		return false, nil
+		return true, tiffJPEGDecodeError(err)
 	}
 	if !directSingleYCbCr {
 		defer surf.Release()
@@ -4991,7 +4950,7 @@ func (d *tiffDirectory) jpegSubsampling(ratio image.YCbCrSubsampleRatio) error {
 }
 
 // jpegExtraBlock 在取消检查下解码附加样本，完成全部分量后统一应用TIFF透明度解释
-// 入参: ctx 取消上下文, out 目标图像, stream 完整JPEG流, region 存储矩形, tiled 是否采用图块, photo TIFF颜色解释, bits 样本位数, maxPixels 像素容量上限
+// 入参: ctx 取消Context, out 目标图像, stream 完整JPEG流, region 存储矩形, tiled 是否采用图块, photo TIFF颜色解释, bits 样本位数, maxPixels 像素容量上限
 // 返回: error 码流、布局、容量或取消错误
 func (d *tiffDirectory) jpegExtraBlock(ctx context.Context, out *rasterImage, stream tiffJPEGTable, region image.Rectangle, tiled bool, photo, bits uint32, maxPixels uint64) error {
 	if err := checkContext(ctx); err != nil {
@@ -5397,7 +5356,7 @@ func (d *tiffDirectory) legacyLosslessJPEG(width, height, photo, channels, bits 
 }
 
 // losslessBlockDecode 在取消检查下复用两行样本解码TIFF独立块或JPEG分量扫描
-// 入参: ctx 取消上下文, out 目标图像, data 熵编码字节, region 存储矩形, photo TIFF颜色解释, components JPEG目标通道，nil表示TIFF块
+// 入参: ctx 取消Context, out 目标图像, data 熵编码字节, region 存储矩形, photo TIFF颜色解释, components JPEG目标通道，nil表示TIFF块
 // 返回: error 熵编码、样本、资源或取消错误
 func (l *tiffLegacyJPEG) losslessBlockDecode(ctx context.Context, out *rasterImage, data []byte, region image.Rectangle, photo uint32, components []int) error {
 	if err := checkContext(ctx); err != nil {

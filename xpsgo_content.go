@@ -3376,16 +3376,6 @@ func (p *geometryScanner) number() float64 {
 	return v
 }
 
-// digits 消费十进制数字
-// 返回: bool 是否至少消费一位数字
-func (p *geometryScanner) digits() bool {
-	start := p.pos
-	for p.peek() >= '0' && p.peek() <= '9' {
-		p.pos++
-	}
-	return p.pos != start
-}
-
 // edge 添加非退化有向边，分配前检查调用者给定的边数预算
 // 入参: start 设备空间起点, end 设备空间终点
 // 返回: error 边数预算错误

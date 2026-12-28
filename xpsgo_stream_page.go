@@ -2295,7 +2295,7 @@ func (v *streamPageView) close() {
 	v.mu.Unlock()
 }
 
-// lockReader 校验视图状态、获取视图与阅读器读锁并合并检查Context，成功时调用方须立即通过Defer执行清理函数
+// lockReader 校验视图状态、获取视图与阅读器读锁并合并检查Context，成功时调用方须立即通过defer执行清理函数
 // 入参: ctx 取消Context，nil沿用流读取Context
 // 返回: *Reader 有效只读阅读器, context.Context 合并后的Context, func() 释放清理函数, error 关闭或取消错误
 func (v *streamPageView) lockReader(ctx context.Context) (*Reader, context.Context, func(), error) {
@@ -2416,7 +2416,7 @@ func (v *streamReaderView) colorProfile(ctx context.Context, basePart, uri strin
 	return data, nil
 }
 
-// lockReader 校验临时页面视图、获取读锁、合并并检查Context，成功时调用方须立即通过Defer执行清理函数
+// lockReader 校验临时页面视图、获取读锁、合并并检查Context，成功时调用方须立即通过defer执行清理函数
 // 入参: ctx 取消Context，nil沿用流读取Context
 // 返回: *Reader 有效只读阅读器, context.Context 合并后的Context, func() 释放清理函数, error 关闭或取消错误
 func (p *StreamPage) lockReader(ctx context.Context) (*Reader, context.Context, func(), error) {
@@ -5251,7 +5251,7 @@ func (s *StreamPrintSheet) prepareCall(ctx context.Context) (*Reader, context.Co
 	return s.streamReaderView.prepareCall(ctx)
 }
 
-// lockReader 校验临时纸张视图、获取读锁并合并检查Context，成功时调用方须立即通过Defer执行清理函数
+// lockReader 校验临时纸张视图、获取读锁并合并检查Context，成功时调用方须立即通过defer执行清理函数
 // 入参: ctx 取消Context，nil沿用流读取Context
 // 返回: *Reader 有效只读阅读器, context.Context 合并后的Context, func() 释放清理函数, error 关闭或取消错误
 func (s *StreamPrintSheet) lockReader(ctx context.Context) (*Reader, context.Context, func(), error) {

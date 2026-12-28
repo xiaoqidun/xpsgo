@@ -4411,6 +4411,9 @@ func (r *Reader) loadNamedLinkPage(ctx context.Context, pageIndex int) (*namedLi
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
+			if existing.panicked {
+				return nil, existing.err
+			}
 			if existing.err == nil && existing.entry != nil {
 				return existing.entry, nil
 			}
@@ -4430,17 +4433,29 @@ func (r *Reader) loadNamedLinkPage(ctx context.Context, pageIndex int) (*namedLi
 		cache.mu.Unlock()
 		var loaded *namedLinkPageEntry
 		var loadErr error
+		done := false
 		func() {
 			defer func() {
 				cache.mu.Lock()
 				delete(cache.inflight, pageIndex)
-				if loadErr == nil && loaded != nil && !cache.closed {
-					if cache.pages == nil {
-						cache.pages = make(map[int]*namedLinkPageEntry)
+				if !done {
+					if loadErr == nil {
+						call.panicked = true
+						call.err = errCacheSingleflightPanicked
+					} else {
+						call.err = loadErr
 					}
-					cache.pages[pageIndex] = loaded
+				} else if loadErr == nil && loaded != nil {
+					if !cache.closed {
+						if cache.pages == nil {
+							cache.pages = make(map[int]*namedLinkPageEntry)
+						}
+						cache.pages[pageIndex] = loaded
+					}
+					call.entry = loaded
+				} else {
+					call.err = loadErr
 				}
-				call.entry, call.err = loaded, loadErr
 				close(call.done)
 				cache.mu.Unlock()
 			}()
@@ -4479,6 +4494,7 @@ func (r *Reader) loadNamedLinkPage(ctx context.Context, pageIndex int) (*namedLi
 				anchors:    anchors,
 				walkErr:    walkErr,
 			}
+			done = true
 		}()
 		if loadErr != nil {
 			return nil, loadErr

@@ -34,6 +34,7 @@ import (
 	"github.com/xiaoqidun/jxrgo"
 )
 
+// BrushUnknown 等常量表示画刷种类枚举
 const (
 	// BrushUnknown 表示未知画刷种类
 	BrushUnknown BrushKind = iota
@@ -49,6 +50,7 @@ const (
 	BrushVisual
 )
 
+// ColorInterpolationSRGB 等常量表示渐变画刷的颜色插值空间枚举
 const (
 	// ColorInterpolationSRGB 表示在sRGB空间执行线性插值
 	ColorInterpolationSRGB ColorInterpolationMode = iota
@@ -56,6 +58,7 @@ const (
 	ColorInterpolationScRGB
 )
 
+// SpreadPad 等常量表示渐变画刷在范围外的扩展方式枚举
 const (
 	// SpreadPad 表示渐变范围外延伸边缘颜色
 	SpreadPad SpreadMethod = iota
@@ -65,6 +68,7 @@ const (
 	SpreadRepeat
 )
 
+// TileNone 等常量表示图像与视觉画刷的平铺方式枚举
 const (
 	// TileNone 表示不平铺画刷内容
 	TileNone TileMode = iota
@@ -1976,8 +1980,8 @@ func imageRejectClampedLUT(source *rasterImage, input []float64) bool {
 }
 
 // imageRGBToRenderColor 将非预乘RGB分量转换至目标合成空间，并在HDR输出至sRGB时执行BT.2446方法A色调映射
-// 入参: r/g/b 源RGB分量, alpha 透明度, srcSpace 源颜色空间, target 目标合成空间, toneMapPeak HDR峰值亮度，零值不启用色调映射
-// 返回: renderColor 预乘颜色, error 非法数值或颜色空间错误
+// 入参: r/g/b 源RGB分量, alpha 透明度, srcSpace 源色彩空间, target 目标合成空间, toneMapPeak HDR峰值亮度，零值不启用色调映射
+// 返回: renderColor 预乘颜色, error 非法数值或色彩空间错误
 func imageRGBToRenderColor(r, g, b, alpha float64, srcSpace ColorSpace, target renderColorSpace, toneMapPeak float64) (renderColor, error) {
 	if target != renderSRGB && target != renderScRGB {
 		return renderColor{}, fmt.Errorf("%w: compositor color space", ErrUnsupported)
@@ -2842,7 +2846,7 @@ func (s *gradientSampler) sample(point Point) (Color, error) {
 
 // sampleRenderColor 在设备空间零分配求值并直接转换为目标合成空间的预乘颜色
 // 入参: point 与构造时有效设备变换对应的设备采样点, target 目标合成空间
-// 返回: renderColor 预乘颜色, error 非有限输入、计算范围或颜色空间错误
+// 返回: renderColor 预乘颜色, error 非有限输入、计算范围或色彩空间错误
 func (s *gradientSampler) sampleRenderColor(point Point, target renderColorSpace) (renderColor, error) {
 	values, err := s.sampleValues(point)
 	if err != nil {
@@ -4213,8 +4217,8 @@ func (s *imageSampler) pixelColorWithCache(x, y int, jxrCache *jxrRowCache) (ren
 	return imageRGBToRenderColor(components[0], components[1], components[2], alpha, space, s.space, s.toneMapPeak)
 }
 
-// context 返回图像采样器绑定的非空取消上下文
-// 返回: context.Context 取消上下文
+// context 返回图像采样器绑定的非空取消Context
+// 返回: context.Context 取消Context
 func (s *imageSampler) context() context.Context {
 	if s.ctx != nil {
 		return s.ctx
@@ -4723,7 +4727,7 @@ func (r *sceneRenderer) chargeSample(cache *imageSampleCache, count uint64) erro
 	}
 }
 
-// sampleNode 在单个位置完成视觉节点的内部合成，再应用节点裁剪、掩模及透明度，消除逐像素Defer开销
+// sampleNode 在单个位置完成视觉节点的内部合成，再应用节点裁剪、掩模及透明度，消除逐像素defer开销
 // 入参: node 已准备节点, point 基准图块位置, center 映射后的设备像素中心, cache 可选工作Goroutine图像缓存
 // 返回: renderColor 节点隔离颜色, error 带部件位置的绘制错误
 func (r *sceneRenderer) sampleNode(node *sceneNode, point, center Point, cache *imageSampleCache) (renderColor, error) {
@@ -4734,7 +4738,7 @@ func (r *sceneRenderer) sampleNode(node *sceneNode, point, center Point, cache *
 	return result, nil
 }
 
-// sampleNodeCore 无Defer执行单个视觉节点的裁剪、填充与子树隔离合成
+// sampleNodeCore 无defer执行单个视觉节点的裁剪、填充与子树隔离合成
 // 入参: node 已准备节点, point 基准图块位置, center 映射后的设备像素中心, cache 可选工作Goroutine图像缓存
 // 返回: renderColor 节点隔离颜色, error 原始绘制或预算错误
 func (r *sceneRenderer) sampleNodeCore(node *sceneNode, point, center Point, cache *imageSampleCache) (renderColor, error) {

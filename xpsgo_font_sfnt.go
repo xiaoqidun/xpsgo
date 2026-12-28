@@ -124,7 +124,7 @@ type fontOutlineShard struct {
 	bytes int64
 }
 
-// fontOutlineCache 保存单字体源的16分片并发安全有界只读字形轮廓缓存及低GID无锁快路
+// fontOutlineCache 保存单字体源的16分片并发安全有界只读字形轮廓缓存及低GID无锁快路径
 type fontOutlineCache struct {
 	fast   [fontOutlineFastSlots]atomic.Pointer[Geometry]
 	shards [fontOutlineCacheShards]fontOutlineShard
@@ -206,7 +206,7 @@ type fontSource struct {
 	bitmapScale      fontSourceBitmapScale
 }
 
-// fontSourceBitmapScale 保存单个字体访问器独立的EBSC懒加载状态
+// fontSourceBitmapScale 保存单个字体访问器独立的EBSC惰性加载状态
 type fontSourceBitmapScale struct {
 	mutex  sync.Mutex
 	loaded bool
@@ -2078,7 +2078,7 @@ func (c *fontCmap) walkMappingsForGlyph(target uint16, emit func(uint32) bool, u
 	}
 }
 
-// get 从有界轮廓缓存读取只读字形几何指针，低GID优先命中无锁原子快路
+// get 从有界轮廓缓存读取只读字形几何指针，低GID优先命中无锁原子快路径
 // 入参: gid 字形编号
 // 返回: *Geometry 只读几何指针, bool 是否命中
 func (c *fontOutlineCache) get(gid uint16) (*Geometry, bool) {

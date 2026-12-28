@@ -3216,7 +3216,7 @@ func (s *streamMemory) isReclaimable() bool {
 	return s.reclaim && !s.closed
 }
 
-// reclaimRangeProgress 优先释放已落盘前缀再按需增量刷盘释放尾段，不提前吞错也不重复释放同一区间
+// reclaimRangeProgress 优先释放已落盘前缀再按需增量刷盘释放尾段，不提前忽略错误也不重复释放同一区间
 // 入参: start 起始逻辑偏移, end 结束逻辑偏移, allowFlush 是否允许增量刷出待提交输入缓冲
 // 返回: int64 本次实际归还的块字节数, int64 推进后的下一未释放偏移, bool 是否已覆盖整个区间
 func (p *streamPackage) reclaimRangeProgress(start, end int64, allowFlush bool) (int64, int64, bool) {

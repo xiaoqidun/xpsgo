@@ -1730,13 +1730,6 @@ func releasePackageZIPWindow(holder *[]byte) {
 	packageZIPWindowPool.Put(holder)
 }
 
-// validatePackageZIP 校验中央目录、本地头与数据描述符的一致性，拒绝别名偏移及载荷重叠
-// 入参: ctx 取消Context, input 包输入, layout 已解析结束记录, files 标准库索引
-// 返回: []packageZIPLocal 已校验并按位置排列的物理记录, error 字段、范围、尺寸、描述符、取消或输入错误
-func validatePackageZIP(ctx context.Context, input io.ReaderAt, layout packageZIPLayout, files []*zip.File) ([]packageZIPLocal, error) {
-	return validatePackageZIPWithRaw(ctx, input, nil, layout, files)
-}
-
 // validatePackageZIPWithRaw 按中央目录扫描、物理偏移排序与128KB顺序窗口批量预读校验全部ZIP本地头、重叠及数据描述符
 // 入参: ctx 取消Context, input 包输入, rawData 可选只读完整ZIP切片, layout 已解析结束记录, files 标准库索引
 // 返回: []packageZIPLocal 已校验并按物理偏移升序排列的记录, error 字段、范围、尺寸、描述符、取消或输入错误
@@ -1988,55 +1981,6 @@ func validatePackageZIPLocalBytes(raw []byte, boundary, offset int64, file *zip.
 	return packageZIPLocal{file: file, start: offset, data: data, end: data + int64(file.CompressedSize64), localVersion: version, zip64: zip64, cdSizeZIP64: cdSizeZIP64}, nil
 }
 
-// readPackageZIPLocalWithBuf 复用预读缓冲一次读取并校验ZIP本地头，减少逐条目ReadAt与堆分配
-// 入参: input 包输入, boundary 中央目录起点, offset 本地头偏移, file 中央索引, extendedOffset 中央偏移是否使用ZIP64, cdSizeZIP64 中央尺寸是否使用ZIP64, buf 可复用头校验缓冲
-// 返回: packageZIPLocal 物理范围, error 共同字段、ZIP64、边界或输入错误
-func readPackageZIPLocalWithBuf(input io.ReaderAt, boundary, offset int64, file *zip.File, extendedOffset, cdSizeZIP64 bool, buf *[]byte) (packageZIPLocal, error) {
-	if offset < 0 || offset > boundary || boundary-offset < 30 {
-		return packageZIPLocal{}, fmt.Errorf("%w: ZIP structural range", ErrInvalid)
-	}
-	const localPeekBytes = 256
-	peek := int(min(boundary-offset, localPeekBytes))
-	if cap(*buf) < peek {
-		*buf = make([]byte, peek)
-	}
-	raw := (*buf)[:peek]
-	readLen, readErr := input.ReadAt(raw, offset)
-	if readLen < 30 {
-		if readErr == nil {
-			readErr = io.ErrUnexpectedEOF
-		}
-		return packageZIPLocal{}, fmt.Errorf("%w: ZIP structural read: %w", ErrInvalid, readErr)
-	}
-	if readErr != nil && readErr != io.EOF {
-		return packageZIPLocal{}, readErr
-	}
-	if binary.LittleEndian.Uint32(raw[:4]) != packageZIPLocalSignature {
-		return packageZIPLocal{}, fmt.Errorf("%w: ZIP local record signature", ErrInvalid)
-	}
-	nameBytes := int(binary.LittleEndian.Uint16(raw[26:]))
-	extraBytes := int(binary.LittleEndian.Uint16(raw[28:]))
-	if err := validateZIPMetadata(nameBytes, extraBytes, 0); err != nil {
-		return packageZIPLocal{}, err
-	}
-	total := 30 + nameBytes + extraBytes
-	if int64(total) > boundary-offset {
-		return packageZIPLocal{}, fmt.Errorf("%w: ZIP structural range", ErrInvalid)
-	}
-	if total > readLen {
-		if cap(*buf) < total {
-			grown := make([]byte, total)
-			copy(grown, raw[:readLen])
-			*buf = grown
-		}
-		raw = (*buf)[:total]
-		if err := readPackageZIPAt(input, boundary, offset+int64(readLen), raw[readLen:total]); err != nil {
-			return packageZIPLocal{}, err
-		}
-	}
-	return validatePackageZIPLocalBytes(raw[:total], boundary, offset, file, extendedOffset, cdSizeZIP64)
-}
-
 // validZIPExtractVersion 判断ZIP提取版本号是否属于指定压缩方式与ZIP64条件下的合法APPNOTE标准版本集
 // 入参: version 提取版本号, method 压缩方式, requireZIP64 是否要求支持ZIP64扩展
 // 返回: bool 是否属于合法提取版本集
@@ -2185,21 +2129,6 @@ func packageZIP64Values(extra []byte, uncompressed, compressed, offset, disk uin
 		return 0, 0, 0, 0, false, fmt.Errorf("%w: trailing bytes in ZIP64 field", ErrInvalid)
 	}
 	return uncompressed, compressed, offset, disk, present, nil
-}
-
-// packageZIPDescriptorLength 校验描述符并返回实际结构长度，供前向输入与中央目录完整覆盖核对
-// 入参: input 包输入, boundary 下一记录边界, record 当前物理条目
-// 返回: int 描述符字节数, error 字段、边界或输入错误
-func packageZIPDescriptorLength(input io.ReaderAt, boundary int64, record packageZIPLocal) (int, error) {
-	var data [28]byte
-	available := min(int64(len(data)), boundary-record.end)
-	if available <= 0 {
-		return 0, fmt.Errorf("%w: truncated ZIP data descriptor", ErrInvalid)
-	}
-	if err := readPackageZIPAt(input, boundary, record.end, data[:int(available)]); err != nil {
-		return 0, err
-	}
-	return parsePackageZIPDescriptor(data[:int(available)], boundary, record)
 }
 
 // parsePackageZIPDescriptor 对已读入的数据描述符切片执行签名、宽度、CRC、尺寸与歧义后续签名核验
@@ -4473,7 +4402,7 @@ func (p *packageReader) readXMLPart(name string, ctx context.Context) (*xmlEleme
 
 // readXMLPartFlat 优先解析逻辑部件为全标量无指针扁平XML文档并移交池化ZIP读缓冲所有权，遇非快速路径自动回退xmlElement
 // 入参: name 部件URI, ctx 取消Context, limits 本次解析上限
-// 返回: *flatXMLDoc 无指针扁平文档（调用方须Defer归还）, *xmlElement 回退路径根元素（二选一非nil）, error 部件、XML、CRC、预算或取消错误
+// 返回: *flatXMLDoc 无指针扁平文档（调用方须defer归还）, *xmlElement 回退路径根元素（二选一非nil）, error 部件、XML、CRC、预算或取消错误
 func (p *packageReader) readXMLPartFlat(name string, ctx context.Context, limits Limits) (*flatXMLDoc, *xmlElement, error) {
 	_, key, err := p.resolveCanonicalKey(name)
 	if err != nil {
