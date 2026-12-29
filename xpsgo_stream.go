@@ -3007,9 +3007,13 @@ func (p *streamPackage) reconcile(r *Reader) error {
 	if !p.deferred && len(p.entries) != len(r.pkg.files) {
 		return fmt.Errorf("%w: streamed local/central entry count", ErrInvalid)
 	}
+	records, err := r.pkg.validateAllZIPLocals(p.context)
+	if err != nil {
+		return err
+	}
 	position := r.pkg.zipLayout.base
 	buffer := make([]byte, streamBufferBytes)
-	for _, record := range r.pkg.zipRecords {
+	for _, record := range records {
 		if err := checkContext(p.context); err != nil {
 			return err
 		}
@@ -3051,7 +3055,6 @@ func (p *streamPackage) reconcile(r *Reader) error {
 		delete(p.parts, key)
 		if p.pagePkg != nil {
 			delete(p.pagePkg.parts, key)
-			delete(p.pagePkg.names, key)
 		}
 	}
 	return nil
@@ -4235,7 +4238,6 @@ func (p *streamPackage) reconcileStreamDirectoryAttribute(name string, entry *st
 		delete(p.parts, key)
 		if p.pagePkg != nil {
 			delete(p.pagePkg.parts, key)
-			delete(p.pagePkg.names, key)
 		}
 	}
 	if p.ownedMemory != nil && entry != nil && !entry.payloadFreed {
@@ -4489,7 +4491,8 @@ func (p *streamPackage) bindVerifiedZIPFiles() error {
 		if part == nil || part.reclaimed || part.last < 0 || len(part.entries) != part.last+1 {
 			continue
 		}
-		if _, exists := p.pagePkg.parts[key]; !exists {
+		entry, exists := p.pagePkg.parts[key]
+		if !exists {
 			continue
 		}
 		bound := make([]*zip.File, 0, part.last+1)
@@ -4500,7 +4503,16 @@ func (p *streamPackage) bindVerifiedZIPFiles() error {
 			}
 			bound = append(bound, zf)
 		}
-		p.pagePkg.parts[key] = bound
+		entry.single = nil
+		entry.singleRec = -1
+		entry.pieces = nil
+		entry.pieceRecs = nil
+		if len(bound) == 1 {
+			entry.single = bound[0]
+		} else {
+			entry.pieces = bound
+		}
+		p.pagePkg.parts[key] = entry
 	}
 	return nil
 }

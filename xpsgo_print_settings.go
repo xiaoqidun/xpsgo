@@ -4292,7 +4292,7 @@ func (r *Reader) printTicketReference(source string) (*PrintTicket, error) {
 	if err != nil {
 		return nil, &PartError{Part: part, Err: err}
 	}
-	return &PrintTicket{Source: r.pkg.names[strings.ToLower(canonical)], Part: r.pkg.names[strings.ToLower(part)], Scope: scope, ContentType: typeName}, nil
+	return &PrintTicket{Source: r.pkg.parts[strings.ToLower(canonical)].name, Part: r.pkg.parts[strings.ToLower(part)].name, Scope: scope, ContentType: typeName}, nil
 }
 
 // validatePrintTicketLinks 校验输出包中当前方言的票据关联及已识别Microsoft票据的Framework结构
@@ -4307,7 +4307,7 @@ func (r *Reader) validatePrintTicketLinks(ctx context.Context) error {
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
-		source := relationshipSource(r.pkg.names[key])
+		source := relationshipSource(r.pkg.parts[key].name)
 		relations, err := r.pkg.relationships(source)
 		if err != nil {
 			return err

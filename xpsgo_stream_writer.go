@@ -246,6 +246,7 @@ type preparedFontFaceGIDs struct {
 // streamPreparedFont 保存字体许可校验、可选单面提取、去重检查与部件分配后的共享准备结果
 type streamPreparedFont struct {
 	data            []byte
+	faces           []*fontFace
 	media           string
 	pattern         string
 	part            string
@@ -283,6 +284,7 @@ type StreamWriter struct {
 	reservedParts      map[string]bool
 	allocated          map[string]int
 	hashes             map[[32]byte][]streamHashEntry
+	fontInfoCache      map[[32]byte]*parsedFontInfo
 	relations          map[string][]Relationship
 	restrictedFaces    map[fontCacheKey]bool
 	needObfFaces       map[fontCacheKey]bool
@@ -457,10 +459,10 @@ func NewStreamWriter(ctx context.Context, w io.Writer, format Format, options *S
 	return sw, nil
 }
 
-// buildStreamDeferredFont 预解析延迟字体的各面度量、cmap与子集化资格，供AddPage增量收集引用GID
-// 入参: data 独立原始字体字节, part 预分配部件URI, media 内容类型, obfuscate 是否混淆, isCollection 是否为集合, warning 非标准恢复警告回调
+// buildStreamDeferredFont 预解析延迟字体的各面度量、cmap与子集化资格，优先复用已解析fontFace避免重复扫描SFNT表目录
+// 入参: data 独立原始字体字节, parsedFaces 可选已解析字体面切片, part 预分配部件URI, media 内容类型, obfuscate 是否混淆, isCollection 是否为集合, warning 非标准恢复警告回调
 // 返回: *streamDeferredFont 延迟字体状态, error 字体解析错误
-func buildStreamDeferredFont(data []byte, part, media string, obfuscate, isCollection bool, warning func(Diagnostic)) (*streamDeferredFont, error) {
+func buildStreamDeferredFont(data []byte, parsedFaces []*fontFace, part, media string, obfuscate, isCollection bool, warning func(Diagnostic)) (*streamDeferredFont, error) {
 	count := uint32(1)
 	if isCollection {
 		count = binary.BigEndian.Uint32(data[8:12])
@@ -476,9 +478,16 @@ func buildStreamDeferredFont(data []byte, part, media string, obfuscate, isColle
 		subsettable: make(map[uint32]bool, count),
 	}
 	for index := uint32(0); index < count; index++ {
-		face, err := parseFontFace(data, index)
-		if err != nil {
-			return nil, err
+		var face *fontFace
+		if int(index) < len(parsedFaces) && parsedFaces[index] != nil {
+			face = parsedFaces[index]
+			face.data = data
+		} else {
+			var err error
+			face, err = parseFontFace(data, index)
+			if err != nil {
+				return nil, err
+			}
 		}
 		metrics, err := parseFontMetrics(face)
 		if err != nil {
@@ -703,75 +712,51 @@ func collectDeferredFaceGlyphList(wordBits []uint64, glyphSet map[uint16]bool) [
 	return collectDeferredFaceGlyphList(merged, nil)
 }
 
-// validateStreamAddedFontPart 校验经AddPart直接写入的字体封装、全部面OS/2表及嵌入许可
-// 单面字体严格复用validateEmbeddedFontDataWithPolicy立即拦截禁止嵌入与未混淆限制，多面TTC逐面核验结构并放行至少含一合法可用面的集合
-// 入参: ctx 已规范化取消Context, data 原始未混淆字体字节, maxBytes 字节上限, obfuscated 是否以混淆媒体类型写入
+// validateStreamAddedFontPart 单遍校验经AddPart直接写入的字体封装、全部面OS/2表及嵌入许可
+// 单面字体严格拦截禁止嵌入与未混淆限制，多面TTC逐面核验结构并放行至少含一合法可用面的集合
+// 入参: ctx 已规范化取消Context, cache 可选字体结构元数据缓存, data 原始未混淆字体字节, maxBytes 字节上限, obfuscated 是否以混淆媒体类型写入
 // 返回: []uint32 需标RestrictedFont的面索引, []uint32 未混淆时需混淆的面索引, []uint32 禁止嵌入的面索引, error 封装、许可、预算或取消错误
-func validateStreamAddedFontPart(ctx context.Context, data []byte, maxBytes int64, obfuscated bool) ([]uint32, []uint32, []uint32, error) {
-	if err := checkContext(ctx); err != nil {
-		return nil, nil, nil, err
-	}
-	if len(data) == 0 {
-		return nil, nil, nil, fmt.Errorf("%w: empty font data", ErrInvalid)
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, nil, nil, fmt.Errorf("%w: font byte budget", ErrLimit)
-	}
-	firstFace, err := parseFontFace(data, 0)
+func validateStreamAddedFontPart(ctx context.Context, cache *map[[32]byte]*parsedFontInfo, data []byte, maxBytes int64, obfuscated bool) ([]uint32, []uint32, []uint32, error) {
+	digest := sha256.Sum256(data)
+	info, _, err := parseEmbeddedFontInfoWithFaces(ctx, cache, digest, cache != nil, data, maxBytes, 0, false)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if !firstFace.collection {
-		if _, _, err := validateEmbeddedFontDataWithPolicy(ctx, data, maxBytes, obfuscated, 0, false); err != nil {
-			return nil, nil, nil, err
-		}
-		restricted, err := collectRestrictedFontFaces(data)
+	if !info.isCollection {
+		_, restricted, err := validateParsedFontInfo(info, obfuscated, 0, false)
 		return restricted, nil, nil, err
 	}
-	count := binary.BigEndian.Uint32(data[8:12])
 	var restricted []uint32
 	var needObf []uint32
 	var prohibited []uint32
 	usable := 0
-	for index := uint32(0); index < count; index++ {
-		if err := checkContext(ctx); err != nil {
-			return nil, nil, nil, err
+	for index := uint32(0); index < info.faceCount; index++ {
+		fi := info.faces[index]
+		if fi.os2Err != nil {
+			return nil, nil, nil, fi.os2Err
 		}
-		face := firstFace
-		if index != 0 {
-			face, err = parseFontFace(data, index)
-			if err != nil {
-				return nil, nil, nil, err
-			}
-		}
-		os2, err := parseFontOS2Metrics(face)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		if os2 == nil {
+		if !fi.hasOS2 {
 			return nil, nil, nil, fmt.Errorf("%w: producer font needs OS/2", ErrInvalid)
 		}
-		rights, err := fontEmbeddingRights(os2)
-		if err != nil {
-			return nil, nil, nil, err
+		if fi.rightsErr != nil {
+			return nil, nil, nil, fi.rightsErr
 		}
-		if rights&4 != 0 {
+		if fi.rights&4 != 0 {
 			restricted = append(restricted, index)
 		}
-		if rights&2 != 0 || rights&0x200 != 0 && fontFaceHasVectorOutline(face) {
+		if fi.rights&2 != 0 || fi.rights&0x200 != 0 && fi.hasVectorOutline {
 			prohibited = append(prohibited, index)
 			continue
 		}
-		if rights&0x200 != 0 {
-			hasBitmap, err := fontFaceHasBitmapStrike(face)
-			if err != nil {
-				return nil, nil, nil, err
+		if fi.rights&0x200 != 0 {
+			if fi.bitmapErr != nil {
+				return nil, nil, nil, fi.bitmapErr
 			}
-			if !hasBitmap {
+			if !fi.hasBitmapStrike {
 				return nil, nil, nil, fmt.Errorf("%w: bitmap-only font has no embedded bitmap", ErrInvalid)
 			}
 		}
-		if !obfuscated && rights&0x30c != 0 {
+		if !obfuscated && fi.rights&0x30c != 0 {
 			needObf = append(needObf, index)
 			continue
 		}
@@ -1205,7 +1190,7 @@ func releasePrecompBuffer(cb *compressionBuffer) {
 	precompBufPool.Put(cb)
 }
 
-// precompressPagePayload 使用池化高速Deflate写入器与压缩缓冲无锁预压缩单页数据并计算CRC32，供StreamWriter直接CreateRaw落盘
+// precompressPagePayload 使用池化高速Deflate写入器与单遍融合CRC32/Flate无锁预压缩单页数据，供StreamWriter直接CreateRaw落盘
 // 入参: ctx 已规范化取消Context, data 未压缩FixedPage字节, mode 压缩策略
 // 返回: *compressionBuffer 仅在zip.Deflate时持有的池化缓冲, []byte 最终ZIP条目载荷, uint32 CRC32校验值, uint16 ZIP压缩方法, bool 是否成功预压缩, error 取消错误
 func precompressPagePayload(ctx context.Context, data []byte, mode Compression) (*compressionBuffer, []byte, uint32, uint16, bool, error) {
@@ -1214,10 +1199,6 @@ func precompressPagePayload(ctx context.Context, data []byte, mode Compression) 
 	}
 	if len(data) > compressionBufferLimit {
 		return nil, nil, 0, 0, false, nil
-	}
-	crc, err := zipChunkedCRC32(ctx, data, 32<<10)
-	if err != nil {
-		return nil, nil, 0, 0, false, err
 	}
 	level := zipFlateDefaultLevel
 	if mode == CompressionOptimize {
@@ -1229,7 +1210,7 @@ func precompressPagePayload(ctx context.Context, data []byte, mode Compression) 
 	}
 	out := acquirePrecompBuffer(limit)
 	fw := gfxgo.AcquireFlateWriter(out, level)
-	writeErr := writeCompressionBytes(fw, data, 32<<10, ctx)
+	crc, writeErr := writeCompressionBytesWithCRC(fw, data, 32<<10, ctx)
 	closeErr := fw.Close()
 	gfxgo.ReleaseFlateWriter(fw)
 	if err := checkContext(ctx); err != nil {
@@ -1238,7 +1219,7 @@ func precompressPagePayload(ctx context.Context, data []byte, mode Compression) 
 	}
 	if writeErr != nil || closeErr != nil {
 		releasePrecompBuffer(out)
-		if mode == CompressionOptimize {
+		if mode == CompressionOptimize && (writeErr == nil || errors.Is(writeErr, errCompressionBuffer)) && (closeErr == nil || errors.Is(closeErr, errCompressionBuffer)) {
 			return nil, data, crc, zip.Store, true, nil
 		}
 		return nil, nil, 0, 0, false, nil
@@ -1465,7 +1446,7 @@ func (w *StreamWriter) RegisterDeferredFont(ctx context.Context, data []byte, op
 	}
 	owned := bytes.Clone(prep.data)
 	collect, flush := newWarningBuffer(w.warning)
-	df, err := buildStreamDeferredFont(owned, prep.part, prep.media, prep.obfuscate, prep.isCollection, collect)
+	df, err := buildStreamDeferredFont(owned, prep.faces, prep.part, prep.media, prep.obfuscate, prep.isCollection, collect)
 	if err != nil {
 		return "", err
 	}
@@ -2301,7 +2282,7 @@ func (w *StreamWriter) AddResourceDictionary(ctx context.Context, dict *Resource
 	return w.AddResourceDictionaryWithOptions(ctx, dict, false)
 }
 
-// AddResourceDictionaryWithOptions 编码共享远程资源字典并复用编码树记录依赖、导航引用与延迟字体用字
+// AddResourceDictionaryWithOptions 单遍直写编码共享远程资源字典并同步记录依赖、导航引用与延迟字体用字
 // deduplicate为true时按内容摘要在启用去重的调用之间复用已落盘资源字典，为false时直接写入且不计算或登记内容摘要
 // 入参: ctx 取消Context，nil采用Background, dict 资源字典模型，Source必须为空, deduplicate 是否启用内容摘要去重
 // 返回: string 资源字典部件URI, error 模型、编码、预算、取消或写出错误
@@ -2319,10 +2300,12 @@ func (w *StreamWriter) AddResourceDictionaryWithOptions(ctx context.Context, dic
 	defer w.mu.Unlock()
 	const pattern = "/Resources/Dictionaries/%d.dict"
 	const probePart = "/Resources/Dictionaries/0.dict"
-	root, data, err := encodeResourceDictionaryTree(ctx, dict, &EncodeOptions{Format: w.format, Limits: w.limits, Part: probePart, Compact: w.compact})
+	buf, _, encoded, err := encodeResourceDictionaryDirectBuffer(ctx, dict, &EncodeOptions{Format: w.format, Limits: w.limits, Part: probePart, Compact: w.compact}, true)
 	if err != nil {
 		return "", err
 	}
+	defer releaseEncodeBuffer(buf)
+	data := buf.Bytes()
 	var digest [32]byte
 	if deduplicate {
 		digest = sha256.Sum256(data)
@@ -2334,16 +2317,12 @@ func (w *StreamWriter) AddResourceDictionaryWithOptions(ctx context.Context, dic
 	if err != nil {
 		return "", err
 	}
-	deps, err := collectStreamNodeDependencies(part, root)
-	if err != nil {
-		return "", err
-	}
+	deps := encoded.deps
 	for _, dep := range w.expandDependenciesRecursiveLocked(deps) {
 		if df := w.deferredFonts[strings.ToLower(dep.part)]; df != nil && df.flushed {
 			return "", fmt.Errorf("%w: deferred font %s was already flushed after ReleaseResource", ErrInvalid, dep.part)
 		}
 	}
-	navRefs := collectStreamNodeNavigateURIs(root)
 	if err := w.writePartLocked(ctx, part, resourceDictionaryContentType, data, true); err != nil {
 		return "", err
 	}
@@ -2351,12 +2330,14 @@ func (w *StreamWriter) AddResourceDictionaryWithOptions(ctx context.Context, dic
 	if deduplicate {
 		w.recordHashLocked(digest, part, resourceDictionaryContentType, len(data))
 	}
-	w.recordDeferredFontGlyphsLocked(part, root)
+	if len(encoded.glyphUsages) != 0 {
+		w.recordDeferredFontGlyphUsagesLocked(encoded.glyphUsages)
+	}
 	dictKey := strings.ToLower(part)
 	w.dictDeps[dictKey] = deps
 	w.recordPriorRefsLocked(deps)
-	if len(navRefs) != 0 {
-		w.dictNavRefs[dictKey] = navRefs
+	if len(encoded.pageNavs) != 0 {
+		w.dictNavRefs[dictKey] = encoded.pageNavs
 	}
 	w.onLateDictWrittenLocked(dictKey)
 	return part, nil
@@ -3252,7 +3233,7 @@ func (w *StreamWriter) beginDocumentLocked(ctx context.Context) (int, error) {
 	return w.currentDoc, nil
 }
 
-// prepareEmbeddedFontLocked 在持有互斥锁时完成字体选项解析、许可校验、可选单面提取、可选哈希去重与部件URI分配
+// prepareEmbeddedFontLocked 在持有互斥锁时完成字体选项解析、单遍解析与缓存许可校验、可选单面提取、可选哈希去重与部件URI分配
 // 入参: ctx 已规范化取消Context, data 原始字体字节, options 嵌入选项, allowDeduplicate 是否计算内容哈希并按选项尝试去重
 // 返回: streamPreparedFont 共享字体准备结果, error 格式、许可、索引、取消或名称分配错误
 func (w *StreamWriter) prepareEmbeddedFontLocked(ctx context.Context, data []byte, options *AddFontOptions, allowDeduplicate bool) (streamPreparedFont, error) {
@@ -3268,22 +3249,33 @@ func (w *StreamWriter) prepareEmbeddedFontLocked(ctx context.Context, data []byt
 		collectionIndex = options.CollectionIndex
 		extractFace = options.ExtractCollectionFace
 	}
-	isCollection, isCFF, err := validateEmbeddedFontDataWithPolicy(ctx, data, w.limits.MaxPartBytes, obfuscate, collectionIndex, extractFace)
+	inputDigest := sha256.Sum256(data)
+	info, faces, err := parseEmbeddedFontInfoWithFaces(ctx, &w.fontInfoCache, inputDigest, true, data, w.limits.MaxPartBytes, collectionIndex, extractFace)
 	if err != nil {
 		return streamPreparedFont{}, err
 	}
+	isCollection := info.isCollection
+	isCFF, restrictedFaces, err := validateParsedFontInfo(info, obfuscate, collectionIndex, extractFace)
+	if err != nil {
+		return streamPreparedFont{}, err
+	}
+	digest := inputDigest
 	if isCollection && extractFace {
-		extracted, faceCFF, extractErr := extractCollectionFaceSFNT(ctx, data, uint32(collectionIndex), w.limits.MaxPartBytes)
+		var targetFace *fontFace
+		if collectionIndex < len(faces) {
+			targetFace = faces[collectionIndex]
+		}
+		extracted, faceCFF, extractErr := extractCollectionFaceFromParsed(ctx, targetFace, data, uint32(collectionIndex), w.limits.MaxPartBytes)
 		if extractErr != nil {
 			return streamPreparedFont{}, extractErr
 		}
 		data = extracted
+		faces = nil
 		isCollection = false
 		isCFF = faceCFF
-	}
-	restrictedFaces, err := collectRestrictedFontFaces(data)
-	if err != nil {
-		return streamPreparedFont{}, err
+		if allowDeduplicate {
+			digest = sha256.Sum256(data)
+		}
 	}
 	media, pattern := embeddedFontMediaAndPattern(obfuscate, isCollection, isCFF)
 	formatURI := func(part string) string {
@@ -3292,13 +3284,9 @@ func (w *StreamWriter) prepareEmbeddedFontLocked(ctx context.Context, data []byt
 		}
 		return part
 	}
-	var digest [32]byte
-	if allowDeduplicate {
-		digest = sha256.Sum256(data)
-		if deduplicate {
-			if existing, found := w.findHashLocked(digest, media, len(data)); found {
-				return streamPreparedFont{uri: formatURI(existing), deduplicated: true}, nil
-			}
+	if deduplicate {
+		if existing, found := w.findHashLocked(digest, media, len(data)); found {
+			return streamPreparedFont{uri: formatURI(existing), deduplicated: true}, nil
 		}
 	}
 	var part string
@@ -3312,6 +3300,7 @@ func (w *StreamWriter) prepareEmbeddedFontLocked(ctx context.Context, data []byt
 	}
 	return streamPreparedFont{
 		data:            data,
+		faces:           faces,
 		media:           media,
 		pattern:         pattern,
 		part:            part,
@@ -3828,7 +3817,7 @@ func (w *StreamWriter) addPartLocked(ctx context.Context, canonical, media strin
 			fontRaw = decoded
 		}
 		var fontErr error
-		restrictedFaces, needObfFaces, prohibitedFaces, fontErr = validateStreamAddedFontPart(ctx, fontRaw, w.limits.MaxPartBytes, isObfuscated)
+		restrictedFaces, needObfFaces, prohibitedFaces, fontErr = validateStreamAddedFontPart(ctx, &w.fontInfoCache, fontRaw, w.limits.MaxPartBytes, isObfuscated)
 		if fontErr != nil {
 			return fontErr
 		}
@@ -4684,7 +4673,19 @@ func (w *StreamWriter) writePrecompressedPartLocked(ctx context.Context, part, m
 		w.failed = err
 		return err
 	}
-	if err := writeCompressionInput(writer, bytes.NewReader(payload), w.copyBuf, ctx); err != nil {
+	if len(payload) <= len(w.copyBuf) {
+		if len(payload) != 0 {
+			written, writeErr := writer.Write(payload)
+			if writeErr != nil {
+				w.failed = writeErr
+				return writeErr
+			}
+			if written != len(payload) {
+				w.failed = io.ErrShortWrite
+				return io.ErrShortWrite
+			}
+		}
+	} else if err := writeCompressionBytes(writer, payload, len(w.copyBuf), ctx); err != nil {
 		w.failed = err
 		return err
 	}
@@ -4788,16 +4789,12 @@ func (w *StreamWriter) writeZIPPayloadLocked(ctx context.Context, entryName stri
 		}
 		w.candidate.reset(compressionBufferLimit)
 		w.deflater.Reset(&w.candidate)
-		copyErr := writeCompressionBytes(w.deflater, data, len(w.copyBuf), ctx)
+		crc, copyErr := writeCompressionBytesWithCRC(w.deflater, data, len(w.copyBuf), ctx)
 		closeErr := w.deflater.Close()
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
 		if copyErr == nil && closeErr == nil {
-			crc, err := zipChunkedCRC32(ctx, data, len(w.copyBuf))
-			if err != nil {
-				return err
-			}
 			payload := w.candidate.Bytes()
 			header.Method = zip.Deflate
 			header.CRC32 = crc

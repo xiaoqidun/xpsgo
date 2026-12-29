@@ -15,7 +15,6 @@
 package xpsgo
 
 import (
-	"archive/zip"
 	"bytes"
 	"cmp"
 	"context"
@@ -492,7 +491,7 @@ func executeCompositionPlan(plan *compositionPlan, names *compositionNames, root
 				return nil, err
 			}
 			media, err := view.pkg.contentType(original.name)
-			if err != nil || !strings.EqualFold(media, original.media) || view.pkg.names[key] != original.name || !bytes.Equal(data, original.data) {
+			if err != nil || !strings.EqualFold(media, original.media) || view.pkg.parts[key].name != original.name || !bytes.Equal(data, original.data) {
 				return nil, fmt.Errorf("%w: composition changed protected part %s", ErrRestricted, original.name)
 			}
 			p.protected[key] = true
@@ -859,7 +858,7 @@ func validateCompositionFonts(source *compositionSource, budget *compositionBudg
 	if err := budget.step(len(source.parts)); err != nil {
 		return nil, err
 	}
-	c := &compositionFontCheck{source: source, budget: budget, pkg: &packageReader{parts: make(map[string][]*zip.File), names: make(map[string]string), data: make(map[string][]byte), defaults: make(map[string]string), overrides: make(map[string]string), limits: budget.limits, warning: source.warning}, markup: make(map[string]*compositionFontMarkup), data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontOS2Metrics), relations: make(map[string]map[string]bool)}
+	c := &compositionFontCheck{source: source, budget: budget, pkg: &packageReader{parts: make(map[string]packagePartEntry), memory: true, defaults: make(map[string]string), overrides: make(map[string]string), limits: budget.limits, warning: source.warning}, markup: make(map[string]*compositionFontMarkup), data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontOS2Metrics), relations: make(map[string]map[string]bool)}
 	selected := make(map[string]bool)
 	pending := make(map[compositionFontPage]bool)
 	for index, active := range source.selected {
@@ -5859,7 +5858,7 @@ func (s *compositionCapture) auxiliaryResource(part, required string) error {
 		promoted := !s.source.auxiliary[key]
 		s.source.auxiliary[key], s.layout[key], s.roles.parts[key] = true, true, role
 		if _, loaded := s.source.parts[key]; promoted && loaded && role != createdNavigationPage {
-			s.queue = append(s.queue, compositionSourcePart{part: s.reader.pkg.names[key]})
+			s.queue = append(s.queue, compositionSourcePart{part: s.reader.pkg.parts[key].name})
 		}
 	}
 	return s.add(part, "")

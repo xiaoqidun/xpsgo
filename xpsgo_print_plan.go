@@ -3734,7 +3734,7 @@ func (b *printPlanBuilder) buildSignatureErrorSheet(reader *Reader) (PrintSheet,
 	if err := b.step(size); err != nil {
 		return PrintSheet{}, err
 	}
-	if actual := reader.pkg.names[strings.ToLower(part)]; actual != "" {
+	if actual := reader.pkg.parts[strings.ToLower(part)].name; actual != "" {
 		part = actual
 	}
 	root, err := reader.readFixedPartLoader(part, "fixedpage", "FixedPage", nil, b.settings.context)

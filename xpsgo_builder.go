@@ -526,11 +526,16 @@ func EncodeResourceDictionary(ctx context.Context, output io.Writer, dict *Resou
 	if output == nil || dict == nil {
 		return 0, fmt.Errorf("%w: missing resource dictionary or output", ErrInvalid)
 	}
-	root, limits, err := encodeResourceDictionaryRoot(ctx, dict, options)
+	buf, limits, _, err := encodeResourceDictionaryDirectBuffer(ctx, dict, options, false)
 	if err != nil {
 		return 0, err
 	}
-	return writeEncodedXMLNode(ctx, output, root, limits.MaxPartBytes)
+	defer releaseEncodeBuffer(buf)
+	counted := packageOutput{writer: output, context: ctx, limit: limits.MaxPartBytes}
+	if _, err := counted.Write(buf.Bytes()); err != nil {
+		return counted.count, err
+	}
+	return counted.count, checkContext(ctx)
 }
 
 // InternalNavigateURI 构造符合ECMA-388与XPS 1.0导航约束的相对内部导航URI

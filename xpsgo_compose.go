@@ -2714,10 +2714,11 @@ func (s *compositionCapture) retain(part, owner string) error {
 		return err
 	}
 	key := strings.ToLower(part)
-	name, exists := s.reader.pkg.names[key]
+	entry, exists := s.reader.pkg.parts[key]
 	if !exists {
 		return &PartError{Part: part, Err: fmt.Errorf("%w: missing retained composition part", ErrInvalid)}
 	}
+	name := entry.name
 	media, err := s.reader.pkg.contentType(name)
 	if err != nil {
 		return err
@@ -3432,7 +3433,7 @@ func (s *compositionCapture) add(name, owner string) error {
 		return err
 	}
 	key := strings.ToLower(name)
-	actual, exists := s.reader.pkg.names[key]
+	entry, exists := s.reader.pkg.parts[key]
 	if !exists {
 		_, err := s.reader.pkg.contentType(name)
 		if err == nil {
@@ -3440,6 +3441,7 @@ func (s *compositionCapture) add(name, owner string) error {
 		}
 		return &PartError{Part: name, Err: err}
 	}
+	actual := entry.name
 	if key == strings.ToLower(opcTypesName) || opcRelationshipName(actual) {
 		return &PartError{Part: name, Err: fmt.Errorf("%w: composition resource part", ErrInvalid)}
 	}
@@ -3515,14 +3517,14 @@ func (s *compositionCapture) load(name string) (packagePart, error) {
 	if err != nil {
 		return packagePart{}, &PartError{Part: name, Err: err}
 	}
-	if err := s.budget.step(len(p.parts[key]) + len(p.original[key].items)); err != nil {
+	if err := s.budget.step(p.parts[key].fileCount() + len(p.original[key].items)); err != nil {
 		return packagePart{}, err
 	}
 	items, err := p.importItems(key, data)
 	if err != nil {
 		return packagePart{}, err
 	}
-	part := packagePart{name: p.names[key], media: media, data: data, items: items}
+	part := packagePart{name: p.parts[key].name, media: media, data: data, items: items}
 	s.source.parts[key] = part
 	return part, nil
 }
@@ -3874,7 +3876,7 @@ func (s *compositionCapture) navigation(source, value string) error {
 	if s.roles.parts[key] != createdNavigationOther {
 		return nil
 	}
-	if _, present := s.reader.pkg.names[key]; !present {
+	if _, present := s.reader.pkg.parts[key]; !present {
 		return nil
 	}
 	media, err := s.reader.pkg.contentType(part)

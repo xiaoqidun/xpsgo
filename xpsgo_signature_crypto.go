@@ -519,7 +519,7 @@ func signatureSigningOrigin(reader *Reader, ctx context.Context) (string, error)
 			return "", err
 		}
 		if strings.EqualFold(media, opcSignatureOriginType) {
-			return reader.pkg.names[key], nil
+			return reader.pkg.parts[key].name, nil
 		}
 	}
 	return "", nil
@@ -844,7 +844,7 @@ func signatureSigningReferences(reader *Reader, options SignatureSignOptions, ct
 		if err != nil {
 			return nil, nil, err
 		}
-		name := pkg.names[key]
+		name := pkg.parts[key].name
 		if err := signatureSigningXML(g, name, media, signatureSigningTicket(c, key), options.Validate); err != nil {
 			return nil, nil, err
 		}
@@ -936,14 +936,16 @@ func signatureSigningReferences(reader *Reader, options SignatureSignOptions, ct
 	}
 	for _, source := range slices.Sorted(maps.Keys(bySource)) {
 		realSource := source
-		if source != "/" && pkg.names[source] != "" {
-			realSource = pkg.names[source]
+		if source != "/" {
+			if srcName := pkg.parts[source].name; srcName != "" {
+				realSource = srcName
+			}
 		}
 		name := createdRelationshipPart(realSource)
 		key := strings.ToLower(name)
-		_, exists := pkg.parts[key]
-		if existing, ok := pkg.names[key]; ok {
-			name = existing
+		existingEntry, exists := pkg.parts[key]
+		if exists && existingEntry.name != "" {
+			name = existingEntry.name
 		}
 		transform := bySource[source]
 		slices.Sort(transform.RelationshipTypes)
@@ -1044,8 +1046,8 @@ func signatureSigningMutableXML(reader *Reader, origin string, validate func(con
 	parts := []string{"/_rels/.rels"}
 	if origin != "" {
 		name := createdRelationshipPart(origin)
-		if _, exists := pkg.parts[strings.ToLower(name)]; exists {
-			parts = append(parts, pkg.names[strings.ToLower(name)])
+		if entry, exists := pkg.parts[strings.ToLower(name)]; exists {
+			parts = append(parts, entry.name)
 		}
 	}
 	for _, part := range parts {
@@ -2568,7 +2570,7 @@ func (p *Package) validateSigningResult(pkg *packageReader, ctx context.Context)
 			continue
 		}
 		child := createdNode(opcTypesNS, "Override")
-		child.Attr = []xml.Attr{{Name: xml.Name{Local: "PartName"}, Value: pkg.names[key]}, {Name: xml.Name{Local: "ContentType"}, Value: pkg.overrides[key]}}
+		child.Attr = []xml.Attr{{Name: xml.Name{Local: "PartName"}, Value: pkg.parts[key].name}, {Name: xml.Name{Local: "ContentType"}, Value: pkg.overrides[key]}}
 		types.Children = append(types.Children, child)
 	}
 	typesData, err := createdMarkup(types, p.limits, ctx)
@@ -2580,8 +2582,12 @@ func (p *Package) validateSigningResult(pkg *packageReader, ctx context.Context)
 		return fmt.Errorf("%w: generated package part count", ErrLimit)
 	}
 	var total int64
-	for _, key := range slices.Sorted(maps.Keys(pkg.data)) {
-		raw := pkg.data[key]
+	for _, key := range slices.Sorted(maps.Keys(pkg.parts)) {
+		entry := pkg.parts[key]
+		if !entry.hasData {
+			continue
+		}
+		raw := entry.data
 		if int64(len(raw)) > p.limits.MaxPartBytes {
 			return fmt.Errorf("%w: generated package byte budget", ErrLimit)
 		}
@@ -2718,7 +2724,7 @@ func (r *Reader) validateSignatureDefinitionLinks(ctx context.Context) error {
 		if !opcRelationshipName(key) {
 			continue
 		}
-		source := relationshipSource(pkg.names[key])
+		source := relationshipSource(pkg.parts[key].name)
 		relations, err := pkg.relationshipsContext(ctx, source)
 		if err != nil {
 			return err
@@ -2759,20 +2765,21 @@ func (r *Reader) validateSignatureDefinitionLinks(ctx context.Context) error {
 		} else if !strings.EqualFold(media, fixedContentType("signaturedefinitions")) {
 			continue
 		}
+		partName := pkg.parts[key].name
 		data, err := pkg.readItemsContext(ctx, key, min(r.limits.MaxPartBytes, r.limits.MaxMetadataBytes))
 		if err != nil {
-			return &PartError{Part: pkg.names[key], Err: err}
+			return &PartError{Part: partName, Err: err}
 		}
 		definitions, err := readSignatureDefinitions(data, namespace, r.limits, ctx)
 		if err != nil {
-			return &PartError{Part: pkg.names[key], Element: "SignatureDefinitions", Err: err}
+			return &PartError{Part: partName, Element: "SignatureDefinitions", Err: err}
 		}
 		for _, definition := range definitions {
 			if len(ids) >= r.limits.MaxXMLNodes {
 				return fmt.Errorf("%w: global signature definition count", ErrLimit)
 			}
 			if ids[definition.ID] {
-				return &PartError{Part: pkg.names[key], Err: fmt.Errorf("%w: duplicate global signature spot ID %q", ErrInvalid, definition.ID)}
+				return &PartError{Part: partName, Err: fmt.Errorf("%w: duplicate global signature spot ID %q", ErrInvalid, definition.ID)}
 			}
 			ids[definition.ID] = true
 		}
@@ -2810,8 +2817,8 @@ func (r *Reader) signatureDefinitionParts(ctx context.Context) (map[string]bool,
 		}
 	}
 	if r.format == FormatOpenXPS {
-		for key, name := range r.pkg.names {
-			if media, err := r.pkg.contentType(name); err == nil && strings.EqualFold(media, fixedContentType("signaturedefinitions")) {
+		for key, entry := range r.pkg.parts {
+			if media, err := r.pkg.contentType(entry.name); err == nil && strings.EqualFold(media, fixedContentType("signaturedefinitions")) {
 				result[key] = true
 			}
 		}

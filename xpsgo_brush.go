@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"image"
@@ -115,6 +116,43 @@ const (
 	imageDirectNRGBA
 	imageDirectRGBA
 	imageDirectGray
+)
+
+// brushAttrOpacity 等位掩码定义画刷节点零Map属性解析标记
+const (
+	brushAttrOpacity uint32 = 1 << iota
+	brushAttrColor
+	brushAttrTransform
+	brushAttrColorInterpolationMode
+	brushAttrSpreadMethod
+	brushAttrMappingMode
+	brushAttrStartPoint
+	brushAttrEndPoint
+	brushAttrCenter
+	brushAttrGradientOrigin
+	brushAttrRadiusX
+	brushAttrRadiusY
+	brushAttrViewbox
+	brushAttrViewport
+	brushAttrViewboxUnits
+	brushAttrViewportUnits
+	brushAttrTileMode
+	brushAttrImageSource
+	brushAttrVisual
+	brushAttrKey
+	brushAttrDefaultXMLNS
+	brushAllowSolid          = brushAttrOpacity | brushAttrColor
+	brushAllowLinearGradient = brushAttrOpacity | brushAttrTransform | brushAttrColorInterpolationMode | brushAttrSpreadMethod | brushAttrMappingMode | brushAttrStartPoint | brushAttrEndPoint
+	brushAllowRadialGradient = brushAttrOpacity | brushAttrTransform | brushAttrColorInterpolationMode | brushAttrSpreadMethod | brushAttrMappingMode | brushAttrCenter | brushAttrGradientOrigin | brushAttrRadiusX | brushAttrRadiusY
+	brushAllowImage          = brushAttrOpacity | brushAttrTransform | brushAttrViewbox | brushAttrViewport | brushAttrViewboxUnits | brushAttrViewportUnits | brushAttrTileMode | brushAttrImageSource
+	brushAllowVisual         = brushAttrOpacity | brushAttrTransform | brushAttrViewbox | brushAttrViewport | brushAttrViewboxUnits | brushAttrViewportUnits | brushAttrTileMode | brushAttrVisual
+)
+
+// stopAttrColor 等位掩码定义GradientStop节点零Map属性解析标记
+const (
+	stopAttrColor uint32 = 1 << iota
+	stopAttrOffset
+	stopAttrDefaultXMLNS
 )
 
 // imageByteToUnit 缓存八位无符号字节到零至一浮点值的查找表
@@ -397,6 +435,30 @@ type visualBrushFilterShard struct {
 	mu    sync.RWMutex
 	cache []visualBrushFilterValue
 	next  int
+}
+
+// brushParsedAttrs 在栈上保存画刷元素经零Map位掩码解析出的属性文本与存在标记
+type brushParsedAttrs struct {
+	mask                   uint32
+	opacity                string
+	color                  string
+	transform              string
+	colorInterpolationMode string
+	spreadMethod           string
+	mappingMode            string
+	startPoint             string
+	endPoint               string
+	center                 string
+	gradientOrigin         string
+	radiusX                string
+	radiusY                string
+	viewbox                string
+	viewport               string
+	viewboxUnits           string
+	viewportUnits          string
+	tileMode               string
+	imageSource            string
+	visual                 string
 }
 
 // visualBrushFilterValue 保存未平均轴的位置及条带颜色，每项按两个预乘像素计入存活预算
@@ -688,61 +750,139 @@ func parseBrushElement(node *xmlElement, resolveMatrix func(string) (Matrix, err
 	}
 	ns, name := node.Name.Space, node.Name.Local
 	b := &Brush{Opacity: 1}
-	allowed := []string{"Opacity"}
+	var allowedMask uint32
 	switch name {
 	case "SolidColorBrush":
 		b.Kind = BrushSolidColor
-		allowed = append(allowed, "Color")
-	case "LinearGradientBrush", "RadialGradientBrush":
-		allowed = append(allowed, "Transform", "ColorInterpolationMode", "SpreadMethod", "MappingMode")
-		if name == "LinearGradientBrush" {
-			b.Kind = BrushLinearGradient
-			allowed = append(allowed, "StartPoint", "EndPoint")
-		} else {
-			b.Kind = BrushRadialGradient
-			allowed = append(allowed, "Center", "GradientOrigin", "RadiusX", "RadiusY")
-		}
-	case "ImageBrush", "VisualBrush":
-		allowed = append(allowed, "Transform", "Viewbox", "Viewport", "ViewboxUnits", "ViewportUnits", "TileMode")
-		if name == "ImageBrush" {
-			b.Kind = BrushImage
-			allowed = append(allowed, "ImageSource")
-		} else {
-			b.Kind = BrushVisual
-			allowed = append(allowed, "Visual")
-		}
+		allowedMask = brushAllowSolid
+	case "LinearGradientBrush":
+		b.Kind = BrushLinearGradient
+		allowedMask = brushAllowLinearGradient
+	case "RadialGradientBrush":
+		b.Kind = BrushRadialGradient
+		allowedMask = brushAllowRadialGradient
+	case "ImageBrush":
+		b.Kind = BrushImage
+		allowedMask = brushAllowImage
+	case "VisualBrush":
+		b.Kind = BrushVisual
+		allowedMask = brushAllowVisual
 	default:
 		return nil, fmt.Errorf("%w: unknown brush %q", ErrInvalid, name)
 	}
-	a, err := geometryXMLAttributes(node, ns, name, resource, allowed...)
-	if err != nil {
-		return nil, err
+	if !xmlWhitespace(node.Text) {
+		return nil, fmt.Errorf("%w: unexpected text in %s", ErrInvalid, name)
 	}
-	if text, ok := a["Opacity"]; ok {
-		b.Opacity, err = xmlNumber(text)
+	keyNS := ns + "/resourcedictionary-key"
+	var a brushParsedAttrs
+	for i, attr := range node.Attr {
+		if attr.Name.Space == xmlnsNamespace {
+			if geometryXMLHasDuplicateXMLNS(node.Attr, i, attr.Name) {
+				return nil, fmt.Errorf("%w: duplicate attribute %s", ErrInvalid, attr.Name.Local)
+			}
+			continue
+		}
+		if attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+			if a.mask&brushAttrDefaultXMLNS != 0 {
+				return nil, fmt.Errorf("%w: duplicate attribute xmlns", ErrInvalid)
+			}
+			a.mask |= brushAttrDefaultXMLNS
+			continue
+		}
+		if resource && attr.Name.Space == keyNS && attr.Name.Local == "Key" {
+			if a.mask&brushAttrKey != 0 {
+				return nil, fmt.Errorf("%w: duplicate attribute Key", ErrInvalid)
+			}
+			if !fixedNamePattern(attr.Value) {
+				return nil, fmt.Errorf("%w: invalid resource key %q", ErrInvalid, attr.Value)
+			}
+			a.mask |= brushAttrKey
+			continue
+		}
+		if attr.Name.Space != "" {
+			return nil, fmt.Errorf("%w: unexpected attribute {%s}%s on %s", ErrInvalid, attr.Name.Space, attr.Name.Local, name)
+		}
+		var bit uint32
+		var dst *string
+		switch attr.Name.Local {
+		case "Opacity":
+			bit, dst = brushAttrOpacity, &a.opacity
+		case "Color":
+			bit, dst = brushAttrColor, &a.color
+		case "Transform":
+			bit, dst = brushAttrTransform, &a.transform
+		case "ColorInterpolationMode":
+			bit, dst = brushAttrColorInterpolationMode, &a.colorInterpolationMode
+		case "SpreadMethod":
+			bit, dst = brushAttrSpreadMethod, &a.spreadMethod
+		case "MappingMode":
+			bit, dst = brushAttrMappingMode, &a.mappingMode
+		case "StartPoint":
+			bit, dst = brushAttrStartPoint, &a.startPoint
+		case "EndPoint":
+			bit, dst = brushAttrEndPoint, &a.endPoint
+		case "Center":
+			bit, dst = brushAttrCenter, &a.center
+		case "GradientOrigin":
+			bit, dst = brushAttrGradientOrigin, &a.gradientOrigin
+		case "RadiusX":
+			bit, dst = brushAttrRadiusX, &a.radiusX
+		case "RadiusY":
+			bit, dst = brushAttrRadiusY, &a.radiusY
+		case "Viewbox":
+			bit, dst = brushAttrViewbox, &a.viewbox
+		case "Viewport":
+			bit, dst = brushAttrViewport, &a.viewport
+		case "ViewboxUnits":
+			bit, dst = brushAttrViewboxUnits, &a.viewboxUnits
+		case "ViewportUnits":
+			bit, dst = brushAttrViewportUnits, &a.viewportUnits
+		case "TileMode":
+			bit, dst = brushAttrTileMode, &a.tileMode
+		case "ImageSource":
+			bit, dst = brushAttrImageSource, &a.imageSource
+		case "Visual":
+			bit, dst = brushAttrVisual, &a.visual
+		default:
+			return nil, fmt.Errorf("%w: unexpected attribute {}%s on %s", ErrInvalid, attr.Name.Local, name)
+		}
+		if bit&allowedMask == 0 {
+			return nil, fmt.Errorf("%w: unexpected attribute {}%s on %s", ErrInvalid, attr.Name.Local, name)
+		}
+		if a.mask&bit != 0 {
+			return nil, fmt.Errorf("%w: duplicate attribute %s", ErrInvalid, attr.Name.Local)
+		}
+		a.mask |= bit
+		*dst = attr.Value
+	}
+	if resource && a.mask&brushAttrKey == 0 {
+		return nil, fmt.Errorf("%w: dictionary geometry requires a resource key", ErrInvalid)
+	}
+	var err error
+	if a.mask&brushAttrOpacity != 0 {
+		b.Opacity, err = xmlNumber(a.opacity)
 		if err != nil || !finite1(b.Opacity) || b.Opacity < 0 || b.Opacity > 1 {
-			return nil, fmt.Errorf("%w: invalid brush Opacity %q", ErrInvalid, text)
+			return nil, fmt.Errorf("%w: invalid brush Opacity %q", ErrInvalid, a.opacity)
 		}
 	}
 	if b.Kind == BrushSolidColor {
 		if len(node.Children) != 0 {
 			return nil, fmt.Errorf("%w: SolidColorBrush cannot contain children", ErrInvalid)
 		}
-		text, err := geometryXMLRequired(a, "Color")
-		if err != nil {
-			return nil, err
+		if a.mask&brushAttrColor == 0 {
+			return nil, fmt.Errorf("%w: missing Color", ErrInvalid)
 		}
-		b.Color, err = parseBrushColor(text, ns)
+		b.Color, err = parseBrushColor(a.color, ns)
 		if err != nil {
 			return nil, err
 		}
 		return b, nil
 	}
-	transform, transformAttribute := a["Transform"]
+	transformAttribute := a.mask&brushAttrTransform != 0
 	hasTransform := transformAttribute
-	visual, hasVisual := a["Visual"]
+	hasVisual := a.mask&brushAttrVisual != 0
 	if hasVisual {
-		key, reference, err := parseResourceReference(visual)
+		key, reference, err := parseResourceReference(a.visual)
 		if err != nil {
 			return nil, err
 		}
@@ -780,7 +920,7 @@ func parseBrushElement(node *xmlElement, resolveMatrix func(string) (Matrix, err
 			if b.Kind != BrushVisual || hasVisual {
 				return nil, fmt.Errorf("%w: unexpected or duplicate brush Visual", ErrInvalid)
 			}
-			if _, err := geometryXMLAttributes(child, ns, "VisualBrush.Visual", false); err != nil {
+			if err := geometryXMLNoAttributes(child, ns, "VisualBrush.Visual"); err != nil {
 				return nil, err
 			}
 			if len(child.Children) != 1 || child.Children[0] == nil {
@@ -797,7 +937,7 @@ func parseBrushElement(node *xmlElement, resolveMatrix func(string) (Matrix, err
 		}
 	}
 	if transformAttribute {
-		m, err := geometryXMLTransform(transform, resolveMatrix)
+		m, err := geometryXMLTransform(a.transform, resolveMatrix)
 		if err != nil {
 			return nil, err
 		}
@@ -807,19 +947,18 @@ func parseBrushElement(node *xmlElement, resolveMatrix func(string) (Matrix, err
 		if !hasStops {
 			return nil, fmt.Errorf("%w: gradient brush requires GradientStops", ErrInvalid)
 		}
-		if err := brushGradientAttributes(b, a); err != nil {
+		if err := brushGradientAttributes(b, &a); err != nil {
 			return nil, err
 		}
 	} else {
-		if err := brushTileAttributes(b, a); err != nil {
+		if err := brushTileAttributes(b, &a); err != nil {
 			return nil, err
 		}
 		if b.Kind == BrushImage {
-			text, err := geometryXMLRequired(a, "ImageSource")
-			if err != nil {
-				return nil, err
+			if a.mask&brushAttrImageSource == 0 {
+				return nil, fmt.Errorf("%w: missing ImageSource", ErrInvalid)
 			}
-			b.ImageSource, b.ImageProfileURI, err = parseBrushImageSource(text)
+			b.ImageSource, b.ImageProfileURI, err = parseBrushImageSource(a.imageSource)
 			if err != nil {
 				return nil, err
 			}
@@ -832,23 +971,19 @@ func parseBrushElement(node *xmlElement, resolveMatrix func(string) (Matrix, err
 // 入参: node Transform属性元素, ns 命名空间
 // 返回: Matrix 局部变换, error 结构或矩阵错误
 func brushTransformElement(node *xmlElement, ns string) (Matrix, error) {
-	if _, err := geometryXMLAttributes(node, ns, node.Name.Local, false); err != nil {
+	if err := geometryXMLNoAttributes(node, ns, node.Name.Local); err != nil {
 		return Matrix{}, err
 	}
 	if len(node.Children) != 1 {
 		return Matrix{}, fmt.Errorf("%w: brush Transform requires one MatrixTransform", ErrInvalid)
 	}
 	matrix := node.Children[0]
-	a, err := geometryXMLAttributes(matrix, ns, "MatrixTransform", false, "Matrix")
+	text, err := geometryXMLMatrixAttr(matrix, ns, false)
 	if err != nil {
 		return Matrix{}, err
 	}
 	if len(matrix.Children) != 0 {
 		return Matrix{}, fmt.Errorf("%w: MatrixTransform cannot contain children", ErrInvalid)
-	}
-	text, err := geometryXMLRequired(a, "Matrix")
-	if err != nil {
-		return Matrix{}, err
 	}
 	return ParseMatrix(text)
 }
@@ -857,7 +992,7 @@ func brushTransformElement(node *xmlElement, ns string) (Matrix, error) {
 // 入参: node 停靠点容器, ns 命名空间
 // 返回: []GradientStop 停靠点, error 结构或颜色错误
 func brushGradientStops(node *xmlElement, ns string) ([]GradientStop, error) {
-	if _, err := geometryXMLAttributes(node, ns, node.Name.Local, false); err != nil {
+	if err := geometryXMLNoAttributes(node, ns, node.Name.Local); err != nil {
 		return nil, err
 	}
 	if len(node.Children) < 2 {
@@ -865,28 +1000,64 @@ func brushGradientStops(node *xmlElement, ns string) ([]GradientStop, error) {
 	}
 	stops := make([]GradientStop, 0, len(node.Children))
 	for _, child := range node.Children {
-		a, err := geometryXMLAttributes(child, ns, "GradientStop", false, "Color", "Offset")
-		if err != nil {
-			return nil, err
+		if child.Name != (xml.Name{Space: ns, Local: "GradientStop"}) {
+			return nil, fmt.Errorf("%w: expected {%s}GradientStop", ErrInvalid, ns)
+		}
+		if !xmlWhitespace(child.Text) {
+			return nil, fmt.Errorf("%w: unexpected text in GradientStop", ErrInvalid)
+		}
+		var mask uint32
+		var colorText, offsetText string
+		for i, attr := range child.Attr {
+			if attr.Name.Space == xmlnsNamespace {
+				if geometryXMLHasDuplicateXMLNS(child.Attr, i, attr.Name) {
+					return nil, fmt.Errorf("%w: duplicate attribute %s", ErrInvalid, attr.Name.Local)
+				}
+				continue
+			}
+			if attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+				if mask&stopAttrDefaultXMLNS != 0 {
+					return nil, fmt.Errorf("%w: duplicate attribute xmlns", ErrInvalid)
+				}
+				mask |= stopAttrDefaultXMLNS
+				continue
+			}
+			if attr.Name.Space != "" {
+				return nil, fmt.Errorf("%w: unexpected attribute {%s}%s on GradientStop", ErrInvalid, attr.Name.Space, attr.Name.Local)
+			}
+			switch attr.Name.Local {
+			case "Color":
+				if mask&stopAttrColor != 0 {
+					return nil, fmt.Errorf("%w: duplicate attribute Color", ErrInvalid)
+				}
+				mask |= stopAttrColor
+				colorText = attr.Value
+			case "Offset":
+				if mask&stopAttrOffset != 0 {
+					return nil, fmt.Errorf("%w: duplicate attribute Offset", ErrInvalid)
+				}
+				mask |= stopAttrOffset
+				offsetText = attr.Value
+			default:
+				return nil, fmt.Errorf("%w: unexpected attribute {}%s on GradientStop", ErrInvalid, attr.Name.Local)
+			}
 		}
 		if len(child.Children) != 0 {
 			return nil, fmt.Errorf("%w: GradientStop cannot contain children", ErrInvalid)
 		}
-		text, err := geometryXMLRequired(a, "Color")
+		if mask&stopAttrColor == 0 {
+			return nil, fmt.Errorf("%w: missing Color", ErrInvalid)
+		}
+		color, err := parseBrushColor(colorText, ns)
 		if err != nil {
 			return nil, err
 		}
-		color, err := parseBrushColor(text, ns)
-		if err != nil {
-			return nil, err
+		if mask&stopAttrOffset == 0 {
+			return nil, fmt.Errorf("%w: missing Offset", ErrInvalid)
 		}
-		text, err = geometryXMLRequired(a, "Offset")
-		if err != nil {
-			return nil, err
-		}
-		offset, err := xmlNumber(text)
+		offset, err := xmlNumber(offsetText)
 		if err != nil || !finite1(offset) {
-			return nil, fmt.Errorf("%w: invalid gradient Offset %q", ErrInvalid, text)
+			return nil, fmt.Errorf("%w: invalid gradient Offset %q", ErrInvalid, offsetText)
 		}
 		stops = append(stops, GradientStop{Offset: offset, Color: color})
 	}
@@ -894,85 +1065,109 @@ func brushGradientStops(node *xmlElement, ns string) ([]GradientStop, error) {
 }
 
 // brushGradientAttributes 校验渐变画刷的必需坐标及可选模式
-// 入参: b 待填充画刷, a 已校验的属性集合
+// 入参: b 待填充画刷, a 已校验的栈上属性结构
 // 返回: error 属性错误
-func brushGradientAttributes(b *Brush, a map[string]string) error {
-	if a["MappingMode"] != "Absolute" {
+func brushGradientAttributes(b *Brush, a *brushParsedAttrs) error {
+	if a.mask&brushAttrMappingMode == 0 || a.mappingMode != "Absolute" {
 		return fmt.Errorf("%w: MappingMode must be explicitly Absolute", ErrInvalid)
 	}
-	if value, ok := a["ColorInterpolationMode"]; ok {
-		switch value {
+	if a.mask&brushAttrColorInterpolationMode != 0 {
+		switch a.colorInterpolationMode {
 		case "SRgbLinearInterpolation":
 		case "ScRgbLinearInterpolation":
 			b.ColorInterpolationMode = ColorInterpolationScRGB
 		default:
-			return fmt.Errorf("%w: invalid ColorInterpolationMode %q", ErrInvalid, value)
+			return fmt.Errorf("%w: invalid ColorInterpolationMode %q", ErrInvalid, a.colorInterpolationMode)
 		}
 	}
-	if value, ok := a["SpreadMethod"]; ok {
-		switch value {
+	if a.mask&brushAttrSpreadMethod != 0 {
+		switch a.spreadMethod {
 		case "Pad":
 		case "Reflect":
 			b.SpreadMethod = SpreadReflect
 		case "Repeat":
 			b.SpreadMethod = SpreadRepeat
 		default:
-			return fmt.Errorf("%w: invalid SpreadMethod %q", ErrInvalid, value)
+			return fmt.Errorf("%w: invalid SpreadMethod %q", ErrInvalid, a.spreadMethod)
 		}
 	}
-	points := map[string]*Point{"StartPoint": &b.StartPoint, "EndPoint": &b.EndPoint}
 	if b.Kind == BrushRadialGradient {
-		points = map[string]*Point{"Center": &b.Center, "GradientOrigin": &b.GradientOrigin}
-		for _, radius := range []struct {
-			name string
-			out  *float64
-		}{{"RadiusX", &b.RadiusX}, {"RadiusY", &b.RadiusY}} {
-			text, err := geometryXMLRequired(a, radius.name)
-			if err != nil {
-				return err
-			}
-			*radius.out, err = xmlNumber(text)
-			if err != nil || !finite1(*radius.out) || *radius.out < 0 {
-				return fmt.Errorf("%w: invalid %s %q", ErrInvalid, radius.name, text)
-			}
+		if a.mask&brushAttrRadiusX == 0 {
+			return fmt.Errorf("%w: missing RadiusX", ErrInvalid)
 		}
-	}
-	for name, out := range points {
-		text, err := geometryXMLRequired(a, name)
+		var err error
+		b.RadiusX, err = xmlNumber(a.radiusX)
+		if err != nil || !finite1(b.RadiusX) || b.RadiusX < 0 {
+			return fmt.Errorf("%w: invalid RadiusX %q", ErrInvalid, a.radiusX)
+		}
+		if a.mask&brushAttrRadiusY == 0 {
+			return fmt.Errorf("%w: missing RadiusY", ErrInvalid)
+		}
+		b.RadiusY, err = xmlNumber(a.radiusY)
+		if err != nil || !finite1(b.RadiusY) || b.RadiusY < 0 {
+			return fmt.Errorf("%w: invalid RadiusY %q", ErrInvalid, a.radiusY)
+		}
+		if a.mask&brushAttrCenter == 0 {
+			return fmt.Errorf("%w: missing Center", ErrInvalid)
+		}
+		pts, err := geometryXMLPoints(a.center, true, false)
 		if err != nil {
 			return err
 		}
-		points, err := geometryXMLPoints(text, true, false)
+		b.Center = pts[0]
+		if a.mask&brushAttrGradientOrigin == 0 {
+			return fmt.Errorf("%w: missing GradientOrigin", ErrInvalid)
+		}
+		pts, err = geometryXMLPoints(a.gradientOrigin, true, false)
 		if err != nil {
 			return err
 		}
-		*out = points[0]
+		b.GradientOrigin = pts[0]
+		return nil
 	}
+	if a.mask&brushAttrStartPoint == 0 {
+		return fmt.Errorf("%w: missing StartPoint", ErrInvalid)
+	}
+	pts, err := geometryXMLPoints(a.startPoint, true, false)
+	if err != nil {
+		return err
+	}
+	b.StartPoint = pts[0]
+	if a.mask&brushAttrEndPoint == 0 {
+		return fmt.Errorf("%w: missing EndPoint", ErrInvalid)
+	}
+	pts, err = geometryXMLPoints(a.endPoint, true, false)
+	if err != nil {
+		return err
+	}
+	b.EndPoint = pts[0]
 	return nil
 }
 
 // brushTileAttributes 校验图像和视觉画刷的矩形、单位与平铺模式
-// 入参: b 待填充画刷, a 已校验的属性集合
+// 入参: b 待填充画刷, a 已校验的栈上属性结构
 // 返回: error 属性错误
-func brushTileAttributes(b *Brush, a map[string]string) error {
-	if a["ViewboxUnits"] != "Absolute" || a["ViewportUnits"] != "Absolute" {
+func brushTileAttributes(b *Brush, a *brushParsedAttrs) error {
+	if a.mask&brushAttrViewboxUnits == 0 || a.viewboxUnits != "Absolute" || a.mask&brushAttrViewportUnits == 0 || a.viewportUnits != "Absolute" {
 		return fmt.Errorf("%w: ViewboxUnits and ViewportUnits must be explicitly Absolute", ErrInvalid)
 	}
-	for _, box := range []struct {
-		name string
-		out  *Rect
-	}{{"Viewbox", &b.Viewbox}, {"Viewport", &b.Viewport}} {
-		text, err := geometryXMLRequired(a, box.name)
-		if err != nil {
-			return err
-		}
-		*box.out, err = brushViewbox(text)
-		if err != nil {
-			return fmt.Errorf("%s: %w", box.name, err)
-		}
+	if a.mask&brushAttrViewbox == 0 {
+		return fmt.Errorf("%w: missing Viewbox", ErrInvalid)
 	}
-	if value, ok := a["TileMode"]; ok {
-		switch value {
+	var err error
+	b.Viewbox, err = brushViewbox(a.viewbox)
+	if err != nil {
+		return fmt.Errorf("Viewbox: %w", err)
+	}
+	if a.mask&brushAttrViewport == 0 {
+		return fmt.Errorf("%w: missing Viewport", ErrInvalid)
+	}
+	b.Viewport, err = brushViewbox(a.viewport)
+	if err != nil {
+		return fmt.Errorf("Viewport: %w", err)
+	}
+	if a.mask&brushAttrTileMode != 0 {
+		switch a.tileMode {
 		case "None":
 		case "Tile":
 			b.TileMode = TileRepeat
@@ -983,7 +1178,7 @@ func brushTileAttributes(b *Brush, a map[string]string) error {
 		case "FlipXY":
 			b.TileMode = TileFlipXY
 		default:
-			return fmt.Errorf("%w: invalid TileMode %q", ErrInvalid, value)
+			return fmt.Errorf("%w: invalid TileMode %q", ErrInvalid, a.tileMode)
 		}
 	}
 	return nil

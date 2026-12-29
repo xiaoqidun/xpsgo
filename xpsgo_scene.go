@@ -752,8 +752,10 @@ func validatePathAttributes(attrs map[string]string) error {
 	if value, ok := attrs["StrokeLineJoin"]; ok && LineJoin(value) != LineJoinMiter && LineJoin(value) != LineJoinBevel && LineJoin(value) != LineJoinRound {
 		return fmt.Errorf("%w: invalid StrokeLineJoin %q", ErrInvalid, value)
 	}
-	if _, err := geometryXMLBool(attrs, "SnapsToDevicePixels", false); err != nil {
-		return err
+	if val, ok := attrs["SnapsToDevicePixels"]; ok {
+		if _, err := geometryXMLParseBool(val, true, "SnapsToDevicePixels", false); err != nil {
+			return err
+		}
 	}
 	if value, ok := attrs["StrokeDashArray"]; ok {
 		_, err := parseStrokeDashArray(value)
@@ -855,7 +857,8 @@ func validateGlyphAttributes(attrs map[string]string, format Format) error {
 			return fmt.Errorf("%w: invalid BidiLevel %q", ErrInvalid, value)
 		}
 	}
-	sideways, err := geometryXMLBool(attrs, "IsSideways", false)
+	sidewaysVal, hasSideways := attrs["IsSideways"]
+	sideways, err := geometryXMLParseBool(sidewaysVal, hasSideways, "IsSideways", false)
 	if err != nil {
 		return err
 	}
@@ -4616,7 +4619,7 @@ func (p *sceneParser) propertyChild(node, child *xmlElement, name string) (*xmlE
 	if len(child.Children) != 1 {
 		return nil, p.elementError(node, fmt.Errorf("%w: invalid or repeated %s property", ErrInvalid, name))
 	}
-	if _, err := geometryXMLAttributes(child, formatNamespace(p.format), child.Name.Local, false); err != nil {
+	if err := geometryXMLNoAttributes(child, formatNamespace(p.format), child.Name.Local); err != nil {
 		return nil, p.elementError(child, err)
 	}
 	return child.Children[0], nil
@@ -4942,16 +4945,12 @@ func (p *sceneParser) matrix(node *xmlElement, resource bool) (Matrix, error) {
 	if err := p.budget.charge(1, 0); err != nil {
 		return Matrix{}, p.elementError(node, err)
 	}
-	attrs, err := geometryXMLAttributes(node, p.ns, "MatrixTransform", resource, "Matrix")
+	text, err := geometryXMLMatrixAttr(node, p.ns, resource)
 	if err != nil {
 		return Matrix{}, p.elementError(node, err)
 	}
 	if len(node.Children) != 0 {
 		return Matrix{}, p.elementError(node, fmt.Errorf("%w: MatrixTransform cannot contain children", ErrInvalid))
-	}
-	text, err := geometryXMLRequired(attrs, "Matrix")
-	if err != nil {
-		return Matrix{}, p.elementError(node, err)
 	}
 	value, err := ParseMatrix(text)
 	if err != nil {
@@ -4994,7 +4993,7 @@ func (p *sceneParser) property(node *xmlElement, name string) (*xmlElement, erro
 		if value != nil || attribute || len(child.Children) != 1 {
 			return nil, p.elementError(node, fmt.Errorf("%w: invalid or repeated %s property", ErrInvalid, name))
 		}
-		if _, err := geometryXMLAttributes(child, formatNamespace(p.format), child.Name.Local, false); err != nil {
+		if err := geometryXMLNoAttributes(child, formatNamespace(p.format), child.Name.Local); err != nil {
 			return nil, p.elementError(child, err)
 		}
 		value = child.Children[0]

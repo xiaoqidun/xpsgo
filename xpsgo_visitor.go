@@ -135,6 +135,7 @@ type WalkState struct {
 	Negative        bool
 	IsWatermark     bool
 	SignaturePolicy PrintSignaturePolicy
+	clipTail        *walkClipNode
 }
 
 // WalkPlacementEvent 保存拼版纸面进入或离开单个源页放置时的序号、放置描述、初始状态及放置级回退原因
@@ -278,6 +279,16 @@ type walkImageExtent struct {
 	ok     bool
 }
 
+// walkClipNode 为不可变持久化裁切栈链表节点，零拷贝共享祖先前缀并按需缓存只读切片视图
+type walkClipNode struct {
+	parent  *walkClipNode
+	clip    WalkClip
+	depth   int
+	cached  []WalkClip
+	slabGen uint32
+	slabEnd int
+}
+
 // sceneWalker 保存单次场景遍历的私有缓存、递归保护状态及资源预算
 type sceneWalker struct {
 	reader              *Reader
@@ -302,6 +313,9 @@ type sceneWalker struct {
 	imageExtents        map[string]walkImageExtent
 	rawImageExtents     map[string]walkImageExtent
 	glyphPosArena       []GlyphPosition
+	clipNodeArena       []walkClipNode
+	clipSlab            []WalkClip
+	clipSlabGen         uint32
 	warnCollect         func(Diagnostic)
 	warnFlush           func()
 	ownedPage           bool
@@ -523,74 +537,6 @@ func walkPlaceOneGlyph(source *fontSource, metrics *fontMetrics, yMax func(uint1
 		return GlyphPosition{}, 0, 0, nil, fmt.Errorf("%w: content glyph position range", ErrLimit)
 	}
 	return pos, nextTotal, nextComp, nil, nil
-}
-
-// appendWalkClip 以写时复制语义追加单层裁切并截断容量，保证共享父切片与事件切片互不污染
-// 入参: parent 原只读裁切切片, item 新增裁切项
-// 返回: []WalkClip 独立且容量精确等于长度的裁切切片
-func appendWalkClip(parent []WalkClip, item WalkClip) []WalkClip {
-	n := len(parent) + 1
-	clips := make([]WalkClip, n)
-	copy(clips, parent)
-	clips[n-1] = item
-	return clips[:n:n]
-}
-
-// applyElementState 将当前元素的局部变换、裁切、不透明度、蒙版、语言和超链接合并到父状态
-// 入参: parent 父级累计状态, props 当前元素局部属性
-// 返回: WalkState 当前元素有效状态, error 数值范围或非法属性错误
-func applyElementState(parent WalkState, props *ElementProperties) (WalkState, error) {
-	if !finite1(props.Opacity) || props.Opacity < 0 || props.Opacity > 1 {
-		return WalkState{}, fmt.Errorf("%w: element opacity", ErrInvalid)
-	}
-	state := parent
-	state.Name = props.Name
-	state.OpacityMask = props.OpacityMask
-	state.Opacity = colorClamp(parent.Opacity * props.Opacity)
-	if props.Language != nil {
-		state.Language = *props.Language
-	}
-	if props.NavigateURI != nil {
-		state.NavigateURI = *props.NavigateURI
-	}
-	if props.RenderTransform != nil {
-		if !geometryFillMatrixFinite(*props.RenderTransform) {
-			return WalkState{}, fmt.Errorf("%w: element transform", ErrInvalid)
-		}
-		state.Matrix = strokePathCompose(parent.Matrix, *props.RenderTransform)
-		if !geometryFillMatrixFinite(state.Matrix) {
-			return WalkState{}, fmt.Errorf("%w: element transform range", ErrLimit)
-		}
-	}
-	if props.Clip != nil {
-		state.Clip = appendWalkClip(parent.Clip, WalkClip{Geometry: props.Clip, Matrix: state.Matrix, Aliased: state.EdgeMode == EdgeModeAliased})
-	}
-	return state, nil
-}
-
-// walkPageRootClips 在页面宽高为正时构造初始页面边界裁切栈
-// 入参: page 已加载页面, rootTransform 遍历根变换
-// 返回: []WalkClip 页面根裁切栈
-func walkPageRootClips(page *Page, rootTransform Matrix) []WalkClip {
-	if !finite2(page.Width, page.Height) || page.Width <= 0 || page.Height <= 0 {
-		return nil
-	}
-	return []WalkClip{{Geometry: renderBoxGeometry(Rect{Width: page.Width, Height: page.Height}), Matrix: rootTransform}}
-}
-
-// walkPrintPlacementClips 构造拼版放置生效的纸面留白裁切、放置介质裁切及逻辑页裁切栈
-// 入参: sideClip 纸面可打印及留白裁切几何, placement 单个逻辑页放置, rootTransform 纸面根变换, effectiveMatrix 逻辑页累计变换
-// 返回: []WalkClip 按生效顺序排列的裁切栈
-func walkPrintPlacementClips(sideClip *Geometry, placement PrintPlacement, rootTransform, effectiveMatrix Matrix) []WalkClip {
-	clips := make([]WalkClip, 0, 3)
-	if sideClip != nil {
-		clips = append(clips, WalkClip{Geometry: sideClip, Matrix: rootTransform})
-	}
-	if placement.MediaClip != (Rect{}) {
-		clips = append(clips, WalkClip{Geometry: renderBoxGeometry(placement.MediaClip), Matrix: rootTransform})
-	}
-	clips = append(clips, WalkClip{Geometry: renderBoxGeometry(placement.PageClip), Matrix: effectiveMatrix})
-	return clips[:len(clips):len(clips)]
 }
 
 // walkContextError 优先返回取消或超时错误，确保Context中止不会被PartError包装
@@ -1089,7 +1035,7 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 			walker.reportDiagnostic(Diagnostic{Part: page.Part, Element: "PrintNegative", Message: "print placement uses negative color transform"})
 			placementReasons |= FallbackPrintNegative
 		}
-		clips := walkPrintPlacementClips(sideClip, placement, config.rootTransform, effectiveMatrix)
+		clipTail := walker.printPlacementClipNode(sideClip, placement, config.rootTransform, effectiveMatrix)
 		initial := WalkState{
 			PagePart:        page.Part,
 			PageWidth:       page.Width,
@@ -1101,17 +1047,17 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 			PageIndex:       localIndex,
 			PlacementIndex:  placementIndex,
 			Matrix:          effectiveMatrix,
-			Clip:            clips,
 			Opacity:         1,
 			Language:        page.Language,
 			PrintColor:      side.Color,
 			PrintColorPlan:  clonePrintColorPlan(placement.Color),
 			Negative:        placement.Negative,
 			SignaturePolicy: side.SignaturePolicy,
+			clipTail:        clipTail,
 		}
 		if walker.visitor.EnterPlacement != nil {
 			walker.warnFlush()
-			if err := walker.visitor.EnterPlacement(WalkPlacementEvent{PlacementIndex: placementIndex, Placement: clonePrintPlacement(placement), State: initial.clone(), NeedsRasterFallback: placementForceRaster, FallbackReasons: placementReasons}); err != nil {
+			if err := walker.visitor.EnterPlacement(WalkPlacementEvent{PlacementIndex: placementIndex, Placement: clonePrintPlacement(placement), State: walker.materializeState(initial), NeedsRasterFallback: placementForceRaster, FallbackReasons: placementReasons}); err != nil {
 				return err
 			}
 		}
@@ -1141,7 +1087,7 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 		}
 		if walker.visitor.LeavePlacement != nil {
 			walker.warnFlush()
-			if err := walker.visitor.LeavePlacement(WalkPlacementEvent{PlacementIndex: placementIndex, Placement: clonePrintPlacement(placement), State: initial.clone(), NeedsRasterFallback: placementForceRaster, FallbackReasons: placementReasons}); err != nil {
+			if err := walker.visitor.LeavePlacement(WalkPlacementEvent{PlacementIndex: placementIndex, Placement: clonePrintPlacement(placement), State: walker.materializeState(initial), NeedsRasterFallback: placementForceRaster, FallbackReasons: placementReasons}); err != nil {
 				return err
 			}
 		}
@@ -1174,9 +1120,9 @@ func (r *Reader) walkPageModelWithOwnership(ctx context.Context, page *Page, glo
 		PageIndex:      localIndex,
 		PlacementIndex: -1,
 		Matrix:         config.rootTransform,
-		Clip:           walkPageRootClips(page, config.rootTransform),
 		Opacity:        1,
 		Language:       page.Language,
+		clipTail:       walker.pageRootClipNode(page, config.rootTransform),
 	}
 	if err := walker.walkPageElements(ctx, page.Diagnostics, page.Elements, initial); err != nil {
 		return err
@@ -1485,7 +1431,7 @@ func (w *sceneWalker) walkElement(ctx context.Context, element Element, parent W
 		}
 		w.activeElements[element] = true
 	}
-	state, err := applyElementState(parent, props)
+	state, err := w.applyElementState(parent, props)
 	if err != nil {
 		if trackCycle {
 			delete(w.activeElements, element)
@@ -1577,17 +1523,20 @@ func (w *sceneWalker) walkCanvas(ctx context.Context, canvas *Canvas, state Walk
 		reasons |= FallbackOpacityMask
 		needsRaster = true
 	}
-	groupEvent := WalkGroupEvent{
-		State:               state.clone(),
-		Kind:                WalkGroupCanvas,
-		LocalOpacity:        canvas.Opacity,
-		EdgeMode:            state.EdgeMode,
-		AutomationName:      canvas.AutomationName,
-		AutomationHelpText:  canvas.AutomationHelpText,
-		NeedsRasterFallback: needsRaster,
-		FallbackReasons:     reasons,
-		FallbackDPI:         w.config.fallbackDPI,
-		element:             canvas,
+	var groupEvent WalkGroupEvent
+	if w.visitor.EnterGroup != nil || w.visitor.LeaveGroup != nil {
+		groupEvent = WalkGroupEvent{
+			State:               w.materializeState(state),
+			Kind:                WalkGroupCanvas,
+			LocalOpacity:        canvas.Opacity,
+			EdgeMode:            state.EdgeMode,
+			AutomationName:      canvas.AutomationName,
+			AutomationHelpText:  canvas.AutomationHelpText,
+			NeedsRasterFallback: needsRaster,
+			FallbackReasons:     reasons,
+			FallbackDPI:         w.config.fallbackDPI,
+			element:             canvas,
+		}
 	}
 	if w.visitor.EnterGroup != nil {
 		w.warnFlush()
@@ -1613,7 +1562,7 @@ func (w *sceneWalker) walkCanvas(ctx context.Context, canvas *Canvas, state Walk
 	}
 	if w.visitor.LeaveGroup != nil {
 		w.warnFlush()
-		groupEvent.State = state.clone()
+		groupEvent.State = w.materializeState(state)
 		if err := w.visitor.LeaveGroup(ctx, groupEvent); err != nil {
 			return err
 		}
@@ -1912,10 +1861,18 @@ func (w *sceneWalker) emitImageBrush(ctx context.Context, path *Path, state Walk
 			}
 		}
 	}
-	imgState := state.clone()
+	imgState := state
 	if viewportClip && !keepStroke {
-		imgState.Clip = appendWalkClip(imgState.Clip, WalkClip{Geometry: renderBoxGeometry(brush.Viewport), Matrix: brushMatrix, Aliased: state.EdgeMode == EdgeModeAliased})
+		tail := state.clipTail
+		if tail == nil && len(state.Clip) > 0 {
+			for _, existing := range state.Clip {
+				tail = w.pushClip(tail, existing)
+			}
+		}
+		imgState.clipTail = w.pushClip(tail, WalkClip{Geometry: renderBoxGeometry(brush.Viewport), Matrix: brushMatrix, Aliased: state.EdgeMode == EdgeModeAliased})
+		imgState.Clip = nil
 	}
+	imgState = w.materializeState(imgState)
 	localOpacity := path.Opacity
 	if !keepStroke {
 		imgState.Opacity = colorClamp(state.Opacity * brushOpacity)
@@ -2032,7 +1989,7 @@ func (w *sceneWalker) emitPathEvent(ctx context.Context, path *Path, state WalkS
 		elem = &norm
 	}
 	event := WalkPathEvent{
-		State:               state.clone(),
+		State:               w.materializeState(state),
 		LocalOpacity:        path.Opacity,
 		Data:                path.Data,
 		Fill:                fill,
@@ -2136,12 +2093,18 @@ func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *
 		return true, FallbackNone, nil
 	}
 	clipAliased := state.EdgeMode == EdgeModeAliased
-	groupClips := state.Clip
+	groupClipTail := state.clipTail
+	if groupClipTail == nil && len(state.Clip) > 0 {
+		for _, existing := range state.Clip {
+			groupClipTail = w.pushClip(groupClipTail, existing)
+		}
+	}
 	if path.Data != nil {
-		groupClips = appendWalkClip(groupClips, WalkClip{Geometry: path.Data, Matrix: state.Matrix, Aliased: clipAliased})
+		groupClipTail = w.pushClip(groupClipTail, WalkClip{Geometry: path.Data, Matrix: state.Matrix, Aliased: clipAliased})
 	}
 	groupState := state
-	groupState.Clip = groupClips
+	groupState.clipTail = groupClipTail
+	groupState.Clip = nil
 	groupState.Opacity = effectiveOpacity
 	groupState.OpacityMask = nil
 	groupState.NavigateURI = ""
@@ -2153,27 +2116,31 @@ func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *
 		groupState.Matrix = brushMatrix
 		walkState = state
 		walkState.Matrix = walkMatrix
-		walkState.Clip = []WalkClip{{Geometry: renderBoxGeometry(Rect{Width: brush.Viewport.Width, Height: brush.Viewport.Height}), Matrix: IdentityMatrix(), Aliased: clipAliased}}
+		walkState.clipTail = w.pushClip(nil, WalkClip{Geometry: renderBoxGeometry(Rect{Width: brush.Viewport.Width, Height: brush.Viewport.Height}), Matrix: IdentityMatrix(), Aliased: clipAliased})
+		walkState.Clip = nil
 		walkState.Opacity = 1
 		walkState.OpacityMask = nil
 		walkState.NavigateURI = ""
 		walkState.Name = ""
 	} else {
-		groupState.Clip = appendWalkClip(groupState.Clip, WalkClip{Geometry: renderBoxGeometry(brush.Viewport), Matrix: brushMatrix, Aliased: clipAliased})
+		groupState.clipTail = w.pushClip(groupState.clipTail, WalkClip{Geometry: renderBoxGeometry(brush.Viewport), Matrix: brushMatrix, Aliased: clipAliased})
 		groupState.Matrix = walkMatrix
 		walkState = groupState
 	}
-	groupEvent := WalkGroupEvent{
-		State:               groupState.clone(),
-		Kind:                kind,
-		Brush:               brush,
-		HostData:            path.Data,
-		HostMatrix:          state.Matrix,
-		LocalOpacity:        colorClamp(path.Opacity * brush.Opacity),
-		EdgeMode:            state.EdgeMode,
-		NeedsRasterFallback: w.forceRasterFallback,
-		FallbackReasons:     w.inheritedReasons,
-		FallbackDPI:         w.config.fallbackDPI,
+	var groupEvent WalkGroupEvent
+	if w.visitor.EnterGroup != nil || w.visitor.LeaveGroup != nil {
+		groupEvent = WalkGroupEvent{
+			State:               w.materializeState(groupState),
+			Kind:                kind,
+			Brush:               brush,
+			HostData:            path.Data,
+			HostMatrix:          state.Matrix,
+			LocalOpacity:        colorClamp(path.Opacity * brush.Opacity),
+			EdgeMode:            state.EdgeMode,
+			NeedsRasterFallback: w.forceRasterFallback,
+			FallbackReasons:     w.inheritedReasons,
+			FallbackDPI:         w.config.fallbackDPI,
+		}
 	}
 	if w.activeBrushes == nil {
 		w.activeBrushes = make(map[*Brush]bool, 4)
@@ -2194,7 +2161,7 @@ func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *
 	}
 	if w.visitor.LeaveGroup != nil {
 		w.warnFlush()
-		groupEvent.State = groupState.clone()
+		groupEvent.State = w.materializeState(groupState)
 		if err := w.visitor.LeaveGroup(ctx, groupEvent); err != nil {
 			return false, FallbackNone, err
 		}
@@ -2270,7 +2237,7 @@ func (w *sceneWalker) walkGlyphs(ctx context.Context, glyphs *Glyphs, state Walk
 		indices = cloneGlyphClusters(glyphs.Indices)
 	}
 	event := WalkGlyphsEvent{
-		State:               state.clone(),
+		State:               w.materializeState(state),
 		LocalOpacity:        glyphs.Opacity,
 		FontURI:             fontURI,
 		FontPart:            fontPart,
@@ -2759,11 +2726,164 @@ func (w *sceneWalker) walkBoldOutlineCached(ctx context.Context, source *fontSou
 	return source.glyphBoldOutlineCached(ctx, gid, radius, tolerance, &w.remainingBoldEdges, &w.remainingBoldWork, &w.remainingBoldExact, false)
 }
 
-// clone 返回共享只读CoW裁切切片的状态快照，裁切切片已截断容量确保追加时写时复制
+// clone 返回共享只读裁切切片的状态快照，若尚存持久化链表则物化为容量截断切片
 // 返回: WalkState 状态快照
 func (s WalkState) clone() WalkState {
+	if s.clipTail != nil {
+		if s.clipTail.cached != nil {
+			s.Clip = s.clipTail.cached
+		} else {
+			clips := make([]WalkClip, s.clipTail.depth)
+			for cur := s.clipTail; cur != nil; cur = cur.parent {
+				if cur.cached != nil {
+					copy(clips[:cur.depth], cur.cached)
+					break
+				}
+				clips[cur.depth-1] = cur.clip
+			}
+			s.Clip = clips[:len(clips):len(clips)]
+		}
+		s.clipTail = nil
+		return s
+	}
 	if len(s.Clip) > 0 && cap(s.Clip) > len(s.Clip) {
 		s.Clip = s.Clip[:len(s.Clip):len(s.Clip)]
 	}
 	return s
+}
+
+// pushClip 向不可变持久化裁切栈追加单层裁切节点，零拷贝共享全部祖先前缀
+// 入参: parent 父级裁切链表尾节点, item 新增裁切项
+// 返回: *walkClipNode 新链表尾节点
+func (w *sceneWalker) pushClip(parent *walkClipNode, item WalkClip) *walkClipNode {
+	if len(w.clipNodeArena) == cap(w.clipNodeArena) {
+		nextCap := min(max(cap(w.clipNodeArena)*2, 64), 512)
+		w.clipNodeArena = make([]walkClipNode, 0, nextCap)
+	}
+	idx := len(w.clipNodeArena)
+	w.clipNodeArena = w.clipNodeArena[:idx+1]
+	depth := 1
+	if parent != nil {
+		depth = parent.depth + 1
+	}
+	node := &w.clipNodeArena[idx]
+	*node = walkClipNode{parent: parent, clip: item, depth: depth}
+	return node
+}
+
+// materializeClips 将不可变持久化裁切链表惰性物化为容量截断的只读切片，顺序深嵌套以只追加Slab摊还O(1)零覆写共享前缀
+// 入参: tail 裁切链表尾节点
+// 返回: []WalkClip 容量等于长度的只读裁切切片
+func (w *sceneWalker) materializeClips(tail *walkClipNode) []WalkClip {
+	if tail == nil {
+		return nil
+	}
+	if tail.cached != nil {
+		return tail.cached
+	}
+	if parent := tail.parent; parent != nil && parent.cached != nil && parent.slabGen == w.clipSlabGen && parent.slabEnd == len(w.clipSlab) && len(w.clipSlab) < cap(w.clipSlab) {
+		w.clipSlab = append(w.clipSlab, tail.clip)
+		end := len(w.clipSlab)
+		start := end - tail.depth
+		tail.cached = w.clipSlab[start:end:end]
+		tail.slabGen = w.clipSlabGen
+		tail.slabEnd = end
+		return tail.cached
+	}
+	if cap(w.clipSlab)-len(w.clipSlab) < tail.depth {
+		newCap := max(cap(w.clipSlab)*2, tail.depth*2, 64)
+		w.clipSlab = make([]WalkClip, 0, newCap)
+		w.clipSlabGen++
+	}
+	start := len(w.clipSlab)
+	end := start + tail.depth
+	w.clipSlab = w.clipSlab[:end]
+	dst := w.clipSlab[start:end:end]
+	for cur := tail; cur != nil; cur = cur.parent {
+		if cur.cached != nil {
+			copy(dst[:cur.depth], cur.cached)
+			break
+		}
+		dst[cur.depth-1] = cur.clip
+		cur.cached = dst[:cur.depth:cur.depth]
+		cur.slabGen = w.clipSlabGen
+		cur.slabEnd = start + cur.depth
+	}
+	return tail.cached
+}
+
+// materializeState 物化交付回调使用的只读WalkState，清除内部链表指针并截断裁切切片容量
+// 入参: state 内部累计状态
+// 返回: WalkState 可安全交付回调的只读状态视图
+func (w *sceneWalker) materializeState(state WalkState) WalkState {
+	if state.clipTail != nil {
+		state.Clip = w.materializeClips(state.clipTail)
+		state.clipTail = nil
+	} else if len(state.Clip) > 0 && cap(state.Clip) > len(state.Clip) {
+		state.Clip = state.Clip[:len(state.Clip):len(state.Clip)]
+	}
+	return state
+}
+
+// applyElementState 将当前元素的局部变换、裁切、不透明度、蒙版、语言和超链接合并到父状态
+// 入参: parent 父级累计状态, props 当前元素局部属性
+// 返回: WalkState 当前元素有效状态, error 数值范围或非法属性错误
+func (w *sceneWalker) applyElementState(parent WalkState, props *ElementProperties) (WalkState, error) {
+	if !finite1(props.Opacity) || props.Opacity < 0 || props.Opacity > 1 {
+		return WalkState{}, fmt.Errorf("%w: element opacity", ErrInvalid)
+	}
+	state := parent
+	state.Name = props.Name
+	state.OpacityMask = props.OpacityMask
+	state.Opacity = colorClamp(parent.Opacity * props.Opacity)
+	if props.Language != nil {
+		state.Language = *props.Language
+	}
+	if props.NavigateURI != nil {
+		state.NavigateURI = *props.NavigateURI
+	}
+	if props.RenderTransform != nil {
+		if !geometryFillMatrixFinite(*props.RenderTransform) {
+			return WalkState{}, fmt.Errorf("%w: element transform", ErrInvalid)
+		}
+		state.Matrix = strokePathCompose(parent.Matrix, *props.RenderTransform)
+		if !geometryFillMatrixFinite(state.Matrix) {
+			return WalkState{}, fmt.Errorf("%w: element transform range", ErrLimit)
+		}
+	}
+	if props.Clip != nil {
+		tail := parent.clipTail
+		if tail == nil && len(parent.Clip) > 0 {
+			for _, existing := range parent.Clip {
+				tail = w.pushClip(tail, existing)
+			}
+		}
+		state.clipTail = w.pushClip(tail, WalkClip{Geometry: props.Clip, Matrix: state.Matrix, Aliased: state.EdgeMode == EdgeModeAliased})
+		state.Clip = nil
+	}
+	return state, nil
+}
+
+// pageRootClipNode 在页面宽高为正时构造初始页面边界裁切链表节点
+// 入参: page 已加载页面, rootTransform 遍历根变换
+// 返回: *walkClipNode 页面根裁切节点
+func (w *sceneWalker) pageRootClipNode(page *Page, rootTransform Matrix) *walkClipNode {
+	if !finite2(page.Width, page.Height) || page.Width <= 0 || page.Height <= 0 {
+		return nil
+	}
+	return w.pushClip(nil, WalkClip{Geometry: renderBoxGeometry(Rect{Width: page.Width, Height: page.Height}), Matrix: rootTransform})
+}
+
+// printPlacementClipNode 构造拼版放置生效的纸面留白裁切、放置介质裁切及逻辑页裁切链表
+// 入参: sideClip 纸面可打印及留白裁切几何, placement 单个逻辑页放置, rootTransform 纸面根变换, effectiveMatrix 逻辑页累计变换
+// 返回: *walkClipNode 按生效顺序链接的裁切尾节点
+func (w *sceneWalker) printPlacementClipNode(sideClip *Geometry, placement PrintPlacement, rootTransform, effectiveMatrix Matrix) *walkClipNode {
+	var tail *walkClipNode
+	if sideClip != nil {
+		tail = w.pushClip(tail, WalkClip{Geometry: sideClip, Matrix: rootTransform})
+	}
+	if placement.MediaClip != (Rect{}) {
+		tail = w.pushClip(tail, WalkClip{Geometry: renderBoxGeometry(placement.MediaClip), Matrix: rootTransform})
+	}
+	return w.pushClip(tail, WalkClip{Geometry: renderBoxGeometry(placement.PageClip), Matrix: effectiveMatrix})
 }

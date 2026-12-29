@@ -15,7 +15,6 @@
 package xpsgo
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"crypto"
@@ -315,8 +314,9 @@ type signatureCanonicalOptions struct {
 // signatureHashPartReader 将ZIP逻辑部件全部物理分片顺序读取并同步写入摘要计算器，支持同遍流式XML MCE校验
 type signatureHashPartReader struct {
 	ctx      context.Context
+	pkg      *packageReader
 	name     string
-	files    []*zip.File
+	entry    packagePartEntry
 	index    int
 	current  io.ReadCloser
 	count    uint64
@@ -592,29 +592,36 @@ func signatureHashPartAndMCE(ctx context.Context, pkg *packageReader, name, medi
 		}
 		cache.mu.Unlock()
 	}
+	entry := pkg.parts[key]
 	if size > uint64(mceLimit) {
 		recordMCE(&signatureMCEEntry{xmlErr: fmt.Errorf("%w: signed XML namespace inspection bytes", ErrLimit)})
-		if data, present := pkg.data[key]; present {
-			return signatureHashBytes(ctx, h, data)
+		if entry.hasData {
+			return signatureHashBytes(ctx, h, entry.data)
 		}
-		reader := &signatureHashPartReader{ctx: ctx, name: name, files: pkg.parts[key], h: h}
+		if err := pkg.ensurePartZIPLocals(ctx, entry); err != nil {
+			return err
+		}
+		reader := &signatureHashPartReader{ctx: ctx, pkg: pkg, name: name, entry: entry, h: h}
 		defer reader.closeCurrent()
 		return reader.drain()
 	}
 	scanLimits := limits
 	scanLimits.MaxPartBytes = min(limits.MaxPartBytes, mceLimit)
-	if data, present := pkg.data[key]; present {
-		if err := signatureHashBytes(ctx, h, data); err != nil {
+	if entry.hasData {
+		if err := signatureHashBytes(ctx, h, entry.data); err != nil {
 			return err
 		}
-		hasMCE, xmlErr := scanSignatureStreamNoMCE(bytes.NewReader(data), scanLimits, ctx)
+		hasMCE, xmlErr := scanSignatureStreamNoMCE(bytes.NewReader(entry.data), scanLimits, ctx)
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
 		recordMCE(&signatureMCEEntry{noMCE: !hasMCE && xmlErr == nil, needFull: hasMCE, xmlErr: xmlErr})
 		return nil
 	}
-	reader := &signatureHashPartReader{ctx: ctx, name: name, files: pkg.parts[key], h: h}
+	if err := pkg.ensurePartZIPLocals(ctx, entry); err != nil {
+		return err
+	}
+	reader := &signatureHashPartReader{ctx: ctx, pkg: pkg, name: name, entry: entry, h: h}
 	defer reader.closeCurrent()
 	hasMCE, xmlErr := scanSignatureStreamNoMCE(reader, scanLimits, ctx)
 	if reader.readErr != nil {
@@ -656,15 +663,20 @@ func signatureHashPart(ctx context.Context, pkg *packageReader, name string, h h
 	if size > uint64(limit) {
 		return fmt.Errorf("%w: signature raw part bytes", ErrLimit)
 	}
-	if data, present := pkg.data[key]; present {
-		return signatureHashBytes(ctx, h, data)
+	entry := pkg.parts[key]
+	if entry.hasData {
+		return signatureHashBytes(ctx, h, entry.data)
+	}
+	if err := pkg.ensurePartZIPLocals(ctx, entry); err != nil {
+		return err
 	}
 	buffer := make([]byte, 32<<10)
-	for _, file := range pkg.parts[key] {
+	for i := range entry.fileCount() {
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
-		reader, err := file.Open()
+		file, recIdx := entry.fileAt(i)
+		reader, err := pkg.openZIPPieceReader(file, recIdx)
 		if err != nil {
 			return &packageReadError{err: fmt.Errorf("%w: signature part %s: %w", ErrInvalid, name, err)}
 		}
@@ -796,7 +808,7 @@ func signatureNamespaces(info *SignatureInfo, data []byte, graph *signaturePartG
 		if !compositionXML(media) {
 			continue
 		}
-		partName := graph.pkg.names[key]
+		partName := graph.pkg.parts[key].name
 		if partName == "" {
 			partName = reference.Part
 		}
@@ -2138,11 +2150,12 @@ func (r *signatureHashPartReader) Read(dst []byte) (int, error) {
 			return 0, err
 		}
 		if r.current == nil {
-			if r.index >= len(r.files) {
+			if r.index >= r.entry.fileCount() {
 				r.finished = true
 				return 0, io.EOF
 			}
-			rc, err := r.files[r.index].Open()
+			file, recIdx := r.entry.fileAt(r.index)
+			rc, err := r.pkg.openZIPPieceReader(file, recIdx)
 			if err != nil {
 				r.readErr = &packageReadError{err: fmt.Errorf("%w: signature part %s: %w", ErrInvalid, r.name, err)}
 				return 0, r.readErr
@@ -2150,7 +2163,7 @@ func (r *signatureHashPartReader) Read(dst []byte) (int, error) {
 			r.current = rc
 			r.count = 0
 		}
-		file := r.files[r.index]
+		file, _ := r.entry.fileAt(r.index)
 		n, err := r.current.Read(dst)
 		if uint64(n) > file.UncompressedSize64-r.count {
 			r.closeCurrent()
@@ -2320,11 +2333,11 @@ func (r *signatureHashPartReader) drain() error {
 func (g *signaturePartGraph) read() ([]SignaturePart, error) {
 	keys := make([]string, 0)
 	origin := ""
-	for key := range g.pkg.parts {
+	for key, entry := range g.pkg.parts {
 		if err := g.context.Err(); err != nil {
 			return nil, err
 		}
-		if key == strings.ToLower(opcTypesName) || g.pkg.isSkippedUntypedPart(g.pkg.names[key], g.pkg.warning != nil) {
+		if key == strings.ToLower(opcTypesName) || g.pkg.isSkippedUntypedPart(entry.name, g.pkg.warning != nil) {
 			continue
 		}
 		media, err := g.pkg.contentType(key)
@@ -2336,7 +2349,7 @@ func (g *signaturePartGraph) read() ([]SignaturePart, error) {
 			if origin != "" {
 				return nil, fmt.Errorf("%w: multiple digital signature origin parts", ErrInvalid)
 			}
-			origin = g.pkg.names[key]
+			origin = entry.name
 		case strings.EqualFold(media, opcSignatureType):
 			if g.maximum > 0 && len(keys) >= g.maximum {
 				return nil, fmt.Errorf("%w: signature count", ErrLimit)
@@ -2403,7 +2416,7 @@ func (g *signaturePartGraph) read() ([]SignaturePart, error) {
 		}
 		part, present := linked[key]
 		if !present {
-			return nil, fmt.Errorf("%w: signature part %s is not targeted from its origin", ErrInvalid, g.pkg.names[key])
+			return nil, fmt.Errorf("%w: signature part %s is not targeted from its origin", ErrInvalid, g.pkg.parts[key].name)
 		}
 		certificates, err := g.certificates(part.Name)
 		if err != nil {
@@ -2473,7 +2486,7 @@ func (g *signaturePartGraph) target(source string, relationship Relationship, me
 	if err != nil {
 		return PartInfo{}, err
 	}
-	return PartInfo{Name: g.pkg.names[key], ContentType: typ, Size: int64(size)}, nil
+	return PartInfo{Name: g.pkg.parts[key].name, ContentType: typ, Size: int64(size)}, nil
 }
 
 // readAllowance 在解压签名图部件前检查取消及累计字节预算，限制实际读取不超过声明尺寸
@@ -2527,7 +2540,7 @@ func (r *Reader) signatureCoverage(info *SignatureInfo, graph *signaturePartGrap
 		signed[key] = true
 		if !c.parts[key] && !unexpected[key] {
 			unexpected[key] = true
-			result.UnexpectedParts = append(result.UnexpectedParts, graph.pkg.names[key])
+			result.UnexpectedParts = append(result.UnexpectedParts, graph.pkg.parts[key].name)
 		}
 	}
 	for key := range c.required {
@@ -2535,7 +2548,7 @@ func (r *Reader) signatureCoverage(info *SignatureInfo, graph *signaturePartGrap
 			return nil, err
 		}
 		if !signed[key] {
-			result.MissingParts = append(result.MissingParts, graph.pkg.names[key])
+			result.MissingParts = append(result.MissingParts, graph.pkg.parts[key].name)
 		}
 	}
 	for key, relationship := range c.relations {
@@ -2634,10 +2647,11 @@ func (c *signatureCoverageGraph) collect(reader *Reader) error {
 		if err := c.graph.context.Err(); err != nil {
 			return err
 		}
-		if !opcRelationshipName(key) || c.graph.pkg.isSkippedUntypedPart(c.graph.pkg.names[key], c.graph.pkg.warning != nil) {
+		partName := c.graph.pkg.parts[key].name
+		if !opcRelationshipName(key) || c.graph.pkg.isSkippedUntypedPart(partName, c.graph.pkg.warning != nil) {
 			continue
 		}
-		source := relationshipSource(c.graph.pkg.names[key])
+		source := relationshipSource(partName)
 		sourceKey := strings.ToLower(source)
 		relations, cached := c.bySource[sourceKey]
 		if !cached {

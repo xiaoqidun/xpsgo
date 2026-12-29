@@ -50,6 +50,9 @@ const (
 	createdNavigationPage
 )
 
+// fontInfoCacheMaxEntries 定义单包或流式写出器中缓存已解析字体结构元数据的最大条目数
+const fontInfoCacheMaxEntries = 256
+
 // PackageOptions 设置可编辑包的资源上限、紧凑编码与非标准警告回调，零值字段采用默认值
 // MaxImagePixels按RGBA64等价存储容量计费，不只计算图像宽度与高度的乘积；Compact启用后对新增或替换页面及资源字典启用紧凑属性编码
 // Warning为nil时严格遵循标准；非nil时对可确定的非标准图像零密度、跨方言结构命名空间、非Macintosh平台cmap语言字段、孤立无ContentType条目与非标JPEG XR码流执行恢复并回调通知
@@ -98,8 +101,32 @@ type Package struct {
 	protected      map[string]bool
 	partHashes     map[[32]byte][]string
 	fontHashes     map[[32]byte][]string
+	fontInfoCache  map[[32]byte]*parsedFontInfo
 	hashPartsCount int
 	docLinkTargets []map[string]int
+}
+
+// parsedFontFaceInfo 保存单面SFNT字体的轮廓类型、OS/2嵌入许可标志与位图校验结果，不持有原始字节切片
+type parsedFontFaceInfo struct {
+	parsed           bool
+	cff              bool
+	hasOS2           bool
+	os2Err           error
+	rights           uint16
+	rightsErr        error
+	hasVectorOutline bool
+	hasBitmapStrike  bool
+	bitmapErr        error
+}
+
+// parsedFontInfo 缓存单次SFNT/TTC解析得到的轻量结构与许可元数据，供AddFont与校验路径复用，不滞留字体字节载荷
+type parsedFontInfo struct {
+	size         int
+	isCollection bool
+	isCFF        bool
+	faceCount    uint32
+	fullParsed   bool
+	faces        []parsedFontFaceInfo
 }
 
 // packagePart 保存不可修改的部件数据，来源参数在写入模型时复制
@@ -273,114 +300,250 @@ func fontFaceHasBitmapStrike(face *fontFace) (bool, error) {
 	return false, nil
 }
 
-// validateEmbeddedFontFace 校验单个字体面的OS/2嵌入、混淆及纯位图嵌入许可规则
-// 入参: face 已解析的SFNT字体面, obfuscate 是否执行混淆嵌入
-// 返回: error 缺失OS/2表、非法fsType、禁止嵌入、需混淆或位图限制含矢量轮廓错误
-func validateEmbeddedFontFace(face *fontFace, obfuscate bool) error {
+// parseFontFaceInfo 单遍提取单个字体面的轮廓类型、OS/2嵌入许可与按需位图校验元数据
+// 入参: face 已解析的SFNT字体面
+// 返回: parsedFontFaceInfo 单面结构与许可缓存信息
+func parseFontFaceInfo(face *fontFace) parsedFontFaceInfo {
+	info := parsedFontFaceInfo{parsed: true, cff: face.cff}
 	os2, err := parseFontOS2Metrics(face)
 	if err != nil {
-		return err
+		info.os2Err = err
+		return info
 	}
 	if os2 == nil {
-		return fmt.Errorf("%w: producer font needs OS/2", ErrInvalid)
+		return info
 	}
+	info.hasOS2 = true
 	rights, err := fontEmbeddingRights(os2)
 	if err != nil {
-		return err
+		info.rightsErr = err
+		return info
 	}
-	if rights&2 != 0 {
+	info.rights = rights
+	if rights&0x200 != 0 {
+		info.hasVectorOutline = fontFaceHasVectorOutline(face)
+		if !info.hasVectorOutline {
+			info.hasBitmapStrike, info.bitmapErr = fontFaceHasBitmapStrike(face)
+		}
+	}
+	return info
+}
+
+// validateParsedFontFace 依据单面缓存元数据执行OS/2嵌入、混淆及纯位图嵌入许可校验
+// 入参: face 单面结构与许可缓存信息, obfuscate 是否执行混淆嵌入
+// 返回: error 缺失OS/2表、非法fsType、禁止嵌入、需混淆或位图限制含矢量轮廓错误
+func validateParsedFontFace(face parsedFontFaceInfo, obfuscate bool) error {
+	if face.os2Err != nil {
+		return face.os2Err
+	}
+	if !face.hasOS2 {
+		return fmt.Errorf("%w: producer font needs OS/2", ErrInvalid)
+	}
+	if face.rightsErr != nil {
+		return face.rightsErr
+	}
+	if face.rights&2 != 0 {
 		return fmt.Errorf("%w: font prohibits embedding", ErrRestricted)
 	}
-	if rights&0x200 != 0 {
-		if fontFaceHasVectorOutline(face) {
+	if face.rights&0x200 != 0 {
+		if face.hasVectorOutline {
 			return fmt.Errorf("%w: bitmap-only font prohibits vector outline embedding", ErrRestricted)
 		}
-		hasBitmap, err := fontFaceHasBitmapStrike(face)
-		if err != nil {
-			return err
+		if face.bitmapErr != nil {
+			return face.bitmapErr
 		}
-		if !hasBitmap {
+		if !face.hasBitmapStrike {
 			return fmt.Errorf("%w: bitmap-only font has no embedded bitmap", ErrInvalid)
 		}
 	}
-	if !obfuscate && rights&0x30c != 0 {
+	if !obfuscate && face.rights&0x30c != 0 {
 		return fmt.Errorf("%w: font requires obfuscation", ErrRestricted)
 	}
 	return nil
 }
 
-// validateEmbeddedFontDataWithPolicy 按单面提取或整集合策略校验待嵌入字体的格式、索引与OS/2许可规则
-// 入参: ctx 取消Context, data 原始字体字节, maxBytes 字节上限, obfuscate 是否执行混淆嵌入, collectionIndex 目标字体面索引, targetOnly 集合字体是否仅校验目标面
-// 返回: bool 是否为TTC/OTC集合, bool 目标或首面是否为CFF轮廓, error 格式、索引、许可、预算或取消错误
-func validateEmbeddedFontDataWithPolicy(ctx context.Context, data []byte, maxBytes int64, obfuscate bool, collectionIndex int, targetOnly bool) (bool, bool, error) {
+// parseEmbeddedFontInfoWithFaces 按需单遍解析并复用缓存中的SFNT/TTC结构与许可元数据，仅当未命中缓存时顺带返回本次解析出的fontFace切片供立即复用
+// 入参: ctx 取消Context, cache 可选元数据缓存指针, digest 字体SHA-256摘要, useCache 是否启用缓存, data 原始字体字节, maxBytes 字节上限, collectionIndex 目标字体面索引, targetOnly 集合字体是否仅解析校验目标面
+// 返回: *parsedFontInfo 字体结构与许可元数据, []*fontFace 本次解析出的面列表（命中缓存或未解析面为nil）, error 格式、索引、预算或取消错误
+func parseEmbeddedFontInfoWithFaces(ctx context.Context, cache *map[[32]byte]*parsedFontInfo, digest [32]byte, useCache bool, data []byte, maxBytes int64, collectionIndex int, targetOnly bool) (*parsedFontInfo, []*fontFace, error) {
 	if err := checkContext(ctx); err != nil {
-		return false, false, err
+		return nil, nil, err
 	}
 	if len(data) == 0 {
-		return false, false, fmt.Errorf("%w: empty font data", ErrInvalid)
+		return nil, nil, fmt.Errorf("%w: empty font data", ErrInvalid)
 	}
 	if int64(len(data)) > maxBytes {
-		return false, false, fmt.Errorf("%w: font byte budget", ErrLimit)
+		return nil, nil, fmt.Errorf("%w: font byte budget", ErrLimit)
 	}
 	if collectionIndex < 0 {
-		return false, false, fmt.Errorf("%w: negative font collection index", ErrInvalid)
+		return nil, nil, fmt.Errorf("%w: negative font collection index", ErrInvalid)
 	}
-	face, err := parseFontFace(data, 0)
-	if err != nil {
-		return false, false, err
-	}
-	isCollection, isCFF := face.collection, face.cff
-	count := uint32(1)
-	if isCollection {
-		count = binary.BigEndian.Uint32(data[8:12])
-		if uint64(collectionIndex) >= uint64(count) {
-			return false, false, fmt.Errorf("%w: font collection index out of range", ErrInvalid)
+	var info *parsedFontInfo
+	if useCache && cache != nil && *cache != nil {
+		if cached := (*cache)[digest]; cached != nil && cached.size == len(data) {
+			info = cached
 		}
-		if targetOnly {
-			targetFace := face
+	}
+	var faces []*fontFace
+	if info == nil {
+		firstFace, err := parseFontFace(data, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		count := uint32(1)
+		if firstFace.collection {
+			count = binary.BigEndian.Uint32(data[8:12])
+		}
+		info = &parsedFontInfo{
+			size:         len(data),
+			isCollection: firstFace.collection,
+			isCFF:        firstFace.cff,
+			faceCount:    count,
+			faces:        make([]parsedFontFaceInfo, count),
+		}
+		faces = make([]*fontFace, count)
+		faces[0] = firstFace
+		if !firstFace.collection {
 			if collectionIndex != 0 {
-				targetFace, err = parseFontFace(data, uint32(collectionIndex))
-				if err != nil {
-					return false, false, err
+				return nil, nil, fmt.Errorf("%w: collection index %d on standalone font", ErrInvalid, collectionIndex)
+			}
+			info.faces[0] = parseFontFaceInfo(firstFace)
+			info.fullParsed = true
+		} else {
+			if uint64(collectionIndex) >= uint64(count) {
+				return nil, nil, fmt.Errorf("%w: font collection index out of range", ErrInvalid)
+			}
+			if targetOnly {
+				targetFace := firstFace
+				if collectionIndex != 0 {
+					targetFace, err = parseFontFace(data, uint32(collectionIndex))
+					if err != nil {
+						return nil, nil, err
+					}
+					faces[collectionIndex] = targetFace
 				}
+				info.faces[collectionIndex] = parseFontFaceInfo(targetFace)
+			} else {
+				byOffset := make(map[uint32]parsedFontFaceInfo, count)
+				info.faces[0] = parseFontFaceInfo(firstFace)
+				byOffset[firstFace.offset] = info.faces[0]
+				for index := uint32(1); index < count; index++ {
+					if err := checkContext(ctx); err != nil {
+						return nil, nil, err
+					}
+					face, err := parseFontFace(data, index)
+					if err != nil {
+						return nil, nil, err
+					}
+					faces[index] = face
+					if prev, ok := byOffset[face.offset]; ok {
+						info.faces[index] = prev
+					} else {
+						fi := parseFontFaceInfo(face)
+						info.faces[index] = fi
+						byOffset[face.offset] = fi
+					}
+				}
+				info.fullParsed = true
 			}
-			if err := validateEmbeddedFontFace(targetFace, obfuscate); err != nil {
-				return false, false, err
-			}
-			return true, targetFace.cff, nil
 		}
-	} else if collectionIndex != 0 {
-		return false, false, fmt.Errorf("%w: collection index %d on standalone font", ErrInvalid, collectionIndex)
+		if useCache && cache != nil {
+			if *cache == nil {
+				*cache = make(map[[32]byte]*parsedFontInfo, 8)
+			} else if len(*cache) >= fontInfoCacheMaxEntries {
+				clear(*cache)
+			}
+			(*cache)[digest] = info
+		}
+		return info, faces, nil
 	}
-	checked := make(map[uint32]bool)
-	for index := uint32(0); index < count; index++ {
-		if err := checkContext(ctx); err != nil {
-			return false, false, err
+	if !info.isCollection {
+		if collectionIndex != 0 {
+			return nil, nil, fmt.Errorf("%w: collection index %d on standalone font", ErrInvalid, collectionIndex)
 		}
-		if index != 0 {
-			face, err = parseFontFace(data, index)
+		return info, nil, nil
+	}
+	if uint64(collectionIndex) >= uint64(info.faceCount) {
+		return nil, nil, fmt.Errorf("%w: font collection index out of range", ErrInvalid)
+	}
+	if targetOnly {
+		if !info.faces[collectionIndex].parsed {
+			face, err := parseFontFace(data, uint32(collectionIndex))
 			if err != nil {
-				return false, false, err
+				return nil, nil, err
+			}
+			faces = make([]*fontFace, info.faceCount)
+			faces[collectionIndex] = face
+			info.faces[collectionIndex] = parseFontFaceInfo(face)
+		}
+		return info, faces, nil
+	}
+	if !info.fullParsed {
+		faces = make([]*fontFace, info.faceCount)
+		byOffset := make(map[uint32]parsedFontFaceInfo, info.faceCount)
+		for index := uint32(0); index < info.faceCount; index++ {
+			if info.faces[index].parsed {
+				continue
+			}
+			if err := checkContext(ctx); err != nil {
+				return nil, nil, err
+			}
+			face, err := parseFontFace(data, index)
+			if err != nil {
+				return nil, nil, err
+			}
+			faces[index] = face
+			if prev, ok := byOffset[face.offset]; ok {
+				info.faces[index] = prev
+			} else {
+				fi := parseFontFaceInfo(face)
+				info.faces[index] = fi
+				byOffset[face.offset] = fi
 			}
 		}
-		if checked[face.offset] {
-			continue
-		}
-		if err := validateEmbeddedFontFace(face, obfuscate); err != nil {
-			return false, false, err
-		}
-		checked[face.offset] = true
+		info.fullParsed = true
 	}
-	return isCollection, isCFF, nil
+	return info, faces, nil
 }
 
-// extractCollectionFaceSFNT 从TTC/OTC集合中提取指定索引的独立单面SFNT字体并移除已失效的集合签名表DSIG
-// 入参: ctx 取消Context, data 原始集合字体字节, collectionIndex 目标字体面索引, maxBytes 输出字节上限
+// validateParsedFontInfo 依据已解析的字体元数据校验单面提取或整集合的OS/2嵌入许可规则并返回轮廓类型与受限面列表
+// 入参: info 已解析字体元数据, obfuscate 是否执行混淆嵌入, collectionIndex 目标面索引, targetOnly 集合字体是否仅校验目标面
+// 返回: bool 目标或首面是否为CFF轮廓, []uint32 需要标注RestrictedFont关系的面索引切片, error 许可或格式错误
+func validateParsedFontInfo(info *parsedFontInfo, obfuscate bool, collectionIndex int, targetOnly bool) (bool, []uint32, error) {
+	if info.isCollection && targetOnly {
+		fi := info.faces[collectionIndex]
+		if err := validateParsedFontFace(fi, obfuscate); err != nil {
+			return false, nil, err
+		}
+		var restricted []uint32
+		if fi.hasOS2 && fi.rights&4 != 0 {
+			restricted = []uint32{0}
+		}
+		return fi.cff, restricted, nil
+	}
+	var restricted []uint32
+	for index := uint32(0); index < info.faceCount; index++ {
+		fi := info.faces[index]
+		if err := validateParsedFontFace(fi, obfuscate); err != nil {
+			return false, nil, err
+		}
+		if fi.hasOS2 && fi.rights&4 != 0 {
+			restricted = append(restricted, index)
+		}
+	}
+	return info.isCFF, restricted, nil
+}
+
+// extractCollectionFaceFromParsed 从已解析fontFace或TTC原始字节提取指定索引的独立单面SFNT并移除失效DSIG表
+// 入参: ctx 取消Context, face 可选已解析目标字体面, data 原始集合字体字节, collectionIndex 目标字体面索引, maxBytes 输出字节上限
 // 返回: []byte 独立单面SFNT字节, bool 是否为CFF轮廓, error 索引、封装、预算或取消错误
-func extractCollectionFaceSFNT(ctx context.Context, data []byte, collectionIndex uint32, maxBytes int64) ([]byte, bool, error) {
-	face, err := parseFontFace(data, collectionIndex)
-	if err != nil {
-		return nil, false, err
+func extractCollectionFaceFromParsed(ctx context.Context, face *fontFace, data []byte, collectionIndex uint32, maxBytes int64) ([]byte, bool, error) {
+	if face == nil {
+		var err error
+		face, err = parseFontFace(data, collectionIndex)
+		if err != nil {
+			return nil, false, err
+		}
 	}
 	tags := slices.Sorted(maps.Keys(face.tables))
 	tags = slices.DeleteFunc(tags, func(tag string) bool { return tag == "DSIG" })
@@ -1682,8 +1845,7 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 // 入参: pkg 内存索引, part 部件名称, media 内容类型, data 独立或不可变数据
 func createdPut(pkg *packageReader, part, media string, data []byte) {
 	key := strings.ToLower(part)
-	pkg.parts[key] = nil
-	pkg.names[key], pkg.data[key] = part, data
+	pkg.setMemoryPart(key, part, data)
 	if media != "" {
 		pkg.overrides[key] = media
 	}
@@ -1909,12 +2071,22 @@ func (p *Package) AddFontWithOptions(ctx context.Context, data []byte, options *
 		collectionIndex = options.CollectionIndex
 		extractFace = options.ExtractCollectionFace
 	}
-	isCollection, isCFF, err := validateEmbeddedFontDataWithPolicy(ctx, data, p.limits.MaxPartBytes, obfuscate, collectionIndex, extractFace)
+	digest := sha256.Sum256(data)
+	info, faces, err := parseEmbeddedFontInfoWithFaces(ctx, &p.fontInfoCache, digest, true, data, p.limits.MaxPartBytes, collectionIndex, extractFace)
+	if err != nil {
+		return "", err
+	}
+	isCollection := info.isCollection
+	isCFF, _, err := validateParsedFontInfo(info, obfuscate, collectionIndex, extractFace)
 	if err != nil {
 		return "", err
 	}
 	if isCollection && extractFace {
-		extracted, faceCFF, extractErr := extractCollectionFaceSFNT(ctx, data, uint32(collectionIndex), p.limits.MaxPartBytes)
+		var targetFace *fontFace
+		if collectionIndex < len(faces) {
+			targetFace = faces[collectionIndex]
+		}
+		extracted, faceCFF, extractErr := extractCollectionFaceFromParsed(ctx, targetFace, data, uint32(collectionIndex), p.limits.MaxPartBytes)
 		if extractErr != nil {
 			return "", extractErr
 		}
@@ -2141,10 +2313,12 @@ func (p *Package) AddResourceDictionary(ctx context.Context, dict *ResourceDicti
 	if err != nil {
 		return "", err
 	}
-	_, data, err := encodeResourceDictionaryTree(ctx, dict, &EncodeOptions{Format: p.format, Limits: p.limits, Part: part, Compact: p.compact})
+	buf, _, _, err := encodeResourceDictionaryDirectBuffer(ctx, dict, &EncodeOptions{Format: p.format, Limits: p.limits, Part: part, Compact: p.compact}, false)
 	if err != nil {
 		return "", err
 	}
+	data := bytes.Clone(buf.Bytes())
+	releaseEncodeBuffer(buf)
 	if err := p.editable(part); err != nil {
 		return "", err
 	}
@@ -2799,7 +2973,7 @@ func (r *Reader) validateRequiredResourceLinks(ctx context.Context) error {
 		if !opcRelationshipName(key) {
 			continue
 		}
-		name := r.pkg.names[key]
+		name := r.pkg.parts[key].name
 		source := relationshipSource(name)
 		data, err := r.pkg.readItems(key, min(r.limits.MaxPartBytes, r.limits.MaxMetadataBytes, remaining))
 		if err != nil {
@@ -3458,7 +3632,7 @@ func (p *Package) relationSourceName(pkg *packageReader, source string) string {
 	if source == "/" {
 		return "/"
 	}
-	if name := pkg.names[source]; name != "" {
+	if name := pkg.parts[source].name; name != "" {
 		return name
 	}
 	if part, exists := p.parts[source]; exists && part.name != "" {
@@ -3846,7 +4020,7 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 	types := createdNode(opcTypesNS, "Types")
 	for _, key := range slices.Sorted(maps.Keys(pkg.parts)) {
 		child := createdNode(opcTypesNS, "Override")
-		child.Attr = []xml.Attr{{Name: xml.Name{Local: "PartName"}, Value: pkg.names[key]}, {Name: xml.Name{Local: "ContentType"}, Value: pkg.overrides[key]}}
+		child.Attr = []xml.Attr{{Name: xml.Name{Local: "PartName"}, Value: pkg.parts[key].name}, {Name: xml.Name{Local: "ContentType"}, Value: pkg.overrides[key]}}
 		types.Children = append(types.Children, child)
 	}
 	data := p.originalTypes(pkg)
@@ -3867,7 +4041,7 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 		registry.register(opcTypesName)
 	}
 	for _, key := range slices.Sorted(maps.Keys(pkg.parts)) {
-		name := pkg.names[key]
+		name := pkg.parts[key].name
 		if name == "" {
 			continue
 		}
@@ -3887,13 +4061,17 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 	}
 	var total int64
 	packageLimitReported := false
-	for _, key := range slices.Sorted(maps.Keys(pkg.data)) {
-		raw := pkg.data[key]
+	for _, key := range slices.Sorted(maps.Keys(pkg.parts)) {
+		entry := pkg.parts[key]
+		if !entry.hasData {
+			continue
+		}
+		raw := entry.data
 		if int64(len(raw)) > p.limits.MaxPartBytes {
 			if !collect {
 				return nil, nil, fmt.Errorf("%w: generated package byte budget", ErrLimit)
 			}
-			diagnostics = append(diagnostics, Diagnostic{Part: pkg.names[key], Message: "part exceeds MaxPartBytes"})
+			diagnostics = append(diagnostics, Diagnostic{Part: entry.name, Message: "part exceeds MaxPartBytes"})
 		}
 		if int64(len(raw)) > p.limits.MaxPackageBytes-total {
 			if !collect {

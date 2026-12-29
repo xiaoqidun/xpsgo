@@ -96,6 +96,35 @@ const (
 	GeometryArc
 )
 
+// geomAttrFigures 等位掩码定义PathGeometry、PathFigure及几何段零Map属性解析标记
+const (
+	geomAttrFigures uint32 = 1 << iota
+	geomAttrFillRule
+	geomAttrTransform
+	geomAttrKey
+	geomAttrDefaultXMLNS
+)
+
+// figAttrStartPoint 等位掩码定义PathFigure属性存在标记
+const (
+	figAttrStartPoint uint32 = 1 << iota
+	figAttrIsClosed
+	figAttrIsFilled
+	figAttrDefaultXMLNS
+)
+
+// segAttrPoints 等位掩码定义多段几何与圆弧段属性存在标记
+const (
+	segAttrPoints uint32 = 1 << iota
+	segAttrIsStroked
+	segAttrPoint
+	segAttrSize
+	segAttrRotationAngle
+	segAttrIsLargeArc
+	segAttrSweepDirection
+	segAttrDefaultXMLNS
+)
+
 // ReadingOrder 选择按页面或按故事组织内容，不从版面位置覆盖作者指定的顺序
 type ReadingOrder uint8
 
@@ -1822,47 +1851,101 @@ func parseGeometryElementLimited(node *xmlElement, resolveMatrix func(string) (M
 		return nil, fmt.Errorf("%w: invalid geometry element namespace", ErrInvalid)
 	}
 	ns := node.Name.Space
-	a, err := geometryXMLAttributes(node, ns, "PathGeometry", resource, "Figures", "FillRule", "Transform")
-	if err != nil {
-		return nil, err
+	if node.Name.Local != "PathGeometry" {
+		return nil, fmt.Errorf("%w: expected {%s}PathGeometry", ErrInvalid, ns)
+	}
+	if !xmlWhitespace(node.Text) {
+		return nil, fmt.Errorf("%w: unexpected text in PathGeometry", ErrInvalid)
+	}
+	keyNS := ns + "/resourcedictionary-key"
+	var mask uint32
+	var figures, fillRule, transform string
+	for i, attr := range node.Attr {
+		if attr.Name.Space == xmlnsNamespace {
+			if geometryXMLHasDuplicateXMLNS(node.Attr, i, attr.Name) {
+				return nil, fmt.Errorf("%w: duplicate attribute %s", ErrInvalid, attr.Name.Local)
+			}
+			continue
+		}
+		if attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+			if mask&geomAttrDefaultXMLNS != 0 {
+				return nil, fmt.Errorf("%w: duplicate attribute xmlns", ErrInvalid)
+			}
+			mask |= geomAttrDefaultXMLNS
+			continue
+		}
+		if resource && attr.Name.Space == keyNS && attr.Name.Local == "Key" {
+			if mask&geomAttrKey != 0 {
+				return nil, fmt.Errorf("%w: duplicate attribute Key", ErrInvalid)
+			}
+			if !fixedNamePattern(attr.Value) {
+				return nil, fmt.Errorf("%w: invalid resource key %q", ErrInvalid, attr.Value)
+			}
+			mask |= geomAttrKey
+			continue
+		}
+		if attr.Name.Space != "" {
+			return nil, fmt.Errorf("%w: unexpected attribute {%s}%s on PathGeometry", ErrInvalid, attr.Name.Space, attr.Name.Local)
+		}
+		switch attr.Name.Local {
+		case "Figures":
+			if mask&geomAttrFigures != 0 {
+				return nil, fmt.Errorf("%w: duplicate attribute Figures", ErrInvalid)
+			}
+			mask |= geomAttrFigures
+			figures = attr.Value
+		case "FillRule":
+			if mask&geomAttrFillRule != 0 {
+				return nil, fmt.Errorf("%w: duplicate attribute FillRule", ErrInvalid)
+			}
+			mask |= geomAttrFillRule
+			fillRule = attr.Value
+		case "Transform":
+			if mask&geomAttrTransform != 0 {
+				return nil, fmt.Errorf("%w: duplicate attribute Transform", ErrInvalid)
+			}
+			mask |= geomAttrTransform
+			transform = attr.Value
+		default:
+			return nil, fmt.Errorf("%w: unexpected attribute {}%s on PathGeometry", ErrInvalid, attr.Name.Local)
+		}
+	}
+	if resource && mask&geomAttrKey == 0 {
+		return nil, fmt.Errorf("%w: dictionary geometry requires a resource key", ErrInvalid)
 	}
 	g := &Geometry{}
 	if shared != nil {
 		g.Figures = shared.Figures
 	}
-	if value, ok := a["FillRule"]; ok {
-		switch value {
+	if mask&geomAttrFillRule != 0 {
+		switch fillRule {
 		case "EvenOdd":
 		case "NonZero":
 			g.FillRule = GeometryNonZero
 		default:
-			return nil, fmt.Errorf("%w: invalid FillRule %q", ErrInvalid, value)
+			return nil, fmt.Errorf("%w: invalid FillRule %q", ErrInvalid, fillRule)
 		}
 	}
-	figures, hasFigures := a["Figures"]
-	transform, hasTransform := a["Transform"]
+	hasFigures := mask&geomAttrFigures != 0
+	hasTransform := mask&geomAttrTransform != 0
 	for i, child := range node.Children {
 		if child.Name.Space == ns && child.Name.Local == "PathGeometry.Transform" {
 			if i != 0 || hasTransform {
 				return nil, fmt.Errorf("%w: Transform must occur once before figures", ErrInvalid)
 			}
-			if _, err := geometryXMLAttributes(child, ns, "PathGeometry.Transform", false); err != nil {
+			if err := geometryXMLNoAttributes(child, ns, "PathGeometry.Transform"); err != nil {
 				return nil, err
 			}
 			if len(child.Children) != 1 {
 				return nil, fmt.Errorf("%w: Transform requires one MatrixTransform", ErrInvalid)
 			}
 			matrix := child.Children[0]
-			attrs, err := geometryXMLAttributes(matrix, ns, "MatrixTransform", false, "Matrix")
+			value, err := geometryXMLMatrixAttr(matrix, ns, false)
 			if err != nil {
 				return nil, err
 			}
 			if len(matrix.Children) != 0 {
 				return nil, fmt.Errorf("%w: MatrixTransform cannot contain children", ErrInvalid)
-			}
-			value, err := geometryXMLRequired(attrs, "Matrix")
-			if err != nil {
-				return nil, err
 			}
 			m, err := ParseMatrix(value)
 			if err != nil {
@@ -1912,24 +1995,66 @@ func geometryXMLFigureLimited(node *xmlElement, ns string, charge func(int, int)
 			return GeometryFigure{}, err
 		}
 	}
-	f := GeometryFigure{IsFilled: true}
-	a, err := geometryXMLAttributes(node, ns, "PathFigure", false, "StartPoint", "IsClosed", "IsFilled")
-	if err != nil {
-		return GeometryFigure{}, err
+	if node.Name != (xml.Name{Space: ns, Local: "PathFigure"}) {
+		return GeometryFigure{}, fmt.Errorf("%w: expected {%s}PathFigure", ErrInvalid, ns)
 	}
-	value, err := geometryXMLRequired(a, "StartPoint")
-	if err != nil {
-		return GeometryFigure{}, err
+	if !xmlWhitespace(node.Text) {
+		return GeometryFigure{}, fmt.Errorf("%w: unexpected text in PathFigure", ErrInvalid)
 	}
-	points, err := geometryXMLPoints(value, true, false)
+	var mask uint32
+	var startPoint, isClosedText, isFilledText string
+	for i, attr := range node.Attr {
+		if attr.Name.Space == xmlnsNamespace {
+			if geometryXMLHasDuplicateXMLNS(node.Attr, i, attr.Name) {
+				return GeometryFigure{}, fmt.Errorf("%w: duplicate attribute %s", ErrInvalid, attr.Name.Local)
+			}
+			continue
+		}
+		if attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+			if mask&figAttrDefaultXMLNS != 0 {
+				return GeometryFigure{}, fmt.Errorf("%w: duplicate attribute xmlns", ErrInvalid)
+			}
+			mask |= figAttrDefaultXMLNS
+			continue
+		}
+		if attr.Name.Space != "" {
+			return GeometryFigure{}, fmt.Errorf("%w: unexpected attribute {%s}%s on PathFigure", ErrInvalid, attr.Name.Space, attr.Name.Local)
+		}
+		switch attr.Name.Local {
+		case "StartPoint":
+			if mask&figAttrStartPoint != 0 {
+				return GeometryFigure{}, fmt.Errorf("%w: duplicate attribute StartPoint", ErrInvalid)
+			}
+			mask |= figAttrStartPoint
+			startPoint = attr.Value
+		case "IsClosed":
+			if mask&figAttrIsClosed != 0 {
+				return GeometryFigure{}, fmt.Errorf("%w: duplicate attribute IsClosed", ErrInvalid)
+			}
+			mask |= figAttrIsClosed
+			isClosedText = attr.Value
+		case "IsFilled":
+			if mask&figAttrIsFilled != 0 {
+				return GeometryFigure{}, fmt.Errorf("%w: duplicate attribute IsFilled", ErrInvalid)
+			}
+			mask |= figAttrIsFilled
+			isFilledText = attr.Value
+		default:
+			return GeometryFigure{}, fmt.Errorf("%w: unexpected attribute {}%s on PathFigure", ErrInvalid, attr.Name.Local)
+		}
+	}
+	if mask&figAttrStartPoint == 0 {
+		return GeometryFigure{}, fmt.Errorf("%w: missing StartPoint", ErrInvalid)
+	}
+	points, err := geometryXMLPoints(startPoint, true, false)
 	if err != nil {
 		return GeometryFigure{}, fmt.Errorf("StartPoint: %w", err)
 	}
-	f.StartPoint = points[0]
-	if f.IsClosed, err = geometryXMLBool(a, "IsClosed", false); err != nil {
+	f := GeometryFigure{StartPoint: points[0], IsFilled: true}
+	if f.IsClosed, err = geometryXMLParseBool(isClosedText, mask&figAttrIsClosed != 0, "IsClosed", false); err != nil {
 		return GeometryFigure{}, err
 	}
-	if f.IsFilled, err = geometryXMLBool(a, "IsFilled", true); err != nil {
+	if f.IsFilled, err = geometryXMLParseBool(isFilledText, mask&figAttrIsFilled != 0, "IsFilled", true); err != nil {
 		return GeometryFigure{}, err
 	}
 	if len(node.Children) == 0 {
@@ -1950,8 +2075,8 @@ func geometryXMLFigureLimited(node *xmlElement, ns string, charge func(int, int)
 // 返回: []GeometrySegment 规范化段, error 校验、预算或取消错误
 func geometryXMLSegmentsLimited(node *xmlElement, ns string, charge func(int, int) error) ([]GeometrySegment, error) {
 	name := node.Name.Local
-	allowed := []string{"Points", "IsStroked"}
 	stride, kind := 1, GeometryLine
+	isArc := false
 	switch name {
 	case "PolyLineSegment":
 	case "PolyBezierSegment":
@@ -1959,58 +2084,147 @@ func geometryXMLSegmentsLimited(node *xmlElement, ns string, charge func(int, in
 	case "PolyQuadraticBezierSegment":
 		stride, kind = 2, GeometryQuadratic
 	case "ArcSegment":
-		allowed = []string{"Point", "Size", "RotationAngle", "IsLargeArc", "SweepDirection", "IsStroked"}
+		isArc = true
 	default:
 		return nil, fmt.Errorf("%w: unknown XPS segment %s", ErrInvalid, name)
 	}
-	a, err := geometryXMLAttributes(node, ns, name, false, allowed...)
-	if err != nil {
-		return nil, err
+	if node.Name.Space != ns {
+		return nil, fmt.Errorf("%w: expected {%s}%s", ErrInvalid, ns, name)
+	}
+	if !xmlWhitespace(node.Text) {
+		return nil, fmt.Errorf("%w: unexpected text in %s", ErrInvalid, name)
+	}
+	var mask uint32
+	var pointsText, isStrokedText, arcPoint, arcSize, arcRotation, arcLarge, arcSweep string
+	for i, attr := range node.Attr {
+		if attr.Name.Space == xmlnsNamespace {
+			if geometryXMLHasDuplicateXMLNS(node.Attr, i, attr.Name) {
+				return nil, fmt.Errorf("%w: duplicate attribute %s", ErrInvalid, attr.Name.Local)
+			}
+			continue
+		}
+		if attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+			if mask&segAttrDefaultXMLNS != 0 {
+				return nil, fmt.Errorf("%w: duplicate attribute xmlns", ErrInvalid)
+			}
+			mask |= segAttrDefaultXMLNS
+			continue
+		}
+		if attr.Name.Space != "" {
+			return nil, fmt.Errorf("%w: unexpected attribute {%s}%s on %s", ErrInvalid, attr.Name.Space, attr.Name.Local, name)
+		}
+		if isArc {
+			switch attr.Name.Local {
+			case "Point":
+				if mask&segAttrPoint != 0 {
+					return nil, fmt.Errorf("%w: duplicate attribute Point", ErrInvalid)
+				}
+				mask |= segAttrPoint
+				arcPoint = attr.Value
+			case "Size":
+				if mask&segAttrSize != 0 {
+					return nil, fmt.Errorf("%w: duplicate attribute Size", ErrInvalid)
+				}
+				mask |= segAttrSize
+				arcSize = attr.Value
+			case "RotationAngle":
+				if mask&segAttrRotationAngle != 0 {
+					return nil, fmt.Errorf("%w: duplicate attribute RotationAngle", ErrInvalid)
+				}
+				mask |= segAttrRotationAngle
+				arcRotation = attr.Value
+			case "IsLargeArc":
+				if mask&segAttrIsLargeArc != 0 {
+					return nil, fmt.Errorf("%w: duplicate attribute IsLargeArc", ErrInvalid)
+				}
+				mask |= segAttrIsLargeArc
+				arcLarge = attr.Value
+			case "SweepDirection":
+				if mask&segAttrSweepDirection != 0 {
+					return nil, fmt.Errorf("%w: duplicate attribute SweepDirection", ErrInvalid)
+				}
+				mask |= segAttrSweepDirection
+				arcSweep = attr.Value
+			case "IsStroked":
+				if mask&segAttrIsStroked != 0 {
+					return nil, fmt.Errorf("%w: duplicate attribute IsStroked", ErrInvalid)
+				}
+				mask |= segAttrIsStroked
+				isStrokedText = attr.Value
+			default:
+				return nil, fmt.Errorf("%w: unexpected attribute {}%s on %s", ErrInvalid, attr.Name.Local, name)
+			}
+		} else {
+			switch attr.Name.Local {
+			case "Points":
+				if mask&segAttrPoints != 0 {
+					return nil, fmt.Errorf("%w: duplicate attribute Points", ErrInvalid)
+				}
+				mask |= segAttrPoints
+				pointsText = attr.Value
+			case "IsStroked":
+				if mask&segAttrIsStroked != 0 {
+					return nil, fmt.Errorf("%w: duplicate attribute IsStroked", ErrInvalid)
+				}
+				mask |= segAttrIsStroked
+				isStrokedText = attr.Value
+			default:
+				return nil, fmt.Errorf("%w: unexpected attribute {}%s on %s", ErrInvalid, attr.Name.Local, name)
+			}
+		}
 	}
 	if len(node.Children) != 0 {
 		return nil, fmt.Errorf("%w: %s cannot contain children", ErrInvalid, name)
 	}
-	stroked, err := geometryXMLBool(a, "IsStroked", true)
+	stroked, err := geometryXMLParseBool(isStrokedText, mask&segAttrIsStroked != 0, "IsStroked", true)
 	if err != nil {
 		return nil, err
 	}
-	if name == "ArcSegment" {
+	if isArc {
 		if charge != nil {
 			if err := charge(0, 1); err != nil {
 				return nil, err
 			}
 		}
-		for _, attr := range allowed[:5] {
-			if _, err := geometryXMLRequired(a, attr); err != nil {
-				return nil, err
-			}
+		if mask&segAttrPoint == 0 {
+			return nil, fmt.Errorf("%w: missing Point", ErrInvalid)
 		}
-		end, err := geometryXMLPoints(a["Point"], true, false)
+		if mask&segAttrSize == 0 {
+			return nil, fmt.Errorf("%w: missing Size", ErrInvalid)
+		}
+		if mask&segAttrRotationAngle == 0 {
+			return nil, fmt.Errorf("%w: missing RotationAngle", ErrInvalid)
+		}
+		if mask&segAttrIsLargeArc == 0 {
+			return nil, fmt.Errorf("%w: missing IsLargeArc", ErrInvalid)
+		}
+		if mask&segAttrSweepDirection == 0 {
+			return nil, fmt.Errorf("%w: missing SweepDirection", ErrInvalid)
+		}
+		end, err := geometryXMLPoints(arcPoint, true, false)
 		if err != nil {
 			return nil, fmt.Errorf("Point: %w", err)
 		}
-		size, err := geometryXMLPoints(a["Size"], true, true)
+		size, err := geometryXMLPoints(arcSize, true, true)
 		if err != nil {
 			return nil, fmt.Errorf("Size: %w", err)
 		}
-		rotation, err := xmlNumber(a["RotationAngle"])
+		rotation, err := xmlNumber(arcRotation)
 		if err != nil {
 			return nil, fmt.Errorf("RotationAngle: %w", err)
 		}
-		large, err := geometryXMLBool(a, "IsLargeArc", false)
+		large, err := geometryXMLParseBool(arcLarge, true, "IsLargeArc", false)
 		if err != nil {
 			return nil, err
 		}
-		sweep := a["SweepDirection"]
-		if sweep != "Clockwise" && sweep != "Counterclockwise" {
-			return nil, fmt.Errorf("%w: invalid SweepDirection %q", ErrInvalid, sweep)
+		if arcSweep != "Clockwise" && arcSweep != "Counterclockwise" {
+			return nil, fmt.Errorf("%w: invalid SweepDirection %q", ErrInvalid, arcSweep)
 		}
 		return []GeometrySegment{{Kind: GeometryArc, Point: end[0], RadiusX: size[0].X, RadiusY: size[0].Y,
-			RotationAngle: rotation, IsLargeArc: large, SweepClockwise: sweep == "Clockwise", IsStroked: stroked}}, nil
+			RotationAngle: rotation, IsLargeArc: large, SweepClockwise: arcSweep == "Clockwise", IsStroked: stroked}}, nil
 	}
-	value, err := geometryXMLRequired(a, "Points")
-	if err != nil {
-		return nil, err
+	if mask&segAttrPoints == 0 {
+		return nil, fmt.Errorf("%w: missing Points", ErrInvalid)
 	}
 	var pointCharge func(int) error
 	if charge != nil {
@@ -2021,7 +2235,7 @@ func geometryXMLSegmentsLimited(node *xmlElement, ns string, charge func(int, in
 			return nil
 		}
 	}
-	points, err := geometryXMLPointsLimited(value, false, false, pointCharge)
+	points, err := geometryXMLPointsLimited(pointsText, false, false, pointCharge)
 	if err != nil {
 		return nil, fmt.Errorf("Points: %w", err)
 	}
@@ -2042,66 +2256,109 @@ func geometryXMLSegmentsLimited(node *xmlElement, ns string, charge func(int, in
 	return segments, nil
 }
 
-// geometryXMLAttributes 校验元素名、文本、允许属性及资源键作用域
-// 入参: node 元素, ns 命名空间, name 元素名称, resource 是否要求资源键, allowed 允许的无命名空间属性
-// 返回: map[string]string 已校验属性, error 错误信息
-func geometryXMLAttributes(node *xmlElement, ns, name string, resource bool, allowed ...string) (map[string]string, error) {
+// geometryXMLHasDuplicateXMLNS 零分配检查属性列表前缀中是否存在同名xmlns前缀声明
+// 入参: attrs 完整属性切片, idx 当前属性索引, name 当前xmlns属性限定名
+// 返回: bool 是否重复声明
+func geometryXMLHasDuplicateXMLNS(attrs []xml.Attr, idx int, name xml.Name) bool {
+	for j := range idx {
+		if attrs[j].Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// geometryXMLNoAttributes 零分配校验仅允许命名空间声明且不含非空白文本的元素
+// 入参: node 目标元素, ns 预期命名空间, name 预期本地名
+// 返回: error 元素名、文本或非法属性错误
+func geometryXMLNoAttributes(node *xmlElement, ns, name string) error {
 	if node.Name != (xml.Name{Space: ns, Local: name}) {
-		return nil, fmt.Errorf("%w: expected {%s}%s", ErrInvalid, ns, name)
+		return fmt.Errorf("%w: expected {%s}%s", ErrInvalid, ns, name)
 	}
 	if !xmlWhitespace(node.Text) {
-		return nil, fmt.Errorf("%w: unexpected text in %s", ErrInvalid, name)
+		return fmt.Errorf("%w: unexpected text in %s", ErrInvalid, name)
 	}
-	a := make(map[string]string)
-	seen := make(map[xml.Name]bool)
-	hasKey := false
-	for _, attr := range node.Attr {
-		if seen[attr.Name] {
-			return nil, fmt.Errorf("%w: duplicate attribute %s", ErrInvalid, attr.Name.Local)
-		}
-		seen[attr.Name] = true
-		if attr.Name.Space == xmlnsNamespace || attr.Name.Space == "" && attr.Name.Local == "xmlns" {
-			continue
-		}
-		if resource && attr.Name.Space == ns+"/resourcedictionary-key" && attr.Name.Local == "Key" {
-			if !fixedNamePattern(attr.Value) {
-				return nil, fmt.Errorf("%w: invalid resource key %q", ErrInvalid, attr.Value)
+	hasDefaultXMLNS := false
+	for i, attr := range node.Attr {
+		if attr.Name.Space == xmlnsNamespace {
+			if geometryXMLHasDuplicateXMLNS(node.Attr, i, attr.Name) {
+				return fmt.Errorf("%w: duplicate attribute %s", ErrInvalid, attr.Name.Local)
 			}
-			hasKey = true
 			continue
 		}
-		valid := false
-		for _, key := range allowed {
-			valid = valid || attr.Name.Space == "" && attr.Name.Local == key
+		if attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+			if hasDefaultXMLNS {
+				return fmt.Errorf("%w: duplicate attribute xmlns", ErrInvalid)
+			}
+			hasDefaultXMLNS = true
+			continue
 		}
-		if !valid {
-			return nil, fmt.Errorf("%w: unexpected attribute {%s}%s on %s", ErrInvalid, attr.Name.Space, attr.Name.Local, name)
-		}
-		a[attr.Name.Local] = attr.Value
+		return fmt.Errorf("%w: unexpected attribute {%s}%s on %s", ErrInvalid, attr.Name.Space, attr.Name.Local, name)
 	}
-	if resource && !hasKey {
-		return nil, fmt.Errorf("%w: dictionary geometry requires a resource key", ErrInvalid)
-	}
-	return a, nil
+	return nil
 }
 
-// geometryXMLRequired 取得必须存在的属性，不将空字符串误作缺省值
-// 入参: a 属性集合, name 属性名称
-// 返回: string 属性文本, error 错误信息
-func geometryXMLRequired(a map[string]string, name string) (string, error) {
-	value, ok := a[name]
-	if !ok {
-		return "", fmt.Errorf("%w: missing %s", ErrInvalid, name)
+// geometryXMLMatrixAttr 零分配校验MatrixTransform元素属性并返回必需的Matrix属性文本
+// 入参: node 矩阵元素, ns 预期命名空间, resource 是否要求资源键
+// 返回: string Matrix属性原文, error 结构、属性或缺失错误
+func geometryXMLMatrixAttr(node *xmlElement, ns string, resource bool) (string, error) {
+	if node.Name != (xml.Name{Space: ns, Local: "MatrixTransform"}) {
+		return "", fmt.Errorf("%w: expected {%s}MatrixTransform", ErrInvalid, ns)
 	}
-	return value, nil
+	if !xmlWhitespace(node.Text) {
+		return "", fmt.Errorf("%w: unexpected text in MatrixTransform", ErrInvalid)
+	}
+	keyNS := ns + "/resourcedictionary-key"
+	var mask uint32
+	var matrixText string
+	for i, attr := range node.Attr {
+		if attr.Name.Space == xmlnsNamespace {
+			if geometryXMLHasDuplicateXMLNS(node.Attr, i, attr.Name) {
+				return "", fmt.Errorf("%w: duplicate attribute %s", ErrInvalid, attr.Name.Local)
+			}
+			continue
+		}
+		if attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+			if mask&1 != 0 {
+				return "", fmt.Errorf("%w: duplicate attribute xmlns", ErrInvalid)
+			}
+			mask |= 1
+			continue
+		}
+		if resource && attr.Name.Space == keyNS && attr.Name.Local == "Key" {
+			if mask&2 != 0 {
+				return "", fmt.Errorf("%w: duplicate attribute Key", ErrInvalid)
+			}
+			if !fixedNamePattern(attr.Value) {
+				return "", fmt.Errorf("%w: invalid resource key %q", ErrInvalid, attr.Value)
+			}
+			mask |= 2
+			continue
+		}
+		if attr.Name.Space == "" && attr.Name.Local == "Matrix" {
+			if mask&4 != 0 {
+				return "", fmt.Errorf("%w: duplicate attribute Matrix", ErrInvalid)
+			}
+			mask |= 4
+			matrixText = attr.Value
+			continue
+		}
+		return "", fmt.Errorf("%w: unexpected attribute {%s}%s on MatrixTransform", ErrInvalid, attr.Name.Space, attr.Name.Local)
+	}
+	if resource && mask&2 == 0 {
+		return "", fmt.Errorf("%w: dictionary geometry requires a resource key", ErrInvalid)
+	}
+	if mask&4 == 0 {
+		return "", fmt.Errorf("%w: missing Matrix", ErrInvalid)
+	}
+	return matrixText, nil
 }
 
-// geometryXMLBool 按ST_Boolean解析布尔值，禁止数字布尔值
-// 入参: a 属性集合, name 属性名, fallback 缺省值
-// 返回: bool 属性值, error 错误信息
-func geometryXMLBool(a map[string]string, name string, fallback bool) (bool, error) {
-	value, ok := a[name]
-	if !ok {
+// geometryXMLParseBool 按ST_Boolean解析可选布尔属性文本，禁止数字布尔值
+// 入参: value 属性原文, present 属性是否显式出现, name 属性名, fallback 缺省值
+// 返回: bool 属性值, error 词法错误
+func geometryXMLParseBool(value string, present bool, name string, fallback bool) (bool, error) {
+	if !present {
 		return fallback, nil
 	}
 	switch strings.Trim(value, " \t\r\n") {

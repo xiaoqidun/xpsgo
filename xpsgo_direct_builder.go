@@ -281,12 +281,18 @@ func newDirectPageBuilder(writer *StreamWriter, format Format, part string, widt
 	d.remoteCount = 0
 	d.inVisualBrush = 0
 	d.inResourceDict = 0
-	d.prescanWork = 0
+	d.dictOnlyNameCount = 0
+	d.vbNamedCount = 0
+	d.inRemoteDict = false
 	d.work = 0
+	d.removedBytes = 0
+	d.rootNSInsertPos = 0
+	d.rootWroteKeyNS = false
+	d.pendingRootKeyNSLen = 0
 	d.hasResourceKeys = false
-	d.hasRemoteDict = false
 	if options != nil && options.Resources != nil && options.Resources.Source == "" && len(options.Resources.Entries) != 0 {
 		d.hasResourceKeys = true
+		d.rootWroteKeyNS = true
 	}
 	pb := &DirectPageBuilder{
 		writer:      writer,
@@ -432,6 +438,8 @@ func (b *DirectPageBuilder) writePageHeader(options *DirectPageOptions) error {
 		if err := d.writeAttrRaw("xmlns:r", d.ns+"/resourcedictionary-key"); err != nil {
 			return err
 		}
+	} else {
+		d.rootNSInsertPos = d.buf.Len()
 	}
 	d.scratch = appendNumber(d.scratch[:0], b.pageMeta.Width)
 	if err := d.writeAttrRawBytes("Width", d.scratch); err != nil {
@@ -1387,7 +1395,7 @@ func (b *DirectPageBuilder) finishFixedPage() error {
 		return b.fail(fmt.Errorf("%w: unclosed Canvas in direct page builder", ErrInvalid))
 	}
 	b.enc.buf.WriteString("</FixedPage>")
-	if err := b.enc.checkBudget(); err != nil {
+	if err := b.enc.finalizeDirectXML(); err != nil {
 		return b.fail(err)
 	}
 	b.finished = true

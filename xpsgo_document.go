@@ -1693,6 +1693,27 @@ func fixedNamePattern(value string) bool {
 	if value == "" {
 		return false
 	}
+	c0 := value[0]
+	if c0 < 0x80 {
+		if !(c0 >= 'A' && c0 <= 'Z' || c0 >= 'a' && c0 <= 'z' || c0 == '_') {
+			return false
+		}
+		for i := 1; i < len(value); i++ {
+			c := value[i]
+			if c >= 0x80 {
+				for _, r := range value[i:] {
+					if r != '_' && !unicode.IsOneOf(nameStartRanges, r) && !unicode.IsOneOf(fixedNameContinueRanges, r) {
+						return false
+					}
+				}
+				return true
+			}
+			if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') {
+				return false
+			}
+		}
+		return true
+	}
 	for i, c := range value {
 		if c == '_' || unicode.IsOneOf(nameStartRanges, c) {
 			continue
@@ -3282,7 +3303,7 @@ func (r *Reader) DiscardControl(ctx context.Context) (*DiscardControl, error) {
 	if err != nil {
 		return nil, &PartError{Part: part, Err: err}
 	}
-	result.Part = PartInfo{Name: r.pkg.names[strings.ToLower(part)], ContentType: media, Size: int64(len(data))}
+	result.Part = PartInfo{Name: r.pkg.parts[strings.ToLower(part)].name, ContentType: media, Size: int64(len(data))}
 	return result, nil
 }
 
@@ -4200,11 +4221,12 @@ func (r *Reader) resolveLinkLocked(ctx context.Context, source, target string) (
 		return LinkTarget{}, nil, nil, err
 	}
 	sourceKey := strings.ToLower(source)
-	if _, exists := r.pkg.parts[sourceKey]; !exists {
+	sourceEntry, exists := r.pkg.parts[sourceKey]
+	if !exists {
 		return LinkTarget{}, nil, nil, fmt.Errorf("%w: link source part %s is absent", ErrInvalid, source)
 	}
-	if r.pkg.warning != nil && r.pkg.declaredContentType(r.pkg.names[sourceKey]) == "" {
-		return LinkTarget{}, nil, nil, &PartError{Part: r.pkg.names[sourceKey], Err: fmt.Errorf("%w: no content type", ErrInvalid)}
+	if r.pkg.warning != nil && r.pkg.declaredContentType(sourceEntry.name) == "" {
+		return LinkTarget{}, nil, nil, &PartError{Part: sourceEntry.name, Err: fmt.Errorf("%w: no content type", ErrInvalid)}
 	}
 	target = structureURI(target)
 	result := LinkTarget{URI: target, Page: -1, Transform: IdentityMatrix()}
@@ -5034,11 +5056,12 @@ func (r *Reader) thumbnailParts(source string, ctx context.Context) ([]PartInfo,
 		}
 		source = canonical
 		sourceKey := strings.ToLower(source)
-		if _, exists := r.pkg.parts[sourceKey]; !exists {
+		sourceEntry, exists := r.pkg.parts[sourceKey]
+		if !exists {
 			return nil, fmt.Errorf("%w: missing thumbnail source", ErrInvalid)
 		}
-		if r.pkg.warning != nil && r.pkg.declaredContentType(r.pkg.names[sourceKey]) == "" {
-			return nil, &PartError{Part: r.pkg.names[sourceKey], Err: fmt.Errorf("%w: no content type", ErrInvalid)}
+		if r.pkg.warning != nil && r.pkg.declaredContentType(sourceEntry.name) == "" {
+			return nil, &PartError{Part: sourceEntry.name, Err: fmt.Errorf("%w: no content type", ErrInvalid)}
 		}
 		for _, value := range r.pages {
 			if strings.EqualFold(value.Part, source) {
@@ -5082,7 +5105,7 @@ func (r *Reader) thumbnailParts(source string, ctx context.Context) ([]PartInfo,
 		if err != nil {
 			return nil, err
 		}
-		result = append(result, PartInfo{Name: r.pkg.names[strings.ToLower(part)], ContentType: media, Size: int64(size)})
+		result = append(result, PartInfo{Name: r.pkg.parts[strings.ToLower(part)].name, ContentType: media, Size: int64(size)})
 	}
 	slices.SortFunc(result, func(a, b PartInfo) int { return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)) })
 	if err := checkContext(ctx); err != nil {

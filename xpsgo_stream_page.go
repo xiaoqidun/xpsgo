@@ -538,9 +538,9 @@ func pageStubFromHeader(header *PageHeader) *Page {
 }
 
 // streamCollectResourceParts 提取单页资源图中全部直接与间接必需资源的规范化去重并按字典序稳定排列的部件URI列表
-// 入参: graph 页面资源图, format 文档方言, names 包内原始规范部件名映射
+// 入参: graph 页面资源图, format 文档方言, parts 包内紧凑部件索引表
 // 返回: []string 规范资源部件URI列表
-func streamCollectResourceParts(graph *resourceGraph, format Format, names map[string]string) []string {
+func streamCollectResourceParts(graph *resourceGraph, format Format, parts map[string]packagePartEntry) []string {
 	if graph == nil {
 		return nil
 	}
@@ -549,20 +549,20 @@ func streamCollectResourceParts(graph *resourceGraph, format Format, names map[s
 		return nil
 	}
 	seen := make(map[string]bool, len(resources))
-	parts := make([]string, 0, len(resources))
+	result := make([]string, 0, len(resources))
 	for _, dep := range resources {
 		key := strings.ToLower(dep.Part)
 		if !seen[key] {
 			seen[key] = true
-			name := names[key]
+			name := parts[key].name
 			if name == "" {
 				name = dep.Part
 			}
-			parts = append(parts, name)
+			result = append(result, name)
 		}
 	}
-	slices.Sort(parts)
-	return parts
+	slices.Sort(result)
+	return result
 }
 
 // streamPotentialPrintTicketMedia 判断内容类型声明在当前方言下是否可能表示打印票据部件
@@ -1055,11 +1055,11 @@ func readSingleScopePrintSettings(ctx context.Context, r *Reader, sourcePart str
 	if err != nil {
 		return nil, &PartError{Part: part, Err: err}
 	}
-	sourceName := r.pkg.names[strings.ToLower(canonical)]
+	sourceName := r.pkg.parts[strings.ToLower(canonical)].name
 	if sourceName == "" {
 		sourceName = canonical
 	}
-	partName := r.pkg.names[strings.ToLower(part)]
+	partName := r.pkg.parts[strings.ToLower(part)].name
 	if partName == "" {
 		partName = part
 	}
@@ -1500,7 +1500,7 @@ func (p *StreamPage) ThumbnailParts(ctx context.Context) ([]PartInfo, error) {
 		if err != nil {
 			return nil, err
 		}
-		name := r.pkg.names[key]
+		name := r.pkg.parts[key].name
 		if name == "" {
 			name = part
 		}
@@ -2582,23 +2582,24 @@ func (p *streamPackage) registerPagePart(part *streamPart) {
 	if _, present := p.pagePkg.parts[key]; present {
 		return
 	}
-	p.pagePkg.names[key] = part.name
+	var files []*zip.File
 	if part.compactData != nil {
-		p.pagePkg.parts[key] = []*zip.File{{FileHeader: zip.FileHeader{Name: strings.TrimPrefix(part.name, "/"), UncompressedSize64: part.bytes}}}
+		files = []*zip.File{{FileHeader: zip.FileHeader{Name: strings.TrimPrefix(part.name, "/"), UncompressedSize64: part.bytes}}}
 	} else {
 		for index := 0; index <= part.last; index++ {
 			if entry := part.entries[index]; entry != nil {
-				p.pagePkg.parts[key] = append(p.pagePkg.parts[key], &zip.File{FileHeader: entry.header})
+				files = append(files, &zip.File{FileHeader: entry.header})
 			}
 		}
 	}
+	p.pagePkg.setPlaceholderPart(key, part.name, files)
 	part.page = nil
 }
 
 // preparePagePackage 建立临时完整部件后端，并通过独立关系快照支持未结束的元数据，不伪造完整部件
 func (p *streamPackage) preparePagePackage() {
 	if p.needsIndex() && p.pagePkg == nil {
-		p.pagePkg = &packageReader{limits: p.options.Limits, warning: p.options.Warning, parts: make(map[string][]*zip.File), names: make(map[string]string), defaults: p.types.defaults, overrides: p.types.overrides, cache: p.cache}
+		p.pagePkg = &packageReader{limits: p.options.Limits, warning: p.options.Warning, parts: make(map[string]packagePartEntry), defaults: p.types.defaults, overrides: p.types.overrides, cache: p.cache}
 		p.pagePkg.open = func(key string) (io.ReadCloser, error) {
 			part := p.parts[key]
 			if part == nil || part.reclaimed || part.partiallyReclaimed || part.compactData == nil && (!part.isComplete() || len(part.entries) != part.last+1) {
@@ -2777,7 +2778,7 @@ func (p *streamPackage) emitReadyPages(name string) error {
 			releaseSceneArena(p.pageArena)
 			p.pageParsed = parsed
 			p.pageArena = arena
-			p.pageResources = streamCollectResourceParts(parsed.resources, p.index.format, p.index.pkg.names)
+			p.pageResources = streamCollectResourceParts(parsed.resources, p.index.format, p.index.pkg.parts)
 		}
 		waits, hold, err := p.streamPageTicketsReady(p.pages)
 		if err != nil {
@@ -2864,7 +2865,7 @@ func (p *streamPackage) notifyPage(source *Reader, index int, parsed *Page, pars
 	}
 	resources := p.pageResources
 	if len(resources) == 0 && parsed != nil {
-		resources = streamCollectResourceParts(parsed.resources, source.format, source.pkg.names)
+		resources = streamCollectResourceParts(parsed.resources, source.format, source.pkg.parts)
 	}
 	resources = slices.Clone(resources)
 	progress := StreamProgress{
@@ -3211,11 +3212,11 @@ func (r *Reader) streamPrintTicketHierarchy(ctx context.Context, index int, limi
 		if err != nil {
 			return nil, &PartError{Part: part, Err: err}
 		}
-		sourceName := r.pkg.names[strings.ToLower(canonical)]
+		sourceName := r.pkg.parts[strings.ToLower(canonical)].name
 		if sourceName == "" {
 			sourceName = canonical
 		}
-		partName := r.pkg.names[strings.ToLower(part)]
+		partName := r.pkg.parts[strings.ToLower(part)].name
 		if partName == "" {
 			partName = part
 		}
@@ -3289,7 +3290,7 @@ func (r *Reader) streamReadPrintSettingsCached(ctx context.Context, index int, d
 		if part == "" {
 			continue
 		}
-		partName := r.pkg.names[strings.ToLower(part)]
+		partName := r.pkg.parts[strings.ToLower(part)].name
 		if partName == "" {
 			partName = part
 		}
@@ -3318,7 +3319,7 @@ func (r *Reader) streamReadPrintSettingsCached(ctx context.Context, index int, d
 			if err != nil {
 				return nil, &PartError{Part: part, Err: err}
 			}
-			sourceName := r.pkg.names[strings.ToLower(canonical)]
+			sourceName := r.pkg.parts[strings.ToLower(canonical)].name
 			if sourceName == "" {
 				sourceName = canonical
 			}
@@ -3635,11 +3636,11 @@ func (r *Reader) streamReadJobPrintSettingsIfPresent(ctx context.Context, owner 
 	if err != nil {
 		return nil, target, false, &PartError{Part: target, Err: err}
 	}
-	partName := r.pkg.names[key]
+	partName := r.pkg.parts[key].name
 	if partName == "" {
 		partName = target
 	}
-	sourceName := r.pkg.names[strings.ToLower(r.sequence)]
+	sourceName := r.pkg.parts[strings.ToLower(r.sequence)].name
 	if sourceName == "" {
 		sourceName = r.sequence
 	}

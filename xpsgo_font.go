@@ -1987,7 +1987,7 @@ func collectFontUsage(ctx context.Context, r *Reader, options *OptimizationOptio
 		if err := c.charge(1); err != nil {
 			return nil, nil, err
 		}
-		part := r.pkg.names[key]
+		part := r.pkg.parts[key].name
 		if key == strings.ToLower(opcTypesName) || opcRelationshipName(part) || sigDefs[key] {
 			continue
 		}
@@ -2040,7 +2040,7 @@ func collectFontUsage(ctx context.Context, r *Reader, options *OptimizationOptio
 	}
 	var result []FontUsage
 	for key, indices := range c.usage {
-		result = append(result, FontUsage{Part: r.pkg.names[key.part], CollectionIndex: key.index, Glyphs: slices.Sorted(maps.Keys(indices))})
+		result = append(result, FontUsage{Part: r.pkg.parts[key.part].name, CollectionIndex: key.index, Glyphs: slices.Sorted(maps.Keys(indices))})
 	}
 	slices.SortFunc(result, func(a, b FontUsage) int {
 		if compared := strings.Compare(a.Part, b.Part); compared != 0 {

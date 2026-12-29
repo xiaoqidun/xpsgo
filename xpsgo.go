@@ -979,8 +979,8 @@ func (r *Reader) Relationships(ctx context.Context, source string) ([]Relationsh
 		}
 		if !opcRelationshipName(canonical) {
 			key := strings.ToLower(canonical)
-			if _, exists := pkg.parts[key]; exists && pkg.declaredContentType(pkg.names[key]) == "" {
-				return nil, &PartError{Part: pkg.names[key], Err: fmt.Errorf("%w: no content type", ErrInvalid)}
+			if entry, exists := pkg.parts[key]; exists && pkg.declaredContentType(entry.name) == "" {
+				return nil, &PartError{Part: entry.name, Err: fmt.Errorf("%w: no content type", ErrInvalid)}
 			}
 		}
 	}

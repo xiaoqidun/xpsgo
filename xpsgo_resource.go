@@ -499,17 +499,9 @@ func resourceModelChildBounds(node *xmlElement, expected string, budget *resourc
 			}
 			value := *child
 			value.Attr = slices.DeleteFunc(slices.Clone(child.Attr), func(attr xml.Attr) bool { return attr.Name.Space == mcNamespace })
-			allowed := []string(nil)
-			if expected == "MatrixTransform" {
-				allowed = []string{"Matrix"}
-			}
-			attrs, err := geometryXMLAttributes(&value, openXPSNamespace, expected, false, allowed...)
-			if err != nil {
-				return 0, 0, err
-			}
 			next := "MatrixTransform"
 			if expected == "MatrixTransform" {
-				text, err := geometryXMLRequired(attrs, "Matrix")
+				text, err := geometryXMLMatrixAttr(&value, openXPSNamespace, false)
 				if err != nil {
 					return 0, 0, err
 				}
@@ -517,6 +509,8 @@ func resourceModelChildBounds(node *xmlElement, expected string, budget *resourc
 					return 0, 0, err
 				}
 				next = ""
+			} else if err := geometryXMLNoAttributes(&value, openXPSNamespace, expected); err != nil {
+				return 0, 0, err
 			}
 			a, b, err := resourceModelChildBounds(child, next, budget)
 			if err != nil || expected == "ImageBrush.Transform" && (a != 1 || b != 1) || expected == "MatrixTransform" && b != 0 {
@@ -1464,7 +1458,7 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 		if err := budget.charge(1); err != nil {
 			return nil, err
 		}
-		part := r.pkg.names[key]
+		part := r.pkg.parts[key].name
 		if key == strings.ToLower(opcTypesName) {
 			continue
 		}
@@ -1662,7 +1656,7 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 			return nil, err
 		}
 		for _, dictKey := range slices.Sorted(maps.Keys(dictNavigations)) {
-			if err := resolveDictionaryNavigations(r.pkg.names[dictKey], dictNavigations[dictKey], hosts[dictKey], true, budget, g.add); err != nil {
+			if err := resolveDictionaryNavigations(r.pkg.parts[dictKey].name, dictNavigations[dictKey], hosts[dictKey], true, budget, g.add); err != nil {
 				return nil, err
 			}
 		}
@@ -1686,7 +1680,7 @@ func (r *Reader) resourceIdentityReferences(budget *resourceMergeBudget) (map[st
 		if err := budget.charge(1); err != nil {
 			return nil, err
 		}
-		part := r.pkg.names[key]
+		part := r.pkg.parts[key].name
 		if key == strings.ToLower(opcTypesName) || opcRelationshipName(part) || sigDefs[key] {
 			continue
 		}
@@ -1780,7 +1774,7 @@ func (r *Reader) resourceIdentityReferences(budget *resourceMergeBudget) (map[st
 			return nil, err
 		}
 		for _, dictKey := range slices.Sorted(maps.Keys(dictNavigations)) {
-			if err := resolveDictionaryNavigations(r.pkg.names[dictKey], dictNavigations[dictKey], hosts[dictKey], false, budget, func(_, target string) error {
+			if err := resolveDictionaryNavigations(r.pkg.parts[dictKey].name, dictNavigations[dictKey], hosts[dictKey], false, budget, func(_, target string) error {
 				result[strings.ToLower(target)] = true
 				return nil
 			}); err != nil {
@@ -1805,13 +1799,14 @@ func (r *Reader) hasResourceModels(budget *resourceMergeBudget) (bool, error) {
 		if key == strings.ToLower(opcTypesName) || opcRelationshipName(key) {
 			continue
 		}
-		media, err := r.pkg.contentType(r.pkg.names[key])
+		partName := r.pkg.parts[key].name
+		media, err := r.pkg.contentType(partName)
 		if err != nil {
 			return false, err
 		}
 		model, err := resourceModelMedia(media)
 		if err != nil {
-			return false, &PartError{Part: r.pkg.names[key], Err: err}
+			return false, &PartError{Part: partName, Err: err}
 		}
 		if model {
 			return true, nil
@@ -1888,7 +1883,7 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 		if aliases[key] != "" || sigDefs[key] {
 			continue
 		}
-		name := r.pkg.names[key]
+		name := r.pkg.parts[key].name
 		if key == strings.ToLower(opcTypesName) {
 			continue
 		}
@@ -2017,11 +2012,11 @@ func (p *Package) PruneResources(ctx context.Context, options *OptimizationOptio
 			return nil, err
 		}
 		size := int64(len(part.data))
-		if name := strings.ToLower(createdRelationshipPart(part.name)); r.pkg.data[name] != nil {
+		if name := strings.ToLower(createdRelationshipPart(part.name)); r.pkg.parts[name].data != nil {
 			if _, err := budget.readPart(r.pkg, name); err != nil {
 				return nil, err
 			}
-			size += int64(len(r.pkg.data[name]))
+			size += int64(len(r.pkg.parts[name].data))
 		}
 		result = append(result, ResourceRemoval{Part: part.name, Bytes: size})
 	}
@@ -2806,16 +2801,18 @@ func (b *resourceMergeBudget) part(key string, size int) error {
 // 入参: pkg 当前只读快照, key 部件键
 // 返回: []byte 不可修改的数据视图, error 读取、预算或取消错误
 func (b *resourceMergeBudget) readPart(pkg *packageReader, key string) ([]byte, error) {
+	entry := pkg.parts[key]
 	limit := pkg.limits.MaxPartBytes
-	media, _ := pkg.contentType(pkg.names[key])
-	if opcMetadataPart(pkg.names[key], media) {
+	media, _ := pkg.contentType(entry.name)
+	if opcMetadataPart(entry.name, media) {
 		limit = min(limit, pkg.limits.MaxMetadataBytes)
 	}
 	if !b.seen[key] {
 		limit = min(limit, b.bytes)
 	}
-	data, owned := pkg.data[key]
-	if owned {
+	var data []byte
+	if entry.hasData {
+		data = entry.data
 		if int64(len(data)) > limit {
 			return nil, fmt.Errorf("%w: resource merge markup byte budget", ErrLimit)
 		}

@@ -15,7 +15,6 @@
 package xpsgo
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/xml"
@@ -216,7 +215,7 @@ func parseRelationshipMarkup(source string, data []byte, limits Limits, ctx cont
 	}
 	name := createdRelationshipPart(source)
 	key := strings.ToLower(name)
-	pkg := &packageReader{parts: map[string][]*zip.File{strings.ToLower(source): nil, key: nil}, names: map[string]string{key: name}, data: map[string][]byte{key: data}, limits: limits}
+	pkg := &packageReader{parts: map[string]packagePartEntry{strings.ToLower(source): {lower: strings.ToLower(source), singleRec: -1}, key: {name: name, lower: key, singleRec: -1, data: data, hasData: true}}, memory: true, limits: limits}
 	relations, err := pkg.relationshipsContext(ctx, source)
 	if err != nil {
 		return nil, err
@@ -1605,11 +1604,12 @@ func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, e
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		if r.pkg.isSkippedUntypedPart(r.pkg.names[key], p.warning != nil) {
+		partName := r.pkg.parts[key].name
+		if r.pkg.isSkippedUntypedPart(partName, p.warning != nil) {
 			continue
 		}
 		limit := min(p.limits.MaxPartBytes, p.limits.MaxPackageBytes-p.total)
-		if key == strings.ToLower(opcTypesName) || opcRelationshipName(r.pkg.names[key]) {
+		if key == strings.ToLower(opcTypesName) || opcRelationshipName(partName) {
 			limit = min(limit, p.limits.MaxMetadataBytes)
 		}
 		data, err := r.pkg.readItems(key, limit)
@@ -1622,7 +1622,7 @@ func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, e
 				return nil, err
 			}
 		}
-		value := packagePart{name: r.pkg.names[key], data: data}
+		value := packagePart{name: partName, data: data}
 		value.items, err = r.pkg.importItems(key, data)
 		if err != nil {
 			return nil, err
@@ -1698,16 +1698,16 @@ func (p *Package) Changes(ctx context.Context) ([]PartChange, error) {
 	}
 	defer r.Close()
 	var result []PartChange
-	for key, data := range r.pkg.data {
-		if key == strings.ToLower(opcTypesName) {
+	for key, entry := range r.pkg.parts {
+		if !entry.hasData || key == strings.ToLower(opcTypesName) {
 			continue
 		}
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
 		old, exists := p.original[key]
-		if !exists || old.name != r.pkg.names[key] || old.media != r.pkg.overrides[key] || !bytes.Equal(old.data, data) {
-			result = append(result, PartChange{Part: r.pkg.names[key]})
+		if !exists || old.name != entry.name || old.media != r.pkg.overrides[key] || !bytes.Equal(old.data, entry.data) {
+			result = append(result, PartChange{Part: entry.name})
 		}
 	}
 	for key, value := range p.original {
@@ -1717,7 +1717,7 @@ func (p *Package) Changes(ctx context.Context) ([]PartChange, error) {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		if _, exists := r.pkg.data[key]; !exists {
+		if entry, exists := r.pkg.parts[key]; !exists || !entry.hasData {
 			result = append(result, PartChange{Part: value.name, Deleted: true})
 		}
 	}
@@ -2096,8 +2096,6 @@ func (p *Package) composeRelationships(pkg *packageReader, source string, wanted
 	}
 	if len(result) == 0 {
 		delete(pkg.parts, relationKey)
-		delete(pkg.names, relationKey)
-		delete(pkg.data, relationKey)
 		delete(pkg.overrides, relationKey)
 		return nil
 	}
@@ -2124,7 +2122,7 @@ func (p *Package) originalTypes(pkg *packageReader) []byte {
 // partReader 为当前不可变部件建立独立内存索引，不复制已由模型拥有的字节
 // 返回: *packageReader 独立索引
 func (p *Package) partReader() *packageReader {
-	pkg := &packageReader{parts: make(map[string][]*zip.File), names: make(map[string]string), data: make(map[string][]byte), original: p.original, comment: p.comment, defaults: make(map[string]string), overrides: make(map[string]string), limits: p.limits, warning: p.warning}
+	pkg := &packageReader{parts: make(map[string]packagePartEntry), memory: true, original: p.original, comment: p.comment, defaults: make(map[string]string), overrides: make(map[string]string), limits: p.limits, warning: p.warning}
 	for _, value := range p.parts {
 		createdPut(pkg, value.name, value.media, value.data)
 	}
@@ -2136,7 +2134,7 @@ func (p *Package) partReader() *packageReader {
 // 返回: []packageItem 独立条目头, error 扩展字段或范围错误
 func (p *packageReader) importItems(key string, data []byte) ([]packageItem, error) {
 	var result []packageItem
-	if p.data != nil {
+	if p.memory {
 		old, exists := p.original[key]
 		if exists && bytes.Equal(old.data, data) {
 			result = slices.Clone(old.items)
@@ -2147,7 +2145,9 @@ func (p *packageReader) importItems(key string, data []byte) ([]packageItem, err
 		return result, nil
 	}
 	start := 0
-	for _, file := range p.parts[key] {
+	entry := p.parts[key]
+	for i := range entry.fileCount() {
+		file, _ := entry.fileAt(i)
 		header, err := writeEntryHeader(file, CompressionDeflate)
 		if err != nil {
 			return nil, err
@@ -2346,12 +2346,12 @@ func (p *Package) setRelationships(source string, relations []Relationship) erro
 			return err
 		}
 	}
-	pkg := &packageReader{parts: map[string][]*zip.File{key: nil}, names: make(map[string]string), data: make(map[string][]byte), overrides: make(map[string]string), limits: p.limits}
+	pkg := &packageReader{parts: map[string]packagePartEntry{key: {lower: key, singleRec: -1}}, memory: true, overrides: make(map[string]string), limits: p.limits}
 	validated, err := createdPutRelations(pkg, source, relations, p.limits, nil)
 	if err != nil {
 		return err
 	}
-	size := int64(len(pkg.data[relationKey]))
+	size := int64(len(pkg.parts[relationKey].data))
 	remaining := p.limits.MaxPackageBytes - (p.total - p.relationSizes[key] - rawSize)
 	if size > remaining {
 		return fmt.Errorf("%w: package byte budget", ErrLimit)
@@ -3476,7 +3476,8 @@ func (s *documentExtraction) add(part, owner string) error {
 		return err
 	}
 	key := strings.ToLower(part)
-	name, exists := s.reader.pkg.names[key]
+	entry, exists := s.reader.pkg.parts[key]
+	name := entry.name
 	if !exists || key == strings.ToLower(opcTypesName) || opcRelationshipName(name) {
 		return &PartError{Part: part, Err: fmt.Errorf("%w: extraction target part", ErrInvalid)}
 	}
@@ -3540,7 +3541,7 @@ func (s *documentExtraction) load(part string) (packagePart, error) {
 	if err := p.availableName(part); err != nil {
 		return packagePart{}, err
 	}
-	value := packagePart{name: s.reader.pkg.names[key], media: media, data: data}
+	value := packagePart{name: s.reader.pkg.parts[key].name, media: media, data: data}
 	value.items, err = s.reader.pkg.importItems(key, data)
 	if err != nil {
 		return packagePart{}, err
