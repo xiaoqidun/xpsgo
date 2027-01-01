@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -225,6 +225,9 @@ var fastXMLScratchPool sync.Pool
 
 // flatXMLDocPool 池化全标量无指针扁平XML文档表，Reset仅截断切片长度零clear
 var flatXMLDocPool sync.Pool
+
+// xmlBufioReaderPool 池化前向XML解码器的64KiB缓冲读取器，消除每次stream/scan调用的64KiB堆分配
+var xmlBufioReaderPool = sync.Pool{New: func() any { return bufio.NewReaderSize(nil, streamBufferBytes) }}
 
 // flatStaticResourcePrefix 等字节字面量供无指针扁平XML解析器零分配检测资源引用与属性后缀
 var (
@@ -807,6 +810,7 @@ type fastXMLSource struct {
 	buf      []byte
 	pos      int
 	end      int
+	baseOff  int64
 	consumed int64
 	limit    int64
 	eof      bool
@@ -1017,10 +1021,8 @@ func decodeXMLVisitSpan(data []byte, limits Limits, visit xmlTokenSpanVisitor) (
 	if err != nil {
 		return nil, err
 	}
-	if visit == nil {
-		if root, ok, ferr := parseFastUTF8XML(decoded, encoding, limits, nil); ok || ferr != nil {
-			return root, ferr
-		}
+	if root, ok, ferr := parseFastUTF8XMLWithOptions(decoded, encoding, limits, nil, visit, true); ok || ferr != nil {
+		return root, ferr
 	}
 	if !validated {
 		if err := validateUTF8XMLBytes(decoded); err != nil {
@@ -2052,19 +2054,28 @@ func appendFastXMLFrameText(frame *xmlStackFrame, decodedBytes []byte, local *[1
 
 // parseFastUTF8XML 使用单遍SWAR UTF-8校验、零反射扫描、字符串驻留与节点/属性块Arena快速解析内存UTF-8 XML
 // 入参: decoded 已去除BOM的UTF-8字节, encoding 原始编码名, limits 深度/节点/命名空间上限, ctx 可选取消Context
+// parseFastUTF8XML 针对完整UTF-8内存切片执行单遍零反射快速XML树构建
+// 入参: decoded 已去BOM的UTF-8字节, encoding 原编码名, limits XML复杂度上限, ctx 可选取消Context
 // 返回: *xmlElement 完整XML树, bool 是否由快速路径处理完成, error XML或资源预算错误
 func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx context.Context) (*xmlElement, bool, error) {
+	return parseFastUTF8XMLWithOptions(decoded, encoding, limits, ctx, nil, true)
+}
+
+// parseFastUTF8XMLWithOptions 针对完整UTF-8内存切片执行零反射单遍解析，支持词元范围回调及流式不建树模式
+// 入参: decoded 已去BOM的UTF-8字节, encoding 原编码名, limits XML复杂度上限, ctx 可选取消Context, visit 可选词元范围回调, tree 是否构建完整子树
+// 返回: *xmlElement 根元素, bool 是否由快速路径处理完成, error XML、预算或回调错误
+func parseFastUTF8XMLWithOptions(decoded []byte, encoding string, limits Limits, ctx context.Context, visit xmlTokenSpanVisitor, tree bool) (*xmlElement, bool, error) {
 	scratch := acquireFastXMLScratch()
 	defer releaseFastXMLScratch(scratch)
 	src := fastXMLSource{buf: decoded, end: len(decoded), eof: true, ctx: ctx}
-	root, err := parseFastUTF8XMLSource(&src, scratch, encoding, limits, ctx, len(decoded))
+	root, err := parseFastUTF8XMLSource(&src, scratch, encoding, limits, ctx, len(decoded), visit, tree)
 	return root, true, err
 }
 
-// parseFastUTF8XMLStream 使用64KiB可滑动流式缓冲与单遍SWAR UTF-8校验直接解析任意规模UTF-8 XML流，消除大页退化
-// 入参: reader 已探测编码并去除BOM的缓冲流, bom 已消耗BOM字节数, maximum 原始流字节上限, encoding 原编码名, limits XML复杂度上限, ctx 取消Context
-// 返回: *xmlElement 完整XML树, error 编码、XML、预算、IO或取消错误
-func parseFastUTF8XMLStream(reader *bufio.Reader, bom int, maximum int64, encoding string, limits Limits, ctx context.Context) (*xmlElement, error) {
+// parseFastUTF8XMLStream 使用64KiB可滑动流式缓冲与单遍SWAR UTF-8校验直接解析任意规模UTF-8 XML流，支持词元推送与不建树扫描模式
+// 入参: reader 已探测编码并去除BOM的缓冲流, bom 已消耗BOM字节数, maximum 原始流字节上限, encoding 原编码名, limits XML复杂度上限, ctx 取消Context, visit 可选词元范围回调, tree 是否保留完整树
+// 返回: *xmlElement 根元素, error 编码、XML、预算、IO、回调或取消错误
+func parseFastUTF8XMLStream(reader *bufio.Reader, bom int, maximum int64, encoding string, limits Limits, ctx context.Context, visit xmlTokenSpanVisitor, tree bool) (*xmlElement, error) {
 	if int64(bom) > maximum {
 		return nil, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
 	}
@@ -2093,17 +2104,38 @@ func parseFastUTF8XMLStream(reader *bufio.Reader, bom int, maximum int64, encodi
 		limit:    maximum,
 		ctx:      ctx,
 	}
-	root, err := parseFastUTF8XMLSource(&src, scratch, encoding, limits, ctx, buffered)
+	root, err := parseFastUTF8XMLSource(&src, scratch, encoding, limits, ctx, buffered, visit, tree)
 	if cap(src.buf) <= 128<<10 {
 		scratch.streamBuf = src.buf
 	}
 	return root, err
 }
 
-// parseFastUTF8XMLSource 共用内存切片与滑动流式缓冲执行单遍UTF-8校验、CDATA/Unicode支持与零反射XML树构建
-// 入参: src 统一字节源, scratch 池化工作缓冲, encoding 原始编码名, limits 深度/节点/命名空间上限, ctx 可选取消Context, hintBytes 初始节点Arena估算字节数
-// 返回: *xmlElement 完整XML树, error 编码、XML、预算、IO或取消错误
-func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encoding string, limits Limits, ctx context.Context, hintBytes int) (*xmlElement, error) {
+// normalizeFastXMLWhitespaceCR 将根外合法空白中的CRLF与CR统一规范化为LF供词元回调使用
+// 入参: raw 已确认全为空白的字节切片, buf 复用缓冲
+// 返回: []byte 规范化后的字节视图, []byte 更新后的复用缓冲
+func normalizeFastXMLWhitespaceCR(raw, buf []byte) ([]byte, []byte) {
+	if bytes.IndexByte(raw, '\r') < 0 {
+		return raw, buf
+	}
+	buf = buf[:0]
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\r' {
+			if i+1 < len(raw) && raw[i+1] == '\n' {
+				i++
+			}
+			buf = append(buf, '\n')
+			continue
+		}
+		buf = append(buf, raw[i])
+	}
+	return buf, buf
+}
+
+// parseFastUTF8XMLSource 共用内存切片与滑动流式缓冲执行单遍UTF-8校验、CDATA/Unicode支持与零反射XML树或词元流解析
+// 入参: src 统一字节源, scratch 池化工作缓冲, encoding 原始编码名, limits 深度/节点/命名空间上限, ctx 可选取消Context, hintBytes 初始节点Arena估算字节数, visit 可选词元范围回调, tree 是否构建完整树
+// 返回: *xmlElement 根元素, error 编码、XML、预算、IO、回调或取消错误
+func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encoding string, limits Limits, ctx context.Context, hintBytes int, visit xmlTokenSpanVisitor, tree bool) (*xmlElement, error) {
 	namespaceLimit := limits.MaxXMLBindings
 	if namespaceLimit == 0 {
 		namespaceLimit = DefaultLimits().MaxXMLBindings
@@ -2111,6 +2143,8 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 	if namespaceLimit < 1 {
 		return nil, fmt.Errorf("%w: XML namespace binding limit", ErrInvalid)
 	}
+	hasVisit := visit != nil
+	hasCancel := ctx != nil && ctx.Done() != nil
 	namespaceWork := 0
 	var root *xmlElement
 	var decodedNS []string
@@ -2119,6 +2153,9 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 	decodedHasNames := false
 	decodedHasNonWSText := false
 	recordNS := func(space string) {
+		if !tree {
+			return
+		}
 		if space == mcNamespace {
 			decodedHasMCE = true
 			return
@@ -2134,19 +2171,46 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 		decodedNS = append(decodedNS, space)
 	}
 	var localIntern [128]string
-	nodeChunkCap := min(max(16, hintBytes/160), 256)
-	nodeArena := make([]xmlElement, 0, nodeChunkCap)
-	allocNode := func() *xmlElement {
+	var nodeArena []xmlElement
+	var scanNodes []xmlElement
+	allocNode := func(depth int) *xmlElement {
+		if !tree && !hasVisit && depth > 0 {
+			for len(scanNodes) <= depth {
+				scanNodes = append(scanNodes, xmlElement{})
+			}
+			n := &scanNodes[depth]
+			*n = xmlElement{}
+			return n
+		}
 		if len(nodeArena) == cap(nodeArena) {
-			nextCap := min(cap(nodeArena)*2, 256)
+			nextCap := min(max(16, hintBytes/160), 256)
+			if cap(nodeArena) > 0 {
+				nextCap = min(cap(nodeArena)*2, 256)
+			}
 			nodeArena = make([]xmlElement, 0, nextCap)
 		}
 		idx := len(nodeArena)
 		nodeArena = nodeArena[:idx+1]
 		return &nodeArena[idx]
 	}
-	attrChunkCap := min(max(32, hintBytes/64), 512)
-	attrArena := make([]xml.Attr, 0, attrChunkCap)
+	var attrArena []xml.Attr
+	var rawAttrArena []xml.Attr
+	var tokBytesArena []byte
+	var tokAccum []byte
+	copyTokBytes := func(b []byte) []byte {
+		if len(b) == 0 {
+			return nil
+		}
+		if len(b) > 4096 {
+			return bytes.Clone(b)
+		}
+		if len(tokBytesArena)+len(b) > cap(tokBytesArena) {
+			tokBytesArena = make([]byte, 0, 4096)
+		}
+		base := len(tokBytesArena)
+		tokBytesArena = append(tokBytesArena, b...)
+		return tokBytesArena[base : base+len(b) : base+len(b)]
+	}
 	count := 0
 	started := false
 	processedBytes := 0
@@ -2163,50 +2227,173 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 				break
 			}
 		}
-		if ctx != nil && processedBytes >= nextCheck {
+		if hasCancel && processedBytes >= nextCheck {
 			nextCheck = processedBytes + 4096
 			if err := checkContext(ctx); err != nil {
 				return nil, err
 			}
 		}
 		if src.buf[src.pos] != '<' {
-			lt := bytes.IndexByte(src.buf[src.pos:src.end], '<')
-			var chunk []byte
-			if lt >= 0 {
-				chunk = src.buf[src.pos : src.pos+lt]
-				src.pos += lt
-			} else if src.eof {
-				if src.readErr != nil {
-					return nil, src.readErr
+			if !hasVisit {
+				lt := bytes.IndexByte(src.buf[src.pos:src.end], '<')
+				var chunk []byte
+				if lt >= 0 {
+					chunk = src.buf[src.pos : src.pos+lt]
+					src.pos += lt
+				} else if src.eof {
+					if src.readErr != nil {
+						return nil, src.readErr
+					}
+					chunk = src.buf[src.pos:src.end]
+					src.pos = src.end
+				} else if len(scratch.stack) == 0 {
+					chunk = src.buf[src.pos:src.end]
+					src.pos = src.end
+				} else {
+					cut := fastXMLSafeCut(src.buf, src.pos, src.end, 2, true)
+					if cut == src.pos {
+						if err := src.fill(src.end - src.pos + 1); err != nil {
+							return nil, err
+						}
+						continue
+					}
+					chunk = src.buf[src.pos:cut]
+					src.pos = cut
 				}
-				chunk = src.buf[src.pos:src.end]
-				src.pos = src.end
-			} else if len(scratch.stack) == 0 {
-				chunk = src.buf[src.pos:src.end]
-				src.pos = src.end
-			} else {
-				cut := fastXMLSafeCut(src.buf, src.pos, src.end, 2, true)
-				if cut == src.pos {
-					if err := src.fill(src.end - src.pos + 1); err != nil {
+				processedBytes += len(chunk)
+				if len(scratch.stack) == 0 {
+					if !xmlWhitespaceBytes(chunk) {
+						return nil, fmt.Errorf("%w: text outside XML root", ErrInvalid)
+					}
+				} else {
+					decodedBytes, nextBuf, err := decodeFastXMLTextBytes(chunk, scratch.decodeBuf)
+					scratch.decodeBuf = nextBuf
+					if err != nil {
 						return nil, err
 					}
-					continue
+					if tree {
+						appendFastXMLFrameText(&scratch.stack[len(scratch.stack)-1], decodedBytes, &localIntern, &decodedHasNonWSText)
+					}
 				}
-				chunk = src.buf[src.pos:cut]
-				src.pos = cut
+				started = true
+				continue
 			}
-			processedBytes += len(chunk)
-			if len(scratch.stack) == 0 {
-				if !xmlWhitespaceBytes(chunk) {
-					return nil, fmt.Errorf("%w: text outside XML root", ErrInvalid)
+			tokStart := src.offset()
+			lt := bytes.IndexByte(src.buf[src.pos:src.end], '<')
+			if lt >= 0 || src.eof {
+				var chunk []byte
+				if lt >= 0 {
+					chunk = src.buf[src.pos : src.pos+lt]
+					src.pos += lt
+				} else {
+					if src.readErr != nil {
+						return nil, src.readErr
+					}
+					chunk = src.buf[src.pos:src.end]
+					src.pos = src.end
 				}
-			} else {
-				decodedBytes, nextBuf, err := decodeFastXMLTextBytes(chunk, scratch.decodeBuf)
-				scratch.decodeBuf = nextBuf
-				if err != nil {
+				processedBytes += len(chunk)
+				var tokData []byte
+				var curNode *xmlElement
+				if len(scratch.stack) == 0 {
+					if !xmlWhitespaceBytes(chunk) {
+						return nil, fmt.Errorf("%w: text outside XML root", ErrInvalid)
+					}
+					norm, nextBuf := normalizeFastXMLWhitespaceCR(chunk, scratch.decodeBuf)
+					scratch.decodeBuf = nextBuf
+					tokData = copyTokBytes(norm)
+				} else {
+					curNode = scratch.stack[len(scratch.stack)-1].node
+					decodedBytes, nextBuf, err := decodeFastXMLTextBytes(chunk, scratch.decodeBuf)
+					scratch.decodeBuf = nextBuf
+					if err != nil {
+						return nil, err
+					}
+					if tree {
+						appendFastXMLFrameText(&scratch.stack[len(scratch.stack)-1], decodedBytes, &localIntern, &decodedHasNonWSText)
+					}
+					tokData = copyTokBytes(decodedBytes)
+				}
+				if hasCancel {
+					if err := checkContext(ctx); err != nil {
+						return nil, err
+					}
+				}
+				if err := visit(xml.CharData(tokData), curNode, tokStart, src.offset()); err != nil {
 					return nil, err
 				}
-				appendFastXMLFrameText(&scratch.stack[len(scratch.stack)-1], decodedBytes, &localIntern, &decodedHasNonWSText)
+				started = true
+				continue
+			}
+			tokAccum = tokAccum[:0]
+			outside := len(scratch.stack) == 0
+			for {
+				lt = bytes.IndexByte(src.buf[src.pos:src.end], '<')
+				var chunk []byte
+				done := false
+				if lt >= 0 {
+					chunk = src.buf[src.pos : src.pos+lt]
+					src.pos += lt
+					done = true
+				} else if src.eof {
+					if src.readErr != nil {
+						return nil, src.readErr
+					}
+					chunk = src.buf[src.pos:src.end]
+					src.pos = src.end
+					done = true
+				} else {
+					safeMargin := 2
+					if outside {
+						safeMargin = 1
+					}
+					cut := fastXMLSafeCut(src.buf, src.pos, src.end, safeMargin, !outside)
+					if cut == src.pos {
+						if err := src.fill(src.end - src.pos + 1); err != nil {
+							return nil, err
+						}
+						continue
+					}
+					chunk = src.buf[src.pos:cut]
+					src.pos = cut
+				}
+				processedBytes += len(chunk)
+				if outside {
+					if !xmlWhitespaceBytes(chunk) {
+						return nil, fmt.Errorf("%w: text outside XML root", ErrInvalid)
+					}
+					norm, nextBuf := normalizeFastXMLWhitespaceCR(chunk, scratch.decodeBuf)
+					scratch.decodeBuf = nextBuf
+					tokAccum = append(tokAccum, norm...)
+				} else {
+					decodedBytes, nextBuf, err := decodeFastXMLTextBytes(chunk, scratch.decodeBuf)
+					scratch.decodeBuf = nextBuf
+					if err != nil {
+						return nil, err
+					}
+					if tree {
+						appendFastXMLFrameText(&scratch.stack[len(scratch.stack)-1], decodedBytes, &localIntern, &decodedHasNonWSText)
+					}
+					tokAccum = append(tokAccum, decodedBytes...)
+				}
+				if done {
+					break
+				}
+				if err := src.fill(src.end - src.pos + 1); err != nil {
+					return nil, err
+				}
+			}
+			var curNode *xmlElement
+			if !outside {
+				curNode = scratch.stack[len(scratch.stack)-1].node
+			}
+			if hasCancel {
+				if err := checkContext(ctx); err != nil {
+					return nil, err
+				}
+			}
+			if err := visit(xml.CharData(copyTokBytes(tokAccum)), curNode, tokStart, src.offset()); err != nil {
+				return nil, err
 			}
 			started = true
 			continue
@@ -2227,13 +2414,26 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 				}
 			}
 			if bytes.HasPrefix(src.buf[src.pos:src.end], xmlCommentPrefix) {
+				tokStart := src.offset()
 				src.pos += 4
+				if hasVisit {
+					tokAccum = tokAccum[:0]
+				}
+				var singleBody []byte
+				multiChunk := false
 				for {
 					end := bytes.Index(src.buf[src.pos:src.end], xmlCommentSuffix)
 					if end >= 0 {
 						body := src.buf[src.pos : src.pos+end]
 						if bytes.Contains(body, xmlCommentDashDash) || len(body) > 0 && body[len(body)-1] == '-' || !xmlValidBytes(body) {
 							return nil, fmt.Errorf("%w: invalid XML comment", ErrInvalid)
+						}
+						if hasVisit {
+							if multiChunk {
+								tokAccum = append(tokAccum, body...)
+							} else {
+								singleBody = body
+							}
 						}
 						processedBytes += end + 7
 						src.pos += end + 3
@@ -2251,10 +2451,32 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 						if bytes.Contains(seg, xmlCommentDashDash) || !xmlValidBytes(seg) {
 							return nil, fmt.Errorf("%w: invalid XML comment", ErrInvalid)
 						}
+						if hasVisit {
+							tokAccum = append(tokAccum, seg...)
+							multiChunk = true
+						}
 						processedBytes += len(seg)
 						src.pos = cut
 					}
 					if err := src.fill(src.end - src.pos + 1); err != nil {
+						return nil, err
+					}
+				}
+				if hasVisit {
+					var curNode *xmlElement
+					if len(scratch.stack) > 0 {
+						curNode = scratch.stack[len(scratch.stack)-1].node
+					}
+					commentBody := singleBody
+					if multiChunk {
+						commentBody = tokAccum
+					}
+					if hasCancel {
+						if err := checkContext(ctx); err != nil {
+							return nil, err
+						}
+					}
+					if err := visit(xml.Comment(copyTokBytes(commentBody)), curNode, tokStart, src.offset()); err != nil {
 						return nil, err
 					}
 				}
@@ -2265,8 +2487,14 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 				if len(scratch.stack) == 0 {
 					return nil, fmt.Errorf("%w: text outside XML root", ErrInvalid)
 				}
+				tokStart := src.offset()
 				src.pos += 9
 				frame := &scratch.stack[len(scratch.stack)-1]
+				if hasVisit {
+					tokAccum = tokAccum[:0]
+				}
+				var singleCDATA []byte
+				multiChunk := false
 				for {
 					end := bytes.Index(src.buf[src.pos:src.end], xmlCDATASuffix)
 					if end >= 0 {
@@ -2275,7 +2503,16 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 						if err != nil {
 							return nil, err
 						}
-						appendFastXMLFrameText(frame, decodedBytes, &localIntern, &decodedHasNonWSText)
+						if tree {
+							appendFastXMLFrameText(frame, decodedBytes, &localIntern, &decodedHasNonWSText)
+						}
+						if hasVisit {
+							if multiChunk {
+								tokAccum = append(tokAccum, decodedBytes...)
+							} else {
+								singleCDATA = decodedBytes
+							}
+						}
 						processedBytes += end + 12
 						src.pos += end + 3
 						break
@@ -2293,11 +2530,31 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 						if err != nil {
 							return nil, err
 						}
-						appendFastXMLFrameText(frame, decodedBytes, &localIntern, &decodedHasNonWSText)
+						if tree {
+							appendFastXMLFrameText(frame, decodedBytes, &localIntern, &decodedHasNonWSText)
+						}
+						if hasVisit {
+							tokAccum = append(tokAccum, decodedBytes...)
+							multiChunk = true
+						}
 						processedBytes += cut - src.pos
 						src.pos = cut
 					}
 					if err := src.fill(src.end - src.pos + 1); err != nil {
+						return nil, err
+					}
+				}
+				if hasVisit {
+					cdataBody := singleCDATA
+					if multiChunk {
+						cdataBody = tokAccum
+					}
+					if hasCancel {
+						if err := checkContext(ctx); err != nil {
+							return nil, err
+						}
+					}
+					if err := visit(xml.CharData(copyTokBytes(cdataBody)), frame.node, tokStart, src.offset()); err != nil {
 						return nil, err
 					}
 				}
@@ -2328,6 +2585,7 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 					return nil, err
 				}
 			}
+			tokStart := src.baseOff + int64(piStart)
 			piRaw := src.buf[piStart : piStart+2+end+2]
 			inner := src.buf[piStart+2 : piStart+2+end]
 			if !xmlValidBytes(inner) {
@@ -2345,20 +2603,35 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 			if sep >= len(piRaw) || !xmlSpace(piRaw[sep]) && !bytes.Equal(piRaw[sep:], xmlPISuffix) {
 				return nil, fmt.Errorf("%w: invalid XML processing instruction", ErrInvalid)
 			}
+			inst := bytes.TrimLeft(inner[tEnd:], " \t\r\n")
 			if strings.EqualFold(target, "xml") {
 				if started || target != "xml" {
 					return nil, fmt.Errorf("%w: misplaced XML declaration", ErrInvalid)
 				}
-				inst := bytes.TrimLeft(inner[tEnd:], " \t\r\n")
 				if err := xmlDeclaration(inst, encoding); err != nil {
 					return nil, err
 				}
 			}
 			processedBytes += 2 + end + 2
 			src.pos = piStart + 2 + end + 2
+			if hasVisit {
+				var curNode *xmlElement
+				if len(scratch.stack) > 0 {
+					curNode = scratch.stack[len(scratch.stack)-1].node
+				}
+				if hasCancel {
+					if err := checkContext(ctx); err != nil {
+						return nil, err
+					}
+				}
+				if err := visit(xml.ProcInst{Target: target, Inst: copyTokBytes(inst)}, curNode, tokStart, src.offset()); err != nil {
+					return nil, err
+				}
+			}
 			started = true
 			continue
 		case '/':
+			tokStart := src.offset()
 			src.pos += 2
 			endSp, endLoc, err := src.scanQName()
 			if err != nil {
@@ -2382,7 +2655,9 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 				return nil, fmt.Errorf("%w: unclosed XML end tag", ErrInvalid)
 			}
 			src.pos++
-			if len(top.textBuf) != 0 {
+			endNode := top.node
+			endRawName := top.rawName
+			if tree && len(top.textBuf) != 0 {
 				top.node.Text = internFastXMLText(top.textBuf, &localIntern)
 				if cap(top.textBuf) > 16<<10 {
 					top.textBuf = nil
@@ -2395,9 +2670,20 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 			top.hasText = false
 			scratch.stack = scratch.stack[:topIdx]
 			processedBytes += len(endSp) + len(endLoc) + 3
+			if hasVisit {
+				if hasCancel {
+					if err := checkContext(ctx); err != nil {
+						return nil, err
+					}
+				}
+				if err := visit(xml.EndElement{Name: endRawName}, endNode, tokStart, src.offset()); err != nil {
+					return nil, err
+				}
+			}
 			started = true
 			continue
 		}
+		tokStart := src.offset()
 		src.pos++
 		rawSp, rawLoc, err := src.scanQName()
 		if err != nil {
@@ -2408,7 +2694,7 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 			rawName.Space = internFastXMLName(rawSp, &localIntern)
 		}
 		processedBytes += len(rawSp) + len(rawLoc) + 2
-		if !decodedHasResources && (rawName.Local == "ResourceDictionary" || rawName.Local == "FixedPage.Resources" || rawName.Local == "Canvas.Resources" || strings.HasSuffix(rawName.Local, ".Resources")) {
+		if tree && !decodedHasResources && (rawName.Local == "ResourceDictionary" || rawName.Local == "FixedPage.Resources" || rawName.Local == "Canvas.Resources" || strings.HasSuffix(rawName.Local, ".Resources")) {
 			decodedHasResources = true
 		}
 		scratch.attrScratch = scratch.attrScratch[:0]
@@ -2502,33 +2788,57 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 				return nil, valErr
 			}
 			processedBytes += (valEnd - valStart) + len(attrSp) + len(attrLoc) + 4
-			if !decodedHasNames && attrName.Local == "Name" && attrName.Space == "" {
-				decodedHasNames = true
-			}
-			if !decodedHasResources {
-				if attrName.Local == "Key" || attrName.Local == "Visual" || attrName.Local == "OpacityMask" {
-					decodedHasResources = true
-				} else if len(val) >= 15 && strings.HasPrefix(strings.TrimLeft(val, " \t\r\n"), "{StaticResource") {
-					decodedHasResources = true
+			if tree {
+				if !decodedHasNames && attrName.Local == "Name" && attrName.Space == "" {
+					decodedHasNames = true
+				}
+				if !decodedHasResources {
+					if attrName.Local == "Key" || attrName.Local == "Visual" || attrName.Local == "OpacityMask" {
+						decodedHasResources = true
+					} else if len(val) >= 15 && strings.HasPrefix(strings.TrimLeft(val, " \t\r\n"), "{StaticResource") {
+						decodedHasResources = true
+					}
 				}
 			}
 			scratch.attrScratch = append(scratch.attrScratch, xml.Attr{Name: attrName, Value: val})
 		}
+		tokEnd := src.offset()
 		count++
 		if count > limits.MaxXMLNodes || len(scratch.stack) >= limits.MaxXMLDepth {
 			return nil, fmt.Errorf("%w: XML complexity", ErrLimit)
 		}
-		node := allocNode()
+		node := allocNode(len(scratch.stack))
+		var rawAttrs []xml.Attr
 		if len(scratch.attrScratch) > 0 {
 			need := len(scratch.attrScratch)
-			if len(attrArena)+need > cap(attrArena) {
-				nextCap := max(need, min(cap(attrArena)*2, 512))
-				attrArena = make([]xml.Attr, 0, nextCap)
+			if !tree && !hasVisit && len(scratch.stack) > 0 {
+				node.Attr = scratch.attrScratch
+			} else {
+				if len(attrArena)+need > cap(attrArena) {
+					nextCap := max(need, min(max(32, hintBytes/64), 512))
+					if cap(attrArena) > 0 {
+						nextCap = max(need, min(cap(attrArena)*2, 512))
+					}
+					attrArena = make([]xml.Attr, 0, nextCap)
+				}
+				base := len(attrArena)
+				attrArena = attrArena[:base+need]
+				copy(attrArena[base:], scratch.attrScratch)
+				node.Attr = attrArena[base : base+need : base+need]
 			}
-			base := len(attrArena)
-			attrArena = attrArena[:base+need]
-			copy(attrArena[base:], scratch.attrScratch)
-			node.Attr = attrArena[base : base+need : base+need]
+			if hasVisit {
+				if len(rawAttrArena)+need > cap(rawAttrArena) {
+					nextCap := max(need, min(max(32, hintBytes/64), 512))
+					if cap(rawAttrArena) > 0 {
+						nextCap = max(need, min(cap(rawAttrArena)*2, 512))
+					}
+					rawAttrArena = make([]xml.Attr, 0, nextCap)
+				}
+				rBase := len(rawAttrArena)
+				rawAttrArena = rawAttrArena[:rBase+need]
+				copy(rawAttrArena[rBase:], scratch.attrScratch)
+				rawAttrs = rawAttrArena[rBase : rBase+need : rBase+need]
+			}
 		} else {
 			node.Attr = emptyXMLAttrs
 		}
@@ -2536,7 +2846,9 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 			parent := scratch.stack[len(scratch.stack)-1].node
 			node.Namespaces = parent.Namespaces
 			node.namespaceOwner = parent.namespaceOwner
-			parent.Children = append(parent.Children, node)
+			if tree {
+				parent.Children = append(parent.Children, node)
+			}
 		} else if root != nil {
 			return nil, fmt.Errorf("%w: multiple XML roots", ErrInvalid)
 		} else {
@@ -2638,6 +2950,26 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 				recordNS(expanded.Space)
 			}
 		}
+		if hasVisit {
+			if hasCancel {
+				if err := checkContext(ctx); err != nil {
+					return nil, err
+				}
+			}
+			if err := visit(xml.StartElement{Name: rawName, Attr: rawAttrs}, node, tokStart, tokEnd); err != nil {
+				return nil, err
+			}
+			if selfClosing {
+				if hasCancel {
+					if err := checkContext(ctx); err != nil {
+						return nil, err
+					}
+				}
+				if err := visit(xml.EndElement{Name: rawName}, node, tokEnd, tokEnd); err != nil {
+					return nil, err
+				}
+			}
+		}
 		if !selfClosing {
 			nextIdx := len(scratch.stack)
 			if nextIdx < cap(scratch.stack) {
@@ -2655,18 +2987,25 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 	if src.readErr != nil {
 		return nil, src.readErr
 	}
+	if hasCancel {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if root == nil {
 		return nil, fmt.Errorf("%w: empty XML", ErrInvalid)
 	}
 	if len(scratch.stack) != 0 {
 		return nil, fmt.Errorf("%w: unclosed XML element", ErrInvalid)
 	}
-	root.decoded = &xmlDecodedMeta{
-		hasMCE:       decodedHasMCE,
-		hasResources: decodedHasResources,
-		hasNames:     decodedHasNames,
-		hasNonWSText: decodedHasNonWSText,
-		namespaces:   decodedNS,
+	if tree {
+		root.decoded = &xmlDecodedMeta{
+			hasMCE:       decodedHasMCE,
+			hasResources: decodedHasResources,
+			hasNames:     decodedHasNames,
+			hasNonWSText: decodedHasNonWSText,
+			namespaces:   decodedNS,
+		}
 	}
 	return root, nil
 }
@@ -4218,6 +4557,25 @@ func scanXMLReader(input io.Reader, limits Limits, ctx context.Context, visit xm
 	return err
 }
 
+// acquireXMLBufioReader 从对象池借用64KiB缓冲读取器并绑定输入流
+// 入参: input 底层输入流
+// 返回: *bufio.Reader 绑定后的缓冲读取器
+func acquireXMLBufioReader(input io.Reader) *bufio.Reader {
+	r := xmlBufioReaderPool.Get().(*bufio.Reader)
+	r.Reset(input)
+	return r
+}
+
+// releaseXMLBufioReader 解除底层流引用并将缓冲读取器安全归还对象池
+// 入参: r 待归还缓冲读取器
+func releaseXMLBufioReader(r *bufio.Reader) {
+	if r == nil {
+		return
+	}
+	r.Reset(nil)
+	xmlBufioReaderPool.Put(r)
+}
+
 // decodeXMLInput 共用前向编码转换及XML校验，按用途选择完整树或仅词元处理
 // 入参: input 原始XML输入, limits 资源上限, ctx 取消Context, visit 可选范围访问函数, tree 是否保留完整树
 // 返回: *xmlElement 根元素，词元模式不保留子元素及文本，失败为nil, error 编码、XML、输入、预算、访问或取消错误
@@ -4233,7 +4591,8 @@ func decodeXMLInput(input io.Reader, limits Limits, ctx context.Context, visit x
 	if maximum <= math.MaxInt64-4 {
 		probe = maximum + 4
 	}
-	reader := bufio.NewReaderSize(io.LimitReader(input, probe), streamBufferBytes)
+	reader := acquireXMLBufioReader(io.LimitReader(input, probe))
+	defer releaseXMLBufioReader(reader)
 	prefix, err := reader.Peek(4)
 	if err != nil && err != io.EOF {
 		return nil, err
@@ -4247,8 +4606,8 @@ func decodeXMLInput(input io.Reader, limits Limits, ctx context.Context, visit x
 			return nil, err
 		}
 	}
-	if tree && visit == nil && encoding == "utf-8" {
-		root, err := parseFastUTF8XMLStream(reader, bom, maximum, encoding, limits, ctx)
+	if encoding == "utf-8" {
+		root, err := parseFastUTF8XMLStream(reader, bom, maximum, encoding, limits, ctx, visit, tree)
 		if err != nil {
 			return nil, err
 		}
@@ -7443,6 +7802,12 @@ func (d *flatXMLDoc) nodeToXMLElement(idx int32) *xmlElement {
 	return node
 }
 
+// offset 返回当前游标在去BOM后的原始UTF-8字节流中的精确绝对偏移
+// 返回: int64 绝对字节偏移
+func (s *fastXMLSource) offset() int64 {
+	return s.baseOff + int64(s.pos)
+}
+
 // fill 滑动缓冲并从底层流补充至少minNeed字节（以s.pos为保留起点）
 // 入参: minNeed 相对s.pos所需的最小可读字节数
 // 返回: error 字节预算、取消或底层IO错误
@@ -7468,6 +7833,7 @@ func (s *fastXMLSource) fillFrom(keepFrom, minAvail int) (int, error) {
 			copy(s.buf[:rem], s.buf[keepFrom:s.end])
 		}
 		shift = keepFrom
+		s.baseOff += int64(keepFrom)
 		s.pos -= shift
 		s.end = rem
 		keepFrom = 0
@@ -7479,6 +7845,7 @@ func (s *fastXMLSource) fillFrom(keepFrom, minAvail int) (int, error) {
 				copy(s.buf[:rem], s.buf[keepFrom:s.end])
 			}
 			shift += keepFrom
+			s.baseOff += int64(keepFrom)
 			s.pos -= keepFrom
 			s.end = rem
 			keepFrom = 0

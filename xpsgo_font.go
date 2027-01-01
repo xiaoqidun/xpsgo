@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -740,15 +740,43 @@ func ResolveGlyphClusters(ctx context.Context, glyphs *Glyphs, font *FontResourc
 	return clusters, nil
 }
 
-// parseFontFace 解析OpenType字体面及TTC集合中的指定字体面目录，不解码表内容
-// 入参: data 完整字体部件数据, index 从零开始的字体面索引
+// fontCopyRangeWithPrefix 按可选前32字节覆盖视图拷贝任意小区间字节，避免为头部解混淆复制整份字体
+// 入参: dst 目标切片, data 原始字体字节, prefix 可选前32字节覆盖指针, offset 起始偏移
+func fontCopyRangeWithPrefix(dst, data []byte, prefix *[32]byte, offset uint64) {
+	if prefix == nil || offset >= 32 {
+		copy(dst, data[offset:])
+		return
+	}
+	head := min(len(dst), int(32-offset))
+	copy(dst[:head], prefix[offset:offset+uint64(head)])
+	if head < len(dst) {
+		copy(dst[head:], data[32:])
+	}
+}
+
+// parseFontFace 校验字体目录并返回只读字体面，不修改输入切片
+// 入参: data 已解除混淆的完整字体数据, index 字体面索引
 // 返回: *fontFace 字体面, error 封装或范围错误
 func parseFontFace(data []byte, index uint32) (*fontFace, error) {
-	offset, headerEnd, collection, err := fontFaceOffset(data, index)
+	return parseFontFaceWithPrefix(data, nil, index)
+}
+
+// parseFontFaceWithPrefix 按可选前32字节解混淆覆盖视图校验字体目录并返回只读字体面，避免大字体全量拷贝
+// 入参: data 原始字体数据, prefix 可选前32字节覆盖指针，nil表示直接读data, index 字体面索引
+// 返回: *fontFace 字体面, error 封装或范围错误
+func parseFontFaceWithPrefix(data []byte, prefix *[32]byte, index uint32) (*fontFace, error) {
+	offset, headerEnd, collection, err := fontFaceOffsetWithPrefix(data, prefix, index)
 	if err != nil {
 		return nil, err
 	}
-	header := data[offset : uint64(offset)+12]
+	var headerBuf [12]byte
+	var header []byte
+	if prefix != nil && uint64(offset) < 32 {
+		fontCopyRangeWithPrefix(headerBuf[:], data, prefix, uint64(offset))
+		header = headerBuf[:]
+	} else {
+		header = data[offset : uint64(offset)+12]
+	}
 	version := binary.BigEndian.Uint32(header)
 	if version != 0x00010000 && version != 0x4f54544f && version != 0x74727565 {
 		return nil, fmt.Errorf("%w: font outline format %#x", ErrUnsupported, version)
@@ -768,9 +796,17 @@ func parseFontFace(data []byte, index uint32) (*fontFace, error) {
 		face.issues = append(face.issues, fontIssue{message: "font directory is not four-byte aligned"})
 	}
 	previous := ""
+	needFullCopy := false
+	var recordBuf [16]byte
 	for i := uint64(0); i < count; i++ {
 		position := uint64(offset) + 12 + i*16
-		record := data[position : position+16]
+		var record []byte
+		if prefix != nil && position < 32 {
+			fontCopyRangeWithPrefix(recordBuf[:], data, prefix, position)
+			record = recordBuf[:]
+		} else {
+			record = data[position : position+16]
+		}
 		tag := string(record[:4])
 		for _, c := range record[:4] {
 			if c < 32 || c > 126 {
@@ -785,6 +821,9 @@ func parseFontFace(data []byte, index uint32) (*fontFace, error) {
 		if end > uint64(len(data)) || table.length != 0 && (start < headerEnd || start < directoryEnd && end > uint64(offset)) {
 			return nil, fmt.Errorf("%w: invalid range for font table %q", ErrInvalid, tag)
 		}
+		if prefix != nil && table.length != 0 && start < 32 {
+			needFullCopy = true
+		}
 		if tag < previous {
 			face.issues = append(face.issues, fontIssue{table: tag, message: "table directory is not sorted by tag"})
 		}
@@ -794,6 +833,12 @@ func parseFontFace(data []byte, index uint32) (*fontFace, error) {
 		}
 		face.tables[tag] = table
 	}
+	if needFullCopy {
+		full := make([]byte, len(data))
+		copy(full[:32], prefix[:])
+		copy(full[32:], data[32:])
+		face.data = full
+	}
 	return face, nil
 }
 
@@ -801,20 +846,31 @@ func parseFontFace(data []byte, index uint32) (*fontFace, error) {
 // 入参: data 完整字体部件数据, index 字体面索引
 // 返回: uint32 字体面偏移, uint64 集合头结束位置, bool 是否为集合, error 封装错误
 func fontFaceOffset(data []byte, index uint32) (uint32, uint64, bool, error) {
+	return fontFaceOffsetWithPrefix(data, nil, index)
+}
+
+// fontFaceOffsetWithPrefix 按可选前32字节覆盖视图校验字体封装头并定位指定字体面目录
+// 入参: data 完整字体部件数据, prefix 可选前32字节覆盖指针, index 字体面索引
+// 返回: uint32 字体面偏移, uint64 集合头结束位置, bool 是否为集合, error 封装错误
+func fontFaceOffsetWithPrefix(data []byte, prefix *[32]byte, index uint32) (uint32, uint64, bool, error) {
 	if len(data) < 12 {
 		return 0, 0, false, fmt.Errorf("%w: truncated font header", ErrInvalid)
 	}
-	if string(data[:4]) != "ttcf" {
+	head := data[:12]
+	if prefix != nil {
+		head = prefix[:12]
+	}
+	if string(head[:4]) != "ttcf" {
 		if index != 0 {
 			return 0, 0, false, fmt.Errorf("%w: face index %d in a standalone font", ErrInvalid, index)
 		}
 		return 0, 0, false, nil
 	}
-	version := binary.BigEndian.Uint32(data[4:])
+	version := binary.BigEndian.Uint32(head[4:])
 	if version != 0x00010000 && version != 0x00020000 {
 		return 0, 0, false, fmt.Errorf("%w: font collection version %#x", ErrUnsupported, version)
 	}
-	count := uint64(binary.BigEndian.Uint32(data[8:]))
+	count := uint64(binary.BigEndian.Uint32(head[8:]))
 	end := uint64(12) + count*4
 	if version == 0x00020000 {
 		end += 12
@@ -823,7 +879,14 @@ func fontFaceOffset(data []byte, index uint32) (uint32, uint64, bool, error) {
 		return 0, 0, false, fmt.Errorf("%w: invalid font collection count or face index", ErrInvalid)
 	}
 	if version == 0x00020000 {
-		dsig := data[end-12 : end]
+		var dsigBuf [12]byte
+		var dsig []byte
+		if prefix != nil && end-12 < 32 {
+			fontCopyRangeWithPrefix(dsigBuf[:], data, prefix, end-12)
+			dsig = dsigBuf[:]
+		} else {
+			dsig = data[end-12 : end]
+		}
 		tag := binary.BigEndian.Uint32(dsig)
 		length := uint64(binary.BigEndian.Uint32(dsig[4:]))
 		position := uint64(binary.BigEndian.Uint32(dsig[8:]))
@@ -832,7 +895,14 @@ func fontFaceOffset(data []byte, index uint32) (uint32, uint64, bool, error) {
 		}
 	}
 	position := uint64(12) + uint64(index)*4
-	offset := binary.BigEndian.Uint32(data[position:])
+	var offset uint32
+	if prefix != nil && position < 32 {
+		var offBuf [4]byte
+		fontCopyRangeWithPrefix(offBuf[:], data, prefix, position)
+		offset = binary.BigEndian.Uint32(offBuf[:])
+	} else {
+		offset = binary.BigEndian.Uint32(data[position:])
+	}
 	if uint64(offset) < end || uint64(offset)+12 > uint64(len(data)) {
 		return 0, 0, false, fmt.Errorf("%w: invalid font face offset", ErrInvalid)
 	}
@@ -975,6 +1045,7 @@ func assembleSFNT(ctx context.Context, face *fontFace, tags []string, replacemen
 	binary.BigEndian.PutUint16(output[8:], uint16(selector))
 	binary.BigEndian.PutUint16(output[10:], uint16(count*16-search))
 	position, headOffset := 12+count*16, -1
+	var totalSum uint32
 	for index, tag := range tags {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -992,14 +1063,17 @@ func assembleSFNT(ctx context.Context, face *fontFace, tags []string, replacemen
 			headOffset = position
 			clear(output[position+8 : position+12])
 		}
+		tableSum := fontChecksum(output[position : position+len(raw)])
+		totalSum += tableSum
 		record := output[12+index*16 : 12+(index+1)*16]
 		copy(record, tag)
-		binary.BigEndian.PutUint32(record[4:], fontChecksum(output[position:position+len(raw)]))
+		binary.BigEndian.PutUint32(record[4:], tableSum)
 		binary.BigEndian.PutUint32(record[8:], uint32(position))
 		binary.BigEndian.PutUint32(record[12:], uint32(len(raw)))
 		position += (len(raw) + 3) &^ 3
 	}
-	binary.BigEndian.PutUint32(output[headOffset+8:], 0xb1b0afba-fontChecksum(output))
+	totalSum += fontChecksum(output[:12+count*16])
+	binary.BigEndian.PutUint32(output[headOffset+8:], 0xb1b0afba-totalSum)
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -1303,6 +1377,25 @@ func xorFontHeaderInPlace(fontURI string, data []byte) error {
 		data[i] ^= key[i&15]
 	}
 	return nil
+}
+
+// xorFontHeaderPrefix 仅在栈上计算字体前32字节的XOR结果，彻底避免大字体整文件拷贝
+// 入参: fontURI 含GUID名称的字体URI, data 至少包含32字节的字体数据
+// 返回: [32]byte XOR后的前32字节, error 长度或GUID解析错误
+func xorFontHeaderPrefix(fontURI string, data []byte) ([32]byte, error) {
+	var prefix [32]byte
+	if len(data) < 32 {
+		return prefix, fmt.Errorf("%w: font data must contain at least 32 bytes", ErrInvalid)
+	}
+	key, err := FontObfuscationKey(fontURI)
+	if err != nil {
+		return prefix, err
+	}
+	copy(prefix[:], data[:32])
+	for i := range 32 {
+		prefix[i] ^= key[i&15]
+	}
+	return prefix, nil
 }
 
 // validateCreatedFontMetadata 校验生产者字体的必需表、基础度量及名称表结构，不解码轮廓或字符映射

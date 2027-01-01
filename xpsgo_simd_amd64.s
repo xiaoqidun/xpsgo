@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -42,6 +42,21 @@ DATA simdF64Step0123<>+8(SB)/8, $0x3ff0000000000000
 DATA simdF64Step0123<>+16(SB)/8, $0x4000000000000000
 DATA simdF64Step0123<>+24(SB)/8, $0x4008000000000000
 GLOBL simdF64Step0123<>(SB), RODATA|NOPTR, $32
+
+DATA simdF64Half<>+0(SB)/8, $0x3fe0000000000000
+GLOBL simdF64Half<>(SB), RODATA|NOPTR, $8
+
+DATA simdF64AbsMask<>+0(SB)/8, $0x7fffffffffffffff
+GLOBL simdF64AbsMask<>(SB), RODATA|NOPTR, $8
+
+DATA simdF64SignMask<>+0(SB)/8, $0x8000000000000000
+GLOBL simdF64SignMask<>(SB), RODATA|NOPTR, $8
+
+DATA simdF64Eps1e12<>+0(SB)/8, $0x3d719799812dea11
+GLOBL simdF64Eps1e12<>(SB), RODATA|NOPTR, $8
+
+DATA simdF64MinC<>+0(SB)/8, $0x16687e92154ef7ac
+GLOBL simdF64MinC<>(SB), RODATA|NOPTR, $8
 
 TEXT ·cpuHasAVX2Asm(SB), NOSPLIT, $0-1
 	XORL AX, AX
@@ -1195,5 +1210,515 @@ lgm_gen_next1:
 	DECQ CX
 	JNZ lgm_gen_loop1
 lgm_done:
+	VZEROUPPER
+	RET
+
+TEXT ·sourceOverRowOpacitySRGBAVX2(SB), NOSPLIT, $0-32
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ opacity+16(FP), AX
+	MOVQ count+24(FP), CX
+	TESTQ CX, CX
+	JLE soo_done
+	MOVQ AX, DX
+	ADDQ DX, DX
+	JZ soo_done
+	VBROADCASTSD opacity+16(FP), Y5
+	VMOVSD simdF64One<>(SB), X4
+	MOVQ $0x3ff0000000000000, R11
+soo_loop:
+	MOVQ 24(SI), AX
+	MOVQ AX, DX
+	ADDQ DX, DX
+	JZ soo_next
+	VMOVQ AX, X0
+	VMULSD X5, X0, X0
+	VMOVQ X0, AX
+	MOVQ AX, DX
+	ADDQ DX, DX
+	JZ soo_next
+	VMOVUPD (SI), Y2
+	VMULPD Y5, Y2, Y2
+	CMPQ AX, R11
+	JE soo_copy
+	VSUBSD X0, X4, X1
+	VBROADCASTSD X1, Y1
+	VMOVUPD (DI), Y3
+	VMULPD Y1, Y3, Y3
+	VADDPD Y3, Y2, Y2
+soo_copy:
+	VMOVUPD Y2, (DI)
+soo_next:
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ soo_loop
+soo_done:
+	VZEROUPPER
+	RET
+
+TEXT ·sourceOverRowOpacityMaskSRGBAVX2(SB), NOSPLIT, $0-40
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ mask+16(FP), BX
+	MOVQ opacity+24(FP), AX
+	MOVQ count+32(FP), CX
+	TESTQ CX, CX
+	JLE soom_done
+	MOVQ AX, DX
+	ADDQ DX, DX
+	JZ soom_done
+	VBROADCASTSD opacity+24(FP), Y5
+	VMOVSD simdF64One<>(SB), X4
+	MOVQ $0x3ff0000000000000, R11
+soom_loop8:
+	CMPQ CX, $8
+	JL soom_tail
+	MOVQ (BX), AX
+	TESTQ AX, AX
+	JZ soom_skip8
+	XORQ R8, R8
+soom_part:
+	TESTB $0xFF, (BX)(R8*1)
+	JZ soom_part_next
+	MOVQ R8, R9
+	SHLQ $5, R9
+	MOVQ 24(SI)(R9*1), AX
+	MOVQ AX, DX
+	ADDQ DX, DX
+	JZ soom_part_next
+	VMOVQ AX, X0
+	VMULSD X5, X0, X0
+	VMOVQ X0, AX
+	MOVQ AX, DX
+	ADDQ DX, DX
+	JZ soom_part_next
+	VMOVUPD (SI)(R9*1), Y2
+	VMULPD Y5, Y2, Y2
+	CMPQ AX, R11
+	JE soom_part_copy
+	VSUBSD X0, X4, X1
+	VBROADCASTSD X1, Y1
+	VMOVUPD (DI)(R9*1), Y3
+	VMULPD Y1, Y3, Y3
+	VADDPD Y3, Y2, Y2
+soom_part_copy:
+	VMOVUPD Y2, (DI)(R9*1)
+soom_part_next:
+	INCQ R8
+	CMPQ R8, $8
+	JL soom_part
+soom_skip8:
+	ADDQ $8, BX
+	ADDQ $256, SI
+	ADDQ $256, DI
+	SUBQ $8, CX
+	JMP soom_loop8
+soom_tail:
+	TESTQ CX, CX
+	JLE soom_done
+soom_loop1:
+	CMPB (BX), $0
+	JE soom_next1
+	MOVQ 24(SI), AX
+	MOVQ AX, DX
+	ADDQ DX, DX
+	JZ soom_next1
+	VMOVQ AX, X0
+	VMULSD X5, X0, X0
+	VMOVQ X0, AX
+	MOVQ AX, DX
+	ADDQ DX, DX
+	JZ soom_next1
+	VMOVUPD (SI), Y2
+	VMULPD Y5, Y2, Y2
+	CMPQ AX, R11
+	JE soom_copy1
+	VSUBSD X0, X4, X1
+	VBROADCASTSD X1, Y1
+	VMOVUPD (DI), Y3
+	VMULPD Y1, Y3, Y3
+	VADDPD Y3, Y2, Y2
+soom_copy1:
+	VMOVUPD Y2, (DI)
+soom_next1:
+	INCQ BX
+	ADDQ $32, SI
+	ADDQ $32, DI
+	DECQ CX
+	JNZ soom_loop1
+soom_done:
+	VZEROUPPER
+	RET
+
+TEXT ·radialGradientRootsRowAVX2(SB), NOSPLIT, $0-32
+	MOVQ outT+0(FP), DI
+	MOVQ outState+8(FP), SI
+	MOVQ p+16(FP), R8
+	MOVQ count+24(FP), CX
+	TESTQ CX, CX
+	JLE rad_done
+	VXORPD X0, X0, X0
+	VMOVSD 48(R8), X1
+	XORQ R11, R11
+	VUCOMISD X0, X1
+	JBE rad_a_le0
+	MOVQ $1, R11
+rad_a_le0:
+	VMOVUPD simdF64Step0123<>(SB), Y10
+	VBROADCASTSD 16(R8), Y11
+	VBROADCASTSD 24(R8), Y12
+	VBROADCASTSD 32(R8), Y13
+	VBROADCASTSD 40(R8), Y14
+	VBROADCASTSD 48(R8), Y15
+rad_loop4:
+	CMPQ CX, $4
+	JL rad_tail
+	VMULPD Y11, Y10, Y0
+	VBROADCASTSD 0(R8), Y2
+	VADDPD Y0, Y2, Y0
+	VMULPD Y12, Y10, Y1
+	VBROADCASTSD 8(R8), Y2
+	VADDPD Y1, Y2, Y1
+	VMULPD Y13, Y0, Y2
+	VMULPD Y14, Y1, Y3
+	VADDPD Y3, Y2, Y2
+	VMULPD Y0, Y0, Y3
+	VMULPD Y1, Y1, Y4
+	VADDPD Y4, Y3, Y3
+	VMULPD Y2, Y2, Y4
+	VMULPD Y3, Y15, Y5
+	VSUBPD Y5, Y4, Y6
+	VPBROADCASTQ simdF64ExpMask<>(SB), Y7
+	VPAND Y7, Y2, Y0
+	VPCMPEQQ Y7, Y0, Y0
+	VPAND Y7, Y3, Y1
+	VPCMPEQQ Y7, Y1, Y1
+	VPOR Y1, Y0, Y0
+	VPAND Y7, Y6, Y1
+	VPCMPEQQ Y7, Y1, Y1
+	VPOR Y1, Y0, Y0
+	VBROADCASTSD simdF64MinC<>(SB), Y1
+	VCMPPD $1, Y1, Y3, Y1
+	VPOR Y1, Y0, Y0
+	VPBROADCASTQ simdF64AbsMask<>(SB), Y7
+	VANDPD Y7, Y6, Y1
+	VANDPD Y7, Y5, Y8
+	VADDPD Y8, Y4, Y8
+	VBROADCASTSD simdF64Eps1e12<>(SB), Y9
+	VMULPD Y8, Y9, Y8
+	VCMPPD $2, Y8, Y1, Y1
+	VPOR Y1, Y0, Y0
+	VMOVMSKPD Y0, R9
+	VXORPD Y7, Y7, Y7
+	VCMPPD $1, Y7, Y6, Y1
+	TESTQ R11, R11
+	JZ rad_skip_ab
+	VCMPPD $2, Y7, Y2, Y8
+	VPOR Y8, Y1, Y1
+rad_skip_ab:
+	VMOVMSKPD Y1, R10
+	MOVL R9, AX
+	ORL R10, AX
+	CMPL AX, $0xF
+	JE rad_store_mixed
+	VMAXPD Y7, Y6, Y8
+	VSQRTPD Y8, Y8
+	VADDPD Y8, Y2, Y4
+	VDIVPD Y4, Y3, Y5
+	VCMPPD $1, Y7, Y2, Y1
+	VMOVMSKPD Y1, DX
+	TESTL DX, DX
+	JZ rad_check_t
+	VSUBPD Y2, Y8, Y4
+	VPBROADCASTQ simdF64SignMask<>(SB), Y9
+	VXORPD Y9, Y15, Y9
+	VDIVPD Y9, Y4, Y4
+	VBLENDVPD Y1, Y4, Y5, Y5
+rad_check_t:
+	VPBROADCASTQ simdF64ExpMask<>(SB), Y9
+	VPAND Y9, Y5, Y4
+	VPCMPEQQ Y9, Y4, Y4
+	VMOVMSKPD Y4, DX
+	MOVL R9, AX
+	ORL R10, AX
+	NOTL AX
+	ANDL $0xF, AX
+	ANDL AX, DX
+	ORL DX, R9
+	MOVL R9, AX
+	ORL R10, AX
+	JNZ rad_store_mixed
+	VMOVUPD Y5, (DI)
+	MOVL $0x01010101, (SI)
+	JMP rad_next4
+rad_store_mixed:
+	TESTL $1, R9
+	JNZ rad_l0_s2
+	TESTL $1, R10
+	JNZ rad_l0_s0
+	VMOVSD X5, 0(DI)
+	MOVB $1, 0(SI)
+	JMP rad_l1
+rad_l0_s2:
+	MOVB $2, 0(SI)
+	JMP rad_l1
+rad_l0_s0:
+	MOVB $0, 0(SI)
+rad_l1:
+	TESTL $2, R9
+	JNZ rad_l1_s2
+	TESTL $2, R10
+	JNZ rad_l1_s0
+	VUNPCKHPD X5, X5, X4
+	VMOVSD X4, 8(DI)
+	MOVB $1, 1(SI)
+	JMP rad_l2
+rad_l1_s2:
+	MOVB $2, 1(SI)
+	JMP rad_l2
+rad_l1_s0:
+	MOVB $0, 1(SI)
+rad_l2:
+	VEXTRACTF128 $1, Y5, X3
+	TESTL $4, R9
+	JNZ rad_l2_s2
+	TESTL $4, R10
+	JNZ rad_l2_s0
+	VMOVSD X3, 16(DI)
+	MOVB $1, 2(SI)
+	JMP rad_l3
+rad_l2_s2:
+	MOVB $2, 2(SI)
+	JMP rad_l3
+rad_l2_s0:
+	MOVB $0, 2(SI)
+rad_l3:
+	TESTL $8, R9
+	JNZ rad_l3_s2
+	TESTL $8, R10
+	JNZ rad_l3_s0
+	VUNPCKHPD X3, X3, X4
+	VMOVSD X4, 24(DI)
+	MOVB $1, 3(SI)
+	JMP rad_next4
+rad_l3_s2:
+	MOVB $2, 3(SI)
+	JMP rad_next4
+rad_l3_s0:
+	MOVB $0, 3(SI)
+rad_next4:
+	VBROADCASTSD simdF64Four<>(SB), Y9
+	VADDPD Y9, Y10, Y10
+	ADDQ $32, DI
+	ADDQ $4, SI
+	SUBQ $4, CX
+	JMP rad_loop4
+rad_tail:
+	TESTQ CX, CX
+	JLE rad_done
+	VMOVSD simdF64One<>(SB), X9
+	MOVQ $0x7ff0000000000000, R12
+	VMOVSD simdF64AbsMask<>(SB), X7
+rad_loop1:
+	VMULSD X11, X10, X0
+	VADDSD 0(R8), X0, X0
+	VMULSD X12, X10, X1
+	VADDSD 8(R8), X1, X1
+	VMULSD X13, X0, X2
+	VMULSD X14, X1, X3
+	VADDSD X3, X2, X2
+	VMULSD X0, X0, X3
+	VMULSD X1, X1, X4
+	VADDSD X4, X3, X3
+	VMULSD X2, X2, X4
+	VMULSD X3, X15, X5
+	VSUBSD X5, X4, X6
+	VMOVQ X2, AX
+	ANDQ R12, AX
+	CMPQ AX, R12
+	JE rad_t_s2
+	VMOVQ X3, AX
+	ANDQ R12, AX
+	CMPQ AX, R12
+	JE rad_t_s2
+	VMOVQ X6, AX
+	ANDQ R12, AX
+	CMPQ AX, R12
+	JE rad_t_s2
+	VUCOMISD simdF64MinC<>(SB), X3
+	JB rad_t_s2
+	VANDPD X7, X6, X0
+	VANDPD X7, X5, X1
+	VADDSD X1, X4, X1
+	VMULSD simdF64Eps1e12<>(SB), X1, X1
+	VUCOMISD X1, X0
+	JBE rad_t_s2
+	VXORPD X8, X8, X8
+	VUCOMISD X8, X6
+	JB rad_t_s0
+	TESTQ R11, R11
+	JZ rad_t_root
+	VUCOMISD X8, X2
+	JBE rad_t_s0
+rad_t_root:
+	VSQRTSD X6, X6, X0
+	VUCOMISD X8, X2
+	JB rad_t_negb
+	VADDSD X0, X2, X1
+	VDIVSD X1, X3, X5
+	JMP rad_t_check
+rad_t_negb:
+	VSUBSD X2, X0, X1
+	VMOVSD simdF64SignMask<>(SB), X4
+	VXORPD X4, X15, X4
+	VDIVSD X4, X1, X5
+rad_t_check:
+	VMOVQ X5, AX
+	ANDQ R12, AX
+	CMPQ AX, R12
+	JE rad_t_s2
+	VMOVSD X5, (DI)
+	MOVB $1, (SI)
+	JMP rad_t_next
+rad_t_s2:
+	MOVB $2, (SI)
+	JMP rad_t_next
+rad_t_s0:
+	MOVB $0, (SI)
+rad_t_next:
+	VADDSD X9, X10, X10
+	ADDQ $8, DI
+	INCQ SI
+	DECQ CX
+	JNZ rad_loop1
+rad_done:
+	VZEROUPPER
+	RET
+
+#define DECODE_NRGBA_AVX2(ROW, IDX, YDST, XDST, XTMP, YAV, LBL_DONE) \
+	MOVL (ROW)(IDX*4), R12; \
+	MOVL R12, R13; \
+	SHRL $24, R13; \
+	VXORPD YDST, YDST, YDST; \
+	TESTL R13, R13; \
+	JZ LBL_DONE; \
+	MOVL R12, R14; \
+	ANDL $0xFF, R14; \
+	VMOVSD (R8)(R14*8), XDST; \
+	SHRL $8, R12; \
+	MOVL R12, R14; \
+	ANDL $0xFF, R14; \
+	VMOVHPD (R8)(R14*8), XDST, XDST; \
+	SHRL $8, R12; \
+	ANDL $0xFF, R12; \
+	VMOVSD (R8)(R12*8), XTMP; \
+	VMOVHPD simdF64One<>(SB), XTMP, XTMP; \
+	VINSERTF128 $1, XTMP, YDST, YDST; \
+	CMPL R13, $255; \
+	JE LBL_DONE; \
+	VBROADCASTSD (R8)(R13*8), YAV; \
+	VMULPD YAV, YDST, YDST; \
+LBL_DONE:
+
+TEXT ·bilinearNRGBARowSRGBAVX2(SB), NOSPLIT, $0-80
+	MOVQ dst+0(FP), DI
+	MOVQ row0+8(FP), SI
+	MOVQ row1+16(FP), DX
+	MOVQ srcX+24(FP), BX
+	MOVQ lut+32(FP), R8
+	MOVL validMask+40(FP), R9
+	MOVQ dx+48(FP), R10
+	TESTL R9, R9
+	JZ bn_done
+	DECQ R10
+	JS bn_done
+	VXORPD Y9, Y9, Y9
+	VMOVSD simdF64Half<>(SB), X10
+	VCVTSI2SDQ R10, X9, X11
+	VMOVSD ty+56(FP), X12
+	VBROADCASTSD wy0+64(FP), Y13
+	VBROADCASTSD wy1+72(FP), Y14
+	VBROADCASTSD simdF64One<>(SB), Y15
+	MOVQ ty+56(FP), R15
+	ADDQ R15, R15
+bn_loop:
+	BSFL R9, CX
+	LEAL -1(R9), R14
+	ANDL R14, R9
+	VMOVSD (BX)(CX*8), X0
+	VSUBSD X10, X0, X0
+	VUCOMISD X9, X0
+	JAE bn_chk_max
+	VXORPD X0, X0, X0
+	JMP bn_floor
+bn_chk_max:
+	VUCOMISD X11, X0
+	JBE bn_floor
+	VMOVSD X11, X0, X0
+bn_floor:
+	VROUNDSD $9, X0, X0, X1
+	VCVTTSD2SIQ X1, AX
+	VSUBSD X1, X0, X4
+	VMOVQ X4, R12
+	ADDQ R12, R12
+	JNZ bn_tx_nz
+	TESTQ R15, R15
+	JNZ bn_tx0_tynz
+	DECODE_NRGBA_AVX2(SI, AX, Y0, X0, X6, Y7, bn_d00_exact)
+	JMP bn_clamp_store
+bn_tx0_tynz:
+	DECODE_NRGBA_AVX2(SI, AX, Y0, X0, X6, Y7, bn_d00_tx0)
+	DECODE_NRGBA_AVX2(DX, AX, Y1, X1, X6, Y7, bn_d01_tx0)
+	VBROADCASTSD X12, Y5
+	VMULPD Y13, Y0, Y0
+	VMULPD Y5, Y1, Y1
+	VADDPD Y1, Y0, Y0
+	JMP bn_clamp_store
+bn_tx_nz:
+	LEAQ 1(AX), R11
+	CMPQ R11, R10
+	CMOVQGT R10, R11
+	VSUBSD X4, X15, X5
+	TESTQ R15, R15
+	JNZ bn_full
+	DECODE_NRGBA_AVX2(SI, AX, Y0, X0, X6, Y7, bn_d00_ty0)
+	DECODE_NRGBA_AVX2(SI, R11, Y1, X1, X6, Y7, bn_d10_ty0)
+	VBROADCASTSD X5, Y6
+	VBROADCASTSD X4, Y7
+	VMULPD Y6, Y0, Y0
+	VMULPD Y7, Y1, Y1
+	VADDPD Y1, Y0, Y0
+	JMP bn_clamp_store
+bn_full:
+	DECODE_NRGBA_AVX2(SI, AX, Y0, X0, X6, Y7, bn_d00_full)
+	DECODE_NRGBA_AVX2(SI, R11, Y1, X1, X6, Y7, bn_d10_full)
+	DECODE_NRGBA_AVX2(DX, AX, Y2, X2, X6, Y7, bn_d01_full)
+	DECODE_NRGBA_AVX2(DX, R11, Y3, X3, X6, Y7, bn_d11_full)
+	VMULSD X13, X5, X6
+	VBROADCASTSD X6, Y6
+	VMULPD Y6, Y0, Y0
+	VMULSD X13, X4, X7
+	VBROADCASTSD X7, Y7
+	VMULPD Y7, Y1, Y1
+	VADDPD Y1, Y0, Y0
+	VMULSD X14, X5, X6
+	VBROADCASTSD X6, Y6
+	VMULPD Y6, Y2, Y2
+	VADDPD Y2, Y0, Y0
+	VMULSD X14, X4, X7
+	VBROADCASTSD X7, Y7
+	VMULPD Y7, Y3, Y3
+	VADDPD Y3, Y0, Y0
+bn_clamp_store:
+	VMAXPD Y9, Y0, Y8
+	VMINPD Y15, Y8, Y8
+	VBLENDPD $0x8, Y8, Y0, Y0
+	MOVQ CX, R12
+	SHLQ $5, R12
+	VMOVUPD Y0, (DI)(R12*1)
+	TESTL R9, R9
+	JNZ bn_loop
+bn_done:
 	VZEROUPPER
 	RET

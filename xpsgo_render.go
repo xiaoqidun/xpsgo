@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -3138,6 +3138,123 @@ func paintLinearGradientRowSRGB(dstRow []renderColor, maskRow []byte, sampler *g
 	}
 }
 
+// paintRadialGradientRow 使用AVX2/NEON批量求根核采样并源叠合成单条径向渐变扫描行，奇异边缘精确回退radialExact
+// 入参: dstRow 目标像素行, maskRow 可选二值掩模行, sampler 径向渐变采样器, subX0 行首子像素横坐标, py 当前行设备纵坐标, scale 子像素缩放倍率, target 目标色彩空间, padZeroFG 零端颜色, padOneFG 末段颜色, outsideFG 椭圆族外部颜色
+// 返回: error 采样或扩展空间算术溢出错误
+func paintRadialGradientRow(dstRow []renderColor, maskRow []byte, sampler *gradientSampler, subX0 int, py, scale float64, target renderColorSpace, padZeroFG, padOneFG, outsideFG renderColor) error {
+	width := len(dstRow)
+	if width == 0 {
+		return nil
+	}
+	isSRGB := target == renderSRGB
+	fastSRGB := isSRGB && sampler.space == ColorSRGB
+	spread := sampler.spread
+	opacity := sampler.opacity
+	var tBuf [256]float64
+	var stBuf [256]uint8
+	for off := 0; off < width; off += len(tBuf) {
+		n := min(len(tBuf), width-off)
+		var mChunk []byte
+		if maskRow != nil {
+			mChunk = maskRow[off : off+n]
+			if !maskRowNonZero(mChunk) {
+				continue
+			}
+		}
+		dChunk := dstRow[off : off+n]
+		rp, ok := sampler.radialRowParams(subX0+off, n, py, scale)
+		if !ok {
+			for k := range n {
+				if mChunk != nil && mChunk[k] == 0 {
+					continue
+				}
+				px := (float64(subX0+off+k) + 0.5) / scale
+				fg, err := sampler.sampleRenderColor(Point{px, py}, target)
+				if err != nil {
+					return err
+				}
+				if fg.a == 0 {
+					continue
+				}
+				rem := 1 - fg.a
+				d := dChunk[k]
+				r := fg.r + float64(d.r*rem)
+				g := fg.g + float64(d.g*rem)
+				b := fg.b + float64(d.b*rem)
+				a := fg.a + float64(d.a*rem)
+				if !isSRGB && !finite4(r, g, b, a) {
+					return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+				}
+				dChunk[k] = renderColor{r, g, b, a}
+			}
+			continue
+		}
+		radialGradientRootsRow(tBuf[:n], stBuf[:n], &rp, n)
+		for k := range n {
+			if mChunk != nil && mChunk[k] == 0 {
+				continue
+			}
+			var fg renderColor
+			var err error
+			switch stBuf[k] {
+			case 0:
+				fg = outsideFG
+			case 1:
+				t := tBuf[k]
+				if spread == SpreadPad && t > 1 {
+					fg = padOneFG
+				} else {
+					switch spread {
+					case SpreadRepeat:
+						t -= math.Floor(t)
+					case SpreadReflect:
+						t = math.Mod(t, 2)
+						if t < 0 {
+							t += 2
+						}
+						if t > 1 {
+							t = 2 - t
+						}
+					}
+					vals := sampler.at(t)
+					if fastSRGB {
+						fg = linearGradientSRGBToRender(vals, opacity)
+					} else {
+						fg, err = imageRGBToRenderColor(vals[0], vals[1], vals[2], vals[3]*opacity, sampler.space, target, 0)
+						if err != nil {
+							return err
+						}
+					}
+				}
+			default:
+				px := (float64(subX0+off+k) + 0.5) / scale
+				fg, err = sampler.sampleRenderColor(Point{px, py}, target)
+				if err != nil {
+					return err
+				}
+			}
+			if fg.a == 0 {
+				continue
+			}
+			if isSRGB && fg.a == 1 {
+				dChunk[k] = fg
+				continue
+			}
+			rem := 1 - fg.a
+			d := dChunk[k]
+			r := fg.r + float64(d.r*rem)
+			g := fg.g + float64(d.g*rem)
+			b := fg.b + float64(d.b*rem)
+			a := fg.a + float64(d.a*rem)
+			if !isSRGB && !finite4(r, g, b, a) {
+				return fmt.Errorf("%w: compositor arithmetic overflow", ErrLimit)
+			}
+			dChunk[k] = renderColor{r, g, b, a}
+		}
+	}
+	return nil
+}
+
 // String 返回ICC渲染意图的名称
 // 返回: string 渲染意图名称
 func (i RenderingIntent) String() string {
@@ -4281,6 +4398,212 @@ func (s *renderSurface) paintLinearGradientPixelMode(bounds image.Rectangle, mas
 	return true, nil
 }
 
+// paintRadialGradientPixelMode 在pixelMode下对径向渐变均匀外围与锥外粗像素免去64x展开，过渡区按需局部展开并以向量核批量求根合成
+// 入参: bounds 子像素有效绘制范围, mask 可选二值掩模(nil表示轴对齐整矩形), scale 子像素缩放倍率, sampler 径向渐变采样器
+// 返回: bool 是否已由pixelMode路径接管完成, error 采样或合成溢出错误
+func (s *renderSurface) paintRadialGradientPixelMode(bounds image.Rectangle, mask *image.Alpha, scale float64, sampler *gradientSampler) (bool, error) {
+	if sampler.kind != BrushRadialGradient || sampler.constant || !sampler.radFast || !sampler.radStepOK {
+		return false, nil
+	}
+	samples := 1 << s.rowShift
+	shift := s.rowShift
+	cy0 := (bounds.Min.Y - s.bounds.Min.Y) >> shift
+	cy1 := ((bounds.Max.Y - 1 - s.bounds.Min.Y) >> shift) + 1
+	cx0 := (bounds.Min.X - s.bounds.Min.X) >> shift
+	cx1 := ((bounds.Max.X - 1 - s.bounds.Min.X) >> shift) + 1
+	colCount := cx1 - cx0
+	if colCount <= 0 || cy0 >= cy1 {
+		return true, nil
+	}
+	checkCorner := func(devX, devY float64) bool {
+		p := sampler.inverse.Transform(Point{devX, devY})
+		if !finite2(p.X, p.Y) {
+			return false
+		}
+		qx, qy := (p.X-sampler.origin.X)/sampler.radius.X, (p.Y-sampler.origin.Y)/sampler.radius.Y
+		ex := sampler.radQXx*devX + sampler.radQXy*devY + sampler.radQX0
+		ey := sampler.radQYx*devX + sampler.radQYy*devY + sampler.radQY0
+		if !finite4(qx, qy, ex, ey) {
+			return false
+		}
+		return math.Abs(ex-qx) <= 1e-12*max(1, math.Abs(qx)) && math.Abs(ey-qy) <= 1e-12*max(1, math.Abs(qy))
+	}
+	c00X, c00Y := float64(s.coarseMinX+cx0)+0.5, float64(s.coarseMinY+cy0)+0.5
+	c11X, c11Y := float64(s.coarseMinX+cx1-1)+0.5, float64(s.coarseMinY+cy1-1)+0.5
+	if !checkCorner(c00X, c00Y) || !checkCorner(c11X, c00Y) || !checkCorner(c00X, c11Y) || !checkCorner(c11X, c11Y) {
+		return false, nil
+	}
+	halfSub := 0.5 * float64(samples-1) / scale
+	hqx := halfSub * (math.Abs(sampler.radQXx) + math.Abs(sampler.radQXy))
+	hqy := halfSub * (math.Abs(sampler.radQYx) + math.Abs(sampler.radQYy))
+	rCell := math.Hypot(hqx, hqy)
+	if !finite1(rCell) {
+		return false, nil
+	}
+	var fullCellMask uint64
+	if samples == 8 {
+		fullCellMask = ^uint64(0)
+	} else {
+		fullCellMask = (uint64(1) << uint(samples*samples)) - 1
+	}
+	stops := sampler.stops
+	opacity := sampler.opacity
+	padZeroFG, err := imageRGBToRenderColor(stops[0].values[0], stops[0].values[1], stops[0].values[2], stops[0].values[3]*opacity, sampler.space, s.space, 0)
+	if err != nil {
+		return true, err
+	}
+	lastStop := stops[len(stops)-1]
+	padOneFG, err := imageRGBToRenderColor(lastStop.values[0], lastStop.values[1], lastStop.values[2], lastStop.values[3]*opacity, sampler.space, s.space, 0)
+	if err != nil {
+		return true, err
+	}
+	outsideFG := padOneFG
+	if sampler.spread == SpreadReflect {
+		outsideFG = padZeroFG
+	}
+	var padZeroPack, padOnePack, outsidePack uint32
+	var padZeroU8, padOneU8, outsideU8 bool
+	if s.compactU8 {
+		padZeroPack, padZeroU8 = exactU8RenderColor(padZeroFG)
+		padOnePack, padOneU8 = exactU8RenderColor(padOneFG)
+		outsidePack, outsideU8 = exactU8RenderColor(outsideFG)
+	}
+	dx, dy, radA := sampler.radDX, sampler.radDY, sampler.radA
+	dNorm := math.Hypot(dx, dy)
+	t0 := stops[0].offset
+	t1 := lastStop.offset
+	surfStride := s.bounds.Dx()
+	var cellMasks [32]uint64
+	for cy := cy0; cy < cy1; cy++ {
+		gy0 := s.bounds.Min.Y + (cy << shift)
+		outY := s.coarseMinY + cy
+		var activeCols uint32
+		if mask != nil {
+			for col := range colCount {
+				gx0 := s.bounds.Min.X + ((cx0 + col) << shift)
+				bm := maskCellBitMask(mask, gx0, gy0, bounds, samples)
+				cellMasks[col] = bm
+				if bm != 0 {
+					activeCols |= uint32(1) << uint(col)
+				}
+			}
+		} else {
+			sy0 := max(bounds.Min.Y, gy0) - gy0
+			sy1 := min(bounds.Max.Y, gy0+samples) - gy0
+			rectYMask := rectAxisMask(sy0, sy1)
+			for col := range colCount {
+				gx0 := s.bounds.Min.X + ((cx0 + col) << shift)
+				sx0 := max(bounds.Min.X, gx0) - gx0
+				sx1 := min(bounds.Max.X, gx0+samples) - gx0
+				bm := axisProductBitMask(rectAxisMask(sx0, sx1), rectYMask, samples)
+				cellMasks[col] = bm
+				if bm != 0 {
+					activeCols |= uint32(1) << uint(col)
+				}
+			}
+		}
+		if activeCols == 0 {
+			continue
+		}
+		devY := float64(outY) + 0.5
+		rowQXBase := sampler.radQXx*(float64(s.coarseMinX+cx0)+0.5) + sampler.radQXy*devY + sampler.radQX0
+		rowQYBase := sampler.radQYx*(float64(s.coarseMinX+cx0)+0.5) + sampler.radQYy*devY + sampler.radQY0
+		var needSubCols uint32
+		remCols := activeCols
+		for remCols != 0 {
+			col := bits.TrailingZeros32(remCols)
+			remCols &= remCols - 1
+			cx := cx0 + col
+			bm := cellMasks[col]
+			qxc := rowQXBase + float64(float64(col)*sampler.radQXx)
+			qyc := rowQYBase + float64(float64(col)*sampler.radQYx)
+			if !finite2(qxc, qyc) {
+				needSubCols |= uint32(1) << uint(col)
+				continue
+			}
+			if radA < 0 && sampler.spread == SpreadPad {
+				if t1 > 0 {
+					dist1 := math.Hypot(qxc-t1*dx, qyc-t1*dy)
+					if dist1-rCell > t1+1e-9*max(1, dist1+t1+rCell) {
+						if err := s.paintCellBitMask(cx, cy, bm, padOneFG, s.compactU8 && bm != fullCellMask && padOneU8, padOnePack); err != nil {
+							return true, err
+						}
+						continue
+					}
+				}
+				if t0 > 0 {
+					dist0 := math.Hypot(qxc-t0*dx, qyc-t0*dy)
+					if dist0+rCell < t0-1e-9*max(1, t0+rCell) {
+						if err := s.paintCellBitMask(cx, cy, bm, padZeroFG, s.compactU8 && bm != fullCellMask && padZeroU8, padZeroPack); err != nil {
+							return true, err
+						}
+						continue
+					}
+				}
+			} else if radA > 0 {
+				qNorm := math.Hypot(qxc, qyc)
+				dot := qxc*dx + qyc*dy
+				cross := math.Abs(qxc*dy - qyc*dx)
+				if dot+rCell*dNorm < -1e-9*max(1, (qNorm+rCell)*dNorm) || cross-rCell*dNorm > qNorm+rCell+1e-9*max(1, qNorm+rCell*dNorm) {
+					if err := s.paintCellBitMask(cx, cy, bm, outsideFG, s.compactU8 && bm != fullCellMask && outsideU8, outsidePack); err != nil {
+						return true, err
+					}
+					continue
+				}
+			}
+			needSubCols |= uint32(1) << uint(col)
+		}
+		if needSubCols == 0 {
+			continue
+		}
+		if s.compactU8 {
+			s.promoteToFloat64()
+		}
+		s.ensureCoarseRow(cy)
+		expCols := needSubCols
+		for expCols != 0 {
+			col := bits.TrailingZeros32(expCols)
+			expCols &= expCols - 1
+			cx := cx0 + col
+			if s.subMask[cy]&(uint32(1)<<uint(cx)) == 0 {
+				s.expandCellF64(cx, cy)
+			}
+		}
+		syStart := max(bounds.Min.Y, gy0)
+		syEnd := min(bounds.Max.Y, gy0+samples)
+		for needSubCols != 0 {
+			cStart := bits.TrailingZeros32(needSubCols)
+			shifted := needSubCols >> uint(cStart)
+			cRun := bits.TrailingZeros32(^shifted)
+			needSubCols &^= uint32((uint64(1)<<uint(cRun) - 1) << uint(cStart))
+			subX0 := max(bounds.Min.X, s.bounds.Min.X+((cx0+cStart)<<shift))
+			subX1 := min(bounds.Max.X, s.bounds.Min.X+((cx0+cStart+cRun)<<shift))
+			spanW := subX1 - subX0
+			if spanW <= 0 {
+				continue
+			}
+			surfXOff := subX0 - s.bounds.Min.X
+			for y := syStart; y < syEnd; y++ {
+				py := (float64(y) + 0.5) / scale
+				sOff := (y-s.bounds.Min.Y)*surfStride + surfXOff
+				dstRow := s.pixels[sOff : sOff+spanW]
+				var maskRow []byte
+				if mask != nil {
+					mOff := (y-mask.Rect.Min.Y)*mask.Stride + (subX0 - mask.Rect.Min.X)
+					maskRow = mask.Pix[mOff : mOff+spanW]
+					if !maskRowNonZero(maskRow) {
+						continue
+					}
+				}
+				if err := paintRadialGradientRow(dstRow, maskRow, sampler, subX0, py, scale, s.space, padZeroFG, padOneFG, outsideFG); err != nil {
+					return true, err
+				}
+			}
+		}
+	}
+	return true, nil
+}
+
 // paintBinaryGradient 以二值覆盖掩模零分配采样并合成渐变画刷
 // 入参: mask 二值覆盖掩模, scale 子像素缩放倍率, sampler 只读渐变采样器
 // 返回: error 采样或合成错误
@@ -4298,7 +4621,13 @@ func (s *renderSurface) paintBinaryGradient(mask *image.Alpha, scale float64, sa
 		return s.paintBinarySolid(mask, fg)
 	}
 	if s.pixelMode {
-		handled, err := s.paintLinearGradientPixelMode(bounds, mask, scale, sampler)
+		var handled bool
+		var err error
+		if sampler.kind == BrushLinearGradient {
+			handled, err = s.paintLinearGradientPixelMode(bounds, mask, scale, sampler)
+		} else {
+			handled, err = s.paintRadialGradientPixelMode(bounds, mask, scale, sampler)
+		}
 		if handled || err != nil {
 			return err
 		}
@@ -4309,6 +4638,25 @@ func (s *renderSurface) paintBinaryGradient(mask *image.Alpha, scale float64, sa
 	maskColOff := bounds.Min.X - mask.Rect.Min.X
 	isSRGB := s.space == renderSRGB
 	fastLinearSRGB := isSRGB && sampler.space == ColorSRGB && sampler.kind == BrushLinearGradient && sampler.linFast && sampler.linStepOK
+	fastRadial := sampler.kind == BrushRadialGradient && sampler.radFast && sampler.radStepOK
+	var padZeroFG, padOneFG, outsideFG renderColor
+	if fastRadial {
+		stops := sampler.stops
+		var err error
+		padZeroFG, err = imageRGBToRenderColor(stops[0].values[0], stops[0].values[1], stops[0].values[2], stops[0].values[3]*sampler.opacity, sampler.space, s.space, 0)
+		if err != nil {
+			return err
+		}
+		lastStop := stops[len(stops)-1]
+		padOneFG, err = imageRGBToRenderColor(lastStop.values[0], lastStop.values[1], lastStop.values[2], lastStop.values[3]*sampler.opacity, sampler.space, s.space, 0)
+		if err != nil {
+			return err
+		}
+		outsideFG = padOneFG
+		if sampler.spread == SpreadReflect {
+			outsideFG = padZeroFG
+		}
+	}
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		mOff := (y-mask.Rect.Min.Y)*mask.Stride + maskColOff
 		maskRow := mask.Pix[mOff : mOff+width]
@@ -4326,6 +4674,12 @@ func (s *renderSurface) paintBinaryGradient(mask *image.Alpha, scale float64, sa
 				paintLinearGradientRowSRGB(dstRow, maskRow, sampler, tStart, dtDx)
 				continue
 			}
+		}
+		if fastRadial {
+			if err := paintRadialGradientRow(dstRow, maskRow, sampler, bounds.Min.X, py, scale, s.space, padZeroFG, padOneFG, outsideFG); err != nil {
+				return err
+			}
+			continue
 		}
 		for col, alpha := range maskRow {
 			if alpha == 0 {
@@ -5039,7 +5393,13 @@ func (s *renderSurface) fillRectGradient(rect image.Rectangle, scale float64, sa
 		return s.fillRectSolid(rect, fg)
 	}
 	if s.pixelMode {
-		handled, err := s.paintLinearGradientPixelMode(bounds, nil, scale, sampler)
+		var handled bool
+		var err error
+		if sampler.kind == BrushLinearGradient {
+			handled, err = s.paintLinearGradientPixelMode(bounds, nil, scale, sampler)
+		} else {
+			handled, err = s.paintRadialGradientPixelMode(bounds, nil, scale, sampler)
+		}
 		if handled || err != nil {
 			return err
 		}
@@ -5052,6 +5412,25 @@ func (s *renderSurface) fillRectGradient(rect image.Rectangle, scale float64, sa
 	surfColOff := bounds.Min.X - s.bounds.Min.X
 	isSRGB := s.space == renderSRGB
 	fastLinearSRGB := isSRGB && sampler.space == ColorSRGB && sampler.kind == BrushLinearGradient && sampler.linFast && sampler.linStepOK
+	fastRadial := sampler.kind == BrushRadialGradient && sampler.radFast && sampler.radStepOK
+	var padZeroFG, padOneFG, outsideFG renderColor
+	if fastRadial {
+		stops := sampler.stops
+		var err error
+		padZeroFG, err = imageRGBToRenderColor(stops[0].values[0], stops[0].values[1], stops[0].values[2], stops[0].values[3]*sampler.opacity, sampler.space, s.space, 0)
+		if err != nil {
+			return err
+		}
+		lastStop := stops[len(stops)-1]
+		padOneFG, err = imageRGBToRenderColor(lastStop.values[0], lastStop.values[1], lastStop.values[2], lastStop.values[3]*sampler.opacity, sampler.space, s.space, 0)
+		if err != nil {
+			return err
+		}
+		outsideFG = padOneFG
+		if sampler.spread == SpreadReflect {
+			outsideFG = padZeroFG
+		}
+	}
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		py := (float64(y) + 0.5) / scale
 		sOff := (y-s.bounds.Min.Y)*surfStride + surfColOff
@@ -5061,6 +5440,12 @@ func (s *renderSurface) fillRectGradient(rect image.Rectangle, scale float64, sa
 				paintLinearGradientRowSRGB(dstRow, nil, sampler, tStart, dtDx)
 				continue
 			}
+		}
+		if fastRadial {
+			if err := paintRadialGradientRow(dstRow, nil, sampler, bounds.Min.X, py, scale, s.space, padZeroFG, padOneFG, outsideFG); err != nil {
+				return err
+			}
+			continue
 		}
 		for col := range width {
 			px := (float64(bounds.Min.X+col) + 0.5) / scale

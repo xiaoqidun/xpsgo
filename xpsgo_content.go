@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -636,48 +636,189 @@ func parseGlyphIndicesCore(text string, entries int, clusters []GlyphCluster, fl
 	return cSlice, nil
 }
 
-// parseGlyphIndicesAppend 将已校验条数的Indices文本解析并追加至已预留足够容量的簇与无指针字形切片
+// parseGlyphIndicesAppend 将已校验条数的Indices文本单遍字节扫描解析并追加至已预留足够容量的簇与无指针字形切片
 // 入参: text 已去首尾空白的Indices文本, entries 条目总数, clusters 已有足够剩余容量的簇切片, flat 已有足够剩余容量的字形切片
 // 返回: []GlyphCluster 更新后的簇切片, []GlyphIndex 更新后的字形切片, error 语法、范围或簇结构错误
 func parseGlyphIndicesAppend(text string, entries int, clusters []GlyphCluster, flat []GlyphIndex) ([]GlyphCluster, []GlyphIndex, error) {
+	pos, n := 0, len(text)
 	for i := 0; i < entries; {
-		entry, remaining, _ := strings.Cut(text, ";")
-		text = remaining
 		cluster := GlyphCluster{CodeUnitCount: 1}
 		count := 1
-		if strings.HasPrefix(entry, "(") {
-			end := strings.IndexByte(entry, ')')
-			if end < 0 {
+		if pos < n && text[pos] == '(' {
+			pos++
+			uStart := pos
+			var uVal int
+			uFast := pos < n && text[pos] >= '1' && text[pos] <= '9'
+			for pos < n {
+				c := text[pos]
+				if c == ':' || c == ')' || c == ';' {
+					break
+				}
+				d := c - '0'
+				if uFast && d <= 9 && pos-uStart < 9 {
+					uVal = uVal*10 + int(d)
+				} else {
+					uFast = false
+				}
+				pos++
+			}
+			if pos >= n || text[pos] == ';' {
 				return clusters, flat, fmt.Errorf("%w: glyph entry %d: unclosed cluster mapping", ErrInvalid, i)
 			}
-			units, glyphCountText, hasCount := strings.Cut(entry[1:end], ":")
-			var err error
-			cluster.CodeUnitCount, err = parseGlyphClusterCount(units)
-			if err != nil {
-				return clusters, flat, fmt.Errorf("glyph entry %d: code unit count: %w", i, err)
-			}
-			if hasCount {
-				count, err = parseGlyphClusterCount(glyphCountText)
+			if uFast {
+				cluster.CodeUnitCount = uVal
+			} else {
+				units, err := parseGlyphClusterCount(text[uStart:pos])
 				if err != nil {
-					return clusters, flat, fmt.Errorf("glyph entry %d: glyph count: %w", i, err)
+					return clusters, flat, fmt.Errorf("glyph entry %d: code unit count: %w", i, err)
+				}
+				cluster.CodeUnitCount = units
+			}
+			hasCount := false
+			if text[pos] == ':' {
+				hasCount = true
+				pos++
+				cStart := pos
+				var cVal int
+				cFast := pos < n && text[pos] >= '1' && text[pos] <= '9'
+				for pos < n {
+					c := text[pos]
+					if c == ')' || c == ';' {
+						break
+					}
+					d := c - '0'
+					if cFast && d <= 9 && pos-cStart < 9 {
+						cVal = cVal*10 + int(d)
+					} else {
+						cFast = false
+					}
+					pos++
+				}
+				if pos >= n || text[pos] == ';' {
+					return clusters, flat, fmt.Errorf("%w: glyph entry %d: unclosed cluster mapping", ErrInvalid, i)
+				}
+				if cFast {
+					count = cVal
+				} else {
+					var err error
+					count, err = parseGlyphClusterCount(text[cStart:pos])
+					if err != nil {
+						return clusters, flat, fmt.Errorf("glyph entry %d: glyph count: %w", i, err)
+					}
 				}
 			}
+			pos++
 			cluster.HasMapping = true
 			cluster.HasGlyphCount = hasCount
-			entry = entry[end+1:]
 		}
 		if count > entries-i {
 			return clusters, flat, fmt.Errorf("%w: glyph entry %d: incomplete cluster of %d glyphs", ErrInvalid, i, count)
 		}
 		start := len(flat)
 		for j := 0; j < count; j++ {
-			if j > 0 {
-				entry, remaining, _ = strings.Cut(text, ";")
-				text = remaining
+			if pos == n || text[pos] == ';' {
+				if count > 1 {
+					return clusters, flat, fmt.Errorf("%w: glyph entry %d: explicit cluster requires a glyph index", ErrInvalid, i+j)
+				}
+				flat = append(flat, GlyphIndex{})
+				if pos < n {
+					pos++
+				}
+				continue
 			}
-			glyph, err := parseGlyphIndex(entry)
-			if err != nil {
+			var glyph GlyphIndex
+			idxStart := pos
+			var val uint32
+			for pos < n {
+				d := text[pos] - '0'
+				if d <= 9 {
+					if val <= 65535 {
+						val = val*10 + uint32(d)
+					}
+					pos++
+					continue
+				}
+				break
+			}
+			if pos > idxStart {
+				if pos == n || text[pos] == ';' {
+					if val > 65535 {
+						_, err := parseGlyphIndexValue(text[idxStart:pos])
+						return clusters, flat, fmt.Errorf("glyph entry %d: %w", i+j, err)
+					}
+					glyph.Index = uint16(val)
+					glyph.HasIndex = true
+					flat = append(flat, glyph)
+					if pos < n {
+						pos++
+					}
+					continue
+				}
+				if text[pos] != ',' {
+					end := pos
+					for end < n && text[end] != ',' && text[end] != ';' {
+						end++
+					}
+					_, err := parseGlyphIndexValue(text[idxStart:end])
+					return clusters, flat, fmt.Errorf("glyph entry %d: %w", i+j, err)
+				}
+				if val > 65535 {
+					_, err := parseGlyphIndexValue(text[idxStart:pos])
+					return clusters, flat, fmt.Errorf("glyph entry %d: %w", i+j, err)
+				}
+				glyph.Index = uint16(val)
+				glyph.HasIndex = true
+			} else if text[pos] != ',' {
+				end := pos
+				for end < n && text[end] != ',' && text[end] != ';' {
+					end++
+				}
+				_, err := parseGlyphIndexValue(text[idxStart:end])
 				return clusters, flat, fmt.Errorf("glyph entry %d: %w", i+j, err)
+			}
+			pos++
+			if pos < n && text[pos] != ',' && text[pos] != ';' {
+				v, next, err := parseGlyphMetricAt(text, pos, false)
+				if err != nil {
+					return clusters, flat, fmt.Errorf("glyph entry %d: %w", i+j, err)
+				}
+				glyph.AdvanceWidth = v
+				glyph.HasAdvanceWidth = true
+				pos = next
+			}
+			if pos < n && text[pos] == ',' {
+				pos++
+				if pos < n && text[pos] != ',' && text[pos] != ';' {
+					v, next, err := parseGlyphMetricAt(text, pos, true)
+					if err != nil {
+						return clusters, flat, fmt.Errorf("glyph entry %d: %w", i+j, err)
+					}
+					glyph.UOffset = v
+					glyph.HasUOffset = true
+					pos = next
+				}
+				if pos < n && text[pos] == ',' {
+					pos++
+					if pos == n || text[pos] == ';' {
+						return clusters, flat, fmt.Errorf("glyph entry %d: %w: vOffset cannot be empty after its comma", i+j, ErrInvalid)
+					}
+					if text[pos] == ',' {
+						return clusters, flat, fmt.Errorf("glyph entry %d: %w: too many glyph metric fields", i+j, ErrInvalid)
+					}
+					v, next, err := parseGlyphMetricAt(text, pos, true)
+					if err != nil {
+						return clusters, flat, fmt.Errorf("glyph entry %d: %w", i+j, err)
+					}
+					if next < n && text[next] == ',' {
+						return clusters, flat, fmt.Errorf("glyph entry %d: %w: too many glyph metric fields", i+j, ErrInvalid)
+					}
+					glyph.VOffset = v
+					glyph.HasVOffset = true
+					pos = next
+				}
+			}
+			if pos < n {
+				pos++
 			}
 			if !glyph.HasIndex && count > 1 {
 				return clusters, flat, fmt.Errorf("%w: glyph entry %d: explicit cluster requires a glyph index", ErrInvalid, i+j)
@@ -977,18 +1118,24 @@ func parseGlyphIndexValue(text string) (uint16, error) {
 	return uint16(val), nil
 }
 
-// parseGlyphMetricValue 单遍校验字形度量词法并执行Clinger 0-ULP精确快速解析，超界无缝回退strconv.ParseFloat
-// 入参: field 非空度量文本, allowNegative 是否允许负号
-// 返回: float64 有限度量值, error 词法或范围错误
-func parseGlyphMetricValue(field string, allowNegative bool) (float64, error) {
-	if field == "" || !allowNegative && field[0] == '-' {
-		return 0, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, field)
-	}
-	n := len(field)
-	i := 0
+// parseGlyphMetricAt 从指定偏移单遍扫描并按Clinger 0-ULP快速路径解析单个字形度量，遇逗号、分号或结尾停止
+// 入参: text 完整Indices文本, start 度量起始偏移, allowNegative 是否允许负号
+// 返回: float64 有限度量值, int 结束位置（指向分隔符或文本末尾）, error 词法或范围错误
+func parseGlyphMetricAt(text string, start int, allowNegative bool) (float64, int, error) {
+	n := len(text)
+	i := start
 	neg := false
-	if field[i] == '+' || field[i] == '-' {
-		neg = field[i] == '-'
+	if i < n && (text[i] == '+' || text[i] == '-') {
+		if text[i] == '-' {
+			if !allowNegative {
+				end := i
+				for end < n && text[end] != ',' && text[end] != ';' {
+					end++
+				}
+				return 0, end, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, text[start:end])
+			}
+			neg = true
+		}
 		i++
 	}
 	var mant uint64
@@ -996,16 +1143,19 @@ func parseGlyphMetricValue(field string, allowNegative bool) (float64, error) {
 	exp10 := 0
 	fastOK := true
 	intStart := i
-	for i < n && field[i] >= '0' && field[i] <= '9' {
-		d := uint64(field[i] - '0')
+	for i < n {
+		d := text[i] - '0'
+		if d > 9 {
+			break
+		}
 		if fastOK {
 			if sigDigits == 0 {
 				if d != 0 {
-					mant = d
+					mant = uint64(d)
 					sigDigits = 1
 				}
 			} else if sigDigits < 15 {
-				mant = mant*10 + d
+				mant = mant*10 + uint64(d)
 				sigDigits++
 			} else if d == 0 {
 				exp10++
@@ -1015,20 +1165,23 @@ func parseGlyphMetricValue(field string, allowNegative bool) (float64, error) {
 		}
 		i++
 	}
-	if i < n && field[i] == '.' {
+	if i < n && text[i] == '.' {
 		i++
 		fracStart := i
-		for i < n && field[i] >= '0' && field[i] <= '9' {
-			d := uint64(field[i] - '0')
+		for i < n {
+			d := text[i] - '0'
+			if d > 9 {
+				break
+			}
 			if fastOK {
 				if sigDigits == 0 {
 					if d != 0 {
-						mant = d
+						mant = uint64(d)
 						sigDigits = 1
 					}
 					exp10--
 				} else if sigDigits < 15 {
-					mant = mant*10 + d
+					mant = mant*10 + uint64(d)
 					sigDigits++
 					exp10--
 				} else if d != 0 {
@@ -1038,34 +1191,54 @@ func parseGlyphMetricValue(field string, allowNegative bool) (float64, error) {
 			i++
 		}
 		if i == fracStart {
-			return 0, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, field)
+			end := i
+			for end < n && text[end] != ',' && text[end] != ';' {
+				end++
+			}
+			return 0, end, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, text[start:end])
 		}
 	} else if i == intStart {
-		return 0, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, field)
+		end := i
+		for end < n && text[end] != ',' && text[end] != ';' {
+			end++
+		}
+		return 0, end, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, text[start:end])
 	}
-	if i < n {
-		if field[i] != 'e' && field[i] != 'E' {
-			return 0, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, field)
+	if i < n && text[i] != ',' && text[i] != ';' {
+		if text[i] != 'e' && text[i] != 'E' {
+			end := i
+			for end < n && text[end] != ',' && text[end] != ';' {
+				end++
+			}
+			return 0, end, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, text[start:end])
 		}
 		i++
 		expNeg := false
-		if i < n && (field[i] == '+' || field[i] == '-') {
-			expNeg = field[i] == '-'
+		if i < n && (text[i] == '+' || text[i] == '-') {
+			expNeg = text[i] == '-'
 			i++
 		}
 		expStart := i
 		expVal := 0
-		for i < n && field[i] >= '0' && field[i] <= '9' {
+		for i < n {
+			d := text[i] - '0'
+			if d > 9 {
+				break
+			}
 			if expVal < 10000 {
-				expVal = expVal*10 + int(field[i]-'0')
+				expVal = expVal*10 + int(d)
 			}
 			if expVal >= 10000 {
 				fastOK = false
 			}
 			i++
 		}
-		if i == expStart || i != n {
-			return 0, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, field)
+		if i == expStart || i < n && text[i] != ',' && text[i] != ';' {
+			end := i
+			for end < n && text[end] != ',' && text[end] != ';' {
+				end++
+			}
+			return 0, end, fmt.Errorf("%w: invalid glyph metric %q", ErrInvalid, text[start:end])
 		}
 		if expNeg {
 			exp10 -= expVal
@@ -1076,93 +1249,38 @@ func parseGlyphMetricValue(field string, allowNegative bool) (float64, error) {
 	if fastOK {
 		if mant == 0 {
 			if neg {
-				return math.Copysign(0, -1), nil
+				return math.Copysign(0, -1), i, nil
 			}
-			return 0, nil
+			return 0, i, nil
 		}
 		if exp10 == 0 {
 			v := float64(mant)
 			if neg {
-				return -v, nil
+				return -v, i, nil
 			}
-			return v, nil
+			return v, i, nil
 		}
 		if exp10 > 0 && exp10 <= 22 {
 			v := float64(mant) * pow10Exact[exp10]
 			if neg {
-				return -v, nil
+				return -v, i, nil
 			}
-			return v, nil
+			return v, i, nil
 		}
 		if exp10 < 0 && exp10 >= -22 {
 			v := float64(mant) / pow10Exact[-exp10]
 			if neg {
-				return -v, nil
+				return -v, i, nil
 			}
-			return v, nil
+			return v, i, nil
 		}
 	}
+	field := text[start:i]
 	value, err := parseDecimalFloat64Slow(field)
 	if err != nil || !finite1(value) {
-		return 0, fmt.Errorf("%w: glyph metric out of range %q", ErrInvalid, field)
+		return 0, i, fmt.Errorf("%w: glyph metric out of range %q", ErrInvalid, field)
 	}
-	return value, nil
-}
-
-// parseGlyphIndex 解析去除簇前缀后的单个字形条目
-// 入参: text 索引及最多三个逗号分隔的度量
-// 返回: GlyphIndex 保留省略状态的条目, error 错误信息
-func parseGlyphIndex(text string) (GlyphIndex, error) {
-	var glyph GlyphIndex
-	field, rest, more := strings.Cut(text, ",")
-	if field != "" {
-		index, err := parseGlyphIndexValue(field)
-		if err != nil {
-			return glyph, err
-		}
-		glyph.Index = index
-		glyph.HasIndex = true
-	}
-	if !more {
-		return glyph, nil
-	}
-	field, rest, more = strings.Cut(rest, ",")
-	if field != "" {
-		value, err := parseGlyphMetricValue(field, false)
-		if err != nil {
-			return glyph, err
-		}
-		glyph.AdvanceWidth = value
-		glyph.HasAdvanceWidth = true
-	}
-	if !more {
-		return glyph, nil
-	}
-	field, rest, more = strings.Cut(rest, ",")
-	if field != "" {
-		value, err := parseGlyphMetricValue(field, true)
-		if err != nil {
-			return glyph, err
-		}
-		glyph.UOffset = value
-		glyph.HasUOffset = true
-	}
-	if !more {
-		return glyph, nil
-	}
-	if strings.IndexByte(rest, ',') >= 0 {
-		return glyph, fmt.Errorf("%w: too many glyph metric fields", ErrInvalid)
-	}
-	if rest == "" {
-		return glyph, fmt.Errorf("%w: vOffset cannot be empty after its comma", ErrInvalid)
-	}
-	value, err := parseGlyphMetricValue(rest, true)
-	if err != nil {
-		return glyph, err
-	}
-	glyph.VOffset = value
-	glyph.HasVOffset = true
-	return glyph, nil
+	return value, i, nil
 }
 
 // geometryExactInverse 精确计算极端量级矩阵的逆，避免中间结果溢出或下溢
@@ -1241,22 +1359,12 @@ func parseGeometryInto(s string, charge func(int, int) error, geoms *[]Geometry,
 	for p.err == nil && p.pos < len(s) {
 		cmd := p.peek()
 		p.pos++
+		relative := cmd >= 'a' && cmd <= 'z'
 		upper := cmd
-		if upper >= 'a' && upper <= 'z' {
+		if relative {
 			upper -= 'a' - 'A'
 		}
-		layout := ""
-		switch upper {
-		case 'M', 'L':
-			layout = ","
-		case 'H', 'V':
-		case 'C':
-			layout = ", , ,"
-		case 'S', 'Q':
-			layout = ", ,"
-		case 'A':
-			layout = ",    ,"
-		case 'Z':
+		if upper == 'Z' {
 			if figOpen {
 				curSegEnd := len(sSlice)
 				if curSegEnd > curSegStart {
@@ -1268,114 +1376,374 @@ func parseGeometryInto(s string, charge func(int, int) error, geoms *[]Geometry,
 			}
 			p.space()
 			continue
-		default:
-			p.pos--
-			p.fail(fmt.Sprintf("unsupported XPS command %q", cmd))
-			continue
 		}
 		p.space()
-		for p.err == nil {
-			var v [7]float64
-			for i := 0; i <= len(layout); i++ {
-				if i > 0 {
-					p.separator(layout[i-1])
-				}
-				if upper == 'A' && (i == 3 || i == 4) {
-					v[i] = float64(p.flag())
-				} else {
-					v[i] = p.number()
-				}
-			}
+		switch upper {
+		case 'M':
+			x := p.number()
+			p.separator(',')
+			y := p.number()
 			if p.err != nil {
 				break
 			}
-			relative := cmd >= 'a' && cmd <= 'z'
-			end := geometryPoint(v[0], v[1], current, relative)
-			segment := GeometrySegment{Kind: GeometryLine, Point: end, IsStroked: true}
-			if upper != 'M' && !figOpen {
-				if charge != nil {
-					if err := charge(1, 0); err != nil {
-						return rollback(err)
-					}
-				}
-				curSegStart = len(sSlice)
-				curFigIdx = len(fSlice)
-				fSlice = append(fSlice, GeometryFigure{StartPoint: current, IsFilled: true})
-				figOpen = true
-			}
-			switch upper {
-			case 'M':
-				if figOpen {
-					curSegEnd := len(sSlice)
-					if curSegEnd > curSegStart {
-						fSlice[curFigIdx].Segments = sSlice[curSegStart:curSegEnd:curSegEnd]
-					}
-					figOpen = false
-				}
-				if charge != nil {
-					if err := charge(1, 0); err != nil {
-						return rollback(err)
-					}
-				}
-				curSegStart = len(sSlice)
-				curFigIdx = len(fSlice)
-				fSlice = append(fSlice, GeometryFigure{StartPoint: end, IsFilled: true})
-				figOpen = true
-			case 'H':
-				segment.Point = Point{end.X, current.Y}
-			case 'V':
-				segment.Point = Point{current.X, geometryPoint(0, v[0], current, relative).Y}
-			case 'C':
-				segment.Kind = GeometryCubic
-				segment.Control1 = end
-				segment.Control2 = geometryPoint(v[2], v[3], current, relative)
-				segment.Point = geometryPoint(v[4], v[5], current, relative)
-			case 'Q', 'S':
-				segment.Kind = GeometryQuadratic
-				segment.Control1 = end
-				segment.Point = geometryPoint(v[2], v[3], current, relative)
-				if upper == 'S' {
-					segment.Kind = GeometryCubic
-					segment.Control2 = end
-					segment.Control1 = current
-					if curSegEnd := len(sSlice); curSegEnd > curSegStart && sSlice[curSegEnd-1].Kind == GeometryCubic {
-						last := sSlice[curSegEnd-1].Control2
-						segment.Control1 = Point{current.X + (current.X - last.X), current.Y + (current.Y - last.Y)}
-					}
-				}
-			case 'A':
-				if v[0] < 0 || v[1] < 0 {
-					p.fail("arc radii must not be negative")
-				}
-				segment = GeometrySegment{
-					Kind: GeometryArc, Point: geometryPoint(v[5], v[6], current, relative),
-					RadiusX: v[0], RadiusY: v[1], RotationAngle: v[2],
-					IsLargeArc: v[3] == 1, SweepClockwise: v[4] == 1,
-					IsStroked: true,
-				}
-			}
-			if !finite6(segment.Point.X, segment.Point.Y, segment.Control1.X, segment.Control1.Y, segment.Control2.X, segment.Control2.Y) {
+			end := geometryPoint(x, y, current, relative)
+			if !finite2(end.X, end.Y) {
 				p.fail("resolved coordinates exceed finite float64 range")
+				break
 			}
-			current = segment.Point
-			if upper != 'M' {
+			if figOpen {
+				curSegEnd := len(sSlice)
+				if curSegEnd > curSegStart {
+					fSlice[curFigIdx].Segments = sSlice[curSegStart:curSegEnd:curSegEnd]
+				}
+				figOpen = false
+			}
+			if charge != nil {
+				if err := charge(1, 0); err != nil {
+					return rollback(err)
+				}
+			}
+			curSegStart = len(sSlice)
+			curFigIdx = len(fSlice)
+			fSlice = append(fSlice, GeometryFigure{StartPoint: end, IsFilled: true})
+			figOpen = true
+			current = end
+			p.space()
+			next := p.peek()
+			if next == '+' || next == '-' || next == '.' || (next >= '0' && next <= '9') {
+				p.fail("M accepts exactly one point; use an explicit L command")
+			}
+		case 'L':
+			for p.err == nil {
+				x := p.number()
+				p.separator(',')
+				y := p.number()
+				if p.err != nil {
+					break
+				}
+				end := geometryPoint(x, y, current, relative)
+				if !finite2(end.X, end.Y) {
+					p.fail("resolved coordinates exceed finite float64 range")
+					break
+				}
+				if !figOpen {
+					if charge != nil {
+						if err := charge(1, 0); err != nil {
+							return rollback(err)
+						}
+					}
+					curSegStart = len(sSlice)
+					curFigIdx = len(fSlice)
+					fSlice = append(fSlice, GeometryFigure{StartPoint: current, IsFilled: true})
+					figOpen = true
+				}
+				current = end
 				if charge != nil {
 					if err := charge(0, 1); err != nil {
 						return rollback(err)
 					}
 				}
-				sSlice = append(sSlice, segment)
+				sSlice = append(sSlice, GeometrySegment{Kind: GeometryLine, Point: end, IsStroked: true})
+				space := p.space()
+				next := p.peek()
+				if next != '+' && next != '-' && next != '.' && (next < '0' || next > '9') {
+					break
+				}
+				if !space {
+					p.fail("repeated parameters require whitespace")
+				}
 			}
-			space := p.space()
-			next := p.peek()
-			if next != '+' && next != '-' && next != '.' && (next < '0' || next > '9') {
-				break
+		case 'H':
+			for p.err == nil {
+				x := p.number()
+				if p.err != nil {
+					break
+				}
+				endX := x
+				if relative {
+					endX += current.X
+				}
+				end := Point{endX, current.Y}
+				if !finite2(end.X, end.Y) {
+					p.fail("resolved coordinates exceed finite float64 range")
+					break
+				}
+				if !figOpen {
+					if charge != nil {
+						if err := charge(1, 0); err != nil {
+							return rollback(err)
+						}
+					}
+					curSegStart = len(sSlice)
+					curFigIdx = len(fSlice)
+					fSlice = append(fSlice, GeometryFigure{StartPoint: current, IsFilled: true})
+					figOpen = true
+				}
+				current = end
+				if charge != nil {
+					if err := charge(0, 1); err != nil {
+						return rollback(err)
+					}
+				}
+				sSlice = append(sSlice, GeometrySegment{Kind: GeometryLine, Point: end, IsStroked: true})
+				space := p.space()
+				next := p.peek()
+				if next != '+' && next != '-' && next != '.' && (next < '0' || next > '9') {
+					break
+				}
+				if !space {
+					p.fail("repeated parameters require whitespace")
+				}
 			}
-			if upper == 'M' {
-				p.fail("M accepts exactly one point; use an explicit L command")
-			} else if !space {
-				p.fail("repeated parameters require whitespace")
+		case 'V':
+			for p.err == nil {
+				y := p.number()
+				if p.err != nil {
+					break
+				}
+				endY := y
+				if relative {
+					endY += current.Y
+				}
+				end := Point{current.X, endY}
+				if !finite2(end.X, end.Y) {
+					p.fail("resolved coordinates exceed finite float64 range")
+					break
+				}
+				if !figOpen {
+					if charge != nil {
+						if err := charge(1, 0); err != nil {
+							return rollback(err)
+						}
+					}
+					curSegStart = len(sSlice)
+					curFigIdx = len(fSlice)
+					fSlice = append(fSlice, GeometryFigure{StartPoint: current, IsFilled: true})
+					figOpen = true
+				}
+				current = end
+				if charge != nil {
+					if err := charge(0, 1); err != nil {
+						return rollback(err)
+					}
+				}
+				sSlice = append(sSlice, GeometrySegment{Kind: GeometryLine, Point: end, IsStroked: true})
+				space := p.space()
+				next := p.peek()
+				if next != '+' && next != '-' && next != '.' && (next < '0' || next > '9') {
+					break
+				}
+				if !space {
+					p.fail("repeated parameters require whitespace")
+				}
 			}
+		case 'C':
+			for p.err == nil {
+				v0 := p.number()
+				p.separator(',')
+				v1 := p.number()
+				p.separator(' ')
+				v2 := p.number()
+				p.separator(',')
+				v3 := p.number()
+				p.separator(' ')
+				v4 := p.number()
+				p.separator(',')
+				v5 := p.number()
+				if p.err != nil {
+					break
+				}
+				c1 := geometryPoint(v0, v1, current, relative)
+				c2 := geometryPoint(v2, v3, current, relative)
+				end := geometryPoint(v4, v5, current, relative)
+				if !finite6(end.X, end.Y, c1.X, c1.Y, c2.X, c2.Y) {
+					p.fail("resolved coordinates exceed finite float64 range")
+					break
+				}
+				if !figOpen {
+					if charge != nil {
+						if err := charge(1, 0); err != nil {
+							return rollback(err)
+						}
+					}
+					curSegStart = len(sSlice)
+					curFigIdx = len(fSlice)
+					fSlice = append(fSlice, GeometryFigure{StartPoint: current, IsFilled: true})
+					figOpen = true
+				}
+				current = end
+				if charge != nil {
+					if err := charge(0, 1); err != nil {
+						return rollback(err)
+					}
+				}
+				sSlice = append(sSlice, GeometrySegment{Kind: GeometryCubic, Control1: c1, Control2: c2, Point: end, IsStroked: true})
+				space := p.space()
+				next := p.peek()
+				if next != '+' && next != '-' && next != '.' && (next < '0' || next > '9') {
+					break
+				}
+				if !space {
+					p.fail("repeated parameters require whitespace")
+				}
+			}
+		case 'Q':
+			for p.err == nil {
+				v0 := p.number()
+				p.separator(',')
+				v1 := p.number()
+				p.separator(' ')
+				v2 := p.number()
+				p.separator(',')
+				v3 := p.number()
+				if p.err != nil {
+					break
+				}
+				c1 := geometryPoint(v0, v1, current, relative)
+				end := geometryPoint(v2, v3, current, relative)
+				if !finite4(end.X, end.Y, c1.X, c1.Y) {
+					p.fail("resolved coordinates exceed finite float64 range")
+					break
+				}
+				if !figOpen {
+					if charge != nil {
+						if err := charge(1, 0); err != nil {
+							return rollback(err)
+						}
+					}
+					curSegStart = len(sSlice)
+					curFigIdx = len(fSlice)
+					fSlice = append(fSlice, GeometryFigure{StartPoint: current, IsFilled: true})
+					figOpen = true
+				}
+				current = end
+				if charge != nil {
+					if err := charge(0, 1); err != nil {
+						return rollback(err)
+					}
+				}
+				sSlice = append(sSlice, GeometrySegment{Kind: GeometryQuadratic, Control1: c1, Point: end, IsStroked: true})
+				space := p.space()
+				next := p.peek()
+				if next != '+' && next != '-' && next != '.' && (next < '0' || next > '9') {
+					break
+				}
+				if !space {
+					p.fail("repeated parameters require whitespace")
+				}
+			}
+		case 'S':
+			for p.err == nil {
+				v0 := p.number()
+				p.separator(',')
+				v1 := p.number()
+				p.separator(' ')
+				v2 := p.number()
+				p.separator(',')
+				v3 := p.number()
+				if p.err != nil {
+					break
+				}
+				if !figOpen {
+					if charge != nil {
+						if err := charge(1, 0); err != nil {
+							return rollback(err)
+						}
+					}
+					curSegStart = len(sSlice)
+					curFigIdx = len(fSlice)
+					fSlice = append(fSlice, GeometryFigure{StartPoint: current, IsFilled: true})
+					figOpen = true
+				}
+				c2 := geometryPoint(v0, v1, current, relative)
+				end := geometryPoint(v2, v3, current, relative)
+				c1 := current
+				if curSegEnd := len(sSlice); curSegEnd > curSegStart && sSlice[curSegEnd-1].Kind == GeometryCubic {
+					last := sSlice[curSegEnd-1].Control2
+					c1 = Point{current.X + (current.X - last.X), current.Y + (current.Y - last.Y)}
+				}
+				if !finite6(end.X, end.Y, c1.X, c1.Y, c2.X, c2.Y) {
+					p.fail("resolved coordinates exceed finite float64 range")
+					break
+				}
+				current = end
+				if charge != nil {
+					if err := charge(0, 1); err != nil {
+						return rollback(err)
+					}
+				}
+				sSlice = append(sSlice, GeometrySegment{Kind: GeometryCubic, Control1: c1, Control2: c2, Point: end, IsStroked: true})
+				space := p.space()
+				next := p.peek()
+				if next != '+' && next != '-' && next != '.' && (next < '0' || next > '9') {
+					break
+				}
+				if !space {
+					p.fail("repeated parameters require whitespace")
+				}
+			}
+		case 'A':
+			for p.err == nil {
+				rx := p.number()
+				p.separator(',')
+				ry := p.number()
+				p.separator(' ')
+				rot := p.number()
+				p.separator(' ')
+				large := p.flag()
+				p.separator(' ')
+				sweep := p.flag()
+				p.separator(' ')
+				ex := p.number()
+				p.separator(',')
+				ey := p.number()
+				if p.err != nil {
+					break
+				}
+				if rx < 0 || ry < 0 {
+					p.fail("arc radii must not be negative")
+					break
+				}
+				end := geometryPoint(ex, ey, current, relative)
+				if !finite2(end.X, end.Y) {
+					p.fail("resolved coordinates exceed finite float64 range")
+					break
+				}
+				if !figOpen {
+					if charge != nil {
+						if err := charge(1, 0); err != nil {
+							return rollback(err)
+						}
+					}
+					curSegStart = len(sSlice)
+					curFigIdx = len(fSlice)
+					fSlice = append(fSlice, GeometryFigure{StartPoint: current, IsFilled: true})
+					figOpen = true
+				}
+				current = end
+				if charge != nil {
+					if err := charge(0, 1); err != nil {
+						return rollback(err)
+					}
+				}
+				sSlice = append(sSlice, GeometrySegment{
+					Kind: GeometryArc, Point: end,
+					RadiusX: rx, RadiusY: ry, RotationAngle: rot,
+					IsLargeArc: large == 1, SweepClockwise: sweep == 1,
+					IsStroked: true,
+				})
+				space := p.space()
+				next := p.peek()
+				if next != '+' && next != '-' && next != '.' && (next < '0' || next > '9') {
+					break
+				}
+				if !space {
+					p.fail("repeated parameters require whitespace")
+				}
+			}
+		default:
+			p.pos--
+			p.fail(fmt.Sprintf("unsupported XPS command %q", cmd))
 		}
 	}
 	if p.err != nil {

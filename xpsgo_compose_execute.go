@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +19,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -37,7 +36,6 @@ type compositionExecution struct {
 	names             *compositionNames
 	navigation        *compositionNavigation
 	output            *Package
-	protected         []map[string]bool
 	targets           map[compositionExecutionPart]string
 	relationshipsDone map[compositionRelationshipKey]bool
 	queue             []compositionExecutionPart
@@ -50,7 +48,6 @@ type compositionExecution struct {
 	documents         [][]compositionOrigin
 	signatures        *compositionSignatures
 	requests          []compositionPartKey
-	hints             []compositionSignatureHint
 	owners            map[string]compositionOrigin
 	localPages        []map[compositionPageKey]int
 	rawDocs           map[int]bool
@@ -89,22 +86,11 @@ type compositionRelationshipKey struct {
 	story   string
 }
 
-// compositionSignatureHint 保存受保护原文中的位置身份，不将可选提示变成资源依赖
-type compositionSignatureHint struct {
-	source int
-	part   string
-}
-
 // compositionStoryPending 保存待改写的目录，输出硬依赖规划完成后再解析导航
 type compositionStoryPending struct {
 	key    compositionPartKey
 	target string
 	index  int
-}
-
-// compositionFontReport 记录存在受限字体关系的原始文档集合
-type compositionFontReport struct {
-	restricted map[string]bool
 }
 
 // compositionFontMarkup 保存原始各已知分支的字体、字典和页面引用，不依据当前消费分支裁剪
@@ -121,15 +107,14 @@ type compositionFontPage struct {
 	page     string
 }
 
-// compositionFontCheck 在单个只读快照内共享字体解混淆数据、字体面许可和标记解析结果
+// compositionFontCheck 在单个只读快照内共享字体解混淆数据、字体面缓存和标记解析结果
 type compositionFontCheck struct {
-	source    *compositionSource
-	budget    *compositionBudget
-	pkg       *packageReader
-	markup    map[string]*compositionFontMarkup
-	data      map[string][]byte
-	faces     map[fontCacheKey]*fontOS2Metrics
-	relations map[string]map[string]bool
+	source *compositionSource
+	budget *compositionBudget
+	pkg    *packageReader
+	markup map[string]*compositionFontMarkup
+	data   map[string][]byte
+	faces  map[fontCacheKey]bool
 }
 
 // compositionLinkScope 保存原包中可寻址布局的范围，不随输出页序改变
@@ -208,10 +193,9 @@ type compositionNameCollector struct {
 	retain bool
 }
 
-// compositionNamePage 保存一个页面的原名称集合及其禁止改名状态
+// compositionNamePage 保存一个页面的原名称集合
 type compositionNamePage struct {
 	names map[string]bool
-	fixed bool
 }
 
 // compositionNavigation 按源地址绑定及输出名称索引改写导航，不把缺失页面重绑到保留页
@@ -228,18 +212,9 @@ type compositionPrintText struct {
 	end   int
 }
 
-// compositionProtectionGraph 复核快照中的原文硬依赖闭包
-type compositionProtectionGraph struct {
-	source *compositionSource
-	budget *compositionBudget
-	parts  map[string]bool
-	queue  []string
-	roots  map[string]bool
-}
-
 // executeCompositionPlan 按组合规划构建独立输出包并完成全量校验，不修改源快照
 // 入参: plan 独立组合规划, names 对应的页面名称映射, rootSource 包级元数据来源
-// 返回: *Package 可独立写出的候选包，失败为nil, error 结构、许可、支持范围、预算或取消错误
+// 返回: *Package 可独立写出的候选包，失败为nil, error 结构、支持范围、预算或取消错误
 func executeCompositionPlan(plan *compositionPlan, names *compositionNames, rootSource int) (*Package, error) {
 	if names.budget != plan.budget || len(names.pages) != len(plan.pages) || len(plan.indices) != len(plan.sources) || rootSource < 0 || rootSource >= len(plan.sources) || plan.indices[rootSource] == nil {
 		return nil, fmt.Errorf("%w: composition execution input", ErrInvalid)
@@ -250,7 +225,7 @@ func executeCompositionPlan(plan *compositionPlan, names *compositionNames, root
 	if plan.mixed {
 		return nil, fmt.Errorf("%w: composition dialect conversion", ErrUnsupported)
 	}
-	x := &compositionExecution{plan: plan, names: names, protected: make([]map[string]bool, len(plan.sources)), targets: make(map[compositionExecutionPart]string), generated: make(map[compositionPartKey][]byte), originals: make(map[compositionPartKey]packagePart), tickets: make(map[string][]string), storyParts: make(map[string]string), owners: make(map[string]compositionOrigin), rawDocs: make(map[int]bool), docParts: make(map[compositionOrigin][]int)}
+	x := &compositionExecution{plan: plan, names: names, targets: make(map[compositionExecutionPart]string), generated: make(map[compositionPartKey][]byte), originals: make(map[compositionPartKey]packagePart), tickets: make(map[string][]string), storyParts: make(map[string]string), owners: make(map[string]compositionOrigin), rawDocs: make(map[int]bool), docParts: make(map[compositionOrigin][]int)}
 	if plan.deduplicateResources {
 		x.dedupResources = make(map[compositionResourceDigest]string)
 		x.digestCache = make(map[compositionOrigin]compositionResourceDigest)
@@ -267,41 +242,15 @@ func executeCompositionPlan(plan *compositionPlan, names *compositionNames, root
 		if plan.indices[source] == nil {
 			continue
 		}
-		var report *compositionFontReport
-		if source < len(plan.fonts) {
-			report = plan.fonts[source]
+		if source < len(plan.fontsValidated) && plan.fontsValidated[source] {
+			continue
 		}
-		var err error
-		if report == nil {
-			report, err = validateCompositionFonts(value, plan.budget)
-			if err != nil {
-				return nil, err
-			}
-		}
-		for part := range report.restricted {
-			if !value.restricted[part] {
-				return nil, fmt.Errorf("%w: composition protection root is absent", ErrRestricted)
-			}
-		}
-		if source < len(plan.protected) && plan.protected[source] != nil {
-			x.protected[source] = plan.protected[source]
-		} else {
-			x.protected[source], err = compositionProtection(value, plan.budget)
-			if err != nil {
-				return nil, err
-			}
-		}
-		for part := range x.protected[source] {
-			if err := plan.budget.step(1); err != nil {
-				return nil, err
-			}
-			if !opcRelationshipName(part) && plan.fixed[compositionPartKey{source, part, -1, -1}] != value.parts[part].name {
-				return nil, fmt.Errorf("%w: composition protected identity was not reserved", ErrRestricted)
-			}
+		if err := validateCompositionFonts(value, plan.budget); err != nil {
+			return nil, err
 		}
 	}
 	var err error
-	x.signatures, err = newCompositionSignatures(plan, x.protected)
+	x.signatures, err = newCompositionSignatures(plan)
 	if err != nil {
 		return nil, err
 	}
@@ -435,16 +384,6 @@ func executeCompositionPlan(plan *compositionPlan, names *compositionNames, root
 	if err := x.prepareSequence(); err != nil {
 		return nil, err
 	}
-	for source, parts := range x.protected {
-		for part := range parts {
-			if opcRelationshipName(part) {
-				continue
-			}
-			if _, err := x.resource(compositionPartKey{source, part, -1, -1}, part); err != nil {
-				return nil, err
-			}
-		}
-	}
 	if err := x.projectStories(); err != nil {
 		return nil, err
 	}
@@ -477,26 +416,6 @@ func executeCompositionPlan(plan *compositionPlan, names *compositionNames, root
 		return nil, err
 	}
 	defer view.Close()
-	if err := x.validateSignatureHints(view.pkg); err != nil {
-		return nil, err
-	}
-	for source, parts := range x.protected {
-		for key := range parts {
-			if err := plan.budget.step(1); err != nil {
-				return nil, err
-			}
-			original := plan.sources[source].parts[key]
-			data, err := view.pkg.readItemsContext(plan.budget.context, key, view.pkg.limits.MaxPartBytes)
-			if err != nil {
-				return nil, err
-			}
-			media, err := view.pkg.contentType(original.name)
-			if err != nil || !strings.EqualFold(media, original.media) || view.pkg.parts[key].name != original.name || !bytes.Equal(data, original.data) {
-				return nil, fmt.Errorf("%w: composition changed protected part %s", ErrRestricted, original.name)
-			}
-			p.protected[key] = true
-		}
-	}
 	if err := plan.budget.step(0); err != nil {
 		return nil, err
 	}
@@ -842,55 +761,55 @@ func compositionRelationshipMarkup(value packagePart, records []Relationship, ed
 	return restoreXMLEncoding(value.data, data, maximum, budget.context)
 }
 
-// validateCompositionFonts 预检组合涉及字体面的嵌入许可及文档受限关系，登记需整文档保留的受限文档
+// validateCompositionFonts 预检组合涉及字体面的容器闭包与格式合法性
 // 入参: source 独立源快照, budget 多源共享的扫描、工作和取消预算
-// 返回: *compositionFontReport 需整文档保留的文档键，失败为nil, error 许可、闭包、能力或预算错误
-func validateCompositionFonts(source *compositionSource, budget *compositionBudget) (*compositionFontReport, error) {
+// 返回: error 闭包、格式、能力或预算错误
+func validateCompositionFonts(source *compositionSource, budget *compositionBudget) error {
 	if source == nil || budget == nil || formatNamespace(source.format) == "" {
-		return nil, fmt.Errorf("%w: composition font input", ErrInvalid)
+		return fmt.Errorf("%w: composition font input", ErrInvalid)
 	}
 	if len(source.parts) > budget.limits.MaxPartCount {
-		return nil, fmt.Errorf("%w: composition font snapshot part count", ErrLimit)
+		return fmt.Errorf("%w: composition font snapshot part count", ErrLimit)
 	}
 	if len(source.pages) > budget.limits.MaxPageCount || len(source.documents) > budget.limits.MaxPageCount {
-		return nil, fmt.Errorf("%w: composition font source index", ErrLimit)
+		return fmt.Errorf("%w: composition font source index", ErrLimit)
 	}
 	if err := budget.step(len(source.parts)); err != nil {
-		return nil, err
+		return err
 	}
-	c := &compositionFontCheck{source: source, budget: budget, pkg: &packageReader{parts: make(map[string]packagePartEntry), memory: true, defaults: make(map[string]string), overrides: make(map[string]string), limits: budget.limits, warning: source.warning}, markup: make(map[string]*compositionFontMarkup), data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontOS2Metrics), relations: make(map[string]map[string]bool)}
+	c := &compositionFontCheck{source: source, budget: budget, pkg: &packageReader{parts: make(map[string]packagePartEntry), memory: true, defaults: make(map[string]string), overrides: make(map[string]string), limits: budget.limits, warning: source.warning}, markup: make(map[string]*compositionFontMarkup), data: make(map[string][]byte), faces: make(map[fontCacheKey]bool)}
 	selected := make(map[string]bool)
 	pending := make(map[compositionFontPage]bool)
 	for index, active := range source.selected {
 		if err := budget.step(1); err != nil {
-			return nil, err
+			return err
 		}
 		if !active {
 			continue
 		}
 		if index < 0 || index >= len(source.pages) {
-			return nil, fmt.Errorf("%w: composition font page index", ErrInvalid)
+			return fmt.Errorf("%w: composition font page index", ErrInvalid)
 		}
 		part, err := c.part(source.pages[index].Part, fixedContentType("fixedpage"))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		selected[strings.ToLower(part.name)] = true
 	}
 	first := 0
 	for _, document := range source.documents {
 		if err := budget.step(1); err != nil {
-			return nil, err
+			return err
 		}
 		if len(document.Pages) > len(source.pages)-first {
-			return nil, fmt.Errorf("%w: composition font document index", ErrInvalid)
+			return fmt.Errorf("%w: composition font document index", ErrInvalid)
 		}
 		for offset, page := range document.Pages {
 			if err := budget.step(1); err != nil {
-				return nil, err
+				return err
 			}
 			if !strings.EqualFold(page.Part, source.pages[first+offset].Part) {
-				return nil, fmt.Errorf("%w: composition font page owner index", ErrInvalid)
+				return fmt.Errorf("%w: composition font page owner index", ErrInvalid)
 			}
 			if source.selected[first+offset] {
 				pending[compositionFontPage{strings.ToLower(document.Part), strings.ToLower(page.Part)}] = true
@@ -899,16 +818,15 @@ func validateCompositionFonts(source *compositionSource, budget *compositionBudg
 		first += len(document.Pages)
 	}
 	if first != len(source.pages) {
-		return nil, fmt.Errorf("%w: incomplete composition font page index", ErrInvalid)
+		return fmt.Errorf("%w: incomplete composition font page index", ErrInvalid)
 	}
-	report := &compositionFontReport{restricted: make(map[string]bool)}
 	owned := make(map[string]bool)
 	auxiliaryOwned := make(map[string]bool)
 	wholeDocuments := make(map[string]bool)
 	auxiliaryDocuments := make(map[string]bool)
 	for _, key := range slices.Sorted(maps.Keys(source.parts)) {
 		if err := budget.step(1); err != nil {
-			return nil, err
+			return err
 		}
 		part := source.parts[key]
 		if !strings.EqualFold(part.media, fixedContentType("fixeddocumentsequence")) || !source.retained[key] && !source.auxiliary[key] {
@@ -916,12 +834,12 @@ func validateCompositionFonts(source *compositionSource, budget *compositionBudg
 		}
 		refs, err := c.parse(part, false)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		for _, name := range refs.documents {
 			document, err := c.part(name, fixedContentType("fixeddocument"))
 			if err != nil {
-				return nil, err
+				return err
 			}
 			wholeDocuments[strings.ToLower(document.name)] = true
 			if source.auxiliary[key] {
@@ -931,7 +849,7 @@ func validateCompositionFonts(source *compositionSource, budget *compositionBudg
 	}
 	for _, key := range slices.Sorted(maps.Keys(source.parts)) {
 		if err := budget.step(1); err != nil {
-			return nil, err
+			return err
 		}
 		part := source.parts[key]
 		if !strings.EqualFold(part.media, fixedContentType("fixeddocument")) {
@@ -939,24 +857,17 @@ func validateCompositionFonts(source *compositionSource, budget *compositionBudg
 		}
 		part, err := c.part(part.name, fixedContentType("fixeddocument"))
 		if err != nil {
-			return nil, err
+			return err
 		}
-		restricted, err := c.document(part)
-		if err != nil {
-			return nil, err
-		}
-		if len(restricted) != 0 {
-			report.restricted[key] = true
-		}
-		whole := wholeDocuments[key] || source.retained[key] || source.auxiliary[key] || len(restricted) != 0
+		whole := wholeDocuments[key] || source.retained[key] || source.auxiliary[key]
 		refs, err := c.parse(part, whole)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		visited := make(map[string]bool)
 		for _, name := range refs.pages {
 			if err := budget.step(1); err != nil {
-				return nil, err
+				return err
 			}
 			pageKey := strings.ToLower(name)
 			use := compositionFontPage{key, pageKey}
@@ -965,10 +876,10 @@ func validateCompositionFonts(source *compositionSource, budget *compositionBudg
 			}
 			page, err := c.part(name, fixedContentType("fixedpage"))
 			if err != nil {
-				return nil, err
+				return err
 			}
-			if err := c.page(page, restricted, visited); err != nil {
-				return nil, &PartError{Part: part.name, Err: err}
+			if err := c.page(page, visited); err != nil {
+				return &PartError{Part: part.name, Err: err}
 			}
 			owned[pageKey] = true
 			delete(pending, use)
@@ -979,31 +890,28 @@ func validateCompositionFonts(source *compositionSource, budget *compositionBudg
 	}
 	for _, key := range slices.Sorted(maps.Keys(source.parts)) {
 		if err := budget.step(1); err != nil {
-			return nil, err
+			return err
 		}
 		part := source.parts[key]
 		if !strings.EqualFold(part.media, fixedContentType("fixedpage")) {
 			continue
 		}
 		if selected[key] && !owned[key] {
-			return nil, &PartError{Part: part.name, Err: fmt.Errorf("%w: selected page lacks document closure", ErrInvalid)}
+			return &PartError{Part: part.name, Err: fmt.Errorf("%w: selected page lacks document closure", ErrInvalid)}
 		}
 		if !source.auxiliary[key] || auxiliaryOwned[key] {
 			if !source.retained[key] || owned[key] {
 				continue
 			}
 		}
-		if err := c.page(part, nil, make(map[string]bool)); err != nil {
-			return nil, err
+		if err := c.page(part, make(map[string]bool)); err != nil {
+			return err
 		}
 	}
 	if len(pending) != 0 {
-		return nil, fmt.Errorf("%w: selected page lacks original document context", ErrInvalid)
+		return fmt.Errorf("%w: selected page lacks original document context", ErrInvalid)
 	}
-	if err := budget.step(0); err != nil {
-		return nil, err
-	}
-	return report, nil
+	return budget.step(0)
 }
 
 // newCompositionLinkIndex 建立原序列、文档和页面的地址范围，不读取字形或改变源标记
@@ -1370,9 +1278,9 @@ func compositionMarkupAttribute(node *xmlElement, attribute xml.Attr, format For
 	return false
 }
 
-// newCompositionNames 协调同一输出文档中的元素名称，优先保留受保护原件再处理名称冲突
-// 入参: plan 已建立页面身份和保护范围的组合规划
-// 返回: *compositionNames 独立映射，失败为nil, error 名称、许可、预算或取消错误
+// newCompositionNames 协调同一输出文档中的元素名称，优先保留原文档名称再处理名称冲突
+// 入参: plan 已建立页面身份与归属范围的组合规划
+// 返回: *compositionNames 独立映射，失败为nil, error 名称、预算或取消错误
 func newCompositionNames(plan *compositionPlan) (*compositionNames, error) {
 	if plan == nil || plan.budget == nil || formatNamespace(plan.format) == "" {
 		return nil, fmt.Errorf("%w: incomplete composition name plan", ErrInvalid)
@@ -1464,15 +1372,7 @@ func newCompositionNames(plan *compositionPlan) (*compositionNames, error) {
 			pageCache[pageKey] = names
 		}
 		visualNames[index] = visualCache[pageKey]
-		fixed := false
-		for _, part := range []string{original.Part, source.documents[owner].Part, source.sequence} {
-			if err := b.step(1); err != nil {
-				return nil, err
-			}
-			_, protected := plan.fixed[compositionPartKey{source: instance.source, part: strings.ToLower(part), document: -1, page: -1}]
-			fixed = fixed || protected
-		}
-		pages[index] = compositionNamePage{names: maps.Clone(names), fixed: fixed}
+		pages[index] = compositionNamePage{names: maps.Clone(names)}
 	}
 	visited := make([]bool, len(plan.pages))
 	for document, instance := range plan.documents {
@@ -1480,8 +1380,7 @@ func newCompositionNames(plan *compositionPlan) (*compositionNames, error) {
 		if instance.complete && instance.source >= 0 && instance.source < len(plan.sources) && instance.original >= 0 && instance.original < len(plan.sources[instance.source].documents) {
 			source := plan.sources[instance.source]
 			part := strings.ToLower(source.documents[instance.original].Part)
-			_, preserve = plan.fixed[compositionPartKey{source: instance.source, part: part, document: -1, page: -1}]
-			preserve = preserve || source.retained[part]
+			preserve = source.retained[part]
 			sameDialect := source.sourceFormat == FormatUnknown || source.sourceFormat == plan.format
 			preserve = preserve && source.format == plan.format && sameDialect
 		}
@@ -1942,49 +1841,6 @@ func compositionPrintReplace(original []byte, changes []xmlValueReplacement, max
 	return output, true, nil
 }
 
-// compositionProtection 从受限文档根扫描原始布局、关系及标准票据，返回须保持原身份和原文的部件集合
-// 入参: source 独立源快照, budget 共享工作及扫描预算
-// 返回: map[string]bool 原URI、媒体类型及原文的保护集合，失败为nil, error 缺失依赖、未支持语义、预算或取消错误
-func compositionProtection(source *compositionSource, budget *compositionBudget) (map[string]bool, error) {
-	if source == nil || budget == nil || formatNamespace(source.format) == "" {
-		return nil, fmt.Errorf("%w: composition protection input", ErrInvalid)
-	}
-	if err := budget.step(len(source.restricted)); err != nil {
-		return nil, err
-	}
-	g := &compositionProtectionGraph{source: source, budget: budget, parts: make(map[string]bool), roots: make(map[string]bool)}
-	for _, key := range slices.Sorted(maps.Keys(source.restricted)) {
-		if !source.restricted[key] {
-			continue
-		}
-		if err := g.add(key, fixedContentType("fixeddocument")); err != nil {
-			return nil, err
-		}
-		g.roots[strings.ToLower(key)] = false
-	}
-	for index := 0; index < len(g.queue); index++ {
-		part := source.parts[g.queue[index]]
-		if err := g.markup(part); err != nil {
-			return nil, &PartError{Part: part.name, Err: err}
-		}
-		if err := g.relationships(part); err != nil {
-			return nil, err
-		}
-	}
-	for root, found := range g.roots {
-		if err := budget.step(1); err != nil {
-			return nil, err
-		}
-		if !found {
-			return nil, &PartError{Part: root, Err: fmt.Errorf("%w: protection root lacks original restricted font relationship", ErrInvalid)}
-		}
-	}
-	if err := budget.step(0); err != nil {
-		return nil, err
-	}
-	return g.parts, nil
-}
-
 // compositionResourceAttribute 将资源引用绑定到输出位置，格式转换时统一采用部件相对路径
 // 入参: source 原定义部件, destination 输出定义部件, node 所属元素, attribute 原属性, aliases 资源映射，转换时nil表示原身份, budget 累计预算, convert 是否转换引用形式
 // 返回: string 输出属性值, bool 是否改变, error 引用、映射、预算或取消错误
@@ -2095,6 +1951,61 @@ func compositionLayoutUnderstoodNamespaces(format Format) []string {
 		return []string{namespace, namespace + "/resourcedictionary-key", openXPS3DNamespace}
 	}
 	return []string{namespace, namespace + "/resourcedictionary-key"}
+}
+
+// validateCompositionCompatibilityAttributes 累计原始属性的工作和扫描字节并校验MCE兼容元素与属性
+// 入参: node 原始节点, budget 共享工作与扫描预算
+// 返回: error 兼容扩展、预算或取消错误
+func validateCompositionCompatibilityAttributes(node *xmlElement, budget *compositionBudget) error {
+	if err := budget.step(len(node.Attr)); err != nil {
+		return err
+	}
+	for _, attribute := range node.Attr {
+		if attribute.Name.Space == mcNamespace && !slices.Contains([]string{"Ignorable", "MustUnderstand", "ProcessContent", "PreserveElements", "PreserveAttributes"}, attribute.Name.Local) {
+			return fmt.Errorf("%w: compatibility attribute", ErrUnsupported)
+		}
+		if err := budget.scan(int64(len(attribute.Value))); err != nil {
+			return err
+		}
+	}
+	if node.Name.Space == mcNamespace && !slices.Contains([]string{"AlternateContent", "Choice", "Fallback"}, node.Name.Local) {
+		return fmt.Errorf("%w: compatibility element", ErrUnsupported)
+	}
+	return nil
+}
+
+// validateCompositionSignatureDefinition 识别签署请求中的已知非资源字段与兼容分支
+// 入参: node 原始请求节点, format 文档格式
+// 返回: error 未支持元素、属性或兼容分支错误
+func validateCompositionSignatureDefinition(node *xmlElement, format Format) error {
+	namespace := formatNamespace(format) + "/signature-definitions"
+	if node.Name.Space == mcNamespace {
+		if !slices.Contains([]string{"AlternateContent", "Choice", "Fallback"}, node.Name.Local) {
+			return fmt.Errorf("%w: signature compatibility element", ErrUnsupported)
+		}
+		if node.Name.Local == "Choice" {
+			value, _ := node.attribute("Requires")
+			for _, prefix := range compatibilityWords(value) {
+				if node.Namespaces[prefix] != namespace {
+					return fmt.Errorf("%w: signature compatibility requirement", ErrUnsupported)
+				}
+			}
+		}
+	} else if node.Name.Space != namespace || !slices.Contains([]string{"SignatureDefinitions", "SignatureDefinition", "SpotLocation", "Intent", "SignBy", "SigningLocation"}, node.Name.Local) {
+		return fmt.Errorf("%w: signature definition element", ErrUnsupported)
+	}
+	for _, attr := range node.Attr {
+		if attr.Name.Space == xmlnsNamespace || attr.Name == (xml.Name{Local: "xmlns"}) || attr.Name.Space == mcNamespace || attr.Name == (xml.Name{Space: xmlNamespace, Local: "lang"}) {
+			continue
+		}
+		allowed := node.Name.Space == mcNamespace && node.Name.Local == "Choice" && attr.Name == (xml.Name{Local: "Requires"})
+		allowed = allowed || node.Name.Local == "SignatureDefinition" && attr.Name.Space == "" && slices.Contains([]string{"SpotID", "SignerName"}, attr.Name.Local)
+		allowed = allowed || node.Name.Local == "SpotLocation" && attr.Name.Space == "" && slices.Contains([]string{"PageURI", "StartX", "StartY"}, attr.Name.Local)
+		if !allowed {
+			return fmt.Errorf("%w: signature definition attribute", ErrUnsupported)
+		}
+	}
+	return nil
 }
 
 // visitXMLElementTree 按StartElement、CharData、EndElement顺序遍历已解析只读XML树，复现decodeXMLVisit回调事件
@@ -2893,7 +2804,7 @@ func (x *compositionExecution) resourceTarget(owner compositionExecutionPart, pa
 		if err != nil {
 			return "", err
 		}
-		if dedupEligible && !x.protected[key.source][key.part] {
+		if dedupEligible {
 			if existing, hit := x.dedupResources[dedupDigest]; hit {
 				return existing, nil
 			}
@@ -2902,9 +2813,7 @@ func (x *compositionExecution) resourceTarget(owner compositionExecutionPart, pa
 	var name string
 	var err error
 	if strings.EqualFold(value.media, resourceDictionaryContentType) && key.page < 0 && item.owner != "" {
-		if fixed := x.plan.fixed[compositionPartKey{key.source, key.part, -1, -1}]; fixed != "" {
-			name = fixed
-		} else if schedule {
+		if schedule {
 			name, err = x.plan.allocate(value.name, compositionHasRelationships(source, key.part), false)
 		} else if x.plan.resourceNameAvailable(value.name, compositionHasRelationships(source, key.part)) {
 			name = value.name
@@ -2942,15 +2851,20 @@ func (x *compositionExecution) resourceDigest(source int, key string, value pack
 	if err := x.plan.budget.scan(int64(len(value.data))); err != nil {
 		return compositionResourceDigest{}, false, err
 	}
-	payload := value.data
+	var hash [32]byte
 	if strings.EqualFold(value.media, "application/vnd.ms-package.obfuscated-opentype") {
-		decoded, err := DeobfuscateFont(value.name, value.data)
+		prefix, err := xorFontHeaderPrefix(value.name, value.data)
 		if err != nil {
 			return compositionResourceDigest{}, false, nil
 		}
-		payload = decoded
+		h := sha256.New()
+		_, _ = h.Write(prefix[:])
+		_, _ = h.Write(value.data[32:])
+		h.Sum(hash[:0])
+	} else {
+		hash = sha256.Sum256(value.data)
 	}
-	digest := compositionResourceDigest{media: strings.ToLower(value.media), hash: sha256.Sum256(payload)}
+	digest := compositionResourceDigest{media: strings.ToLower(value.media), hash: hash}
 	x.digestCache[origin] = digest
 	return digest, true, nil
 }
@@ -2975,7 +2889,7 @@ func (x *compositionExecution) put(original packagePart, target string, data []b
 	p, key := x.output, strings.ToLower(target)
 	if prior, exists := p.parts[key]; exists {
 		if prior.name != target || !strings.EqualFold(prior.media, original.media) || !bytes.Equal(prior.data, data) {
-			return fmt.Errorf("%w: composition shared part differs by context", ErrRestricted)
+			return fmt.Errorf("%w: composition shared part differs by context", ErrInvalid)
 		}
 		return nil
 	}
@@ -3095,9 +3009,6 @@ func (x *compositionExecution) part(item compositionExecutionPart) error {
 					return err
 				}
 				if key.page >= 0 && x.pageTransformed[key.page] && strings.EqualFold(value.media, fixedContentType("fixedpage")) {
-					if x.protected[key.source][key.part] {
-						return fmt.Errorf("%w: composition protected page transform", ErrRestricted)
-					}
 					maximum := min(x.plan.budget.limits.MaxPartBytes, x.plan.budget.limits.MaxPackageBytes, int64(math.MaxInt))
 					data, err = transformCompositionPageMarkup(data, source.format, x.plan.transforms[key.page], maximum, x.plan.budget)
 					if err != nil {
@@ -3106,9 +3017,6 @@ func (x *compositionExecution) part(item compositionExecutionPart) error {
 				}
 			}
 		}
-	}
-	if x.protected[key.source][key.part] && !x.derivedSequence(item, target) && (value.name != target || !bytes.Equal(value.data, data)) {
-		return fmt.Errorf("%w: composition protected markup rewrite", ErrRestricted)
 	}
 	if err := x.put(value, target, data); err != nil {
 		return err
@@ -3230,21 +3138,12 @@ func (x *compositionExecution) prepareSequence() error {
 	return x.schedulePart(item, x.plan.sequence)
 }
 
-// sequenceInstance 区分新主入口与必须保留的原序列，资源引用仍绑定原始身份
+// sequenceInstance 返回源主序列对应的输出实例
 // 入参: source 原包序号
-// 返回: compositionExecutionPart 主序列的实际输出角色
+// 返回: compositionExecutionPart 主序列的输出实例
 func (x *compositionExecution) sequenceInstance(source int) compositionExecutionPart {
 	value := x.plan.sources[source]
-	item := x.instance(compositionPartKey{source, strings.ToLower(value.sequence), -1, -1})
-	item.primarySequence = x.rawSequence == source+1 && x.protected[source][item.part] && value.sequence != x.plan.sequence
-	return item
-}
-
-// derivedSequence 仅允许新主序列改写自己的地址，原受保护序列及其关系仍须原样验证
-// 入参: item 输出实例, target 输出URI
-// 返回: bool 是否为本次规划明确生成的派生主入口
-func (x *compositionExecution) derivedSequence(item compositionExecutionPart, target string) bool {
-	return item.primarySequence && target == x.plan.sequence
+	return x.instance(compositionPartKey{source, strings.ToLower(value.sequence), -1, -1})
 }
 
 // rootRelationships 迁移元数据来源的有效包级关系，未修改时保留原始XML
@@ -3400,13 +3299,10 @@ func (x *compositionExecution) signature(key compositionPartKey) error {
 	if err != nil {
 		return err
 	}
-	if x.protected[key.source][key.part] && (value.name != target || !bytes.Equal(value.data, data)) {
-		return fmt.Errorf("%w: composition protected signature request rewrite", ErrRestricted)
-	}
 	return x.put(value, target, data)
 }
 
-// signatureSpot 映射签署请求页面位置，按舍弃策略省略未选普通位置，受保护请求保留原文并透传单页仿射变换
+// signatureSpot 映射签署请求页面位置，按舍弃策略省略未选位置并透传单页仿射变换
 // 入参: key 请求身份, original 原部件URI, destination 输出部件URI, value 原PageURI
 // 返回: string 输出位置, *Matrix 目标页仿射矩阵，未变换为nil, bool 是否保留SpotLocation, error 未支持URI、预算或取消错误
 func (x *compositionExecution) signatureSpot(key compositionPartKey, original, destination, value string) (string, *Matrix, bool, error) {
@@ -3454,10 +3350,6 @@ func (x *compositionExecution) signatureSpot(key compositionPartKey, original, d
 		}
 	}
 	if target == "" {
-		if x.protected[key.source][key.part] {
-			x.hints = append(x.hints, compositionSignatureHint{key.source, partKey})
-			return value, nil, true, nil
-		}
 		if !x.plan.discardSignatureLocations {
 			return "", nil, false, fmt.Errorf("%w: composition omits a signature location", ErrUnsupported)
 		}
@@ -3474,24 +3366,6 @@ func (x *compositionExecution) signatureSpot(key compositionPartKey, original, d
 		return "", nil, false, err
 	}
 	return target, matrix, true, nil
-}
-
-// validateSignatureHints 防止保持原文的可选位置因另一个来源复用URI而意外指向其内容
-// 入参: pkg 实际生成的包索引
-// 返回: error 保护冲突、预算或取消错误
-func (x *compositionExecution) validateSignatureHints(pkg *packageReader) error {
-	for _, hint := range x.hints {
-		if err := x.plan.budget.step(1); err != nil {
-			return err
-		}
-		if _, present := pkg.parts[hint.part]; !present {
-			continue
-		}
-		if x.owners[hint.part] != (compositionOrigin{hint.source, hint.part}) {
-			return fmt.Errorf("%w: protected signature hint rebound to another source", ErrRestricted)
-		}
-	}
-	return nil
 }
 
 // prepare 在改写导航前登记实际输出闭包，避免部件排列顺序影响辅助布局的可寻址性
@@ -3688,7 +3562,7 @@ func (x *compositionExecution) mainRelationships(rootSource int) error {
 	for index, document := range x.plan.documents {
 		origins := x.documents[index]
 		for _, origin := range origins {
-			if !x.rawDocs[index] && !x.protected[origin.source][strings.ToLower(origin.part)] {
+			if !x.rawDocs[index] {
 				source := x.plan.sources[origin.source]
 				view, err := source.indexPart(source.parts[strings.ToLower(origin.part)], x.plan.budget)
 				if err != nil {
@@ -3880,9 +3754,6 @@ func (x *compositionExecution) relationships(target string, origins []compositio
 	if err != nil {
 		return err
 	}
-	if len(origins) == 1 && x.protected[origins[0].source][strings.ToLower(original.name)] && !x.derivedSequence(owner, target) && (original.name != part || !bytes.Equal(original.data, data)) {
-		return fmt.Errorf("%w: composition protected relationship rewrite", ErrRestricted)
-	}
 	if original.name == "" {
 		original = packagePart{name: part, media: opcRelsType}
 	}
@@ -3940,9 +3811,6 @@ func (x *compositionExecution) sameRawTicket(left, right compositionOrigin) (boo
 	}
 	sourceLeft, sourceRight := x.plan.sources[left.source], x.plan.sources[right.source]
 	keyLeft, keyRight := strings.ToLower(left.part), strings.ToLower(right.part)
-	if x.protected[right.source][keyRight] {
-		return false, nil
-	}
 	if len(sourceLeft.printResources[keyLeft]) != 0 || len(sourceRight.printResources[keyRight]) != 0 {
 		return false, nil
 	}
@@ -4295,12 +4163,6 @@ func (x *compositionExecution) mergeScopeTickets(scope string, tickets []string,
 	if sourceName == "" {
 		return nil, fmt.Errorf("%w: conflicting composition print-ticket scopes", ErrUnsupported)
 	}
-	relPartKey := strings.ToLower(createdRelationshipPart(sourceName))
-	for _, parts := range x.protected {
-		if parts[relPartKey] {
-			return nil, fmt.Errorf("%w: protected print ticket relationship", ErrRestricted)
-		}
-	}
 	var buffer bytes.Buffer
 	if _, err := EncodePrintSettings(x.plan.budget.context, &buffer, merged, options); err != nil {
 		return nil, err
@@ -4347,16 +4209,10 @@ func (x *compositionExecution) mergeScopeTickets(scope string, tickets []string,
 	return replaced, nil
 }
 
-// cleanupOrphanTickets 清理票据合并替换后不再被输出包任意关系引用且不受保护的孤儿旧票据及其关系部件
+// cleanupOrphanTickets 清理票据合并替换后不再被输出包任意关系引用的孤儿旧票据及其关系部件
 // 入参: orphans 候选孤儿票据小写键集合
 // 返回: error 取消或预算错误
 func (x *compositionExecution) cleanupOrphanTickets(orphans map[string]bool) error {
-	protected := make(map[string]bool)
-	for _, parts := range x.protected {
-		for key := range parts {
-			protected[key] = true
-		}
-	}
 	for len(orphans) != 0 {
 		referenced := make(map[string]bool)
 		collect := func(sourceKey string, rels []Relationship) error {
@@ -4396,7 +4252,7 @@ func (x *compositionExecution) cleanupOrphanTickets(orphans map[string]bool) err
 			if err := checkContext(x.plan.budget.context); err != nil {
 				return err
 			}
-			if referenced[key] || protected[key] {
+			if referenced[key] {
 				continue
 			}
 			part, exists := x.output.parts[key]
@@ -4410,7 +4266,7 @@ func (x *compositionExecution) cleanupOrphanTickets(orphans map[string]bool) err
 					}
 					if target, err := resolvePart(part.name, rel.Target); err == nil {
 						targetKey := strings.ToLower(target)
-						if !orphans[targetKey] && !protected[targetKey] {
+						if !orphans[targetKey] {
 							if nextOrphans == nil {
 								nextOrphans = make(map[string]bool)
 							}
@@ -4626,9 +4482,6 @@ func (x *compositionExecution) projectStories() error {
 		}
 		x.storyQueue = append(x.storyQueue, compositionStoryPending{key, target, index})
 		x.generated[key] = nil
-		if x.protected[key.source][key.part] {
-			x.generated[compositionPartKey{key.source, key.part, -1, -1}] = nil
-		}
 		x.storyParts[strings.ToLower(document.part)] = target
 		if err := x.schedule(key, target); err != nil {
 			return err
@@ -4662,9 +4515,6 @@ func (x *compositionExecution) projectStories() error {
 			}
 		}
 		x.generated[key] = data
-		if x.protected[key.source][key.part] {
-			x.generated[compositionPartKey{key.source, key.part, -1, -1}] = data
-		}
 		x.storyParts[strings.ToLower(instance.reference.Part)] = target
 		if err := x.schedule(key, target); err != nil {
 			return err
@@ -4685,19 +4535,13 @@ func (x *compositionExecution) finishStories() error {
 			for i, origin := range x.stories.outlines[index] {
 				context := compositionPartKey{origin.source, strings.ToLower(origin.part), index, -1}
 				entry := value.Outline.Entries[i]
-				uri, changed, dropped, err := x.navigateOptional(x.instance(context), origin.part, target, entry.Target, x.plan.pruneUnselectedOutlines)
+				uri, _, dropped, err := x.navigateOptional(x.instance(context), origin.part, target, entry.Target, x.plan.pruneUnselectedOutlines)
 				if err != nil {
 					return err
 				}
 				if dropped {
-					if x.protected[origin.source][strings.ToLower(origin.part)] {
-						return fmt.Errorf("%w: protected composition outline prune", ErrRestricted)
-					}
 					pruned = true
 					continue
-				}
-				if changed && x.protected[origin.source][strings.ToLower(origin.part)] {
-					return fmt.Errorf("%w: protected composition outline rewrite", ErrRestricted)
 				}
 				entry.Target = uri
 				kept = append(kept, entry)
@@ -4733,9 +4577,6 @@ func (x *compositionExecution) finishStories() error {
 			}
 		}
 		x.generated[key] = data
-		if x.protected[key.source][key.part] {
-			x.generated[compositionPartKey{key.source, key.part, -1, -1}] = data
-		}
 	}
 	return nil
 }
@@ -4922,94 +4763,10 @@ func (c *compositionFontCheck) parse(part packagePart, whole bool) (*composition
 	return result, nil
 }
 
-// document 从原始关系各已知分支提取当前文档的受限字体部件集合
-// 入参: document 文档部件
-// 返回: map[string]bool 受限字体部件键, error 关系、闭包、能力或预算错误
-func (c *compositionFontCheck) document(document packagePart) (map[string]bool, error) {
-	key := strings.ToLower(document.name)
-	if result, present := c.relations[key]; present {
-		return result, c.budget.step(0)
-	}
-	result := make(map[string]bool)
-	name := createdRelationshipPart(document.name)
-	part, present := c.source.parts[strings.ToLower(name)]
-	if !present {
-		if _, indexed := c.source.relationships[key]; indexed || c.source.restricted[key] {
-			return nil, &PartError{Part: name, Err: fmt.Errorf("%w: missing composition font relationships", ErrInvalid)}
-		}
-		c.relations[key] = result
-		return result, nil
-	}
-	part, err := c.part(name, opcRelsType)
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(part.data)) > c.budget.limits.MaxMetadataBytes {
-		return nil, fmt.Errorf("%w: composition font relationship bytes", ErrLimit)
-	}
-	if err := c.budget.scan(int64(len(part.data))); err != nil {
-		return nil, err
-	}
-	root, err := decodeXMLVisit(part.data, c.budget.limits, func(token xml.Token, node *xmlElement) error {
-		if err := c.budget.step(1); err != nil {
-			return err
-		}
-		if _, start := token.(xml.StartElement); !start {
-			return nil
-		}
-		if err := resourceRelationshipNode(node); err != nil {
-			return err
-		}
-		if err := c.budget.step(len(node.Attr)); err != nil {
-			return err
-		}
-		for _, attr := range node.Attr {
-			if err := c.budget.scan(int64(len(attr.Value))); err != nil {
-				return err
-			}
-		}
-		if node.Name != (xml.Name{Space: opcRelsNS, Local: "Relationship"}) {
-			return nil
-		}
-		attrs, err := opcMetadataAttributes(node, opcRelsNS)
-		if err != nil {
-			return err
-		}
-		relation, err := parseRelationship(document.name, xml.StartElement{Name: node.Name, Attr: node.Attr}, attrs, make(map[string]bool))
-		if err != nil || relation.Type != formatNamespace(c.source.format)+"/restricted-font" {
-			return err
-		}
-		if relation.TargetMode != TargetModeInternal {
-			return fmt.Errorf("%w: external composition restricted font", ErrInvalid)
-		}
-		target, err := resolvePart(document.name, relation.Target)
-		if err != nil {
-			return err
-		}
-		font, err := c.part(target, "")
-		if err != nil {
-			return err
-		}
-		if !requiredResourceMedia(requiredFont, font.media) {
-			return fmt.Errorf("%w: composition restricted font content type", ErrInvalid)
-		}
-		result[strings.ToLower(target)] = true
-		return nil
-	})
-	if err != nil {
-		return nil, &PartError{Part: name, Err: err}
-	}
-	if root.Name != (xml.Name{Space: opcRelsNS, Local: "Relationships"}) {
-		return nil, fmt.Errorf("%w: composition font relationship root", ErrInvalid)
-	}
-	c.relations[key] = result
-	return result, nil
-}
-
-// page 按文档归属遍历页面及远程字典，校验全部使用字体面的嵌入许可
-// 入参: page 页面部件, restricted 所属文档的受限字体，nil表示无文档归属, visited 当前文档已检查的标记
-// 返回: error 字体许可、资源闭包、能力或预算错误
-func (c *compositionFontCheck) page(page packagePart, restricted map[string]bool, visited map[string]bool) error {
+// page 遍历页面及远程字典，校验全部使用字体面的容器闭包与格式合法性
+// 入参: page 页面部件, visited 当前文档已检查的标记
+// 返回: error 字体格式、资源闭包、能力或预算错误
+func (c *compositionFontCheck) page(page packagePart, visited map[string]bool) error {
 	queue := []packagePart{page}
 	for position := 0; position < len(queue); position++ {
 		if err := c.budget.step(1); err != nil {
@@ -5029,19 +4786,8 @@ func (c *compositionFontCheck) page(page packagePart, restricted map[string]bool
 			if err := c.budget.step(1); err != nil {
 				return err
 			}
-			metrics, err := c.font(glyphs)
-			if err != nil {
+			if err := c.font(glyphs); err != nil {
 				return err
-			}
-			rights, err := fontEmbeddingRights(metrics)
-			if err != nil {
-				return &PartError{Part: glyphs.FontPart, Err: err}
-			}
-			if rights&4 != 0 && restricted == nil {
-				return &PartError{Part: page.name, Err: fmt.Errorf("%w: preview and print auxiliary page lacks document context", ErrUnsupported)}
-			}
-			if rights&4 != 0 && !restricted[strings.ToLower(glyphs.FontPart)] {
-				return &PartError{Part: glyphs.FontPart, Err: fmt.Errorf("%w: preview and print font lacks document restricted font relationship", ErrRestricted)}
 			}
 		}
 		for _, name := range refs.dictionaries {
@@ -5057,30 +4803,30 @@ func (c *compositionFontCheck) page(page packagePart, restricted map[string]bool
 	return nil
 }
 
-// font 检查实际使用字体面的生产者嵌入许可，复用已解混淆字体数据与集合字体面缓存
+// font 检查实际使用字体面的容器类型与SFNT结构合法性，复用已解混淆字体数据与集合字体面缓存
 // 入参: glyphs 已解析的字体部件和集合索引
-// 返回: *fontOS2Metrics 原始许可位, error 封装、许可、能力或预算错误
-func (c *compositionFontCheck) font(glyphs Glyphs) (*fontOS2Metrics, error) {
+// 返回: error 封装、格式、预算或取消错误
+func (c *compositionFontCheck) font(glyphs Glyphs) error {
 	key := fontCacheKey{part: strings.ToLower(glyphs.FontPart), index: glyphs.CollectionIndex}
-	if metrics := c.faces[key]; metrics != nil {
-		return metrics, c.budget.step(0)
+	if c.faces[key] {
+		return c.budget.step(0)
 	}
 	if len(c.faces) >= c.budget.limits.MaxPartCount {
-		return nil, fmt.Errorf("%w: composition font face count", ErrLimit)
+		return fmt.Errorf("%w: composition font face count", ErrLimit)
 	}
 	part, err := c.part(glyphs.FontPart, "")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !requiredResourceMedia(requiredFont, part.media) {
-		return nil, &PartError{Part: part.name, Err: fmt.Errorf("%w: composition font content type", ErrInvalid)}
+		return &PartError{Part: part.name, Err: fmt.Errorf("%w: composition font content type", ErrInvalid)}
 	}
 	var face *fontFace
 	if data, present := c.data[key.part]; present {
 		face, err = parseFontFace(data, key.index)
 	} else {
 		if err := c.budget.scan(int64(len(part.data))); err != nil {
-			return nil, err
+			return err
 		}
 		createdPut(c.pkg, part.name, part.media, part.data)
 		face, err = c.pkg.readFontFaceLimitContext(c.budget.context, part.name, key.index, c.budget.limits.MaxPartBytes)
@@ -5089,60 +4835,21 @@ func (c *compositionFontCheck) font(glyphs Glyphs) (*fontOS2Metrics, error) {
 		}
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := c.budget.step(len(face.tables)); err != nil {
-		return nil, err
+		return err
 	}
-	if _, present := face.tables["OS/2"]; !present {
-		return nil, &PartError{Part: part.name, Err: fmt.Errorf("%w: composition font lacks embedding rights", ErrUnsupported)}
-	}
-	metrics, err := parseFontOS2Metrics(face)
-	if err != nil {
-		return nil, &PartError{Part: part.name, Err: err}
-	}
-	rights, err := fontEmbeddingRights(metrics)
-	if err != nil {
-		return nil, &PartError{Part: part.name, Err: err}
-	}
-	if rights&2 != 0 {
-		return nil, &PartError{Part: part.name, Err: fmt.Errorf("%w: composition font embedding requires owner permission", ErrRestricted)}
-	}
-	if rights&0x30c != 0 && !strings.EqualFold(part.media, "application/vnd.ms-package.obfuscated-opentype") {
-		return nil, &PartError{Part: part.name, Err: fmt.Errorf("%w: composition font requires obfuscation", ErrRestricted)}
-	}
-	if rights&0x200 != 0 {
-		if fontFaceHasVectorOutline(face) {
-			return nil, &PartError{Part: part.name, Err: fmt.Errorf("%w: bitmap-only composition font contains outlines", ErrRestricted)}
-		}
-		maxp, err := fontMetricsTable(face, "maxp", 6)
-		if err != nil {
-			return nil, &PartError{Part: part.name, Err: err}
-		}
-		bitmaps, err := parseFontBitmapsWithWork(face, uint32(binary.BigEndian.Uint16(maxp[4:])), func(work uint64) error {
-			if work > uint64(c.budget.work) {
-				return fmt.Errorf("%w: composition font bitmap work", ErrLimit)
-			}
-			return c.budget.step(int(work))
-		})
-		if err != nil {
-			return nil, &PartError{Part: part.name, Err: err}
-		}
-		characters := false
-		if bitmaps != nil {
-			for _, strike := range bitmaps.strikes {
-				characters = characters || len(strike.entries) != 0
-			}
-		}
-		if !characters {
-			return nil, &PartError{Part: part.name, Err: fmt.Errorf("%w: bitmap-only composition font lacks bitmaps", ErrRestricted)}
+	if _, present := face.tables["OS/2"]; present {
+		if _, err := parseFontOS2Metrics(face); err != nil {
+			return &PartError{Part: part.name, Err: err}
 		}
 	}
 	if err := c.budget.step(0); err != nil {
-		return nil, err
+		return err
 	}
-	c.faces[key] = metrics
-	return metrics, nil
+	c.faces[key] = true
+	return nil
 }
 
 // resolve 按原包身份绑定导航链接，解析序列数字片段、文档命名片段及非布局资源身份
@@ -5308,7 +5015,7 @@ func (n *compositionNames) target(page int, name string) (string, error) {
 
 // document 预留全部原名称，避免生成的名称占用后续页面的原名称
 // 入参: format 输出格式, document 输出文档序号, order 页面实例顺序, pages 原名称及保护状态, instances 全部页面身份, visited 页面归属检查表, preserve 是否按完整原文档保留名称
-// 返回: error 归属、名称、许可、预算或取消错误
+// 返回: error 归属、名称、预算或取消错误
 func (n *compositionNames) document(format Format, document int, order []int, pages []compositionNamePage, instances []compositionPageInstance, visited []bool, preserve bool) error {
 	reserved := make(map[string]bool)
 	claimed := make(map[string]bool)
@@ -5350,52 +5057,44 @@ func (n *compositionNames) document(format Format, document int, order []int, pa
 		}
 	}
 	counter := 0
-	for _, protected := range []bool{true, false} {
-		for _, page := range order {
+	for _, page := range order {
+		if err := n.budget.step(1); err != nil {
+			return err
+		}
+		for _, name := range names[page] {
 			if err := n.budget.step(1); err != nil {
 				return err
 			}
-			if pages[page].fixed != protected {
-				continue
-			}
-			for _, name := range names[page] {
-				if err := n.budget.step(1); err != nil {
-					return err
+			value := name
+			compatible := format == FormatOpenXPS || xmlNCName(name)
+			if claimed[name] && !preserve || !compatible {
+				prefix := name
+				if !compatible {
+					prefix = "Name"
 				}
-				value := name
-				compatible := format == FormatOpenXPS || xmlNCName(name)
-				if claimed[name] && !preserve || !compatible {
-					if protected {
-						return fmt.Errorf("%w: protected composition Name collision or type conversion", ErrRestricted)
+				for {
+					if err := n.budget.step(1); err != nil {
+						return err
 					}
-					prefix := name
-					if !compatible {
-						prefix = "Name"
+					if counter == math.MaxInt {
+						return fmt.Errorf("%w: composition name counter", ErrLimit)
 					}
-					for {
-						if err := n.budget.step(1); err != nil {
-							return err
-						}
-						if counter == math.MaxInt {
-							return fmt.Errorf("%w: composition name counter", ErrLimit)
-						}
-						counter++
-						suffix := "_" + strconv.Itoa(counter)
-						if int64(len(prefix)) > n.budget.limits.MaxPartBytes-int64(len(suffix)) {
-							return fmt.Errorf("%w: composition name length", ErrLimit)
-						}
-						if err := n.budget.scan(int64(len(prefix)) + int64(len(suffix))); err != nil {
-							return err
-						}
-						value = prefix + suffix
-						if !reserved[value] && !claimed[value] {
-							break
-						}
+					counter++
+					suffix := "_" + strconv.Itoa(counter)
+					if int64(len(prefix)) > n.budget.limits.MaxPartBytes-int64(len(suffix)) {
+						return fmt.Errorf("%w: composition name length", ErrLimit)
+					}
+					if err := n.budget.scan(int64(len(prefix)) + int64(len(suffix))); err != nil {
+						return err
+					}
+					value = prefix + suffix
+					if !reserved[value] && !claimed[value] {
+						break
 					}
 				}
-				claimed[value] = true
-				n.pages[page][name] = value
 			}
+			claimed[value] = true
+			n.pages[page][name] = value
 		}
 	}
 	return nil
@@ -5862,347 +5561,6 @@ func (s *compositionCapture) auxiliaryResource(part, required string) error {
 		}
 	}
 	return s.add(part, "")
-}
-
-// add 校验硬依赖的快照身份及预期媒体类型，同一部件只入队一次
-// 入参: name 规范部件URI, media 要求的媒体类型，空值不限定
-// 返回: error 快照缺失、类型、身份或预算错误
-func (g *compositionProtectionGraph) add(name, media string) error {
-	if err := g.budget.step(1); err != nil {
-		return err
-	}
-	if err := g.budget.scan(int64(len(name))); err != nil {
-		return err
-	}
-	canonical, err := opcPartName(name)
-	if err != nil {
-		return err
-	}
-	key := strings.ToLower(canonical)
-	part, exists := g.source.parts[key]
-	if !exists {
-		return &PartError{Part: canonical, Err: fmt.Errorf("%w: missing protected snapshot dependency", ErrInvalid)}
-	}
-	actual, err := opcPartName(part.name)
-	if err != nil || !strings.EqualFold(actual, canonical) || part.media == "" || opcRelationshipName(actual) || strings.EqualFold(actual, opcTypesName) {
-		return fmt.Errorf("%w: protected snapshot identity", ErrInvalid)
-	}
-	if media != "" && !strings.EqualFold(media, part.media) {
-		return &PartError{Part: part.name, Err: fmt.Errorf("%w: protected dependency content type", ErrInvalid)}
-	}
-	if int64(len(part.data)) > g.budget.limits.MaxPartBytes {
-		return fmt.Errorf("%w: protected snapshot part bytes", ErrLimit)
-	}
-	if !g.parts[key] {
-		if len(g.parts) >= g.budget.limits.MaxPartCount {
-			return fmt.Errorf("%w: protected snapshot part count", ErrLimit)
-		}
-		g.parts[key] = true
-		g.queue = append(g.queue, key)
-	}
-	return nil
-}
-
-// markup 按原标记语义展开全部已知保留分支，不从导航或消费页号推断硬依赖
-// 入参: part 已确认身份的快照部件
-// 返回: error XML、未支持语义、缺失依赖或预算错误
-func (g *compositionProtectionGraph) markup(part packagePart) error {
-	knownPrint, capabilities := printResourceMedia(part.media)
-	layout, err := fontUsageMarkup(part.media)
-	definition := g.source.isSignatureDefinitionsPart(strings.ToLower(part.name), part.media)
-	if err != nil && !knownPrint && !definition {
-		return err
-	}
-	if !layout && !knownPrint && !definition {
-		if compositionXML(part.media) {
-			return fmt.Errorf("%w: protected XML dependency semantics", ErrUnsupported)
-		}
-		return g.budget.step(0)
-	}
-	limit := g.budget.limits.MaxPartBytes
-	if !layout {
-		limit = min(limit, g.budget.limits.MaxMetadataBytes)
-	}
-	if int64(len(part.data)) > limit {
-		return fmt.Errorf("%w: protected markup bytes", ErrLimit)
-	}
-	var index *compositionIndex
-	if compositionIndexRoot(part.media) != "" {
-		index, err = g.source.indexPart(part, g.budget)
-		if err != nil {
-			return err
-		}
-		if err := index.inspect(true, g.budget); err != nil {
-			return err
-		}
-	} else {
-		if err := g.budget.scan(int64(len(part.data))); err != nil {
-			return err
-		}
-	}
-	nodes := 0
-	var printVersion uint32
-	tracker := newResourceMarkupScopeTracker(g.source.format, g.source.format == FormatOpenXPS, g.budget.context).withRelaxStructure(g.budget.warning != nil || g.source.warning != nil)
-	visit := func(token xml.Token, node *xmlElement) error {
-		if err := g.budget.step(1); err != nil {
-			return err
-		}
-		if !knownPrint && !definition && index == nil {
-			skip, _, err := tracker.visit(token, node)
-			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					return err
-				}
-				if errors.Is(err, ErrInvalid) || errors.Is(err, ErrLimit) || errors.Is(err, ErrUnsupported) {
-					return fmt.Errorf("protected markup semantics: %w", err)
-				}
-				return fmt.Errorf("%w: protected markup semantics: %w", ErrUnsupported, err)
-			}
-			if _, start := token.(xml.StartElement); !start {
-				return nil
-			}
-			nodes++
-			if err := g.attributes(node); err != nil {
-				return err
-			}
-			if skip {
-				return nil
-			}
-		} else {
-			if _, start := token.(xml.StartElement); !start {
-				return nil
-			}
-			nodes++
-			if err := g.attributes(node); err != nil {
-				return err
-			}
-			if knownPrint {
-				if printVersion == 0 {
-					if node.Name.Space == printFramework2NS {
-						printVersion = 2
-					} else if node.Name.Space == printFrameworkNS {
-						printVersion = 1
-					}
-				}
-				return compositionPrintRepresentable(node, printVersion, capabilities)
-			}
-			if definition {
-				return g.definition(node)
-			}
-		}
-		for _, attr := range node.Attr {
-			if node.Name.Space == formatNamespace(g.source.format) && attr.Name == (xml.Name{Local: "Source"}) {
-				kind := ""
-				if node.Name.Local == "PageContent" {
-					kind = "fixedpage"
-				} else if node.Name.Local == "DocumentReference" {
-					kind = "fixeddocument"
-				}
-				if kind != "" {
-					target, err := resolvePart(part.name, attr.Value)
-					if err != nil {
-						return err
-					}
-					if err := g.add(target, fixedContentType(kind)); err != nil {
-						return err
-					}
-				}
-			}
-			references, err := resourceAttributeReferences(node, attr)
-			if err != nil {
-				return err
-			}
-			for _, ref := range references {
-				target, err := resolvePart(part.name, ref.uri)
-				if err != nil {
-					return err
-				}
-				if err := g.add(target, ""); err != nil {
-					return err
-				}
-				if !requiredResourceMedia(ref.kind, g.source.parts[strings.ToLower(target)].media) {
-					return fmt.Errorf("%w: protected resource content type", ErrInvalid)
-				}
-			}
-		}
-		return nil
-	}
-	var root *xmlElement
-	if index != nil {
-		root = index.raw
-		err = index.visit(root, visit)
-	} else if cached := g.source.cachedXML(part, g.budget.limits); cached != nil {
-		root = cached
-		err = visitXMLElementTree(cached, visit)
-	} else {
-		root, err = decodeXMLVisit(part.data, g.budget.limits, visit)
-	}
-	if err != nil || !knownPrint {
-		return err
-	}
-	if err := g.budget.step(nodes); err != nil {
-		return err
-	}
-	options := printSettingsConfig{PrintSettingsOptions: PrintSettingsOptions{Limits: g.budget.limits}, context: g.budget.context}
-	model, err := parsePrintDocument(root, options, capabilities)
-	if err != nil {
-		return err
-	}
-	if err := g.budget.step(nodes); err != nil {
-		return err
-	}
-	refs, err := collectPrintResourceReferences(g.budget.context, printResourceDocument{model: model, capabilities: capabilities, part: part.name}, &options.PrintSettingsOptions)
-	if err != nil {
-		return err
-	}
-	for _, ref := range refs {
-		if err := g.add(ref.uri, ""); err != nil {
-			return err
-		}
-		if ref.kind == printResourceProfile && !requiredResourceMedia(requiredProfile, g.source.parts[strings.ToLower(ref.uri)].media) {
-			return fmt.Errorf("%w: protected print profile content type", ErrInvalid)
-		}
-		if ref.kind != printResourceContent && ref.kind != printResourceProfile {
-			return fmt.Errorf("%w: protected print resource kind", ErrUnsupported)
-		}
-	}
-	return nil
-}
-
-// relationships 从关系原文展开各已知分支的内部边，不以消费后的关系缓存代替原文
-// 入参: source 已确认身份的关系源部件
-// 返回: error 关系原文缺失、未支持语义、目标或预算错误
-func (g *compositionProtectionGraph) relationships(source packagePart) error {
-	name := createdRelationshipPart(source.name)
-	key := strings.ToLower(name)
-	part, exists := g.source.parts[key]
-	if !exists {
-		if _, indexed := g.source.relationships[strings.ToLower(source.name)]; indexed {
-			return &PartError{Part: name, Err: fmt.Errorf("%w: missing protected relationship markup", ErrInvalid)}
-		}
-		return g.budget.step(0)
-	}
-	if !strings.EqualFold(part.name, name) || !strings.EqualFold(part.media, opcRelsType) {
-		return fmt.Errorf("%w: protected relationship identity", ErrInvalid)
-	}
-	if len(g.parts) >= g.budget.limits.MaxPartCount || int64(len(part.data)) > min(g.budget.limits.MaxMetadataBytes, g.budget.limits.MaxPartBytes) {
-		return fmt.Errorf("%w: protected relationship size", ErrLimit)
-	}
-	g.parts[key] = true
-	if err := g.budget.scan(int64(len(part.data))); err != nil {
-		return err
-	}
-	_, err := decodeXMLVisit(part.data, g.budget.limits, func(token xml.Token, node *xmlElement) error {
-		if err := g.budget.step(1); err != nil {
-			return err
-		}
-		if _, start := token.(xml.StartElement); !start {
-			return nil
-		}
-		if err := g.attributes(node); err != nil {
-			return err
-		}
-		if err := resourceRelationshipNode(node); err != nil {
-			return err
-		}
-		if node.Name != (xml.Name{Space: opcRelsNS, Local: "Relationship"}) {
-			return nil
-		}
-		attributes, err := opcMetadataAttributes(node, opcRelsNS)
-		if err != nil {
-			return err
-		}
-		relation, err := parseRelationship(source.name, xml.StartElement{Name: node.Name, Attr: node.Attr}, attributes, make(map[string]bool))
-		if err != nil {
-			return err
-		}
-		if relation.Type == formatNamespace(g.source.format)+"/restricted-font" {
-			if !strings.EqualFold(source.media, fixedContentType("fixeddocument")) || relation.TargetMode != TargetModeInternal {
-				return fmt.Errorf("%w: protected restricted font relationship", ErrInvalid)
-			}
-			if _, root := g.roots[strings.ToLower(source.name)]; root {
-				g.roots[strings.ToLower(source.name)] = true
-			}
-		}
-		if relation.TargetMode == TargetModeExternal {
-			return nil
-		}
-		target, err := resolvePart(source.name, relation.Target)
-		if err != nil {
-			return err
-		}
-		if err := g.add(target, ""); err != nil {
-			return err
-		}
-		if relation.Type == formatNamespace(g.source.format)+"/printticket" {
-			if known, _ := printResourceMedia(g.source.parts[strings.ToLower(target)].media); !known {
-				return fmt.Errorf("%w: protected custom print ticket dependencies", ErrUnsupported)
-			}
-		}
-		if relation.Type == formatNamespace(g.source.format)+"/restricted-font" && !requiredResourceMedia(requiredFont, g.source.parts[strings.ToLower(target)].media) {
-			return fmt.Errorf("%w: protected restricted font content type", ErrInvalid)
-		}
-		return nil
-	})
-	if err != nil {
-		return &PartError{Part: name, Err: err}
-	}
-	return nil
-}
-
-// attributes 累计原始属性的工作和扫描字节，不依赖各语法解析器的局部计数代替共享预算
-// 入参: node 原始节点
-// 返回: error 预算或取消错误
-func (g *compositionProtectionGraph) attributes(node *xmlElement) error {
-	if err := g.budget.step(len(node.Attr)); err != nil {
-		return err
-	}
-	for _, attribute := range node.Attr {
-		if attribute.Name.Space == mcNamespace && !slices.Contains([]string{"Ignorable", "MustUnderstand", "ProcessContent", "PreserveElements", "PreserveAttributes"}, attribute.Name.Local) {
-			return fmt.Errorf("%w: protected compatibility attribute", ErrUnsupported)
-		}
-		if err := g.budget.scan(int64(len(attribute.Value))); err != nil {
-			return err
-		}
-	}
-	if node.Name.Space == mcNamespace && !slices.Contains([]string{"AlternateContent", "Choice", "Fallback"}, node.Name.Local) {
-		return fmt.Errorf("%w: protected compatibility element", ErrUnsupported)
-	}
-	return nil
-}
-
-// definition 识别签署请求中的已知非资源字段，不跟随可选页面位置或猜测扩展语义
-// 入参: node 原始请求节点
-// 返回: error 未支持元素、属性或兼容分支错误
-func (g *compositionProtectionGraph) definition(node *xmlElement) error {
-	namespace := formatNamespace(g.source.format) + "/signature-definitions"
-	if node.Name.Space == mcNamespace {
-		if !slices.Contains([]string{"AlternateContent", "Choice", "Fallback"}, node.Name.Local) {
-			return fmt.Errorf("%w: protected signature compatibility element", ErrUnsupported)
-		}
-		if node.Name.Local == "Choice" {
-			value, _ := node.attribute("Requires")
-			for _, prefix := range compatibilityWords(value) {
-				if node.Namespaces[prefix] != namespace {
-					return fmt.Errorf("%w: protected signature compatibility requirement", ErrUnsupported)
-				}
-			}
-		}
-	} else if node.Name.Space != namespace || !slices.Contains([]string{"SignatureDefinitions", "SignatureDefinition", "SpotLocation", "Intent", "SignBy", "SigningLocation"}, node.Name.Local) {
-		return fmt.Errorf("%w: protected signature definition element", ErrUnsupported)
-	}
-	for _, attr := range node.Attr {
-		if attr.Name.Space == xmlnsNamespace || attr.Name == (xml.Name{Local: "xmlns"}) || attr.Name.Space == mcNamespace || attr.Name == (xml.Name{Space: xmlNamespace, Local: "lang"}) {
-			continue
-		}
-		allowed := node.Name.Space == mcNamespace && node.Name.Local == "Choice" && attr.Name == (xml.Name{Local: "Requires"})
-		allowed = allowed || node.Name.Local == "SignatureDefinition" && attr.Name.Space == "" && slices.Contains([]string{"SpotID", "SignerName"}, attr.Name.Local)
-		allowed = allowed || node.Name.Local == "SpotLocation" && attr.Name.Space == "" && slices.Contains([]string{"PageURI", "StartX", "StartY"}, attr.Name.Local)
-		if !allowed {
-			return fmt.Errorf("%w: protected signature definition attribute", ErrUnsupported)
-		}
-	}
-	return nil
 }
 
 // cachedXML 按不可变切片底层地址与上限兼容性查询部件的已解码只读XML树，绝不修改源快照

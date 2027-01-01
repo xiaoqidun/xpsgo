@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -64,7 +64,7 @@ type PackageOptions struct {
 }
 
 // AddFontOptions 设置字体嵌入时的混淆策略、内容去重、TTC/OTC集合面索引与单面提取策略
-// Obfuscate为nil时默认按ODTTF混淆嵌入，设为false时仅允许无限制字体按OpenType明文嵌入
+// Obfuscate为nil时默认按ODTTF混淆嵌入，设为false时按OpenType明文嵌入
 // Deduplicate为true时按内容摘要与字节比对复用已嵌入部件；CollectionIndex指定TTC/OTC目标面索引；ExtractCollectionFace为true时仅校验并提取指定集合面为独立单面字体嵌入
 type AddFontOptions struct {
 	Obfuscate             *bool
@@ -98,7 +98,6 @@ type Package struct {
 	dirty          map[string]bool
 	dirtyRels      map[string]bool
 	deleted        map[string]bool
-	protected      map[string]bool
 	partHashes     map[[32]byte][]string
 	fontHashes     map[[32]byte][]string
 	fontInfoCache  map[[32]byte]*parsedFontInfo
@@ -106,20 +105,14 @@ type Package struct {
 	docLinkTargets []map[string]int
 }
 
-// parsedFontFaceInfo 保存单面SFNT字体的轮廓类型、OS/2嵌入许可标志与位图校验结果，不持有原始字节切片
+// parsedFontFaceInfo 保存单面SFNT字体的轮廓类型与OS/2表格式解析结果，不持有原始字节切片
 type parsedFontFaceInfo struct {
-	parsed           bool
-	cff              bool
-	hasOS2           bool
-	os2Err           error
-	rights           uint16
-	rightsErr        error
-	hasVectorOutline bool
-	hasBitmapStrike  bool
-	bitmapErr        error
+	parsed bool
+	cff    bool
+	os2Err error
 }
 
-// parsedFontInfo 缓存单次SFNT/TTC解析得到的轻量结构与许可元数据，供AddFont与校验路径复用，不滞留字体字节载荷
+// parsedFontInfo 缓存单次SFNT/TTC解析得到的轻量结构元数据，供AddFont与校验路径复用，不滞留字体字节载荷
 type parsedFontInfo struct {
 	size         int
 	isCollection bool
@@ -201,7 +194,7 @@ func NewPackage(format Format, options *PackageOptions) (*Package, error) {
 	if err := validateLimits(limits); err != nil {
 		return nil, err
 	}
-	p := &Package{format: format, limits: limits, warning: warning, maxImagePixels: maxPixels, compact: compact, sequence: "/FixedDocSeq.fdseq", parts: make(map[string]packagePart), relations: make(map[string][]Relationship), relationSizes: make(map[string]int64), names: make(map[string]bool), layout: make(map[string]bool), parents: make(map[string]int), allocated: make(map[string]int), dirty: make(map[string]bool), dirtyRels: make(map[string]bool), protected: make(map[string]bool)}
+	p := &Package{format: format, limits: limits, warning: warning, maxImagePixels: maxPixels, compact: compact, sequence: "/FixedDocSeq.fdseq", parts: make(map[string]packagePart), relations: make(map[string][]Relationship), relationSizes: make(map[string]int64), names: make(map[string]bool), layout: make(map[string]bool), parents: make(map[string]int), allocated: make(map[string]int), dirty: make(map[string]bool), dirtyRels: make(map[string]bool)}
 	p.registerName(p.sequence)
 	p.layout[strings.ToLower(p.sequence)] = true
 	p.registerName("/_rels/.rels")
@@ -257,115 +250,35 @@ func ImageBrush(imageURI string, viewbox, viewport Rect) *Brush {
 	return &Brush{Kind: BrushImage, Opacity: 1, ImageSource: imageURI, Viewbox: viewbox, Viewport: viewport, TileMode: TileNone}
 }
 
-// fontFaceHasVectorOutline 判断OpenType或TrueType字体面是否包含矢量字形轮廓表
+// parseFontFaceInfo 提取单个字体面的轮廓类型与OS/2表结构校验结果
 // 入参: face 已解析的SFNT字体面
-// 返回: bool 包含glyf、CFF或CFF2矢量轮廓表时为true
-func fontFaceHasVectorOutline(face *fontFace) bool {
-	if face.cff {
-		return true
-	}
-	if _, hasGlyf := face.tables["glyf"]; hasGlyf {
-		return true
-	}
-	if _, hasCFF2 := face.tables["CFF2"]; hasCFF2 {
-		return true
-	}
-	return false
-}
-
-// fontFaceHasBitmapStrike 校验纯位图受限字体是否包含至少一个非空位图字形条带
-// 入参: face 已解析的SFNT字体面
-// 返回: bool 是否含有效嵌入式位图字形, error 字体度量或位图表解析错误
-func fontFaceHasBitmapStrike(face *fontFace) (bool, error) {
-	maxp, err := fontMetricsTable(face, "maxp", 6)
-	if err != nil {
-		return false, err
-	}
-	numGlyphs := uint32(binary.BigEndian.Uint16(maxp[4:]))
-	if numGlyphs == 0 {
-		return false, fmt.Errorf("%w: font maxp numGlyphs is zero", ErrInvalid)
-	}
-	bitmap, err := parseFontBitmapsWithWork(face, numGlyphs, nil)
-	if err != nil {
-		return false, err
-	}
-	if bitmap == nil {
-		return false, nil
-	}
-	for i := range bitmap.strikes {
-		if len(bitmap.strikes[i].entries) != 0 {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// parseFontFaceInfo 单遍提取单个字体面的轮廓类型、OS/2嵌入许可与按需位图校验元数据
-// 入参: face 已解析的SFNT字体面
-// 返回: parsedFontFaceInfo 单面结构与许可缓存信息
+// 返回: parsedFontFaceInfo 单面结构缓存信息
 func parseFontFaceInfo(face *fontFace) parsedFontFaceInfo {
 	info := parsedFontFaceInfo{parsed: true, cff: face.cff}
-	os2, err := parseFontOS2Metrics(face)
-	if err != nil {
+	if _, err := parseFontOS2Metrics(face); err != nil {
 		info.os2Err = err
-		return info
-	}
-	if os2 == nil {
-		return info
-	}
-	info.hasOS2 = true
-	rights, err := fontEmbeddingRights(os2)
-	if err != nil {
-		info.rightsErr = err
-		return info
-	}
-	info.rights = rights
-	if rights&0x200 != 0 {
-		info.hasVectorOutline = fontFaceHasVectorOutline(face)
-		if !info.hasVectorOutline {
-			info.hasBitmapStrike, info.bitmapErr = fontFaceHasBitmapStrike(face)
-		}
 	}
 	return info
 }
 
-// validateParsedFontFace 依据单面缓存元数据执行OS/2嵌入、混淆及纯位图嵌入许可校验
-// 入参: face 单面结构与许可缓存信息, obfuscate 是否执行混淆嵌入
-// 返回: error 缺失OS/2表、非法fsType、禁止嵌入、需混淆或位图限制含矢量轮廓错误
-func validateParsedFontFace(face parsedFontFaceInfo, obfuscate bool) error {
-	if face.os2Err != nil {
-		return face.os2Err
-	}
-	if !face.hasOS2 {
-		return fmt.Errorf("%w: producer font needs OS/2", ErrInvalid)
-	}
-	if face.rightsErr != nil {
-		return face.rightsErr
-	}
-	if face.rights&2 != 0 {
-		return fmt.Errorf("%w: font prohibits embedding", ErrRestricted)
-	}
-	if face.rights&0x200 != 0 {
-		if face.hasVectorOutline {
-			return fmt.Errorf("%w: bitmap-only font prohibits vector outline embedding", ErrRestricted)
-		}
-		if face.bitmapErr != nil {
-			return face.bitmapErr
-		}
-		if !face.hasBitmapStrike {
-			return fmt.Errorf("%w: bitmap-only font has no embedded bitmap", ErrInvalid)
-		}
-	}
-	if !obfuscate && face.rights&0x30c != 0 {
-		return fmt.Errorf("%w: font requires obfuscation", ErrRestricted)
-	}
-	return nil
+// validateParsedFontFace 校验单面字体格式解析是否出错
+// 入参: face 单面结构缓存信息
+// 返回: error OS/2表结构解析错误
+func validateParsedFontFace(face parsedFontFaceInfo) error {
+	return face.os2Err
 }
 
-// parseEmbeddedFontInfoWithFaces 按需单遍解析并复用缓存中的SFNT/TTC结构与许可元数据，仅当未命中缓存时顺带返回本次解析出的fontFace切片供立即复用
+// parseEmbeddedFontInfoWithFaces 按需单遍解析并复用缓存中的SFNT/TTC结构元数据，仅当未命中缓存时顺带返回本次解析出的fontFace切片供立即复用
 // 入参: ctx 取消Context, cache 可选元数据缓存指针, digest 字体SHA-256摘要, useCache 是否启用缓存, data 原始字体字节, maxBytes 字节上限, collectionIndex 目标字体面索引, targetOnly 集合字体是否仅解析校验目标面
-// 返回: *parsedFontInfo 字体结构与许可元数据, []*fontFace 本次解析出的面列表（命中缓存或未解析面为nil）, error 格式、索引、预算或取消错误
+// 返回: *parsedFontInfo 字体结构元数据, []*fontFace 本次解析出的面列表（命中缓存或未解析面为nil）, error 格式、索引、预算或取消错误
 func parseEmbeddedFontInfoWithFaces(ctx context.Context, cache *map[[32]byte]*parsedFontInfo, digest [32]byte, useCache bool, data []byte, maxBytes int64, collectionIndex int, targetOnly bool) (*parsedFontInfo, []*fontFace, error) {
+	return parseEmbeddedFontInfoWithFacesPrefix(ctx, cache, digest, useCache, data, nil, maxBytes, collectionIndex, targetOnly)
+}
+
+// parseEmbeddedFontInfoWithFacesPrefix 按可选前32字节解混淆覆盖视图单遍解析并缓存SFNT/TTC结构元数据，避免校验ODTTF时整文件拷贝
+// 入参: ctx 取消Context, cache 可选元数据缓存指针, digest 解混淆后的字体SHA-256摘要, useCache 是否启用缓存, data 原始字体字节, prefix 可选前32字节解混淆覆盖指针, maxBytes 字节上限, collectionIndex 目标字体面索引, targetOnly 集合字体是否仅解析校验目标面
+// 返回: *parsedFontInfo 字体结构元数据, []*fontFace 本次解析出的面列表, error 格式、索引、预算或取消错误
+func parseEmbeddedFontInfoWithFacesPrefix(ctx context.Context, cache *map[[32]byte]*parsedFontInfo, digest [32]byte, useCache bool, data []byte, prefix *[32]byte, maxBytes int64, collectionIndex int, targetOnly bool) (*parsedFontInfo, []*fontFace, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -386,13 +299,17 @@ func parseEmbeddedFontInfoWithFaces(ctx context.Context, cache *map[[32]byte]*pa
 	}
 	var faces []*fontFace
 	if info == nil {
-		firstFace, err := parseFontFace(data, 0)
+		firstFace, err := parseFontFaceWithPrefix(data, prefix, 0)
 		if err != nil {
 			return nil, nil, err
 		}
 		count := uint32(1)
 		if firstFace.collection {
-			count = binary.BigEndian.Uint32(data[8:12])
+			if prefix != nil {
+				count = binary.BigEndian.Uint32(prefix[8:12])
+			} else {
+				count = binary.BigEndian.Uint32(data[8:12])
+			}
 		}
 		info = &parsedFontInfo{
 			size:         len(data),
@@ -416,7 +333,7 @@ func parseEmbeddedFontInfoWithFaces(ctx context.Context, cache *map[[32]byte]*pa
 			if targetOnly {
 				targetFace := firstFace
 				if collectionIndex != 0 {
-					targetFace, err = parseFontFace(data, uint32(collectionIndex))
+					targetFace, err = parseFontFaceWithPrefix(data, prefix, uint32(collectionIndex))
 					if err != nil {
 						return nil, nil, err
 					}
@@ -431,7 +348,7 @@ func parseEmbeddedFontInfoWithFaces(ctx context.Context, cache *map[[32]byte]*pa
 					if err := checkContext(ctx); err != nil {
 						return nil, nil, err
 					}
-					face, err := parseFontFace(data, index)
+					face, err := parseFontFaceWithPrefix(data, prefix, index)
 					if err != nil {
 						return nil, nil, err
 					}
@@ -468,7 +385,7 @@ func parseEmbeddedFontInfoWithFaces(ctx context.Context, cache *map[[32]byte]*pa
 	}
 	if targetOnly {
 		if !info.faces[collectionIndex].parsed {
-			face, err := parseFontFace(data, uint32(collectionIndex))
+			face, err := parseFontFaceWithPrefix(data, prefix, uint32(collectionIndex))
 			if err != nil {
 				return nil, nil, err
 			}
@@ -488,7 +405,7 @@ func parseEmbeddedFontInfoWithFaces(ctx context.Context, cache *map[[32]byte]*pa
 			if err := checkContext(ctx); err != nil {
 				return nil, nil, err
 			}
-			face, err := parseFontFace(data, index)
+			face, err := parseFontFaceWithPrefix(data, prefix, index)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -506,32 +423,23 @@ func parseEmbeddedFontInfoWithFaces(ctx context.Context, cache *map[[32]byte]*pa
 	return info, faces, nil
 }
 
-// validateParsedFontInfo 依据已解析的字体元数据校验单面提取或整集合的OS/2嵌入许可规则并返回轮廓类型与受限面列表
-// 入参: info 已解析字体元数据, obfuscate 是否执行混淆嵌入, collectionIndex 目标面索引, targetOnly 集合字体是否仅校验目标面
-// 返回: bool 目标或首面是否为CFF轮廓, []uint32 需要标注RestrictedFont关系的面索引切片, error 许可或格式错误
-func validateParsedFontInfo(info *parsedFontInfo, obfuscate bool, collectionIndex int, targetOnly bool) (bool, []uint32, error) {
+// validateParsedFontInfo 依据已解析的字体元数据校验单面提取或整集合的格式合法性并返回轮廓类型
+// 入参: info 已解析字体元数据, collectionIndex 目标面索引, targetOnly 集合字体是否仅校验目标面
+// 返回: bool 目标或首面是否为CFF轮廓, error 格式错误
+func validateParsedFontInfo(info *parsedFontInfo, collectionIndex int, targetOnly bool) (bool, error) {
 	if info.isCollection && targetOnly {
 		fi := info.faces[collectionIndex]
-		if err := validateParsedFontFace(fi, obfuscate); err != nil {
-			return false, nil, err
+		if err := validateParsedFontFace(fi); err != nil {
+			return false, err
 		}
-		var restricted []uint32
-		if fi.hasOS2 && fi.rights&4 != 0 {
-			restricted = []uint32{0}
-		}
-		return fi.cff, restricted, nil
+		return fi.cff, nil
 	}
-	var restricted []uint32
 	for index := uint32(0); index < info.faceCount; index++ {
-		fi := info.faces[index]
-		if err := validateParsedFontFace(fi, obfuscate); err != nil {
-			return false, nil, err
-		}
-		if fi.hasOS2 && fi.rights&4 != 0 {
-			restricted = append(restricted, index)
+		if err := validateParsedFontFace(info.faces[index]); err != nil {
+			return false, err
 		}
 	}
-	return info.isCFF, restricted, nil
+	return info.isCFF, nil
 }
 
 // extractCollectionFaceFromParsed 从已解析fontFace或TTC原始字节提取指定索引的独立单面SFNT并移除失效DSIG表
@@ -913,12 +821,10 @@ func packageNameSlot(pattern string, ctx context.Context) (int, error) {
 	return slot, nil
 }
 
-// validateCreatedFontsCollect 校验页面资源图中所有被引用字体面的封装、度量及嵌入许可，onErr非nil时按节点非短路收集诊断
+// validateCreatedFontsCollect 校验页面资源图中所有被引用字体面的封装与度量合法性，onErr非nil时按节点非短路收集诊断
 // 入参: cache 本次快照的字体缓存, graph 完整页面资源图, format 文档方言, ctx 取消Context, onErr 非短路错误收集回调，nil时遇错即返回
-// 返回: []string 需要Restricted Font关系的字体部件, error 字体、嵌入规则或取消错误
-func validateCreatedFontsCollect(cache *fontCache, graph *resourceGraph, format Format, ctx context.Context, onErr func(part, element, attr string, err error) error) ([]string, error) {
-	var restricted []string
-	seen := make(map[string]bool)
+// 返回: error 字体格式或取消错误
+func validateCreatedFontsCollect(cache *fontCache, graph *resourceGraph, format Format, ctx context.Context, onErr func(part, element, attr string, err error) error) error {
 	parser := newSceneParser(format, graph)
 	parser.shareSolid = true
 	remaining := cache.pkg.limits.MaxXMLNodes
@@ -937,49 +843,49 @@ func validateCreatedFontsCollect(cache *fontCache, graph *resourceGraph, format 
 			continue
 		}
 		if err := checkContext(ctx); err != nil {
-			return nil, err
+			return err
 		}
 		nodePart := graph.partOf(node)
 		text, _ := node.attribute("FontUri")
 		uri, index, present, err := ParseFontURI(strings.Trim(text, " \t\r\n"))
 		if err != nil {
 			if stop, retErr := report(nodePart, "Glyphs", "FontUri", err); stop {
-				return nil, retErr
+				return retErr
 			}
 			continue
 		}
 		part, err := resolvePart(nodePart, uri)
 		if err != nil {
 			if stop, retErr := report(nodePart, "Glyphs", "FontUri", err); stop {
-				return nil, retErr
+				return retErr
 			}
 			continue
 		}
 		source, err := cache.load(&Glyphs{FontPart: part, CollectionIndex: index, HasCollectionIndex: present})
 		if err != nil {
 			if stop, retErr := report(part, "Glyphs", "FontUri", err); stop {
-				return nil, retErr
+				return retErr
 			}
 			continue
 		}
 		key := fontCacheKey{strings.ToLower(part), index}
 		if err := cache.validateCreated(key, source.face); err != nil {
 			if stop, retErr := report(part, "Glyphs", "FontUri", &PartError{Part: part, Err: err}); stop {
-				return nil, retErr
+				return retErr
 			}
 			continue
 		}
 		glyphs, err := parser.glyphValue(node, ElementProperties{Part: nodePart, Opacity: 1})
 		if err != nil {
 			if stop, retErr := report(nodePart, "Glyphs", "FontUri", err); stop {
-				return nil, retErr
+				return retErr
 			}
 			continue
 		}
 		run, err := resolveGlyphRunWithStep(glyphs, source.metrics, source.glyphIndex, source.glyphYMax, remaining, func() error { return checkContext(ctx) })
 		if err != nil {
 			if stop, retErr := report(nodePart, "Glyphs", "Indices", &PartError{Part: nodePart, Element: "Glyphs", Err: err}); stop {
-				return nil, retErr
+				return retErr
 			}
 			continue
 		}
@@ -991,97 +897,20 @@ func validateCreatedFontsCollect(cache *fontCache, graph *resourceGraph, format 
 			}
 			for _, glyph := range run.glyphs {
 				if err := checkContext(ctx); err != nil {
-					return nil, err
+					return err
 				}
 				if !checkedGlyphs[key][glyph.gid] {
 					checkedGlyphs[key][glyph.gid] = true
 					if _, err := source.glyphOutline(glyph.gid); err != nil {
 						if stop, retErr := report(part, "Glyphs", "Indices", &PartError{Part: part, Err: err}); stop {
-							return nil, retErr
+							return retErr
 						}
 					}
 				}
 			}
 		}
-		if source.metrics.os2 == nil {
-			if stop, retErr := report(part, "Glyphs", "FontUri", &PartError{Part: part, Err: fmt.Errorf("%w: producer font needs OS/2", ErrInvalid)}); stop {
-				return nil, retErr
-			}
-			continue
-		}
-		rights, err := fontEmbeddingRights(source.metrics.os2)
-		if err != nil {
-			if stop, retErr := report(part, "Glyphs", "FontUri", &PartError{Part: part, Err: err}); stop {
-				return nil, retErr
-			}
-			continue
-		}
-		if rights&2 != 0 {
-			if stop, retErr := report(part, "Glyphs", "FontUri", &PartError{Part: part, Err: fmt.Errorf("%w: font prohibits embedding", ErrInvalid)}); stop {
-				return nil, retErr
-			}
-			continue
-		}
-		if rights&0x30c != 0 {
-			media, err := cache.pkg.contentType(part)
-			if err != nil {
-				if stop, retErr := report(part, "Glyphs", "FontUri", &PartError{Part: part, Err: err}); stop {
-					return nil, retErr
-				}
-				continue
-			}
-			if !strings.EqualFold(media, "application/vnd.ms-package.obfuscated-opentype") {
-				if stop, retErr := report(part, "Glyphs", "FontUri", &PartError{Part: part, Err: fmt.Errorf("%w: font requires obfuscation", ErrInvalid)}); stop {
-					return nil, retErr
-				}
-				continue
-			}
-		}
-		if rights&0x200 != 0 {
-			if fontFaceHasVectorOutline(source.face) {
-				if stop, retErr := report(part, "Glyphs", "FontUri", &PartError{Part: part, Err: fmt.Errorf("%w: bitmap-only embedding contains outlines", ErrInvalid)}); stop {
-					return nil, retErr
-				}
-				continue
-			}
-			bitmap, err := parseFontBitmapsWithWork(source.face, uint32(source.metrics.numGlyphs), func(amount uint64) error {
-				if err := checkContext(ctx); err != nil {
-					return err
-				}
-				if remaining < 0 || amount > uint64(remaining) {
-					return fmt.Errorf("%w: bitmap font work budget", ErrLimit)
-				}
-				remaining -= int(amount)
-				return nil
-			})
-			if err != nil {
-				if stop, retErr := report(part, "Glyphs", "FontUri", &PartError{Part: part, Err: err}); stop {
-					return nil, retErr
-				}
-				continue
-			}
-			hasBitmap := false
-			if bitmap != nil {
-				for strikeIndex := range bitmap.strikes {
-					if len(bitmap.strikes[strikeIndex].entries) != 0 {
-						hasBitmap = true
-						break
-					}
-				}
-			}
-			if !hasBitmap {
-				if stop, retErr := report(part, "Glyphs", "FontUri", &PartError{Part: part, Err: fmt.Errorf("%w: bitmap-only font has no embedded bitmap", ErrInvalid)}); stop {
-					return nil, retErr
-				}
-				continue
-			}
-		}
-		if rights&4 != 0 && !seen[key.part] {
-			seen[key.part] = true
-			restricted = append(restricted, part)
-		}
 	}
-	return restricted, nil
+	return nil
 }
 
 // validateCreatedContextColorsCollect 检查颜色分量与ICC输入是否匹配，跳过已损坏ICC并支持非短路收集诊断
@@ -2040,16 +1869,16 @@ func (p *Package) AddPageTo(ctx context.Context, docIndex int, page *Page) (int,
 	return p.addPageLocked(ctx, docIndex, page)
 }
 
-// AddFont 校验字体嵌入许可后按唯一GUID路径混淆存入包中，禁止嵌入的字体返回ErrRestricted
+// AddFont 校验字体格式后按唯一GUID路径混淆存入包中
 // 入参: data 原始OpenType或TrueType字体字节
-// 返回: string 混淆字体的包根URI, error 字体格式、许可、名称或资源错误
+// 返回: string 混淆字体的包根URI, error 字体格式、名称或资源错误
 func (p *Package) AddFont(data []byte) (string, error) {
 	return p.AddFontWithOptions(context.Background(), data, nil)
 }
 
-// AddFontWithOptions 按指定选项校验许可、可选单面提取、去重与混淆嵌入字体，整份TTC/OTC集合返回带#index的FontUri
+// AddFontWithOptions 按指定选项校验格式、可选单面提取、去重与混淆嵌入字体，整份TTC/OTC集合返回带#index的FontUri
 // 入参: ctx 取消Context，nil采用Background, data 原始OpenType/TrueType或TTC/OTC字体字节, options 嵌入选项，nil默认混淆
-// 返回: string 字体部件URI，保留集合封装时附加#index片段, error 字体格式、许可、索引、取消或资源错误
+// 返回: string 字体部件URI，保留集合封装时附加#index片段, error 字体格式、索引、取消或资源错误
 func (p *Package) AddFontWithOptions(ctx context.Context, data []byte, options *AddFontOptions) (string, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -2077,10 +1906,11 @@ func (p *Package) AddFontWithOptions(ctx context.Context, data []byte, options *
 		return "", err
 	}
 	isCollection := info.isCollection
-	isCFF, _, err := validateParsedFontInfo(info, obfuscate, collectionIndex, extractFace)
+	isCFF, err := validateParsedFontInfo(info, collectionIndex, extractFace)
 	if err != nil {
 		return "", err
 	}
+	ownedData := false
 	if isCollection && extractFace {
 		var targetFace *fontFace
 		if collectionIndex < len(faces) {
@@ -2091,6 +1921,7 @@ func (p *Package) AddFontWithOptions(ctx context.Context, data []byte, options *
 			return "", extractErr
 		}
 		data = extracted
+		ownedData = true
 		isCollection = false
 		isCFF = faceCFF
 	}
@@ -2114,15 +1945,19 @@ func (p *Package) AddFontWithOptions(ctx context.Context, data []byte, options *
 	}
 	payload := data
 	if obfuscate {
-		payload, err = ObfuscateFont(part, data)
-		if err != nil {
-			return "", err
+		if ownedData {
+			if err := xorFontHeaderInPlace(part, payload); err != nil {
+				return "", err
+			}
+		} else {
+			payload, err = ObfuscateFont(part, data)
+			if err != nil {
+				return "", err
+			}
+			ownedData = true
 		}
 	}
-	if err := p.editable(part); err != nil {
-		return "", err
-	}
-	if err := p.storePart(part, media, payload, false); err != nil {
+	if err := p.storePartBytes(part, media, payload, false, !ownedData); err != nil {
 		return "", err
 	}
 	p.commitName(pattern, part)
@@ -2163,7 +1998,7 @@ func (p *Package) AddImageWithOptions(ctx context.Context, data []byte, options 
 
 // AddGoImage 将Go标准图像按指定格式、质量、分辨率与ICC配置编码并嵌入包中，支持内容去重
 // 入参: ctx 取消Context，nil采用Background, img 标准Go图像, options 编码与去重选项，nil自动选择格式
-// 返回: string 图像部件的包根URI, error 编码、许可、预算或取消错误
+// 返回: string 图像部件的包根URI, error 编码、预算或取消错误
 func (p *Package) AddGoImage(ctx context.Context, img image.Image, options *ImageEncodeOptions) (string, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -2319,9 +2154,6 @@ func (p *Package) AddResourceDictionary(ctx context.Context, dict *ResourceDicti
 	}
 	data := bytes.Clone(buf.Bytes())
 	releaseEncodeBuffer(buf)
-	if err := p.editable(part); err != nil {
-		return "", err
-	}
 	if err := p.storePart(part, resourceDictionaryContentType, data, false); err != nil {
 		return "", err
 	}
@@ -2343,9 +2175,6 @@ func (p *Package) SetPart(part, media string, data []byte) error {
 	}
 	if p.managed(canonical) || opcRelationshipName(canonical) {
 		return fmt.Errorf("%w: managed package part", ErrInvalid)
-	}
-	if err := p.editable(canonical); err != nil {
-		return err
 	}
 	if err := p.store(canonical, media, data); err != nil {
 		return err
@@ -2514,7 +2343,7 @@ func (p *Page) AddCanvas() *Canvas {
 
 // addDocumentLocked 在调用方持有包写锁时新增固定文档
 // 入参: part 文档部件URI，空值自动分配
-// 返回: int 新文档序号, error 名称冲突、编辑许可或资源错误
+// 返回: int 新文档序号, error 名称冲突或资源错误
 func (p *Package) addDocumentLocked(part string) (int, error) {
 	pattern := ""
 	if part == "" {
@@ -2530,9 +2359,6 @@ func (p *Package) addDocumentLocked(part string) (int, error) {
 		return 0, err
 	}
 	if err := p.available(canonical); err != nil {
-		return 0, err
-	}
-	if err := p.editable(canonical, p.sequence); err != nil {
 		return 0, err
 	}
 	if len(p.names) >= p.limits.MaxPartCount-1 {
@@ -2556,9 +2382,6 @@ func (p *Package) addPageLocked(ctx context.Context, docIndex int, page *Page) (
 	if docIndex < 0 || docIndex >= len(p.documents) || page == nil {
 		return 0, fmt.Errorf("%w: document index or page", ErrInvalid)
 	}
-	if err := p.editable(p.documents[docIndex].Part); err != nil {
-		return 0, err
-	}
 	if p.pageCount >= p.limits.MaxPageCount {
 		return 0, fmt.Errorf("%w: page count", ErrLimit)
 	}
@@ -2579,9 +2402,6 @@ func (p *Package) addPageLocked(ctx context.Context, docIndex int, page *Page) (
 		return 0, err
 	}
 	if err := p.available(part); err != nil {
-		return 0, err
-	}
-	if err := p.editable(part); err != nil {
 		return 0, err
 	}
 	value.Part = part
@@ -2624,21 +2444,14 @@ func (p *Package) indexPartHashLocked(key string, part packagePart) {
 		p.partHashes[digest] = append(p.partHashes[digest], key)
 	}
 	if strings.EqualFold(part.media, "application/vnd.ms-package.obfuscated-opentype") {
-		if len(part.data) >= 32 {
-			if xorKey, err := FontObfuscationKey(part.name); err == nil {
-				var prefix [32]byte
-				copy(prefix[:], part.data[:32])
-				for i := range 32 {
-					prefix[i] ^= xorKey[i%len(xorKey)]
-				}
-				h := sha256.New()
-				_, _ = h.Write(prefix[:])
-				_, _ = h.Write(part.data[32:])
-				var plainDigest [32]byte
-				h.Sum(plainDigest[:0])
-				if !slices.Contains(p.fontHashes[plainDigest], key) {
-					p.fontHashes[plainDigest] = append(p.fontHashes[plainDigest], key)
-				}
+		if prefix, err := xorFontHeaderPrefix(part.name, part.data); err == nil {
+			h := sha256.New()
+			_, _ = h.Write(prefix[:])
+			_, _ = h.Write(part.data[32:])
+			var plainDigest [32]byte
+			h.Sum(plainDigest[:0])
+			if !slices.Contains(p.fontHashes[plainDigest], key) {
+				p.fontHashes[plainDigest] = append(p.fontHashes[plainDigest], key)
 			}
 		}
 		return
@@ -2671,17 +2484,9 @@ func (p *Package) findDuplicateFontLocked(raw []byte, media string, obfuscated b
 		}
 		candidate := part.data
 		if obfuscated {
-			if len(candidate) < 32 {
-				continue
-			}
-			xorKey, err := FontObfuscationKey(part.name)
+			prefix, err := xorFontHeaderPrefix(part.name, candidate)
 			if err != nil {
 				continue
-			}
-			var prefix [32]byte
-			copy(prefix[:], candidate[:32])
-			for i := range 32 {
-				prefix[i] ^= xorKey[i%len(xorKey)]
 			}
 			if !bytes.Equal(prefix[:], raw[:32]) || !bytes.Equal(candidate[32:], raw[32:]) {
 				continue
@@ -2715,7 +2520,7 @@ func (p *Package) findDuplicatePartLocked(media string, data []byte) (string, bo
 
 // storeDeduplicatedResourceLocked 在持有写锁时按可选字节去重复用已有部件或分配路径原子存储
 // 入参: ctx 已规范化取消Context, pattern 路径模板, media 内容类型, data 资源字节, deduplicate 是否启用内容去重
-// 返回: string 资源部件URI, error 名称、预算、许可或取消错误
+// 返回: string 资源部件URI, error 名称、预算或取消错误
 func (p *Package) storeDeduplicatedResourceLocked(ctx context.Context, pattern, media string, data []byte, deduplicate bool) (string, error) {
 	if deduplicate {
 		if existing, found := p.findDuplicatePartLocked(media, data); found {
@@ -2727,13 +2532,10 @@ func (p *Package) storeDeduplicatedResourceLocked(ctx context.Context, pattern, 
 
 // storeAllocatedResourceLocked 在持有写锁时按模板分配资源部件路径并原子存储
 // 入参: ctx 取消Context, pattern 含唯一%d占位符的部件路径模板, media 内容类型, data 部件字节
-// 返回: string 分配后的部件URI, error 分配、许可或预算错误
+// 返回: string 分配后的部件URI, error 分配或预算错误
 func (p *Package) storeAllocatedResourceLocked(ctx context.Context, pattern, media string, data []byte) (string, error) {
 	part, err := p.newName(pattern, ctx)
 	if err != nil {
-		return "", err
-	}
-	if err := p.editable(part); err != nil {
 		return "", err
 	}
 	if err := p.storePart(part, media, data, false); err != nil {
@@ -2911,6 +2713,13 @@ func (p *Package) store(part, media string, data []byte) error {
 // 入参: part 已规范化部件名, media 内容类型, data 部件内容, checkName 是否检查新部件名称冲突
 // 返回: error 类型、冲突或预算错误
 func (p *Package) storePart(part, media string, data []byte, checkName bool) error {
+	return p.storePartBytes(part, media, data, checkName, true)
+}
+
+// storePartBytes 校验媒体类型与预算后提交部件字节，clone为false时直接接管已独立分配的切片避免二次拷贝
+// 入参: part 已规范化部件名, media 内容类型, data 部件内容, checkName 是否检查新部件名称冲突, clone 是否克隆切片
+// 返回: error 类型、冲突或预算错误
+func (p *Package) storePartBytes(part, media string, data []byte, checkName, clone bool) error {
 	if err := validatePackageMediaForFormat(p.format, media); err != nil {
 		return err
 	}
@@ -2933,7 +2742,11 @@ func (p *Package) storePart(part, media string, data []byte, checkName bool) err
 	if int64(len(data)) > p.limits.MaxPackageBytes-size {
 		return fmt.Errorf("%w: package byte budget", ErrLimit)
 	}
-	stored := packagePart{name: part, media: media, data: bytes.Clone(data)}
+	storedData := data
+	if clone {
+		storedData = bytes.Clone(data)
+	}
+	stored := packagePart{name: part, media: media, data: storedData}
 	p.parts[key] = stored
 	if !exists {
 		p.registerName(part)
@@ -3912,7 +3725,6 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 		return nil, nil, err
 	}
 	fonts := fontCache{pkg: pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: p.limits.MaxPackageBytes, maxFaces: p.limits.MaxPartCount}
-	restricted := make(map[string][]Relationship)
 	checkedResources := make(map[string]bool)
 	profileChannels := make(map[string]uint32)
 	var failedProfiles map[string]bool
@@ -3922,7 +3734,6 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 	ns := formatNamespace(p.format)
 	loadDict := func(part string) (*xmlElement, error) { return r.readResourceDictionaryLoader(part, nil, ctx) }
 	for _, document := range r.documents {
-		docKey := strings.ToLower(document.Part)
 		for _, page := range document.Pages {
 			if err := checkContext(ctx); err != nil {
 				return nil, nil, err
@@ -3993,27 +3804,17 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 				return nil, nil, err
 			}
 			if collect || p.changedResourcesWithDeps(page.Part, dependencies) {
-				parts, err := validateCreatedFontsCollect(&fonts, graph, p.format, ctx, onErr)
-				if err != nil {
+				if err := validateCreatedFontsCollect(&fonts, graph, p.format, ctx, onErr); err != nil {
 					return nil, nil, err
 				}
 				if err := p.validateCreatedResourcesCollect(pkg, graph, dependencies, checkedResources, profileChannels, failedProfiles, ctx, onErr); err != nil {
 					return nil, nil, err
 				}
-				for _, part := range parts {
-					duplicate := false
-					for _, relation := range restricted[docKey] {
-						duplicate = duplicate || strings.EqualFold(relation.Target, part)
-					}
-					if !duplicate {
-						restricted[docKey] = append(restricted[docKey], Relationship{Type: ns + "/restricted-font", Target: part, TargetMode: TargetModeInternal})
-					}
-				}
 			}
 		}
 	}
 	for _, document := range r.documents {
-		if err := report(createdRelationshipPart(document.Part), "Relationships", "", p.composeRelationships(pkg, document.Part, restricted[strings.ToLower(document.Part)], ctx)); err != nil {
+		if err := report(createdRelationshipPart(document.Part), "Relationships", "", p.composeRelationships(pkg, document.Part, nil, ctx)); err != nil {
 			return nil, nil, err
 		}
 	}

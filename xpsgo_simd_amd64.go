@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -109,6 +109,30 @@ func linearGradientSpanMaskSRGBAVX2(dst *renderColor, mask *byte, lo, diff *[4]f
 //
 //go:noescape
 func downsample8x8RowAVX2(out, pixels *renderColor, stride, width int)
+
+// sourceOverRowOpacitySRGBAVX2 使用AVX2内核执行sRGB空间带不透明度调制的无掩模预乘源叠行合成
+// 入参: dst 目标像素首地址, src 源像素首地址, opacity 不透明度, count 像素数量
+//
+//go:noescape
+func sourceOverRowOpacitySRGBAVX2(dst, src *renderColor, opacity float64, count int)
+
+// sourceOverRowOpacityMaskSRGBAVX2 使用AVX2内核执行sRGB空间带不透明度调制与二值掩模的预乘源叠行合成
+// 入参: dst 目标像素首地址, src 源像素首地址, mask 二值裁剪掩模首地址, opacity 不透明度, count 像素数量
+//
+//go:noescape
+func sourceOverRowOpacityMaskSRGBAVX2(dst, src *renderColor, mask *byte, opacity float64, count int)
+
+// radialGradientRootsRowAVX2 使用AVX2四通道向量内核批量求径向渐变扫描行二次方程根与奇异状态
+// 入参: outT 根值输出首地址, outState 状态输出首地址, p 扫描行参数指针, count 像素数量
+//
+//go:noescape
+func radialGradientRootsRowAVX2(outT *float64, outState *uint8, p *radialRowParams, count int)
+
+// bilinearNRGBARowSRGBAVX2 使用AVX2内核对轴对齐NRGBA单行有效列批量执行双线性插值
+// 入参: dst 输出颜色首地址, row0 上源行首地址, row1 下源行首地址, srcX 源横坐标首地址, lut 八位到单位浮点查找表首地址, validMask 需采样列位图, dx 源图像宽度, ty 纵向权重, wy0 上行权重, wy1 下行权重
+//
+//go:noescape
+func bilinearNRGBARowSRGBAVX2(dst *renderColor, row0, row1 *byte, srcX *float64, lut *float64, validMask uint32, dx int, ty, wy0, wy1 float64)
 
 // fillRenderColor 将预乘双精度颜色填充至目标行缓冲，优先分发至AVX2内核
 // 入参: dst 目标像素切片, c 填充颜色
@@ -296,4 +320,69 @@ func downsample8x8Row(out []renderColor, pixels []renderColor, stride, width int
 		return
 	}
 	downsample8x8RowScalar(out, pixels, stride, width)
+}
+
+// sourceOverRowOpacitySRGB 执行sRGB空间带不透明度调制的无掩模预乘源叠行合成，优先分发至AVX2内核
+// 入参: dst 目标像素行, src 源像素行, opacity 单位区间内的不透明度
+func sourceOverRowOpacitySRGB(dst, src []renderColor, opacity float64) {
+	n := len(dst)
+	if n == 0 || opacity == 0 {
+		return
+	}
+	_ = src[n-1]
+	if simdHasAVX2 {
+		sourceOverRowOpacitySRGBAVX2(&dst[0], &src[0], opacity, n)
+		return
+	}
+	sourceOverRowOpacitySRGBScalar(dst, src, opacity)
+}
+
+// sourceOverRowOpacityMaskSRGB 执行sRGB空间带不透明度调制与二值掩模的预乘源叠行合成，优先分发至AVX2内核
+// 入参: dst 目标像素行, src 源像素行, mask 二值裁剪掩模行, opacity 单位区间内的不透明度
+func sourceOverRowOpacityMaskSRGB(dst, src []renderColor, mask []byte, opacity float64) {
+	n := len(dst)
+	if n == 0 || opacity == 0 {
+		return
+	}
+	_ = src[n-1]
+	_ = mask[n-1]
+	if simdHasAVX2 {
+		sourceOverRowOpacityMaskSRGBAVX2(&dst[0], &src[0], &mask[0], opacity, n)
+		return
+	}
+	sourceOverRowOpacityMaskSRGBScalar(dst, src, mask, opacity)
+}
+
+// radialGradientRootsRow 批量计算径向渐变扫描行各像素的二次方程最小非负根与奇异状态，优先分发至AVX2内核
+// 入参: outT 根值输出缓冲, outState 状态输出缓冲, p 扫描行步进与椭圆参数, count 像素数量
+func radialGradientRootsRow(outT []float64, outState []uint8, p *radialRowParams, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = outT[count-1]
+	_ = outState[count-1]
+	if simdHasAVX2 {
+		radialGradientRootsRowAVX2(&outT[0], &outState[0], p, count)
+		return
+	}
+	radialGradientRootsRowScalar(outT, outState, p, count)
+}
+
+// bilinearNRGBARowSRGB 对轴对齐NRGBA图像单行有效列批量执行双线性插值，优先分发至AVX2内核
+// 入参: dst 输出颜色缓冲, row0 上源行NRGBA字节, row1 下源行NRGBA字节, srcX 各列源横坐标, validMask 需采样列位图, dx 源图像宽度, ty 纵向插值权重, wy0 上行权重, wy1 下行权重
+func bilinearNRGBARowSRGB(dst []renderColor, row0, row1 []byte, srcX []float64, validMask uint32, dx int, ty, wy0, wy1 float64) {
+	if validMask == 0 || dx <= 0 {
+		return
+	}
+	if simdHasAVX2 && len(row0) >= dx*4 && len(row1) >= dx*4 {
+		maxCol := 31
+		for (validMask>>uint(maxCol))&1 == 0 {
+			maxCol--
+		}
+		_ = dst[maxCol]
+		_ = srcX[maxCol]
+		bilinearNRGBARowSRGBAVX2(&dst[0], &row0[0], &row1[0], &srcX[0], &imageByteToUnit[0], validMask, dx, ty, wy0, wy1)
+		return
+	}
+	bilinearNRGBARowSRGBScalar(dst, row0, row1, srcX, validMask, dx, ty, wy0, wy1)
 }

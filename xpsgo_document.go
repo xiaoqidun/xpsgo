@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -5191,7 +5191,7 @@ func (p *CoreProperties) MarshalXML(encoder *xml.Encoder, start xml.StartElement
 
 // SetCoreProperties 编码并写入包级OPC核心属性，复用已有或分配/docProps/core.xml并保留其他根关系
 // 入参: props 核心属性数据，nil字段表示省略
-// 返回: error 属性校验、编辑许可、关系或预算错误，失败时不改变包
+// 返回: error 属性校验、关系或预算错误，失败时不改变包
 func (p *Package) SetCoreProperties(props CoreProperties) error {
 	if err := p.lock(); err != nil {
 		return err
@@ -5242,9 +5242,6 @@ func (p *Package) SetCoreProperties(props CoreProperties) error {
 	}
 	retained = append(retained, Relationship{ID: id, Type: opcCoreRel, Target: part, TargetMode: TargetModeInternal})
 	q := p.signingCopy()
-	if err := q.editable(part); err != nil {
-		return err
-	}
 	if err := q.store(part, opcCoreType, data); err != nil {
 		return err
 	}

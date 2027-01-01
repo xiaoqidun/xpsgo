@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -3753,9 +3753,9 @@ func (s ImageColorSpace) String() string {
 
 // RecompressImages 重压缩包内PNG、JPEG、TIFF与JPEG XR标准图像资源并仅提交体积更小的候选，不改变部件URI和页面引用
 // 无损模式执行同格式最佳无损重压缩并保留像素、物理分辨率与安全元数据；有损模式按Quality与MaxDPI降采样并按透明通道编码为JPEG或紧凑PNG，媒体类型变更时同步更新内容类型覆盖声明
-// 未支持的特殊特性或受保护资源原样保留并记入结果，保留原包签名且不自动重签
+// 未支持的特殊特性原样保留并记入结果，保留原包签名且不自动重签
 // 入参: ctx 取消Context，nil采用Background, options 优化参数，nil采用包上限与无损模式
-// 返回: []ResourceOptimization 按部件名排列的图像结果，失败为nil, error 结构、扫描、许可或取消错误
+// 返回: []ResourceOptimization 按部件名排列的图像结果，失败为nil, error 结构、扫描或取消错误
 func (p *Package) RecompressImages(ctx context.Context, options *OptimizationOptions) ([]ResourceOptimization, error) {
 	ctx = normalizeContext(ctx)
 	if err := p.lock(); err != nil {
@@ -3815,11 +3815,6 @@ func (p *Package) RecompressImages(ctx context.Context, options *OptimizationOpt
 			continue
 		}
 		entry := ResourceOptimization{Part: part.name, OriginalBytes: int64(len(part.data)), Bytes: int64(len(part.data))}
-		if err := p.editable(part.name); err != nil {
-			entry.Err = err
-			result = append(result, entry)
-			continue
-		}
 		if err := budget.part(key, len(part.data)); err != nil {
 			return nil, err
 		}

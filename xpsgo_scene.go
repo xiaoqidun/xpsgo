@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -6737,13 +6737,27 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 	} else if parentClip != nil {
 		clip = parentClip
 	}
+	if node.mask == nil && r.options.space == renderSRGB && source.pixelMode && target.pixelMode && source.rowShift == target.rowShift {
+		return r.compositePixelMode(source, target, subBounds, clip, node.opacity)
+	}
 	sourceLazyZero := false
 	if source.lazy && source.dirtyRows == 0 {
 		if source.uniform.a == 0 {
 			return nil
 		}
-		if node.mask == nil && node.opacity == 1 && r.options.space == renderSRGB && clip == nil {
-			return target.fillRectSolid(subBounds, source.uniform)
+		if node.mask == nil && r.options.space == renderSRGB && clip == nil {
+			if node.opacity == 0 {
+				return nil
+			}
+			fg := source.uniform
+			if node.opacity < 1 {
+				sa := fg.a * node.opacity
+				if sa == 0 {
+					return nil
+				}
+				fg = renderColor{fg.r * node.opacity, fg.g * node.opacity, fg.b * node.opacity, sa}
+			}
+			return target.fillRectSolid(subBounds, fg)
 		}
 		source.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
 		target.materializeRows(subBounds.Min.Y, subBounds.Max.Y)
@@ -6771,7 +6785,10 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 	dstStride := target.bounds.Dx()
 	dstColOff := subBounds.Min.X - target.bounds.Min.X
 	scale := float64(samples)
-	if node.mask == nil && node.opacity == 1 && r.options.space == renderSRGB {
+	if node.mask == nil && r.options.space == renderSRGB {
+		if node.opacity == 0 {
+			return nil
+		}
 		for y := subBounds.Min.Y; y < subBounds.Max.Y; y++ {
 			if sourceLazyZero && source.dirtyRows&(uint32(1)<<(uint(y-source.bounds.Min.Y)>>source.rowShift)) == 0 {
 				continue
@@ -6791,10 +6808,16 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 			tOff := (y-target.bounds.Min.Y)*dstStride + dstColOff
 			srcRow := source.pixels[sOff : sOff+width]
 			dstRow := target.pixels[tOff : tOff+width]
-			if clipRow != nil {
-				sourceOverRowMaskSRGB(dstRow, srcRow, clipRow)
+			if node.opacity == 1 {
+				if clipRow != nil {
+					sourceOverRowMaskSRGB(dstRow, srcRow, clipRow)
+				} else {
+					sourceOverRowSRGB(dstRow, srcRow)
+				}
+			} else if clipRow != nil {
+				sourceOverRowOpacityMaskSRGB(dstRow, srcRow, clipRow, node.opacity)
 			} else {
-				sourceOverRowSRGB(dstRow, srcRow)
+				sourceOverRowOpacitySRGB(dstRow, srcRow, node.opacity)
 			}
 		}
 		return nil
@@ -6858,6 +6881,190 @@ func (r *sceneRenderer) composite(node *sceneNode, source, target *renderSurface
 				return err
 			}
 			dstRow[col] = c
+		}
+	}
+	return nil
+}
+
+// compositePixelMode 在sRGB空间无画刷掩模隔离层合成时保留源与目标表面的pixelMode，均匀粗像素免64x展开且仅局部展开边界像素
+// 入参: source 源隔离表面, target 目标背景表面, subBounds 子像素合成范围, clip 可选二值裁剪掩模, opacity 隔离层不透明度
+// 返回: error 合成错误
+func (r *sceneRenderer) compositePixelMode(source, target *renderSurface, subBounds image.Rectangle, clip *image.Alpha, opacity float64) error {
+	if opacity == 0 {
+		return nil
+	}
+	if source.dirtyRows == 0 {
+		if source.uniform.a == 0 {
+			return nil
+		}
+		fg := source.uniform
+		if opacity < 1 {
+			sa := fg.a * opacity
+			if sa == 0 {
+				return nil
+			}
+			fg = renderColor{fg.r * opacity, fg.g * opacity, fg.b * opacity, sa}
+		}
+		if clip == nil {
+			return target.fillRectSolid(subBounds, fg)
+		}
+		samples := 1 << target.rowShift
+		shift := target.rowShift
+		var fgPack uint32
+		fgIsU8 := false
+		if target.compactU8 {
+			fgPack, fgIsU8 = exactU8RenderColor(fg)
+		}
+		cy0 := (subBounds.Min.Y - target.bounds.Min.Y) >> shift
+		cy1 := ((subBounds.Max.Y - 1 - target.bounds.Min.Y) >> shift) + 1
+		cx0 := (subBounds.Min.X - target.bounds.Min.X) >> shift
+		cx1 := ((subBounds.Max.X - 1 - target.bounds.Min.X) >> shift) + 1
+		for cy := cy0; cy < cy1; cy++ {
+			gy0 := target.bounds.Min.Y + (cy << shift)
+			for cx := cx0; cx < cx1; cx++ {
+				gx0 := target.bounds.Min.X + (cx << shift)
+				bm := maskCellBitMask(clip, gx0, gy0, subBounds, samples)
+				if bm == 0 {
+					continue
+				}
+				if err := target.paintCellBitMask(cx, cy, bm, fg, fgIsU8, fgPack); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	samples := 1 << target.rowShift
+	shift := target.rowShift
+	var fullCellMask uint64
+	if samples == 8 {
+		fullCellMask = ^uint64(0)
+	} else {
+		fullCellMask = (uint64(1) << uint(samples*samples)) - 1
+	}
+	cy0 := (subBounds.Min.Y - target.bounds.Min.Y) >> shift
+	cy1 := ((subBounds.Max.Y - 1 - target.bounds.Min.Y) >> shift) + 1
+	cx0 := (subBounds.Min.X - target.bounds.Min.X) >> shift
+	cx1 := ((subBounds.Max.X - 1 - target.bounds.Min.X) >> shift) + 1
+	colCount := cx1 - cx0
+	if colCount <= 0 || cy0 >= cy1 {
+		return nil
+	}
+	srcUniformZero := source.uniform.a == 0
+	srcStride := source.bounds.Dx()
+	dstStride := target.bounds.Dx()
+	rowDeltaY := target.coarseMinY - source.coarseMinY
+	colDeltaX := target.coarseMinX - source.coarseMinX
+	for cy := cy0; cy < cy1; cy++ {
+		sy := cy + rowDeltaY
+		srcRowDirty := source.dirtyRows&(uint32(1)<<uint(sy)) != 0
+		if !srcRowDirty && srcUniformZero {
+			continue
+		}
+		gy0 := target.bounds.Min.Y + (cy << shift)
+		var rectYMask uint8
+		if clip == nil {
+			rectYMask = rectAxisMask(max(subBounds.Min.Y, gy0)-gy0, min(subBounds.Max.Y, gy0+samples)-gy0)
+		}
+		var srcSubMask uint32
+		if srcRowDirty {
+			srcSubMask = source.subMask[sy]
+		}
+		var needSubCols uint32
+		for col := range colCount {
+			cx := cx0 + col
+			gx0 := target.bounds.Min.X + (cx << shift)
+			var bm uint64
+			if clip != nil {
+				bm = maskCellBitMask(clip, gx0, gy0, subBounds, samples)
+			} else {
+				bm = axisProductBitMask(rectAxisMask(max(subBounds.Min.X, gx0)-gx0, min(subBounds.Max.X, gx0+samples)-gx0), rectYMask, samples)
+			}
+			if bm == 0 {
+				continue
+			}
+			sx := cx + colDeltaX
+			if srcSubMask&(uint32(1)<<uint(sx)) != 0 {
+				needSubCols |= uint32(1) << uint(col)
+				continue
+			}
+			sc := source.uniform
+			if srcRowDirty {
+				sc = source.coarse[sy*source.coarseW+sx]
+			}
+			if sc.a == 0 {
+				continue
+			}
+			fg := sc
+			if opacity < 1 {
+				sa := sc.a * opacity
+				if sa == 0 {
+					continue
+				}
+				fg = renderColor{sc.r * opacity, sc.g * opacity, sc.b * opacity, sa}
+			}
+			var fgPack uint32
+			fgIsU8 := false
+			if target.compactU8 && bm != fullCellMask {
+				fgPack, fgIsU8 = exactU8RenderColor(fg)
+			}
+			if err := target.paintCellBitMask(cx, cy, bm, fg, fgIsU8, fgPack); err != nil {
+				return err
+			}
+		}
+		if needSubCols == 0 {
+			continue
+		}
+		if source.compactU8 {
+			source.promoteToFloat64()
+		}
+		if target.compactU8 {
+			target.promoteToFloat64()
+		}
+		target.ensureCoarseRow(cy)
+		expCols := needSubCols
+		for expCols != 0 {
+			col := bits.TrailingZeros32(expCols)
+			expCols &= expCols - 1
+			cx := cx0 + col
+			if target.subMask[cy]&(uint32(1)<<uint(cx)) == 0 {
+				target.expandCellF64(cx, cy)
+			}
+		}
+		syStart := max(subBounds.Min.Y, gy0)
+		syEnd := min(subBounds.Max.Y, gy0+samples)
+		for needSubCols != 0 {
+			cStart := bits.TrailingZeros32(needSubCols)
+			shifted := needSubCols >> uint(cStart)
+			cRun := bits.TrailingZeros32(^shifted)
+			needSubCols &^= uint32((uint64(1)<<uint(cRun) - 1) << uint(cStart))
+			subX0 := max(subBounds.Min.X, target.bounds.Min.X+((cx0+cStart)<<shift))
+			subX1 := min(subBounds.Max.X, target.bounds.Min.X+((cx0+cStart+cRun)<<shift))
+			spanW := subX1 - subX0
+			if spanW <= 0 {
+				continue
+			}
+			srcXOff := subX0 - source.bounds.Min.X
+			dstXOff := subX0 - target.bounds.Min.X
+			for y := syStart; y < syEnd; y++ {
+				sOff := (y-source.bounds.Min.Y)*srcStride + srcXOff
+				tOff := (y-target.bounds.Min.Y)*dstStride + dstXOff
+				srcRow := source.pixels[sOff : sOff+spanW]
+				dstRow := target.pixels[tOff : tOff+spanW]
+				if clip != nil {
+					cOff := (y-clip.Rect.Min.Y)*clip.Stride + (subX0 - clip.Rect.Min.X)
+					clipRow := clip.Pix[cOff : cOff+spanW]
+					if opacity == 1 {
+						sourceOverRowMaskSRGB(dstRow, srcRow, clipRow)
+					} else {
+						sourceOverRowOpacityMaskSRGB(dstRow, srcRow, clipRow, opacity)
+					}
+				} else if opacity == 1 {
+					sourceOverRowSRGB(dstRow, srcRow)
+				} else {
+					sourceOverRowOpacitySRGB(dstRow, srcRow, opacity)
+				}
+			}
 		}
 	}
 	return nil

@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -35,6 +35,30 @@ GLOBL simdF64Inv64ARM<>(SB), RODATA|NOPTR, $16
 DATA simdF64ExpMaskARM<>+0(SB)/8, $0x7ff0000000000000
 DATA simdF64ExpMaskARM<>+8(SB)/8, $0x7ff0000000000000
 GLOBL simdF64ExpMaskARM<>(SB), RODATA|NOPTR, $16
+
+DATA simdF64HalfARM<>+0(SB)/8, $0x3fe0000000000000
+DATA simdF64HalfARM<>+8(SB)/8, $0x3fe0000000000000
+GLOBL simdF64HalfARM<>(SB), RODATA|NOPTR, $16
+
+DATA simdF64AbsMaskARM<>+0(SB)/8, $0x7fffffffffffffff
+DATA simdF64AbsMaskARM<>+8(SB)/8, $0x7fffffffffffffff
+GLOBL simdF64AbsMaskARM<>(SB), RODATA|NOPTR, $16
+
+DATA simdF64Eps1e12ARM<>+0(SB)/8, $0x3d719799812dea11
+DATA simdF64Eps1e12ARM<>+8(SB)/8, $0x3d719799812dea11
+GLOBL simdF64Eps1e12ARM<>(SB), RODATA|NOPTR, $16
+
+DATA simdF64MinCARM<>+0(SB)/8, $0x16687e92154ef7ac
+DATA simdF64MinCARM<>+8(SB)/8, $0x16687e92154ef7ac
+GLOBL simdF64MinCARM<>(SB), RODATA|NOPTR, $16
+
+DATA simdF64TwoARM<>+0(SB)/8, $0x4000000000000000
+DATA simdF64TwoARM<>+8(SB)/8, $0x4000000000000000
+GLOBL simdF64TwoARM<>(SB), RODATA|NOPTR, $16
+
+DATA simdF64Step01ARM<>+0(SB)/8, $0x0000000000000000
+DATA simdF64Step01ARM<>+8(SB)/8, $0x3ff0000000000000
+GLOBL simdF64Step01ARM<>(SB), RODATA|NOPTR, $16
 
 TEXT ·fillRenderColorNEON(SB), NOSPLIT, $0-24
 	MOVD dst+0(FP), R0
@@ -1228,4 +1252,569 @@ lgm_arm_gen_next1:
 	SUB $1, R3
 	CBNZ R3, lgm_arm_gen_loop1
 lgm_arm_done:
+	RET
+
+TEXT ·sourceOverRowOpacitySRGBNEON(SB), NOSPLIT, $0-32
+	MOVD dst+0(FP), R0
+	MOVD src+8(FP), R1
+	MOVD opacity+16(FP), R3
+	MOVD count+24(FP), R2
+	CMP $0, R2
+	BLE soo_arm_done
+	LSL $1, R3, R4
+	CBZ R4, soo_arm_done
+	FMOVD R3, F10
+	VMOV R3, V3.D[0]
+	VMOV R3, V3.D[1]
+	MOVD $0x3ff0000000000000, R9
+	FMOVD R9, F8
+soo_arm_loop:
+	MOVD 24(R1), R4
+	LSL $1, R4, R5
+	CBZ R5, soo_arm_next
+	FMOVD R4, F9
+	FMULD F10, F9, F9
+	FMOVD F9, R4
+	LSL $1, R4, R5
+	CBZ R5, soo_arm_next
+	VLD1 (R1), [V0.D2, V1.D2]
+	VFMUL V3.D2, V0.D2, V0.D2
+	VFMUL V3.D2, V1.D2, V1.D2
+	CMP R9, R4
+	BEQ soo_arm_copy
+	FSUBD F9, F8, F9
+	FMOVD F9, R6
+	VMOV R6, V2.D[0]
+	VMOV R6, V2.D[1]
+	VLD1 (R0), [V4.D2, V5.D2]
+	VFMUL V2.D2, V4.D2, V4.D2
+	VFMUL V2.D2, V5.D2, V5.D2
+	VFADD V4.D2, V0.D2, V0.D2
+	VFADD V5.D2, V1.D2, V1.D2
+soo_arm_copy:
+	VST1 [V0.D2, V1.D2], (R0)
+soo_arm_next:
+	ADD $32, R1
+	ADD $32, R0
+	SUB $1, R2
+	CBNZ R2, soo_arm_loop
+soo_arm_done:
+	RET
+
+TEXT ·sourceOverRowOpacityMaskSRGBNEON(SB), NOSPLIT, $0-40
+	MOVD dst+0(FP), R0
+	MOVD src+8(FP), R1
+	MOVD mask+16(FP), R10
+	MOVD opacity+24(FP), R3
+	MOVD count+32(FP), R2
+	CMP $0, R2
+	BLE soom_arm_done
+	LSL $1, R3, R4
+	CBZ R4, soom_arm_done
+	FMOVD R3, F10
+	VMOV R3, V3.D[0]
+	VMOV R3, V3.D[1]
+	MOVD $0x3ff0000000000000, R9
+	FMOVD R9, F8
+soom_arm_loop8:
+	CMP $8, R2
+	BLT soom_arm_tail
+	MOVD (R10), R4
+	CBZ R4, soom_arm_skip8
+	MOVD $0, R7
+	MOVD R0, R11
+	MOVD R1, R12
+soom_arm_part:
+	MOVBU (R10)(R7), R4
+	CBZ R4, soom_arm_part_next
+	MOVD 24(R12), R4
+	LSL $1, R4, R5
+	CBZ R5, soom_arm_part_next
+	FMOVD R4, F9
+	FMULD F10, F9, F9
+	FMOVD F9, R4
+	LSL $1, R4, R5
+	CBZ R5, soom_arm_part_next
+	VLD1 (R12), [V0.D2, V1.D2]
+	VFMUL V3.D2, V0.D2, V0.D2
+	VFMUL V3.D2, V1.D2, V1.D2
+	CMP R9, R4
+	BEQ soom_arm_part_copy
+	FSUBD F9, F8, F9
+	FMOVD F9, R6
+	VMOV R6, V2.D[0]
+	VMOV R6, V2.D[1]
+	VLD1 (R11), [V4.D2, V5.D2]
+	VFMUL V2.D2, V4.D2, V4.D2
+	VFMUL V2.D2, V5.D2, V5.D2
+	VFADD V4.D2, V0.D2, V0.D2
+	VFADD V5.D2, V1.D2, V1.D2
+soom_arm_part_copy:
+	VST1 [V0.D2, V1.D2], (R11)
+soom_arm_part_next:
+	ADD $32, R11
+	ADD $32, R12
+	ADD $1, R7
+	CMP $8, R7
+	BLT soom_arm_part
+soom_arm_skip8:
+	ADD $8, R10
+	ADD $256, R1
+	ADD $256, R0
+	SUB $8, R2
+	B soom_arm_loop8
+soom_arm_tail:
+	CBZ R2, soom_arm_done
+soom_arm_loop1:
+	MOVBU.P 1(R10), R7
+	CBZ R7, soom_arm_next1
+	MOVD 24(R1), R4
+	LSL $1, R4, R5
+	CBZ R5, soom_arm_next1
+	FMOVD R4, F9
+	FMULD F10, F9, F9
+	FMOVD F9, R4
+	LSL $1, R4, R5
+	CBZ R5, soom_arm_next1
+	VLD1 (R1), [V0.D2, V1.D2]
+	VFMUL V3.D2, V0.D2, V0.D2
+	VFMUL V3.D2, V1.D2, V1.D2
+	CMP R9, R4
+	BEQ soom_arm_copy1
+	FSUBD F9, F8, F9
+	FMOVD F9, R6
+	VMOV R6, V2.D[0]
+	VMOV R6, V2.D[1]
+	VLD1 (R0), [V4.D2, V5.D2]
+	VFMUL V2.D2, V4.D2, V4.D2
+	VFMUL V2.D2, V5.D2, V5.D2
+	VFADD V4.D2, V0.D2, V0.D2
+	VFADD V5.D2, V1.D2, V1.D2
+soom_arm_copy1:
+	VST1 [V0.D2, V1.D2], (R0)
+soom_arm_next1:
+	ADD $32, R1
+	ADD $32, R0
+	SUB $1, R2
+	CBNZ R2, soom_arm_loop1
+soom_arm_done:
+	RET
+
+TEXT ·radialGradientRootsRowNEON(SB), NOSPLIT, $0-32
+	MOVD outT+0(FP), R0
+	MOVD outState+8(FP), R1
+	MOVD p+16(FP), R2
+	MOVD count+24(FP), R3
+	CMP $0, R3
+	BLE rad_arm_done
+	MOVD 0(R2), R4
+	VMOV R4, V16.D[0]
+	VMOV R4, V16.D[1]
+	MOVD 8(R2), R4
+	VMOV R4, V17.D[0]
+	VMOV R4, V17.D[1]
+	MOVD 16(R2), R4
+	VMOV R4, V18.D[0]
+	VMOV R4, V18.D[1]
+	MOVD 24(R2), R4
+	VMOV R4, V19.D[0]
+	VMOV R4, V19.D[1]
+	MOVD 32(R2), R4
+	VMOV R4, V20.D[0]
+	VMOV R4, V20.D[1]
+	MOVD 40(R2), R4
+	VMOV R4, V21.D[0]
+	VMOV R4, V21.D[1]
+	MOVD 48(R2), R4
+	VMOV R4, V22.D[0]
+	VMOV R4, V22.D[1]
+	FMOVD R4, F23
+	FNEGD F23, F24
+	FMOVD ZR, F25
+	MOVD $0, R11
+	FCMPD F25, F23
+	BLE rad_arm_a_le0
+	MOVD $1, R11
+rad_arm_a_le0:
+	MOVD $simdF64Step01ARM<>(SB), R4
+	VLD1 (R4), [V26.D2]
+	MOVD $simdF64TwoARM<>(SB), R4
+	VLD1 (R4), [V27.D2]
+	MOVD $simdF64ExpMaskARM<>(SB), R4
+	VLD1 (R4), [V28.D2]
+	MOVD $simdF64AbsMaskARM<>(SB), R4
+	VLD1 (R4), [V29.D2]
+	MOVD $simdF64Eps1e12ARM<>(SB), R4
+	VLD1 (R4), [V30.D2]
+	MOVD $simdF64MinCARM<>(SB), R4
+	FMOVD (R4), F31
+	MOVD $0x7ff0000000000000, R12
+rad_arm_loop2:
+	CMP $2, R3
+	BLT rad_arm_tail
+	VFMUL V18.D2, V26.D2, V0.D2
+	VFADD V16.D2, V0.D2, V0.D2
+	VFMUL V19.D2, V26.D2, V1.D2
+	VFADD V17.D2, V1.D2, V1.D2
+	VFMUL V20.D2, V0.D2, V2.D2
+	VFMUL V21.D2, V1.D2, V3.D2
+	VFADD V3.D2, V2.D2, V2.D2
+	VFMUL V0.D2, V0.D2, V3.D2
+	VFMUL V1.D2, V1.D2, V4.D2
+	VFADD V4.D2, V3.D2, V3.D2
+	VFMUL V2.D2, V2.D2, V4.D2
+	VFMUL V22.D2, V3.D2, V5.D2
+	VFSUB V5.D2, V4.D2, V6.D2
+	VAND V28.B16, V2.B16, V7.B16
+	VCMEQ V28.D2, V7.D2, V7.D2
+	VAND V28.B16, V3.B16, V8.B16
+	VCMEQ V28.D2, V8.D2, V8.D2
+	VORR V8.B16, V7.B16, V7.B16
+	VAND V28.B16, V6.B16, V8.B16
+	VCMEQ V28.D2, V8.D2, V8.D2
+	VORR V8.B16, V7.B16, V7.B16
+	VAND V29.B16, V6.B16, V8.B16
+	VAND V29.B16, V5.B16, V9.B16
+	VFADD V9.D2, V4.D2, V9.D2
+	VFMUL V30.D2, V9.D2, V9.D2
+	VMOV V7.D[0], R5
+	CBNZ R5, rad_arm_l0_s2
+	VMOV V3.D[0], R6
+	FMOVD R6, F10
+	FCMPD F31, F10
+	BLT rad_arm_l0_s2
+	VMOV V8.D[0], R6
+	FMOVD R6, F11
+	VMOV V9.D[0], R6
+	FMOVD R6, F12
+	FCMPD F12, F11
+	BLE rad_arm_l0_s2
+	VMOV V6.D[0], R6
+	FMOVD R6, F11
+	FCMPD F25, F11
+	BLT rad_arm_l0_s0
+	VMOV V2.D[0], R6
+	FMOVD R6, F12
+	CBZ R11, rad_arm_l0_root
+	FCMPD F25, F12
+	BLE rad_arm_l0_s0
+rad_arm_l0_root:
+	FSQRTD F11, F13
+	FCMPD F25, F12
+	BLT rad_arm_l0_negb
+	FADDD F13, F12, F14
+	FDIVD F14, F10, F15
+	B rad_arm_l0_chk
+rad_arm_l0_negb:
+	FSUBD F12, F13, F14
+	FDIVD F24, F14, F15
+rad_arm_l0_chk:
+	FMOVD F15, R6
+	AND R12, R6, R7
+	CMP R12, R7
+	BEQ rad_arm_l0_s2
+	FMOVD F15, 0(R0)
+	MOVD $1, R7
+	MOVB R7, 0(R1)
+	B rad_arm_l1
+rad_arm_l0_s2:
+	MOVD $2, R7
+	MOVB R7, 0(R1)
+	B rad_arm_l1
+rad_arm_l0_s0:
+	MOVB ZR, 0(R1)
+rad_arm_l1:
+	VMOV V7.D[1], R5
+	CBNZ R5, rad_arm_l1_s2
+	VMOV V3.D[1], R6
+	FMOVD R6, F10
+	FCMPD F31, F10
+	BLT rad_arm_l1_s2
+	VMOV V8.D[1], R6
+	FMOVD R6, F11
+	VMOV V9.D[1], R6
+	FMOVD R6, F12
+	FCMPD F12, F11
+	BLE rad_arm_l1_s2
+	VMOV V6.D[1], R6
+	FMOVD R6, F11
+	FCMPD F25, F11
+	BLT rad_arm_l1_s0
+	VMOV V2.D[1], R6
+	FMOVD R6, F12
+	CBZ R11, rad_arm_l1_root
+	FCMPD F25, F12
+	BLE rad_arm_l1_s0
+rad_arm_l1_root:
+	FSQRTD F11, F13
+	FCMPD F25, F12
+	BLT rad_arm_l1_negb
+	FADDD F13, F12, F14
+	FDIVD F14, F10, F15
+	B rad_arm_l1_chk
+rad_arm_l1_negb:
+	FSUBD F12, F13, F14
+	FDIVD F24, F14, F15
+rad_arm_l1_chk:
+	FMOVD F15, R6
+	AND R12, R6, R7
+	CMP R12, R7
+	BEQ rad_arm_l1_s2
+	FMOVD F15, 8(R0)
+	MOVD $1, R7
+	MOVB R7, 1(R1)
+	B rad_arm_next2
+rad_arm_l1_s2:
+	MOVD $2, R7
+	MOVB R7, 1(R1)
+	B rad_arm_next2
+rad_arm_l1_s0:
+	MOVB ZR, 1(R1)
+rad_arm_next2:
+	VFADD V27.D2, V26.D2, V26.D2
+	ADD $16, R0
+	ADD $2, R1
+	SUB $2, R3
+	B rad_arm_loop2
+rad_arm_tail:
+	CBZ R3, rad_arm_done
+	VFMUL V18.D2, V26.D2, V0.D2
+	VFADD V16.D2, V0.D2, V0.D2
+	VFMUL V19.D2, V26.D2, V1.D2
+	VFADD V17.D2, V1.D2, V1.D2
+	VFMUL V20.D2, V0.D2, V2.D2
+	VFMUL V21.D2, V1.D2, V3.D2
+	VFADD V3.D2, V2.D2, V2.D2
+	VFMUL V0.D2, V0.D2, V3.D2
+	VFMUL V1.D2, V1.D2, V4.D2
+	VFADD V4.D2, V3.D2, V3.D2
+	VFMUL V2.D2, V2.D2, V4.D2
+	VFMUL V22.D2, V3.D2, V5.D2
+	VFSUB V5.D2, V4.D2, V6.D2
+	VAND V28.B16, V2.B16, V7.B16
+	VCMEQ V28.D2, V7.D2, V7.D2
+	VAND V28.B16, V3.B16, V8.B16
+	VCMEQ V28.D2, V8.D2, V8.D2
+	VORR V8.B16, V7.B16, V7.B16
+	VAND V28.B16, V6.B16, V8.B16
+	VCMEQ V28.D2, V8.D2, V8.D2
+	VORR V8.B16, V7.B16, V7.B16
+	VAND V29.B16, V6.B16, V8.B16
+	VAND V29.B16, V5.B16, V9.B16
+	VFADD V9.D2, V4.D2, V9.D2
+	VFMUL V30.D2, V9.D2, V9.D2
+	VMOV V7.D[0], R5
+	CBNZ R5, rad_arm_t_s2
+	VMOV V3.D[0], R6
+	FMOVD R6, F10
+	FCMPD F31, F10
+	BLT rad_arm_t_s2
+	VMOV V8.D[0], R6
+	FMOVD R6, F11
+	VMOV V9.D[0], R6
+	FMOVD R6, F12
+	FCMPD F12, F11
+	BLE rad_arm_t_s2
+	VMOV V6.D[0], R6
+	FMOVD R6, F11
+	FCMPD F25, F11
+	BLT rad_arm_t_s0
+	VMOV V2.D[0], R6
+	FMOVD R6, F12
+	CBZ R11, rad_arm_t_root
+	FCMPD F25, F12
+	BLE rad_arm_t_s0
+rad_arm_t_root:
+	FSQRTD F11, F13
+	FCMPD F25, F12
+	BLT rad_arm_t_negb
+	FADDD F13, F12, F14
+	FDIVD F14, F10, F15
+	B rad_arm_t_chk
+rad_arm_t_negb:
+	FSUBD F12, F13, F14
+	FDIVD F24, F14, F15
+rad_arm_t_chk:
+	FMOVD F15, R6
+	AND R12, R6, R7
+	CMP R12, R7
+	BEQ rad_arm_t_s2
+	FMOVD F15, 0(R0)
+	MOVD $1, R7
+	MOVB R7, 0(R1)
+	RET
+rad_arm_t_s2:
+	MOVD $2, R7
+	MOVB R7, 0(R1)
+	RET
+rad_arm_t_s0:
+	MOVB ZR, 0(R1)
+rad_arm_done:
+	RET
+
+#define DECODE_NRGBA_NEON(ROW, IDX, VLO, VHI, VAV, LBL_DONE) \
+	ADD IDX<<2, ROW, R14; \
+	MOVWU (R14), R12; \
+	LSR $24, R12, R13; \
+	VEOR VLO.B16, VLO.B16, VLO.B16; \
+	VEOR VHI.B16, VHI.B16, VHI.B16; \
+	CBZ R13, LBL_DONE; \
+	AND $0xFF, R12, R14; \
+	MOVD (R4)(R14<<3), R15; \
+	VMOV R15, VLO.D[0]; \
+	LSR $8, R12, R12; \
+	AND $0xFF, R12, R14; \
+	MOVD (R4)(R14<<3), R15; \
+	VMOV R15, VLO.D[1]; \
+	LSR $8, R12, R12; \
+	AND $0xFF, R12, R14; \
+	MOVD (R4)(R14<<3), R15; \
+	VMOV R15, VHI.D[0]; \
+	VMOV R19, VHI.D[1]; \
+	CMP $255, R13; \
+	BEQ LBL_DONE; \
+	MOVD (R4)(R13<<3), R15; \
+	VMOV R15, VAV.D[0]; \
+	VMOV R15, VAV.D[1]; \
+	VFMUL VAV.D2, VLO.D2, VLO.D2; \
+	VFMUL VAV.D2, VHI.D2, VHI.D2; \
+LBL_DONE:
+
+TEXT ·bilinearNRGBARowSRGBNEON(SB), NOSPLIT, $0-80
+	MOVD dst+0(FP), R0
+	MOVD row0+8(FP), R1
+	MOVD row1+16(FP), R2
+	MOVD srcX+24(FP), R3
+	MOVD lut+32(FP), R4
+	MOVWU validMask+40(FP), R5
+	MOVD dx+48(FP), R6
+	CBZ R5, bn_arm_done
+	SUB $1, R6
+	CMP $0, R6
+	BLT bn_arm_done
+	MOVD $0x3ff0000000000000, R19
+	FMOVD R19, F20
+	FMOVD ZR, F21
+	MOVD $simdF64HalfARM<>(SB), R7
+	FMOVD (R7), F22
+	SCVTFD R6, F23
+	FMOVD ty+56(FP), F24
+	MOVD ty+56(FP), R16
+	LSL $1, R16, R16
+	FMOVD wy0+64(FP), F25
+	FMOVD wy1+72(FP), F26
+	MOVD wy0+64(FP), R7
+	VMOV R7, V27.D[0]
+	VMOV R7, V27.D[1]
+	MOVD ty+56(FP), R7
+	VMOV R7, V28.D[0]
+	VMOV R7, V28.D[1]
+bn_arm_loop:
+	RBITW R5, R7
+	CLZW R7, R7
+	SUB $1, R5, R8
+	AND R8, R5
+	FMOVD (R3)(R7<<3), F16
+	FSUBD F22, F16, F16
+	FCMPD F21, F16
+	BGE bn_arm_chk_max
+	FMOVD ZR, F16
+	B bn_arm_floor
+bn_arm_chk_max:
+	FCMPD F23, F16
+	BLE bn_arm_floor
+	FMOVD F23, F16
+bn_arm_floor:
+	FRINTMD F16, F17
+	FCVTZSD F17, R9
+	FSUBD F17, F16, F18
+	FMOVD F18, R12
+	LSL $1, R12, R12
+	CBNZ R12, bn_arm_tx_nz
+	CBNZ R16, bn_arm_tx0_tynz
+	DECODE_NRGBA_NEON(R1, R9, V0, V1, V8, bn_arm_d00_exact)
+	B bn_arm_clamp_store
+bn_arm_tx0_tynz:
+	DECODE_NRGBA_NEON(R1, R9, V0, V1, V8, bn_arm_d00_tx0)
+	DECODE_NRGBA_NEON(R2, R9, V2, V3, V8, bn_arm_d01_tx0)
+	VFMUL V27.D2, V0.D2, V0.D2
+	VFMUL V27.D2, V1.D2, V1.D2
+	VFMUL V28.D2, V2.D2, V2.D2
+	VFMUL V28.D2, V3.D2, V3.D2
+	VFADD V2.D2, V0.D2, V0.D2
+	VFADD V3.D2, V1.D2, V1.D2
+	B bn_arm_clamp_store
+bn_arm_tx_nz:
+	ADD $1, R9, R10
+	CMP R6, R10
+	CSEL LT, R10, R6, R10
+	FSUBD F18, F20, F19
+	CBNZ R16, bn_arm_full
+	DECODE_NRGBA_NEON(R1, R9, V0, V1, V8, bn_arm_d00_ty0)
+	DECODE_NRGBA_NEON(R1, R10, V2, V3, V8, bn_arm_d10_ty0)
+	FMOVD F19, R12
+	VMOV R12, V8.D[0]
+	VMOV R12, V8.D[1]
+	FMOVD F18, R12
+	VMOV R12, V9.D[0]
+	VMOV R12, V9.D[1]
+	VFMUL V8.D2, V0.D2, V0.D2
+	VFMUL V8.D2, V1.D2, V1.D2
+	VFMUL V9.D2, V2.D2, V2.D2
+	VFMUL V9.D2, V3.D2, V3.D2
+	VFADD V2.D2, V0.D2, V0.D2
+	VFADD V3.D2, V1.D2, V1.D2
+	B bn_arm_clamp_store
+bn_arm_full:
+	DECODE_NRGBA_NEON(R1, R9, V0, V1, V8, bn_arm_d00_full)
+	DECODE_NRGBA_NEON(R1, R10, V2, V3, V8, bn_arm_d10_full)
+	DECODE_NRGBA_NEON(R2, R9, V4, V5, V8, bn_arm_d01_full)
+	DECODE_NRGBA_NEON(R2, R10, V6, V7, V8, bn_arm_d11_full)
+	FMULD F25, F19, F29
+	FMOVD F29, R12
+	VMOV R12, V8.D[0]
+	VMOV R12, V8.D[1]
+	VFMUL V8.D2, V0.D2, V0.D2
+	VFMUL V8.D2, V1.D2, V1.D2
+	FMULD F25, F18, F29
+	FMOVD F29, R12
+	VMOV R12, V8.D[0]
+	VMOV R12, V8.D[1]
+	VFMUL V8.D2, V2.D2, V2.D2
+	VFMUL V8.D2, V3.D2, V3.D2
+	VFADD V2.D2, V0.D2, V0.D2
+	VFADD V3.D2, V1.D2, V1.D2
+	FMULD F26, F19, F29
+	FMOVD F29, R12
+	VMOV R12, V8.D[0]
+	VMOV R12, V8.D[1]
+	VFMUL V8.D2, V4.D2, V4.D2
+	VFMUL V8.D2, V5.D2, V5.D2
+	VFADD V4.D2, V0.D2, V0.D2
+	VFADD V5.D2, V1.D2, V1.D2
+	FMULD F26, F18, F29
+	FMOVD F29, R12
+	VMOV R12, V8.D[0]
+	VMOV R12, V8.D[1]
+	VFMUL V8.D2, V6.D2, V6.D2
+	VFMUL V8.D2, V7.D2, V7.D2
+	VFADD V6.D2, V0.D2, V0.D2
+	VFADD V7.D2, V1.D2, V1.D2
+bn_arm_clamp_store:
+	VMOV V1.D[1], R12
+	FMOVD R12, F29
+	FCMPD F21, F29
+	BGE bn_arm_chk_a1
+	MOVD ZR, R12
+	VMOV R12, V1.D[1]
+	B bn_arm_store
+bn_arm_chk_a1:
+	FCMPD F20, F29
+	BLE bn_arm_store
+	VMOV R19, V1.D[1]
+bn_arm_store:
+	ADD R7<<5, R0, R14
+	VST1 [V0.D2, V1.D2], (R14)
+	CBNZ R5, bn_arm_loop
+bn_arm_done:
 	RET

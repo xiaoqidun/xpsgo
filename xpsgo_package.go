@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -35,6 +35,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/xiaoqidun/gfxgo"
@@ -161,10 +162,11 @@ type packageMetaCache struct {
 	resNoReq   map[reqResValidatedKey]bool
 }
 
-// memoryPieceReader 基于已单次读入内存的ZIP压缩载荷执行流式解压与尾部尺寸CRC校验
+// memoryPieceReader 基于内存或底层ReaderAt区间流执行ZIP流式解压与尾部尺寸CRC校验
 type memoryPieceReader struct {
 	file       *zip.File
 	raw        bytes.Reader
+	src        io.Reader
 	flate      *gfxgo.FlateReader
 	crc        uint32
 	readBytes  uint64
@@ -189,6 +191,7 @@ type packageZIPLocalSlot struct {
 	state       uint32
 	rec         packageZIPLocal
 	boundary    int64
+	fileIdx     int32
 	cdOffset64  bool
 	cdSizeZIP64 bool
 }
@@ -208,6 +211,7 @@ type packageReader struct {
 	input       io.ReaderAt
 	rawData     []byte
 	files       []*zip.File
+	fileRecs    []int32
 	comment     string
 	parts       map[string]packagePartEntry
 	memory      bool
@@ -230,9 +234,10 @@ type packageReader struct {
 
 // opcPiece 保存交错部件的分片编号及结束标记
 type opcPiece struct {
-	file  *zip.File
-	index int
-	last  bool
+	file   *zip.File
+	recIdx int32
+	index  int
+	last   bool
 }
 
 // packageReadError 保留底层读取故障，避免上层将封装错误归为内容验证结论
@@ -257,6 +262,7 @@ type packageZIPLayout struct {
 	end     int64
 	footer  int64
 	count   uint64
+	comment string
 }
 
 // packageZIPLocal 保存中央目录指定的本地记录范围，供重叠及描述符校验使用
@@ -404,24 +410,19 @@ func newPackageReaderCore(ctx context.Context, r io.ReaderAt, rawData []byte, si
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	zipInput, zipSize := r, size
-	if layout.base != 0 {
-		zipInput, zipSize = io.NewSectionReader(r, layout.base, size-layout.base), size-layout.base
-	}
-	z, err := zip.NewReader(zipInput, zipSize)
-	if err != nil {
-		return nil, fmt.Errorf("%w: ZIP: %w", ErrInvalid, err)
-	}
-	z.RegisterDecompressor(zip.Deflate, openPooledFlateReader)
-	if len(z.File) > limits.MaxPartCount {
+	if layout.count > uint64(limits.MaxPartCount) {
 		return nil, fmt.Errorf("%w: ZIP has more than %d entries", ErrLimit, limits.MaxPartCount)
+	}
+	files, slots, err := parsePackageZIPCentralWithRaw(ctx, r, rawData, layout)
+	if err != nil {
+		return nil, err
 	}
 	p := &packageReader{
 		input:      r,
 		rawData:    rawData,
-		files:      z.File,
-		comment:    z.Comment,
-		parts:      make(map[string]packagePartEntry, len(z.File)),
+		files:      files,
+		comment:    layout.comment,
+		parts:      make(map[string]packagePartEntry, len(files)),
 		defaults:   make(map[string]string),
 		overrides:  make(map[string]string),
 		limits:     limits,
@@ -431,9 +432,9 @@ func newPackageReaderCore(ctx context.Context, r io.ReaderAt, rawData []byte, si
 	}
 	var pieces map[string][]opcPiece
 	var pieceNames map[string]string
-	seen := make(map[string]bool, len(z.File))
+	seen := make(map[string]bool, len(files))
 	var total uint64
-	for _, file := range z.File {
+	for fileIdx, file := range files {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
@@ -485,12 +486,12 @@ func newPackageReaderCore(ctx context.Context, r io.ReaderAt, rawData []byte, si
 			if pieceNames[key] == "" {
 				pieceNames[key] = name
 			}
-			pieces[key] = append(pieces[key], opcPiece{file: file, index: index, last: last})
+			pieces[key] = append(pieces[key], opcPiece{file: file, recIdx: int32(fileIdx), index: index, last: last})
 		} else {
 			if _, exists := p.parts[key]; exists {
 				return nil, fmt.Errorf("%w: duplicate part %q", ErrInvalid, name)
 			}
-			p.parts[key] = packagePartEntry{name: name, lower: key, single: file, singleRec: -1}
+			p.parts[key] = packagePartEntry{name: name, lower: key, single: file, singleRec: int32(fileIdx)}
 		}
 	}
 	for name, list := range pieces {
@@ -502,7 +503,8 @@ func newPackageReaderCore(ctx context.Context, r io.ReaderAt, rawData []byte, si
 		}
 		sort.Slice(list, func(i, j int) bool { return list[i].index < list[j].index })
 		var size uint64
-		files := make([]*zip.File, 0, len(list))
+		pieceFiles := make([]*zip.File, 0, len(list))
+		pieceRecs := make([]int32, 0, len(list))
 		for i, piece := range list {
 			if piece.index != i || piece.last != (i == len(list)-1) {
 				return nil, fmt.Errorf("%w: incomplete or duplicate piece sequence for %q", ErrInvalid, name)
@@ -511,9 +513,10 @@ func newPackageReaderCore(ctx context.Context, r io.ReaderAt, rawData []byte, si
 				return nil, fmt.Errorf("%w: assembled part %q exceeds limit", ErrLimit, name)
 			}
 			size += piece.file.UncompressedSize64
-			files = append(files, piece.file)
+			pieceFiles = append(pieceFiles, piece.file)
+			pieceRecs = append(pieceRecs, piece.recIdx)
 		}
-		p.parts[name] = packagePartEntry{name: pieceNames[name], lower: name, singleRec: -1, pieces: files}
+		p.parts[name] = packagePartEntry{name: pieceNames[name], lower: name, singleRec: -1, pieces: pieceFiles, pieceRecs: pieceRecs}
 	}
 	for name := range p.parts {
 		if err := checkContext(ctx); err != nil {
@@ -525,33 +528,23 @@ func newPackageReaderCore(ctx context.Context, r io.ReaderAt, rawData []byte, si
 			}
 		}
 	}
-	zipState, err := indexPackageZIPCentralWithRaw(ctx, r, rawData, layout, z.File)
+	zipState, fileRecs, err := finalizePackageZIPCentralSlots(r, rawData, layout, slots)
 	if err != nil {
 		return nil, err
 	}
-	p.zipLayout, p.zipState = layout, zipState
-	fileToSlot := make(map[*zip.File]int32, len(zipState.slots))
-	for i := range zipState.slots {
-		if zipState.slots[i].rec.file != nil {
-			fileToSlot[zipState.slots[i].rec.file] = int32(i)
-		}
-	}
+	p.zipLayout, p.zipState, p.fileRecs = layout, zipState, fileRecs
 	for key, entry := range p.parts {
-		if entry.single != nil {
-			if idx, ok := fileToSlot[entry.single]; ok {
-				entry.singleRec = idx
-				p.parts[key] = entry
-			}
-		} else if len(entry.pieces) != 0 {
-			recs := make([]int32, len(entry.pieces))
-			for i, f := range entry.pieces {
-				if idx, ok := fileToSlot[f]; ok {
-					recs[i] = idx
+		if entry.single != nil && entry.singleRec >= 0 && int(entry.singleRec) < len(fileRecs) {
+			entry.singleRec = fileRecs[entry.singleRec]
+			p.parts[key] = entry
+		} else if len(entry.pieceRecs) != 0 {
+			for i, idx := range entry.pieceRecs {
+				if idx >= 0 && int(idx) < len(fileRecs) {
+					entry.pieceRecs[i] = fileRecs[idx]
 				} else {
-					recs[i] = -1
+					entry.pieceRecs[i] = -1
 				}
 			}
-			entry.pieceRecs = recs
 			p.parts[key] = entry
 		}
 	}
@@ -685,7 +678,7 @@ func appendZIPPayloadMemoryBounded(key string, file *zip.File, comp []byte, rema
 		return append(dst, comp...), nil
 	}
 	if file.Method != zip.Deflate {
-		return appendPackageZIPFileStreamBounded(key, file, remaining, dst)
+		return nil, &packageReadError{err: fmt.Errorf("%w: open %q: %w", ErrInvalid, file.Name, zip.ErrAlgorithm)}
 	}
 	startLen := len(dst)
 	if len(comp) > 0 && file.UncompressedSize64 <= packageZIPFlateDirectMaxOut {
@@ -798,16 +791,13 @@ func appendZIPPayloadMemoryBounded(key string, file *zip.File, comp []byte, rema
 	return out, nil
 }
 
-// appendPackageZIPFileStreamBounded 回退标准zip.File.Open分块读取超大或无直读偏移ZIP条目
-// 入参: key 部件小写键, file ZIP条目, remaining 当前剩余允许字节数, dst 目标切片
+// appendPackageZIPFileStreamBounded 分块流式读取超大或无直读偏移ZIP条目
+// 入参: key 部件小写键, file ZIP条目, stream 已打开的解压校验流, remaining 当前剩余允许字节数, dst 目标切片
 // 返回: []byte 追加后的切片, error 限额、读取或关闭错误
-func appendPackageZIPFileStreamBounded(key string, file *zip.File, remaining int64, dst []byte) ([]byte, error) {
+func appendPackageZIPFileStreamBounded(key string, file *zip.File, stream io.ReadCloser, remaining int64, dst []byte) ([]byte, error) {
 	if remaining < 0 {
+		_ = stream.Close()
 		return nil, fmt.Errorf("%w: part %q exceeds byte limit", ErrLimit, key)
-	}
-	stream, err := file.Open()
-	if err != nil {
-		return nil, &packageReadError{err: fmt.Errorf("%w: open %q: %w", ErrInvalid, file.Name, err)}
 	}
 	startLen := len(dst)
 	target := int(min(file.UncompressedSize64, uint64(remaining), packageZIPMaxPrealloc))
@@ -1784,6 +1774,280 @@ func releasePackageZIPWindow(holder *[]byte) {
 	packageZIPWindowPool.Put(holder)
 }
 
+// zipDetectUTF8 判定名称或注释字节是否为合法UTF-8及是否含非ASCII字节，逻辑与Go archive/zip一致
+// 入参: s 原始字节字符串
+// 返回: bool 是否合法UTF-8, bool 是否含需UTF-8标志的非ASCII字符
+func zipDetectUTF8(s string) (bool, bool) {
+	require := false
+	for i := 0; i < len(s); {
+		if s[i] < utf8.RuneSelf {
+			if s[i] < 0x20 || s[i] > 0x7d || s[i] == 0x5c {
+				require = true
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			return false, false
+		}
+		require = true
+		i += size
+	}
+	return true, require
+}
+
+// zipMSDOSTime 将MS-DOS日期时间字解码为UTC时间戳
+// 入参: dosDate MS-DOS日期字, dosTime MS-DOS时间字
+// 返回: time.Time 对应UTC时间
+func zipMSDOSTime(dosDate, dosTime uint16) time.Time {
+	return time.Date(
+		int(dosDate>>9)+1980,
+		time.Month((dosDate>>5)&0x0f),
+		int(dosDate&0x1f),
+		int(dosTime>>11),
+		int((dosTime>>5)&0x3f),
+		int(dosTime&0x1f)*2,
+		0,
+		time.UTC,
+	)
+}
+
+// zipExtraModifiedTime 解析中央目录扩展字段中的Extended Timestamp、Info-ZIP Unix或NTFS修改时间
+// 入参: extra 扩展字段原始字节, base MS-DOS基础时间戳
+// 返回: time.Time 最终生效修改时间
+func zipExtraModifiedTime(extra []byte, base time.Time) time.Time {
+	modified := base
+	for len(extra) >= 4 {
+		tag := binary.LittleEndian.Uint16(extra)
+		size := int(binary.LittleEndian.Uint16(extra[2:]))
+		if size > len(extra)-4 {
+			break
+		}
+		field := extra[4 : 4+size]
+		extra = extra[4+size:]
+		switch tag {
+		case 0x5455:
+			if len(field) >= 5 && field[0]&1 != 0 {
+				modified = time.Unix(int64(int32(binary.LittleEndian.Uint32(field[1:]))), 0).UTC()
+			}
+		case 0x5855:
+			if len(field) >= 8 {
+				modified = time.Unix(int64(int32(binary.LittleEndian.Uint32(field[4:]))), 0).UTC()
+			}
+		case 0x000a:
+			if len(field) >= 4 {
+				sub := field[4:]
+				for len(sub) >= 4 {
+					subTag := binary.LittleEndian.Uint16(sub)
+					subSize := int(binary.LittleEndian.Uint16(sub[2:]))
+					if subSize > len(sub)-4 {
+						break
+					}
+					if subTag == 0x0001 && subSize == 24 {
+						ts := int64(binary.LittleEndian.Uint64(sub[4:])) - 116444736000000000
+						modified = time.Unix(ts/1e7, (ts%1e7)*100).UTC()
+						break
+					}
+					sub = sub[4+subSize:]
+				}
+			}
+		}
+	}
+	return modified
+}
+
+// parsePackageZIPCentralWithRaw 单遍零拷贝解析ZIP中央目录，合并zip.FileHeader元数据构建与物理槽位提取，取代zip.NewReader二次扫描
+// 入参: ctx 取消Context, input 包输入, rawData 可选只读完整ZIP切片, layout 已解析结束记录
+// 返回: []*zip.File 连续Arena分配的条目切片, []packageZIPLocalSlot 未排序物理槽位切片, error 中央目录、ZIP64、多卷、偏移或输入错误
+func parsePackageZIPCentralWithRaw(ctx context.Context, input io.ReaderAt, rawData []byte, layout packageZIPLayout) ([]*zip.File, []packageZIPLocalSlot, error) {
+	win := packageZIPWindowReader{input: input, raw: rawData, end: layout.end}
+	defer win.close()
+	count := int(layout.count)
+	fileArena := make([]zip.File, count)
+	files := make([]*zip.File, count)
+	slots := make([]packageZIPLocalSlot, count)
+	position := layout.central
+	hasLastDOS := false
+	var lastDOSDate, lastDOSTime uint16
+	var lastDOSTimeVal time.Time
+	for idx := range count {
+		if err := checkContext(ctx); err != nil {
+			return nil, nil, err
+		}
+		fixed, err := win.slice(position, 46)
+		if err != nil {
+			return nil, nil, err
+		}
+		if binary.LittleEndian.Uint32(fixed) != packageZIPCentralSignature {
+			return nil, nil, fmt.Errorf("%w: ZIP central record signature", ErrInvalid)
+		}
+		creatorVersion := binary.LittleEndian.Uint16(fixed[4:])
+		readerVersion := binary.LittleEndian.Uint16(fixed[6:])
+		flags := binary.LittleEndian.Uint16(fixed[8:])
+		method := binary.LittleEndian.Uint16(fixed[10:])
+		modTime := binary.LittleEndian.Uint16(fixed[12:])
+		modDate := binary.LittleEndian.Uint16(fixed[14:])
+		crc := binary.LittleEndian.Uint32(fixed[16:])
+		cdComp := binary.LittleEndian.Uint32(fixed[20:])
+		cdUncomp := binary.LittleEndian.Uint32(fixed[24:])
+		nameBytes := int(binary.LittleEndian.Uint16(fixed[28:]))
+		extraBytes := int(binary.LittleEndian.Uint16(fixed[30:]))
+		commentBytes := int(binary.LittleEndian.Uint16(fixed[32:]))
+		disk := uint64(binary.LittleEndian.Uint16(fixed[34:]))
+		extAttrs := binary.LittleEndian.Uint32(fixed[38:])
+		cdOffset := binary.LittleEndian.Uint32(fixed[42:])
+		varLen := nameBytes + extraBytes + commentBytes
+		variable, err := win.slice(position+46, varLen)
+		if err != nil {
+			return nil, nil, err
+		}
+		name := string(variable[:nameBytes])
+		if err := validateZIPMetadata(nameBytes, extraBytes, commentBytes); err != nil {
+			return nil, nil, &PartError{Part: "/" + strings.TrimPrefix(name, "/"), Err: err}
+		}
+		extraRaw := variable[nameBytes : nameBytes+extraBytes]
+		uncomp64, comp64, offset, disk, _, err := packageZIP64Values(extraRaw, uint64(cdUncomp), uint64(cdComp), uint64(cdOffset), disk)
+		if err != nil {
+			return nil, nil, err
+		}
+		if disk != 0 {
+			return nil, nil, fmt.Errorf("%w: multiple ZIP disks", ErrUnsupported)
+		}
+		if offset > uint64(layout.central-layout.base) {
+			return nil, nil, fmt.Errorf("%w: ZIP local header offset", ErrInvalid)
+		}
+		var extraCopy []byte
+		if extraBytes > 0 {
+			if rawData != nil {
+				extraCopy = extraRaw
+			} else {
+				extraCopy = bytes.Clone(extraRaw)
+			}
+		}
+		var comment string
+		if commentBytes > 0 {
+			comment = string(variable[nameBytes+extraBytes:])
+		}
+		if !hasLastDOS || modDate != lastDOSDate || modTime != lastDOSTime {
+			lastDOSDate, lastDOSTime = modDate, modTime
+			lastDOSTimeVal = zipMSDOSTime(modDate, modTime)
+			hasLastDOS = true
+		}
+		modified := lastDOSTimeVal
+		if extraBytes >= 4 {
+			modified = zipExtraModifiedTime(extraRaw, modified)
+		}
+		nonUTF8 := false
+		if flags&0x800 == 0 {
+			v1, r1 := zipDetectUTF8(name)
+			v2, r2 := zipDetectUTF8(comment)
+			if v1 && v2 && (r1 || r2) {
+				nonUTF8 = true
+			}
+		}
+		f := &fileArena[idx]
+		f.FileHeader = zip.FileHeader{
+			Name:               name,
+			Comment:            comment,
+			NonUTF8:            nonUTF8,
+			CreatorVersion:     creatorVersion,
+			ReaderVersion:      readerVersion,
+			Flags:              flags,
+			Method:             method,
+			Modified:           modified,
+			ModifiedTime:       modTime,
+			ModifiedDate:       modDate,
+			CRC32:              crc,
+			CompressedSize:     cdComp,
+			UncompressedSize:   cdUncomp,
+			CompressedSize64:   comp64,
+			UncompressedSize64: uncomp64,
+			Extra:              extraCopy,
+			ExternalAttrs:      extAttrs,
+		}
+		files[idx] = f
+		cdOffset64 := cdOffset == 0xffffffff
+		cdSizeZIP64 := cdUncomp == 0xffffffff || cdComp == 0xffffffff
+		slots[idx] = packageZIPLocalSlot{
+			rec:         packageZIPLocal{file: f, start: layout.base + int64(offset), zip64: cdOffset64, cdSizeZIP64: cdSizeZIP64},
+			fileIdx:     int32(idx),
+			cdOffset64:  cdOffset64,
+			cdSizeZIP64: cdSizeZIP64,
+		}
+		position += 46 + int64(varLen)
+	}
+	if position != layout.end {
+		signature, err := win.slice(position, 6)
+		if err != nil {
+			return nil, nil, err
+		}
+		if binary.LittleEndian.Uint32(signature) != packageZIPDigitalSignature || position+6+int64(binary.LittleEndian.Uint16(signature[4:])) != layout.end {
+			return nil, nil, fmt.Errorf("%w: ZIP central trailing record", ErrInvalid)
+		}
+	}
+	return files, slots, nil
+}
+
+// finalizePackageZIPCentralSlots 校验Store尺寸与ZIP64提取版本、按物理偏移排序并执行防重叠与数据描述符空间静态预检
+// 入参: input 包输入, rawData 可选只读完整ZIP切片, layout 已解析结束记录, slots 中央目录物理槽位切片
+// 返回: *packageZIPLocalState 并发共享按需校验状态, []int32 原始条目序号至物理槽位索引映射, error 尺寸、版本、重叠或截断错误
+func finalizePackageZIPCentralSlots(input io.ReaderAt, rawData []byte, layout packageZIPLayout, slots []packageZIPLocalSlot) (*packageZIPLocalState, []int32, error) {
+	for i := range slots {
+		file := slots[i].rec.file
+		if file.Method == zip.Store && file.CompressedSize64 != file.UncompressedSize64 {
+			return nil, nil, &PartError{Part: "/" + strings.TrimPrefix(file.Name, "/"), Err: fmt.Errorf("%w: stored ZIP item sizes", ErrInvalid)}
+		}
+		if (slots[i].cdOffset64 || slots[i].cdSizeZIP64 || file.CompressedSize64 >= 0xffffffff || file.UncompressedSize64 >= 0xffffffff) && file.ReaderVersion < 45 {
+			return nil, nil, &PartError{Part: "/" + strings.TrimPrefix(file.Name, "/"), Err: fmt.Errorf("%w: ZIP64 extraction version", ErrInvalid)}
+		}
+	}
+	slices.SortFunc(slots, func(a, b packageZIPLocalSlot) int {
+		if a.rec.start < b.rec.start {
+			return -1
+		}
+		if a.rec.start > b.rec.start {
+			return 1
+		}
+		return 0
+	})
+	fileRecs := make([]int32, len(slots))
+	for i := range slots {
+		boundary := layout.central
+		if i+1 < len(slots) {
+			boundary = slots[i+1].rec.start
+		}
+		slots[i].boundary = boundary
+		file := slots[i].rec.file
+		start := slots[i].rec.start
+		if start >= boundary {
+			return nil, nil, &PartError{Part: "/" + strings.TrimPrefix(file.Name, "/"), Err: fmt.Errorf("%w: overlapping ZIP items", ErrInvalid)}
+		}
+		avail := uint64(boundary - start)
+		minHead := uint64(30 + len(file.Name))
+		if minHead > avail || file.CompressedSize64 > avail-minHead {
+			return nil, nil, &PartError{Part: "/" + strings.TrimPrefix(file.Name, "/"), Err: fmt.Errorf("%w: overlapping ZIP items", ErrInvalid)}
+		}
+		if file.Flags&8 != 0 {
+			minDesc := uint64(12)
+			if slots[i].cdSizeZIP64 || file.CompressedSize64 >= 0xffffffff || file.UncompressedSize64 >= 0xffffffff {
+				minDesc = 20
+			}
+			if minDesc > avail-minHead-file.CompressedSize64 {
+				return nil, nil, &PartError{Part: "/" + strings.TrimPrefix(file.Name, "/"), Err: fmt.Errorf("%w: truncated ZIP data descriptor", ErrInvalid)}
+			}
+		}
+		if slots[i].fileIdx >= 0 && int(slots[i].fileIdx) < len(fileRecs) {
+			fileRecs[slots[i].fileIdx] = int32(i)
+		}
+	}
+	state := &packageZIPLocalState{input: input, rawData: rawData, layout: layout, slots: slots}
+	if len(slots) == 0 {
+		state.allDone.Store(true)
+	}
+	return state, fileRecs, nil
+}
+
 // indexPackageZIPCentralWithRaw 仅扫描中央目录并执行物理排序与零IO静态安全预检，将ZIP本地头与描述符校验下沉至首次按需访问
 // 入参: ctx 取消Context, input 包输入, rawData 可选只读完整ZIP切片, layout 已解析结束记录, files 标准库索引
 // 返回: *packageZIPLocalState 并发共享按需校验状态, error 中央目录、ZIP64、版本、重叠或输入错误
@@ -2368,7 +2632,12 @@ func readPackageZIPEndWithRaw(ctx context.Context, input io.ReaderAt, rawData []
 	cdStartDisk := binary.LittleEndian.Uint16(end[6:])
 	diskEntries := binary.LittleEndian.Uint16(end[8:])
 	totalEntries := binary.LittleEndian.Uint16(end[10:])
-	layout := packageZIPLayout{footer: size - length + int64(position), count: uint64(totalEntries)}
+	commentLen := int(binary.LittleEndian.Uint16(end[20:]))
+	var comment string
+	if commentLen > 0 {
+		comment = string(end[22 : 22+commentLen])
+	}
+	layout := packageZIPLayout{footer: size - length + int64(position), count: uint64(totalEntries), comment: comment}
 	directorySize := uint64(binary.LittleEndian.Uint32(end[12:]))
 	directoryOffset := uint64(binary.LittleEndian.Uint32(end[16:]))
 	boundary := layout.footer
@@ -4282,7 +4551,75 @@ func (p *packageReader) loadZIPCompressedPayload(file *zip.File, recIdx int32) (
 	return buf, holder, true, nil
 }
 
-// openZIPPieceReader 按需校验本地头后为流式分片读取构造基于内存或单次ReadAt的解压校验流，超大条目回退标准file.Open
+// fileRec 返回指定原始条目序号对应的物理校验槽位索引，无槽位返回-1
+// 入参: index p.files中的原始条目索引
+// 返回: int32 物理校验槽位索引
+func (p *packageReader) fileRec(index int) int32 {
+	if p == nil || index < 0 || index >= len(p.fileRecs) {
+		return -1
+	}
+	return p.fileRecs[index]
+}
+
+// openZIPRawEntry 按需完成本地头校验并返回ZIP条目的原始未解压载荷流
+// 入参: file ZIP条目, recIdx 物理校验槽位索引
+// 返回: io.Reader 原始压缩载荷读取器, error 校验或打开错误
+func (p *packageReader) openZIPRawEntry(file *zip.File, recIdx int32) (io.Reader, error) {
+	if p == nil || p.zipState == nil || recIdx < 0 {
+		return nil, fmt.Errorf("%w: zip entry state", ErrInvalid)
+	}
+	loc, ok, err := p.zipState.ensureSlot(recIdx)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || loc.data < 0 || loc.end < loc.data || uint64(loc.end-loc.data) != file.CompressedSize64 {
+		return nil, fmt.Errorf("%w: zip entry range", ErrInvalid)
+	}
+	if p.rawData != nil && loc.end <= int64(len(p.rawData)) {
+		return bytes.NewReader(p.rawData[loc.data:loc.end]), nil
+	}
+	if p.input == nil {
+		return nil, fmt.Errorf("%w: zip entry source", ErrInvalid)
+	}
+	return io.NewSectionReader(p.input, loc.data, loc.end-loc.data), nil
+}
+
+// openZIPEntryStream 按需完成本地头校验并返回带尺寸与CRC32校验的ZIP解压流
+// 入参: file ZIP条目, recIdx 物理校验槽位索引
+// 返回: io.ReadCloser 解压校验流, error 校验或打开错误
+func (p *packageReader) openZIPEntryStream(file *zip.File, recIdx int32) (io.ReadCloser, error) {
+	if file.Method != zip.Store && file.Method != zip.Deflate {
+		return nil, zip.ErrAlgorithm
+	}
+	if p == nil || p.zipState == nil || recIdx < 0 {
+		return nil, fmt.Errorf("%w: zip entry state", ErrInvalid)
+	}
+	loc, ok, err := p.zipState.ensureSlot(recIdx)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || loc.data < 0 || loc.end < loc.data || uint64(loc.end-loc.data) != file.CompressedSize64 {
+		return nil, fmt.Errorf("%w: zip entry range", ErrInvalid)
+	}
+	reader := &memoryPieceReader{file: file}
+	if p.rawData != nil && loc.end <= int64(len(p.rawData)) {
+		reader.raw.Reset(p.rawData[loc.data:loc.end])
+		if file.Method == zip.Deflate {
+			reader.flate = gfxgo.AcquireFlateReader(&reader.raw)
+		}
+		return reader, nil
+	}
+	if p.input == nil {
+		return nil, fmt.Errorf("%w: zip entry source", ErrInvalid)
+	}
+	reader.src = io.NewSectionReader(p.input, loc.data, loc.end-loc.data)
+	if file.Method == zip.Deflate {
+		reader.flate = gfxgo.AcquireFlateReader(reader.src)
+	}
+	return reader, nil
+}
+
+// openZIPPieceReader 按需校验本地头后为流式分片读取构造基于内存或单次ReadAt的解压校验流，超大条目回退区间流式解压
 // 入参: file ZIP条目, recIdx 物理校验槽位索引
 // 返回: io.ReadCloser 分片解压流, error 校验、打开或读取错误
 func (p *packageReader) openZIPPieceReader(file *zip.File, recIdx int32) (io.ReadCloser, error) {
@@ -4294,7 +4631,7 @@ func (p *packageReader) openZIPPieceReader(file *zip.File, recIdx int32) (io.Rea
 		return nil, err
 	}
 	if !ok {
-		return file.Open()
+		return p.openZIPEntryStream(file, recIdx)
 	}
 	reader := &memoryPieceReader{file: file, compHolder: holder}
 	reader.raw.Reset(comp)
@@ -4383,7 +4720,11 @@ func (p *packageReader) appendPackageZIPFileBounded(key string, file *zip.File, 
 		}
 		return appendZIPPayloadMemoryBounded(key, file, comp, remaining, dst)
 	}
-	return appendPackageZIPFileStreamBounded(key, file, remaining, dst)
+	stream, err := p.openZIPEntryStream(file, recIdx)
+	if err != nil {
+		return nil, &packageReadError{err: fmt.Errorf("%w: open %q: %w", ErrInvalid, file.Name, err)}
+	}
+	return appendPackageZIPFileStreamBounded(key, file, stream, remaining, dst)
 }
 
 // partSize 返回内存部件或交错ZIP部件的解压尺寸，供读取前预算检查使用
@@ -4986,6 +5327,8 @@ func (m *memoryPieceReader) Read(dst []byte) (int, error) {
 	var err error
 	if m.flate != nil {
 		n, err = m.flate.Read(dst)
+	} else if m.src != nil {
+		n, err = m.src.Read(dst)
 	} else {
 		n, err = m.raw.Read(dst)
 	}

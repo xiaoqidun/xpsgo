@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -14,7 +14,21 @@
 
 package xpsgo
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math"
+)
+
+// radialRowParams 保存径向渐变单条扫描行批量求根所需的只读步进与椭圆参数
+type radialRowParams struct {
+	qx0 float64
+	qy0 float64
+	dqx float64
+	dqy float64
+	dx  float64
+	dy  float64
+	a   float64
+}
 
 // fillRenderColorScalar 使用标量实现将预乘双精度颜色填充至目标行缓冲
 // 入参: dst 目标像素切片, c 填充颜色
@@ -438,5 +452,214 @@ func downsample8x8RowScalar(out []renderColor, pixels []renderColor, stride, wid
 		top := renderColorAdd(renderColorAdd(rs[0], rs[1]), renderColorAdd(rs[2], rs[3]))
 		bot := renderColorAdd(renderColorAdd(rs[4], rs[5]), renderColorAdd(rs[6], rs[7]))
 		out[col] = renderColorScale(renderColorAdd(top, bot), 0.015625)
+	}
+}
+
+// sourceOverRowOpacitySRGBScalar 使用标量实现执行sRGB空间带不透明度调制的无掩模预乘源叠行合成
+// 入参: dst 目标像素行, src 源像素行, opacity 单位区间内的不透明度
+func sourceOverRowOpacitySRGBScalar(dst, src []renderColor, opacity float64) {
+	n := len(dst)
+	if n == 0 || opacity == 0 {
+		return
+	}
+	_ = src[n-1]
+	for i, s := range src[:n] {
+		if s.a == 0 {
+			continue
+		}
+		sa := s.a * opacity
+		if sa == 0 {
+			continue
+		}
+		sr := s.r * opacity
+		sg := s.g * opacity
+		sb := s.b * opacity
+		if sa == 1 {
+			dst[i] = renderColor{sr, sg, sb, 1}
+			continue
+		}
+		rem := 1 - sa
+		d := dst[i]
+		dst[i] = renderColor{sr + float64(d.r*rem), sg + float64(d.g*rem), sb + float64(d.b*rem), sa + float64(d.a*rem)}
+	}
+}
+
+// sourceOverRowOpacityMaskSRGBScalar 使用标量实现执行sRGB空间带不透明度调制与二值掩模的预乘源叠行合成
+// 入参: dst 目标像素行, src 源像素行, mask 二值裁剪掩模行, opacity 单位区间内的不透明度
+func sourceOverRowOpacityMaskSRGBScalar(dst, src []renderColor, mask []byte, opacity float64) {
+	n := len(dst)
+	if n == 0 || opacity == 0 {
+		return
+	}
+	_ = src[n-1]
+	_ = mask[n-1]
+	i := 0
+	for ; i+8 <= n; i += 8 {
+		if binary.LittleEndian.Uint64(mask[i:]) == 0 {
+			continue
+		}
+		for k := range 8 {
+			if mask[i+k] == 0 {
+				continue
+			}
+			s := src[i+k]
+			if s.a == 0 {
+				continue
+			}
+			sa := s.a * opacity
+			if sa == 0 {
+				continue
+			}
+			sr := s.r * opacity
+			sg := s.g * opacity
+			sb := s.b * opacity
+			if sa == 1 {
+				dst[i+k] = renderColor{sr, sg, sb, 1}
+				continue
+			}
+			rem := 1 - sa
+			d := dst[i+k]
+			dst[i+k] = renderColor{sr + float64(d.r*rem), sg + float64(d.g*rem), sb + float64(d.b*rem), sa + float64(d.a*rem)}
+		}
+	}
+	for ; i < n; i++ {
+		if mask[i] == 0 {
+			continue
+		}
+		s := src[i]
+		if s.a == 0 {
+			continue
+		}
+		sa := s.a * opacity
+		if sa == 0 {
+			continue
+		}
+		sr := s.r * opacity
+		sg := s.g * opacity
+		sb := s.b * opacity
+		if sa == 1 {
+			dst[i] = renderColor{sr, sg, sb, 1}
+			continue
+		}
+		rem := 1 - sa
+		d := dst[i]
+		dst[i] = renderColor{sr + float64(d.r*rem), sg + float64(d.g*rem), sb + float64(d.b*rem), sa + float64(d.a*rem)}
+	}
+}
+
+// radialGradientRootsRowScalar 使用标量实现批量计算径向渐变扫描行各像素的二次方程最小非负根与奇异状态
+// 入参: outT 根值输出缓冲, outState 状态输出缓冲(0透明/1有效根/2奇异回退), p 扫描行步进与椭圆参数, count 像素数量
+func radialGradientRootsRowScalar(outT []float64, outState []uint8, p *radialRowParams, count int) {
+	if count <= 0 {
+		return
+	}
+	_ = outT[count-1]
+	_ = outState[count-1]
+	qx0, qy0, dqx, dqy := p.qx0, p.qy0, p.dqx, p.dqy
+	dx, dy, a := p.dx, p.dy, p.a
+	negA := -a
+	for i := range count {
+		fi := float64(i)
+		qx := qx0 + float64(fi*dqx)
+		qy := qy0 + float64(fi*dqy)
+		b := float64(qx*dx) + float64(qy*dy)
+		c := float64(qx*qx) + float64(qy*qy)
+		b2 := b * b
+		ac := a * c
+		disc := b2 - ac
+		if !finite3(b, c, disc) || c < 1e-200 || math.Abs(disc) <= 1e-12*(b2+math.Abs(ac)) {
+			outState[i] = 2
+			continue
+		}
+		if disc < 0 || a > 0 && b <= 0 {
+			outState[i] = 0
+			continue
+		}
+		root := math.Sqrt(disc)
+		var t float64
+		if b < 0 {
+			t = (root - b) / negA
+		} else {
+			t = c / (b + root)
+		}
+		if !finite1(t) {
+			outState[i] = 2
+			continue
+		}
+		outT[i] = t
+		outState[i] = 1
+	}
+}
+
+// bilinearNRGBAPixelScalar 从NRGBA行字节切片按imageByteToUnit精确解码单个预乘sRGB像素
+// 入参: row 源行NRGBA字节切片, x 列索引
+// 返回: renderColor 预乘sRGB颜色
+func bilinearNRGBAPixelScalar(row []byte, x int) renderColor {
+	i := x * 4
+	a := row[i+3]
+	if a == 0 {
+		return renderColor{}
+	}
+	if a == 255 {
+		return renderColor{imageByteToUnit[row[i]], imageByteToUnit[row[i+1]], imageByteToUnit[row[i+2]], 1}
+	}
+	av := imageByteToUnit[a]
+	return renderColor{imageByteToUnit[row[i]] * av, imageByteToUnit[row[i+1]] * av, imageByteToUnit[row[i+2]] * av, av}
+}
+
+// bilinearNRGBARowSRGBScalar 使用标量实现对轴对齐NRGBA图像单行有效列批量执行双线性插值，逐比特等价于bilinearDirectRow
+// 入参: dst 输出颜色缓冲, row0 上源行NRGBA字节, row1 下源行NRGBA字节, srcX 各列源横坐标, validMask 需采样列位图, dx 源图像宽度, ty 纵向插值权重, wy0 上行权重, wy1 下行权重
+func bilinearNRGBARowSRGBScalar(dst []renderColor, row0, row1 []byte, srcX []float64, validMask uint32, dx int, ty, wy0, wy1 float64) {
+	if validMask == 0 || dx <= 0 {
+		return
+	}
+	maxX := float64(dx - 1)
+	maxIdx := dx - 1
+	for m := validMask; m != 0; {
+		col := 0
+		for (m>>uint(col))&1 == 0 {
+			col++
+		}
+		m &^= uint32(1) << uint(col)
+		x := srcX[col] - 0.5
+		if x < 0 {
+			x = 0
+		} else if x > maxX {
+			x = maxX
+		}
+		x0 := int(math.Floor(x))
+		tx := x - float64(x0)
+		if tx == 0 && ty == 0 {
+			c := bilinearNRGBAPixelScalar(row0, x0)
+			c.a = colorClamp(c.a)
+			dst[col] = c
+			continue
+		}
+		x1 := min(x0+1, maxIdx)
+		if ty == 0 {
+			c0 := bilinearNRGBAPixelScalar(row0, x0)
+			c1 := bilinearNRGBAPixelScalar(row0, x1)
+			w0 := 1 - tx
+			dst[col] = renderColor{c0.r*w0 + c1.r*tx, c0.g*w0 + c1.g*tx, c0.b*w0 + c1.b*tx, colorClamp(c0.a*w0 + c1.a*tx)}
+			continue
+		}
+		if tx == 0 {
+			c0 := bilinearNRGBAPixelScalar(row0, x0)
+			c1 := bilinearNRGBAPixelScalar(row1, x0)
+			dst[col] = renderColor{c0.r*wy0 + c1.r*ty, c0.g*wy0 + c1.g*ty, c0.b*wy0 + c1.b*ty, colorClamp(c0.a*wy0 + c1.a*ty)}
+			continue
+		}
+		wx0, wx1 := 1-tx, tx
+		c00 := bilinearNRGBAPixelScalar(row0, x0)
+		c10 := bilinearNRGBAPixelScalar(row0, x1)
+		c01 := bilinearNRGBAPixelScalar(row1, x0)
+		c11 := bilinearNRGBAPixelScalar(row1, x1)
+		w00, w10, w01, w11 := wx0*wy0, wx1*wy0, wx0*wy1, wx1*wy1
+		dst[col] = renderColor{
+			((c00.r*w00 + c10.r*w10) + c01.r*w01) + c11.r*w11,
+			((c00.g*w00 + c10.g*w10) + c01.g*w01) + c11.g*w11,
+			((c00.b*w00 + c10.b*w10) + c01.b*w01) + c11.b*w11,
+			colorClamp(((c00.a*w00 + c10.a*w10) + c01.a*w01) + c11.a*w11),
+		}
 	}
 }

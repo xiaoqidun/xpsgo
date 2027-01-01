@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -65,9 +65,6 @@ var ErrUnsupported = errors.New("unsupported feature")
 
 // ErrLimit 表示处理过程超出配置的资源上限
 var ErrLimit = errors.New("resource limit exceeded")
-
-// ErrRestricted 表示字体嵌入许可禁止修改固定文档或其引用资源
-var ErrRestricted = errors.New("font embedding restricts editing")
 
 // closedContextDone 为已关闭的共享取消信号Channel
 var closedContextDone = makeClosedContextDone()

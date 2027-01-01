@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -195,9 +195,9 @@ func DefaultFontSubsetOptions() FontSubsetOptions {
 }
 
 // SubsetFont 裁剪已解混淆的TrueType或CFF1字体，保留.notdef、复合依赖与排版度量并返回独立SFNT
-// 集合输入仅输出指定字体面并移除失效的DSIG，受嵌入或子集化限制时返回ErrRestricted
+// 集合输入仅输出指定字体面并移除失效的DSIG
 // 入参: ctx 取消Context，nil采用Background, data 原始字体数据，调用期间不得修改, glyphs 保留的原字形编号, options 资源上限参数
-// 返回: []byte 独立字体数据，失败为nil, error 封装、许可、能力、字形、资源或取消错误
+// 返回: []byte 独立字体数据，失败为nil, error 封装、能力、字形、资源或取消错误
 func SubsetFont(ctx context.Context, data []byte, glyphs []uint16, options *FontSubsetOptions) ([]byte, error) {
 	return subsetFont(normalizeContext(ctx), data, glyphs, options, nil)
 }
@@ -205,7 +205,7 @@ func SubsetFont(ctx context.Context, data []byte, glyphs []uint16, options *Font
 // SubsetFontMapped 裁剪已解混淆的TrueType或CFF1字体并返回旧GID到新GID的映射表
 // 启用CompactGIDs时将保留字形按升序紧凑重编号为0至N-1并重写轮廓、度量与cmap表，否则返回恒等映射
 // 入参: ctx 取消Context，nil采用Background, data 原始字体数据，调用期间不得修改, collectionIndex 集合字体面索引, glyphIDs 保留的原字形编号, options 裁剪选项
-// 返回: []byte 独立字体数据, map[uint16]uint16 旧GID到新GID映射表, error 封装、许可、能力、字形、资源或取消错误
+// 返回: []byte 独立字体数据, map[uint16]uint16 旧GID到新GID映射表, error 封装、能力、字形、资源或取消错误
 func SubsetFontMapped(ctx context.Context, data []byte, collectionIndex int, glyphIDs []uint16, options FontSubsetOptions) (encoded []byte, gidMap map[uint16]uint16, err error) {
 	if collectionIndex < 0 || uint64(collectionIndex) > math.MaxUint32 {
 		return nil, nil, fmt.Errorf("%w: negative or overflowing collection index", ErrInvalid)
@@ -296,26 +296,19 @@ func subsetFontMapped(ctx context.Context, data []byte, glyphs []uint16, options
 	return subsetFontFace(ctx, face, glyphs, nil, configuration, remaining)
 }
 
-// subsetFontFace 对已完成目录与校验和验证的字体面执行权限检查、元数据校验与轮廓子集化
+// subsetFontFace 对已完成目录与校验和验证的字体面执行元数据校验与轮廓子集化
 // 入参: ctx 已规范化取消Context, face 已校验字体面, glyphs 保留编号, requiredRunes 可选页面隐式查表使用的码点到旧GID映射, configuration 已规范化选项, remaining 累计工作预算
-// 返回: []byte 独立字体数据, map[uint16]uint16 旧GID到新GID映射表, error 字体、许可、预算或取消错误
+// 返回: []byte 独立字体数据, map[uint16]uint16 旧GID到新GID映射表, error 字体、预算或取消错误
 func subsetFontFace(ctx context.Context, face *fontFace, glyphs []uint16, requiredRunes map[rune]uint16, configuration FontSubsetOptions, remaining *int) ([]byte, map[uint16]uint16, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, nil, err
 	}
 	var os2 *fontOS2Metrics
-	if _, hasOS2 := face.tables["OS/2"]; hasOS2 || !fontIsBitmapOnly(face) && !configuration.AllowMissingCmap {
+	if _, hasOS2 := face.tables["OS/2"]; hasOS2 {
 		var err error
 		os2, err = parseFontOS2Metrics(face)
 		if err != nil {
 			return nil, nil, err
-		}
-		rights, err := fontEmbeddingRights(os2)
-		if err != nil {
-			return nil, nil, err
-		}
-		if rights&0x302 != 0 {
-			return nil, nil, fmt.Errorf("%w: font embedding or subsetting restriction", ErrRestricted)
 		}
 	}
 	if fontIsBitmapOnly(face) {
@@ -415,13 +408,14 @@ func subsetFontFace(ctx context.Context, face *fontFace, glyphs []uint16, requir
 			if uint64(len(glyf))+length > uint64(configuration.MaxBytes) || uint64(len(glyf))+length > math.MaxUint32 {
 				return nil, nil, fmt.Errorf("%w: subset glyph byte budget", ErrLimit)
 			}
-			raw := bytes.Clone(font.glyf[start:end])
+			raw := font.glyf[start:end]
+			pos := len(glyf)
+			glyf = append(glyf, raw...)
 			if len(raw) >= 10 && int16(binary.BigEndian.Uint16(raw)) < 0 {
-				if err := rewriteCompositeGlyphIDs(raw, oldToNew); err != nil {
+				if err := rewriteCompositeGlyphIDs(glyf[pos:pos+len(raw)], oldToNew); err != nil {
 					return nil, nil, err
 				}
 			}
-			glyf = append(glyf, raw...)
 			if len(glyf)&1 != 0 {
 				glyf = append(glyf, 0)
 			}
@@ -2151,8 +2145,7 @@ func rewriteSubsetFontGlyphIndices(partName string, original []byte, format Form
 		skip, _, err := tracker.visit(token, node)
 		return skip, err
 	}
-	encoder := pageEncoder{format: format, ns: namespace, part: partName, limits: limits, ctx: ctx}
-	stepFn := encoder.getStepFn()
+	hasCancel := ctx != nil && ctx.Done() != nil
 	var clustersBuf []GlyphCluster
 	var glyphsBuf []GlyphIndex
 	var outBuf []byte
@@ -2206,12 +2199,12 @@ func rewriteSubsetFontGlyphIndices(partName string, original []byte, format Form
 		if !modified {
 			return attr.Value, false, nil
 		}
-		encoder.work, encoder.bytes = 0, 0
+		work := 0
 		needCap := len(attr.Value) + 16
 		if cap(outBuf) < needCap {
 			outBuf = make([]byte, 0, max(needCap, cap(outBuf)*2))
 		}
-		outBuf, err = appendGlyphIndices(outBuf[:0], clusters, 1, stepFn, limits.MaxPartBytes)
+		outBuf, err = appendGlyphIndices(outBuf[:0], clusters, ctx, hasCancel, &work, limits.MaxXMLNodes, 1, limits.MaxXMLDepth, limits.MaxPartBytes)
 		if err != nil {
 			return "", false, err
 		}
@@ -2673,7 +2666,7 @@ func encodeOpenTypeCmap(mapping map[rune]uint16) ([]byte, error) {
 }
 
 // SubsetFonts 汇总包内字体使用并裁剪资源，默认保持GID不变；启用CompactGIDs时按升序紧凑重编号并同步重写所有引用页面与资源字典的Glyphs.Indices
-// 不绕过字体许可且不自动重签，失败不修改包；不支持或X3D关联字体原样保留并以ErrUnsupported记入结果
+// 不自动重签且失败不修改包；不支持或X3D关联字体原样保留并以ErrUnsupported记入结果
 // 入参: ctx 取消Context，nil采用Background, options 字节、累计工作及CompactGIDs参数，nil采用默认值
 // 返回: []ResourceOptimization 按部件名排列的资源结果，失败为nil, error 使用汇总、字体、预算或取消错误
 func (p *Package) SubsetFonts(ctx context.Context, options *OptimizationOptions) ([]ResourceOptimization, error) {
@@ -3576,10 +3569,6 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 		}
 		part := p.parts[key]
 		result[i] = ResourceOptimization{Part: part.name, OriginalBytes: int64(len(part.data)), Bytes: int64(len(part.data))}
-		if err := p.editable(part.name); err != nil {
-			result[i].Err = err
-			continue
-		}
 		face, err := reader.pkg.readFontFaceLimitContext(ctx, part.name, 0, options.MaxBytes)
 		if err != nil {
 			closeOwned()
@@ -3609,7 +3598,7 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 					faceOpts := FontSubsetOptions{MaxBytes: options.MaxBytes, MaxWork: options.MaxWork, AllowMissingCmap: options.AllowMissingCmap, CompactGIDs: options.CompactGIDs, warning: partCollect, part: job.part.name}
 					encoded, gidMaps, err := subsetFontResourceFaceWithRunes(runCtx, job.face, job.usage, job.runes, faceOpts, &localRem)
 					outs[ji] = fontSubsetOut{encoded: encoded, gidMaps: gidMaps, spent: options.MaxWork - localRem, flush: partFlush, err: err}
-					if err != nil && !errors.Is(err, ErrUnsupported) && !errors.Is(err, ErrRestricted) {
+					if err != nil && !errors.Is(err, ErrUnsupported) {
 						cancel()
 					}
 				}
@@ -3620,7 +3609,7 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 		var firstRoot error
 		for ji, job := range jobs {
 			err := outs[ji].err
-			if err == nil || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrRestricted) {
+			if err == nil || errors.Is(err, ErrUnsupported) {
 				continue
 			}
 			partErr := &PartError{Part: job.part.name, Err: err}
@@ -3652,7 +3641,7 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 			faceOpts := FontSubsetOptions{MaxBytes: options.MaxBytes, MaxWork: options.MaxWork, AllowMissingCmap: options.AllowMissingCmap, CompactGIDs: options.CompactGIDs, warning: partCollect, part: job.part.name}
 			encoded, gidMaps, err := subsetFontResourceFaceWithRunes(ctx, job.face, job.usage, job.runes, faceOpts, &remaining)
 			outs[ji] = fontSubsetOut{encoded: encoded, gidMaps: gidMaps, spent: before - remaining, flush: partFlush, err: err}
-			if err != nil && !errors.Is(err, ErrUnsupported) && !errors.Is(err, ErrRestricted) {
+			if err != nil && !errors.Is(err, ErrUnsupported) {
 				closeOwned()
 				return nil, nil, &PartError{Part: job.part.name, Err: err}
 			}
@@ -3663,7 +3652,7 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 		out := outs[ji]
 		entry := &result[job.idx]
 		if out.err != nil {
-			if !errors.Is(out.err, ErrUnsupported) && !errors.Is(out.err, ErrRestricted) {
+			if !errors.Is(out.err, ErrUnsupported) {
 				closeOwned()
 				return nil, nil, &PartError{Part: job.part.name, Err: out.err}
 			}
@@ -3678,9 +3667,7 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 		encoded := out.encoded
 		if int64(len(encoded)) < entry.OriginalBytes {
 			if matchStandardContentType(p.format, job.part.media, "application/vnd.ms-package.obfuscated-opentype") {
-				var obfErr error
-				encoded, obfErr = ObfuscateFont(job.part.name, encoded)
-				if obfErr != nil {
+				if obfErr := xorFontHeaderInPlace(job.part.name, encoded); obfErr != nil {
 					closeOwned()
 					return nil, nil, obfErr
 				}
@@ -3754,9 +3741,6 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 		}
 		if !changed {
 			continue
-		}
-		if err := q.editable(part.name); err != nil {
-			return nil, nil, err
 		}
 		if int64(len(rewritten)) > q.limits.MaxPartBytes {
 			return nil, nil, &PartError{Part: part.name, Err: fmt.Errorf("%w: rewritten glyph indices exceed part budget", ErrLimit)}

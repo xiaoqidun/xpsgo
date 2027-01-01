@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -694,7 +694,7 @@ func jxrImageError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrRestricted) {
+	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) || errors.Is(err, ErrNotFound) {
 		return err
 	}
 	var category error
@@ -723,7 +723,7 @@ func gfxImageError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrRestricted) {
+	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) || errors.Is(err, ErrNotFound) {
 		return err
 	}
 	var category error
@@ -1907,6 +1907,14 @@ func areaDownsampleNRGBA(ctx context.Context, src *image.NRGBA, dstW, dstH int, 
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
+	if src == nil || dstW <= 0 || dstH <= 0 {
+		return nil, fmt.Errorf("%w: invalid NRGBA downsample arguments", ErrInvalid)
+	}
+	sb := src.Bounds()
+	srcW, srcH := sb.Dx(), sb.Dy()
+	if srcW <= 0 || srcH <= 0 || src.Stride < srcW*4 || len(src.Pix) < (srcH-1)*src.Stride+srcW*4 {
+		return nil, fmt.Errorf("%w: invalid NRGBA image buffer", ErrInvalid)
+	}
 	if opaque {
 		if err := budget.charge(1 + (dstH-1)/16); err != nil {
 			return nil, err
@@ -1917,8 +1925,6 @@ func areaDownsampleNRGBA(ctx context.Context, src *image.NRGBA, dstW, dstH int, 
 		}
 		return &image.NRGBA{Pix: resized.Pix, Stride: resized.Stride, Rect: resized.Rect}, nil
 	}
-	sb := src.Bounds()
-	srcW, srcH := sb.Dx(), sb.Dy()
 	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
 	scaleX := float64(srcW) / float64(dstW)
 	scaleY := float64(srcH) / float64(dstH)

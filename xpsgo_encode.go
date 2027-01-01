@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,6 +16,7 @@ package xpsgo
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -69,9 +70,7 @@ var encodeBufPool = sync.Pool{New: func() any { return bytes.NewBuffer(make([]by
 
 // directPageEncoderPool 复用单遍页面直写编码器及其内部映射与临时字节切片以降低高频页面编码分配
 var directPageEncoderPool = sync.Pool{New: func() any {
-	d := &directPageEncoder{scratch: make([]byte, 0, 512)}
-	d.stepFn = d.step
-	return d
+	return &directPageEncoder{scratch: make([]byte, 0, 512)}
 }}
 
 // errCompressionBuffer 表示候选压缩载荷达到内存预算，调用方回退采用原始载荷
@@ -82,6 +81,9 @@ var zipFlateWriterPool = sync.Pool{New: func() any { return new(zipFlateWriter) 
 
 // writeCopyBufPool 池化32KiB写入拷贝缓冲区，减少写出与预压缩临时堆分配
 var writeCopyBufPool sync.Pool
+
+// zipBufioWriterPool 池化64KiB底层ZIP写缓冲，复用并取代archive/zip内部4KiB写缓冲
+var zipBufioWriterPool = sync.Pool{New: func() any { return bufio.NewWriterSize(nil, 64<<10) }}
 
 // EncodeOptions 设置页面、资源字典或释放提示编码的方言、部件名、紧凑输出及资源上限，零值字段采用默认值
 // Format未指定时页面编码沿用Page.Format，缺省采用OpenXPS；Part用于EncodeDiscardControl或EncodeResourceDictionary
@@ -113,7 +115,6 @@ type pageEncoder struct {
 	refCache        map[pageRefKey]pageRefTarget
 	relCache        map[string]string
 	scratch         []byte
-	stepFn          func(int) error
 	hasResourceKeys bool
 	hasRemoteDict   bool
 }
@@ -189,9 +190,9 @@ type directPageEncoder struct {
 	collectMeta         bool
 	inRemoteDict        bool
 	ctx                 context.Context
+	hasCancel           bool
 	buf                 *bytes.Buffer
 	scratch             []byte
-	stepFn              func(int) error
 	active              map[any]bool
 	nameStates          map[Element]directNamedElemState
 	dictOnlyNameCount   int
@@ -266,6 +267,7 @@ type zipEntryWriter interface {
 // zipMetadataWriter 封装标准库ZIP写出器，在创建与关闭阶段检查含ZIP64扩展的头元数据长度
 type zipMetadataWriter struct {
 	*zip.Writer
+	bw      *bufio.Writer
 	headers []*zip.FileHeader
 	context context.Context
 }
@@ -336,6 +338,7 @@ func releaseDirectPageEncoder(d *directPageEncoder) {
 		return
 	}
 	d.ctx = nil
+	d.hasCancel = false
 	d.buf = nil
 	d.ns = ""
 	d.part = ""
@@ -475,6 +478,7 @@ func encodePageDirectBuffer(ctx context.Context, page *Page, options *EncodeOpti
 	d.collectMeta = collectMeta
 	d.inRemoteDict = false
 	d.ctx = ctx
+	d.hasCancel = ctx != nil && ctx.Done() != nil
 	d.buf = buf
 	d.remoteCount = 0
 	d.inVisualBrush = 0
@@ -550,6 +554,7 @@ func encodeResourceDictionaryDirectBuffer(ctx context.Context, dict *ResourceDic
 	d.collectMeta = collectMeta
 	d.inRemoteDict = true
 	d.ctx = ctx
+	d.hasCancel = ctx != nil && ctx.Done() != nil
 	d.buf = buf
 	d.remoteCount = 0
 	d.inVisualBrush = 0
@@ -622,7 +627,6 @@ func encodePageRoot(ctx context.Context, page *Page, options *EncodeOptions) (*x
 		return nil, Limits{}, fmt.Errorf("%w: invalid page format", ErrInvalid)
 	}
 	p := pageEncoder{format: configuration.Format, ns: formatNamespace(configuration.Format), part: page.Part, limits: configuration.Limits, compact: configuration.Compact, ctx: ctx}
-	p.stepFn = p.step
 	p.scope = map[string]string{"": p.ns, "xml": xmlNamespace}
 	var err error
 	if p.part == "" {
@@ -1220,15 +1224,32 @@ func validateUnmappedBMPText(text string) error {
 	return nil
 }
 
-// appendValidatedGlyphIndices 单遍融合校验字形簇与已去转义文本的UTF-16映射并直写Indices属性字节
-// 入参: dst 目标缓冲, values 非空字形簇切片, text 已去转义合法UTF-8文本, depth 所属节点深度, step 工作量计费回调, maxLen 本属性允许最大字节数
+// appendUintInt 将非负整数零分配追加至目标缓冲，小于1000000时走appendUint6查表快路径
+// 入参: dst 目标缓冲, v 非负整数
+// 返回: []byte 追加后的缓冲
+func appendUintInt(dst []byte, v int) []byte {
+	if uint(v) < 1000000 {
+		return appendUint6(dst, uint32(v))
+	}
+	return strconv.AppendInt(dst, int64(v), 10)
+}
+
+// appendValidatedGlyphIndices 单遍融合校验字形簇与已去转义文本的UTF-16映射并直写Indices属性字节，批量扣减工作预算消除闭包调用
+// 入参: dst 目标缓冲, values 非空字形簇切片, text 已去转义合法UTF-8文本, ctx 取消Context, hasCancel 是否需检查取消, work 已消耗工作量指针, maxWork 工作量上限, depth 所属节点深度, maxDepth 深度上限, maxLen 本属性允许最大字节数
 // 返回: []byte 追加后的缓冲, bool 是否包含除分号外的有效内容, error 簇结构、映射、数值或预算错误
-func appendValidatedGlyphIndices(dst []byte, values []GlyphCluster, text string, depth int, step func(int) error, maxLen int64) ([]byte, bool, error) {
+func appendValidatedGlyphIndices(dst []byte, values []GlyphCluster, text string, ctx context.Context, hasCancel bool, work *int, maxWork, depth, maxDepth int, maxLen int64) ([]byte, bool, error) {
+	if hasCancel {
+		if err := checkContext(ctx); err != nil {
+			return nil, false, err
+		}
+	}
 	start := len(dst)
 	remaining := text
 	hasText := text != ""
 	entries := 0
 	hasNonSemicolon := false
+	w := *work
+	defer func() { *work = w }()
 	for i, cluster := range values {
 		if cluster.CodeUnitCount < 1 || len(cluster.Glyphs) == 0 {
 			return nil, false, fmt.Errorf("%w: cluster %d: counts must be positive", ErrInvalid, i)
@@ -1267,11 +1288,24 @@ func appendValidatedGlyphIndices(dst []byte, values []GlyphCluster, text string,
 				return nil, false, fmt.Errorf("%w: cluster %d: glyph index cannot be inferred", ErrInvalid, i)
 			}
 		}
+		glyphCount := len(cluster.Glyphs)
+		batchOK := !hasCancel && depth <= maxDepth && w+glyphCount <= maxWork
+		if batchOK {
+			w += glyphCount
+		}
 		for index, glyph := range cluster.Glyphs {
-			if err := step(depth); err != nil {
-				return nil, false, err
+			if !batchOK {
+				if hasCancel {
+					if err := checkContext(ctx); err != nil {
+						return nil, false, err
+					}
+				}
+				if depth > maxDepth || w >= maxWork {
+					return nil, false, fmt.Errorf("%w: page encoding complexity", ErrLimit)
+				}
+				w++
 			}
-			if !glyph.HasIndex && (!hasText || len(cluster.Glyphs) != 1) {
+			if !glyph.HasIndex && (!hasText || glyphCount != 1) {
 				return nil, false, fmt.Errorf("%w: cluster %d: glyph index cannot be inferred", ErrInvalid, i)
 			}
 			if glyph.HasAdvanceWidth && (!finite1(glyph.AdvanceWidth) || glyph.AdvanceWidth < 0) || glyph.HasUOffset && !finite1(glyph.UOffset) || glyph.HasVOffset && !finite1(glyph.VOffset) {
@@ -1284,16 +1318,16 @@ func appendValidatedGlyphIndices(dst []byte, values []GlyphCluster, text string,
 			if index == 0 && cluster.HasMapping {
 				hasNonSemicolon = true
 				dst = append(dst, '(')
-				dst = strconv.AppendInt(dst, int64(cluster.CodeUnitCount), 10)
+				dst = appendUintInt(dst, cluster.CodeUnitCount)
 				if cluster.HasGlyphCount {
 					dst = append(dst, ':')
-					dst = strconv.AppendInt(dst, int64(len(cluster.Glyphs)), 10)
+					dst = appendUintInt(dst, glyphCount)
 				}
 				dst = append(dst, ')')
 			}
 			if glyph.HasIndex {
 				hasNonSemicolon = true
-				dst = strconv.AppendUint(dst, uint64(glyph.Index), 10)
+				dst = appendUint6(dst, uint32(glyph.Index))
 			}
 			last := -1
 			if glyph.HasVOffset {
@@ -1333,19 +1367,39 @@ func appendValidatedGlyphIndices(dst []byte, values []GlyphCluster, text string,
 	return dst, hasNonSemicolon, nil
 }
 
-// appendGlyphIndices 将字形簇列表按标准Indices词法零分配追加至目标缓冲
-// 入参: dst 目标缓冲, values 字形簇切片, depth 所属节点深度, step 工作量计费回调, maxLen 本属性允许最大字节数
+// appendGlyphIndices 将字形簇列表按标准Indices词法零分配追加至目标缓冲，批量扣减工作预算消除闭包调用
+// 入参: dst 目标缓冲, values 字形簇切片, ctx 取消Context, hasCancel 是否需检查取消, work 已消耗工作量指针, maxWork 工作量上限, depth 所属节点深度, maxDepth 深度上限, maxLen 本属性允许最大字节数
 // 返回: []byte 追加后的缓冲, error 簇结构、数值或预算错误
-func appendGlyphIndices(dst []byte, values []GlyphCluster, depth int, step func(int) error, maxLen int64) ([]byte, error) {
+func appendGlyphIndices(dst []byte, values []GlyphCluster, ctx context.Context, hasCancel bool, work *int, maxWork, depth, maxDepth int, maxLen int64) ([]byte, error) {
+	if hasCancel {
+		if err := checkContext(ctx); err != nil {
+			return nil, err
+		}
+	}
 	start := len(dst)
 	entries := 0
+	w := *work
+	defer func() { *work = w }()
 	for _, cluster := range values {
-		if cluster.CodeUnitCount < 1 || len(cluster.Glyphs) == 0 || !cluster.HasMapping && (cluster.CodeUnitCount != 1 || len(cluster.Glyphs) != 1 || cluster.HasGlyphCount) || !cluster.HasGlyphCount && len(cluster.Glyphs) != 1 {
+		glyphCount := len(cluster.Glyphs)
+		if cluster.CodeUnitCount < 1 || glyphCount == 0 || !cluster.HasMapping && (cluster.CodeUnitCount != 1 || glyphCount != 1 || cluster.HasGlyphCount) || !cluster.HasGlyphCount && glyphCount != 1 {
 			return nil, fmt.Errorf("%w: glyph cluster structure", ErrInvalid)
 		}
+		batchOK := !hasCancel && depth <= maxDepth && w+glyphCount <= maxWork
+		if batchOK {
+			w += glyphCount
+		}
 		for index, glyph := range cluster.Glyphs {
-			if err := step(depth); err != nil {
-				return nil, err
+			if !batchOK {
+				if hasCancel {
+					if err := checkContext(ctx); err != nil {
+						return nil, err
+					}
+				}
+				if depth > maxDepth || w >= maxWork {
+					return nil, fmt.Errorf("%w: page encoding complexity", ErrLimit)
+				}
+				w++
 			}
 			if glyph.HasAdvanceWidth && (!finite1(glyph.AdvanceWidth) || glyph.AdvanceWidth < 0) || glyph.HasUOffset && !finite1(glyph.UOffset) || glyph.HasVOffset && !finite1(glyph.VOffset) {
 				return nil, fmt.Errorf("%w: invalid glyph index metrics", ErrInvalid)
@@ -1356,15 +1410,15 @@ func appendGlyphIndices(dst []byte, values []GlyphCluster, depth int, step func(
 			entries++
 			if index == 0 && cluster.HasMapping {
 				dst = append(dst, '(')
-				dst = strconv.AppendInt(dst, int64(cluster.CodeUnitCount), 10)
+				dst = appendUintInt(dst, cluster.CodeUnitCount)
 				if cluster.HasGlyphCount {
 					dst = append(dst, ':')
-					dst = strconv.AppendInt(dst, int64(len(cluster.Glyphs)), 10)
+					dst = appendUintInt(dst, glyphCount)
 				}
 				dst = append(dst, ')')
 			}
 			if glyph.HasIndex {
-				dst = strconv.AppendUint(dst, uint64(glyph.Index), 10)
+				dst = appendUint6(dst, uint32(glyph.Index))
 			}
 			last := -1
 			if glyph.HasVOffset {
@@ -1400,16 +1454,30 @@ func appendGlyphIndices(dst []byte, values []GlyphCluster, depth int, step func(
 	return dst, nil
 }
 
-// appendGeometryFigures 将紧凑绝对几何路径零分配追加至目标缓冲
-// 入参: dst 目标缓冲, values 子路径列表, depth 所属节点深度, step 工作量计费回调, maxLen 本属性允许最大字节数
+// appendGeometryFigures 将紧凑绝对几何路径零分配追加至目标缓冲，批量扣减工作预算消除闭包调用
+// 入参: dst 目标缓冲, values 子路径列表, ctx 取消Context, hasCancel 是否需检查取消, work 已消耗工作量指针, maxWork 工作量上限, depth 所属节点深度, maxDepth 深度上限, maxLen 本属性允许最大字节数
 // 返回: []byte 追加后的缓冲, error 路径结构、数值或预算错误
-func appendGeometryFigures(dst []byte, values []GeometryFigure, depth int, step func(int) error, maxLen int64) ([]byte, error) {
-	start := len(dst)
-	for figIdx, figure := range values {
-		if err := step(depth); err != nil {
+func appendGeometryFigures(dst []byte, values []GeometryFigure, ctx context.Context, hasCancel bool, work *int, maxWork, depth, maxDepth int, maxLen int64) ([]byte, error) {
+	if hasCancel {
+		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		if len(figure.Segments) == 0 {
+	}
+	start := len(dst)
+	w := *work
+	defer func() { *work = w }()
+	for figIdx, figure := range values {
+		if hasCancel {
+			if err := checkContext(ctx); err != nil {
+				return nil, err
+			}
+		}
+		if depth > maxDepth || w >= maxWork {
+			return nil, fmt.Errorf("%w: page encoding complexity", ErrLimit)
+		}
+		w++
+		segCount := len(figure.Segments)
+		if segCount == 0 {
 			return nil, fmt.Errorf("%w: geometry figure requires a segment", ErrInvalid)
 		}
 		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
@@ -1420,9 +1488,21 @@ func appendGeometryFigures(dst []byte, values []GeometryFigure, depth int, step 
 		}
 		dst = append(dst, 'M')
 		dst = appendPoint(dst, figure.StartPoint)
+		batchOK := !hasCancel && w+segCount <= maxWork
+		if batchOK {
+			w += segCount
+		}
 		for _, segment := range figure.Segments {
-			if err := step(depth); err != nil {
-				return nil, err
+			if !batchOK {
+				if hasCancel {
+					if err := checkContext(ctx); err != nil {
+						return nil, err
+					}
+				}
+				if w >= maxWork {
+					return nil, fmt.Errorf("%w: page encoding complexity", ErrLimit)
+				}
+				w++
 			}
 			if !finite2(segment.Point.X, segment.Point.Y) {
 				return nil, fmt.Errorf("%w: non-finite geometry point", ErrInvalid)
@@ -1567,14 +1647,14 @@ func writeEntryHeader(file *zip.File, compression Compression) (zip.FileHeader, 
 }
 
 // copyWriteEntry 保留原始压缩载荷，同时使ZIP64记录适应新的容器偏移
-// 入参: archive 输出ZIP, file 输入条目, buffer 复用缓冲区
+// 入参: archive 输出ZIP, pkg 源封装读取器（可为nil）, file 输入条目, recIdx 物理校验槽位索引, buffer 复用缓冲区
 // 返回: error 读取或输出错误
-func copyWriteEntry(archive zipEntryWriter, file *zip.File, buffer []byte) error {
+func copyWriteEntry(archive zipEntryWriter, pkg *packageReader, file *zip.File, recIdx int32, buffer []byte) error {
 	header, err := writeEntryHeader(file, CompressionOriginal)
 	if err != nil {
 		return err
 	}
-	input, err := file.OpenRaw()
+	input, err := pkg.openZIPRawEntry(file, recIdx)
 	if err != nil {
 		return err
 	}
@@ -1587,10 +1667,10 @@ func copyWriteEntry(archive zipEntryWriter, file *zip.File, buffer []byte) error
 }
 
 // validateWriteEntry 在任何输出前完整检查物理条目，不依赖曾读取的固定布局页面或中央目录声明尺寸
-// 入参: file ZIP条目, buffer 复用缓冲区, ctx 取消Context
+// 入参: pkg 源封装读取器（可为nil）, file ZIP条目, recIdx 物理校验槽位索引, buffer 复用缓冲区, ctx 取消Context
 // 返回: error 解压、CRC、尺寸或取消错误
-func validateWriteEntry(file *zip.File, buffer []byte, ctx context.Context) error {
-	reader, err := file.Open()
+func validateWriteEntry(pkg *packageReader, file *zip.File, recIdx int32, buffer []byte, ctx context.Context) error {
+	reader, err := pkg.openZIPEntryStream(file, recIdx)
 	if err != nil {
 		return fmt.Errorf("%w: ZIP entry %s: %w", ErrInvalid, file.Name, err)
 	}
@@ -1664,9 +1744,9 @@ func isPrecompressedMediaEntry(name string) bool {
 }
 
 // rewriteEntry 重写单个物理条目的压缩封装，不拼接交错部件或修改内容字节
-// 入参: archive 输出ZIP, file 输入条目, compression 压缩方式, buffer 复用缓冲区, ctx 取消Context
+// 入参: archive 输出ZIP, pkg 源封装读取器（可为nil）, file 输入条目, recIdx 物理校验槽位索引, compression 压缩方式, buffer 复用缓冲区, ctx 取消Context
 // 返回: error 读取、取消或输出错误
-func rewriteEntry(archive zipEntryWriter, file *zip.File, compression Compression, buffer []byte, ctx context.Context) error {
+func rewriteEntry(archive zipEntryWriter, pkg *packageReader, file *zip.File, recIdx int32, compression Compression, buffer []byte, ctx context.Context) error {
 	header, err := writeEntryHeader(file, compression)
 	if err != nil {
 		return err
@@ -1679,7 +1759,7 @@ func rewriteEntry(archive zipEntryWriter, file *zip.File, compression Compressio
 	if err != nil {
 		return err
 	}
-	reader, err := file.Open()
+	reader, err := pkg.openZIPEntryStream(file, recIdx)
 	if err != nil {
 		return err
 	}
@@ -1692,25 +1772,25 @@ func rewriteEntry(archive zipEntryWriter, file *zip.File, compression Compressio
 }
 
 // optimizeWriteEntry 尝试最佳级别Deflate，仅在压缩载荷更小且未超缓冲上限时替换原载荷，已压缩媒体直接Store存储
-// 入参: archive 输出ZIP, file 输入条目, buffer 读取缓冲区, ctx 取消Context, compressor 本次写出独占的压缩器, candidate 本次写出复用的候选缓冲
+// 入参: archive 输出ZIP, pkg 源封装读取器（可为nil）, file 输入条目, recIdx 物理校验槽位索引, buffer 读取缓冲区, ctx 取消Context, compressor 本次写出独占的压缩器, candidate 本次写出复用的候选缓冲
 // 返回: error 读取、取消或写出错误
-func optimizeWriteEntry(archive zipEntryWriter, file *zip.File, buffer []byte, ctx context.Context, compressor *gfxgo.FlateWriter, candidate *compressionBuffer) error {
+func optimizeWriteEntry(archive zipEntryWriter, pkg *packageReader, file *zip.File, recIdx int32, buffer []byte, ctx context.Context, compressor *gfxgo.FlateWriter, candidate *compressionBuffer) error {
 	if isPrecompressedMediaEntry(file.Name) {
 		if file.Method == zip.Store {
-			return copyWriteEntry(archive, file, buffer)
+			return copyWriteEntry(archive, pkg, file, recIdx, buffer)
 		}
-		return rewriteEntry(archive, file, CompressionStore, buffer, ctx)
+		return rewriteEntry(archive, pkg, file, recIdx, CompressionStore, buffer, ctx)
 	}
 	limit := compressionBufferLimit
 	if file.CompressedSize64 < uint64(limit) {
 		limit = int(file.CompressedSize64)
 	}
 	if limit == 0 {
-		return copyWriteEntry(archive, file, buffer)
+		return copyWriteEntry(archive, pkg, file, recIdx, buffer)
 	}
 	candidate.reset(limit)
 	compressor.Reset(candidate)
-	input, err := file.Open()
+	input, err := pkg.openZIPEntryStream(file, recIdx)
 	if err != nil {
 		_ = compressor.Close()
 		return err
@@ -1731,7 +1811,7 @@ func optimizeWriteEntry(archive zipEntryWriter, file *zip.File, buffer []byte, c
 		return closeOutputErr
 	}
 	if copyErr != nil || closeOutputErr != nil || uint64(candidate.Len()) >= file.CompressedSize64 {
-		return copyWriteEntry(archive, file, buffer)
+		return copyWriteEntry(archive, pkg, file, recIdx, buffer)
 	}
 	header, err := writeEntryHeader(file, CompressionOriginal)
 	if err != nil {
@@ -1802,15 +1882,14 @@ func writeCompressionBytes(output io.Writer, data []byte, chunk int, ctx context
 	return nil
 }
 
-// writeCompressionBytesWithCRC 分块单遍融合计算IEEE CRC32并同步写入压缩器，压缩提前触及缓冲上限时继续算完剩余CRC供Store回退
-// 入参: output 压缩写入器, data 待压缩原始字节, chunk 分块步长, ctx 取消Context
-// 返回: uint32 全量原始数据的IEEE CRC32校验值, error 取消、短写或压缩错误
-func writeCompressionBytesWithCRC(output io.Writer, data []byte, chunk int, ctx context.Context) (uint32, error) {
+// writeCompressionBytesWithCRCUpdate 分块增量计算IEEE CRC32并写入压缩器，支持两段零拷贝流式写出
+// 入参: crc 初始CRC32值, output 压缩写入器, data 待压缩字节, chunk 分块步长, ctx 取消Context, prevErr 前段累计压缩缓冲超限错误
+// 返回: uint32 更新后的CRC32校验值, error 取消、短写或压缩错误
+func writeCompressionBytesWithCRCUpdate(crc uint32, output io.Writer, data []byte, chunk int, ctx context.Context, prevErr error) (uint32, error) {
 	if chunk <= 0 {
 		chunk = 32 << 10
 	}
-	var crc uint32
-	var writeErr error
+	writeErr := prevErr
 	for start := 0; start < len(data); start += chunk {
 		if err := checkContext(ctx); err != nil {
 			return 0, err
@@ -1830,6 +1909,13 @@ func writeCompressionBytesWithCRC(output io.Writer, data []byte, chunk int, ctx 
 		}
 	}
 	return crc, writeErr
+}
+
+// writeCompressionBytesWithCRC 分块单遍融合计算IEEE CRC32并同步写入压缩器，压缩提前触及缓冲上限时继续算完剩余CRC供Store回退
+// 入参: output 压缩写入器, data 待压缩原始字节, chunk 分块步长, ctx 取消Context
+// 返回: uint32 全量原始数据的IEEE CRC32校验值, error 取消、短写或压缩错误
+func writeCompressionBytesWithCRC(output io.Writer, data []byte, chunk int, ctx context.Context) (uint32, error) {
+	return writeCompressionBytesWithCRCUpdate(0, output, data, chunk, ctx, nil)
 }
 
 // interleavePieceHeader 为新分片构造名称，增长提示只保留在首片，不沿用旧尺寸和压缩标志
@@ -1879,15 +1965,35 @@ func releaseWriteCopyBuf(holder *[]byte) {
 	writeCopyBufPool.Put(holder)
 }
 
+// acquireZIPBufioWriter 从对象池借用64KiB写缓冲并绑定至指定底层输出流
+// 入参: output 底层输出流
+// 返回: *bufio.Writer 绑定后的64KiB缓冲写出器
+func acquireZIPBufioWriter(output io.Writer) *bufio.Writer {
+	bw := zipBufioWriterPool.Get().(*bufio.Writer)
+	bw.Reset(output)
+	return bw
+}
+
+// releaseZIPBufioWriter 解除底层引用并将64KiB写缓冲安全归还对象池
+// 入参: bw 缓冲写出器，nil时忽略
+func releaseZIPBufioWriter(bw *bufio.Writer) {
+	if bw == nil {
+		return
+	}
+	bw.Reset(nil)
+	zipBufioWriterPool.Put(bw)
+}
+
 // newZIPMetadataWriter 为包输出建立元数据校验入口并注册池化高速DEFLATE压缩器，不接管输出流生命周期
 // 入参: output 输出流, ctx 取消Context
-// 返回: *zipMetadataWriter 使用池化高速压缩和标准库目录生成的写出器
+// 返回: *zipMetadataWriter 使用池化64KiB写缓冲、高速压缩和标准库目录生成的写出器
 func newZIPMetadataWriter(output io.Writer, ctx context.Context) *zipMetadataWriter {
-	zw := zip.NewWriter(output)
+	bw := acquireZIPBufioWriter(output)
+	zw := zip.NewWriter(bw)
 	zw.RegisterCompressor(zip.Deflate, func(out io.Writer) (io.WriteCloser, error) {
 		return acquireZIPFlateWriter(out), nil
 	})
-	return &zipMetadataWriter{Writer: zw, context: ctx}
+	return &zipMetadataWriter{Writer: zw, bw: bw, context: ctx}
 }
 
 // writeZIPStoreRawEntry 使用已知IEEE CRC32以无压缩Store方式通过CreateRaw写入ZIP条目，保持时间戳和UTF-8标志一致
@@ -1976,6 +2082,107 @@ func writeZIPBufferEntry(ctx context.Context, archive zipEntryWriter, header zip
 		return err
 	}
 	return writeCompressionBytes(writer, data, len(buffer), ctx)
+}
+
+// writeZIPBufferEntryPrefix 将前缀与尾部两段载荷按指定压缩策略零拷贝写入单个ZIP条目
+// 入参: ctx 已规范化取消Context, archive 输出ZIP写入器, header 目标条目头, prefix 前缀字节, tail 尾部字节, compression 压缩策略, optimizer Optimize模式复用压缩器, candidate Optimize模式复用候选缓冲, buffer 复制缓冲区
+// 返回: error 压缩、取消或ZIP写出错误
+func writeZIPBufferEntryPrefix(ctx context.Context, archive zipEntryWriter, header zip.FileHeader, prefix, tail []byte, compression Compression, optimizer *gfxgo.FlateWriter, candidate *compressionBuffer, buffer []byte) error {
+	if err := checkContext(ctx); err != nil {
+		return err
+	}
+	totalLen := len(prefix) + len(tail)
+	if (compression == CompressionDeflate || compression == CompressionOptimize) && isPrecompressedMediaEntry(header.Name) {
+		compression = CompressionStore
+	}
+	if compression == CompressionStore {
+		header.Method = zip.Store
+	} else if compression == CompressionDeflate {
+		header.Method = zip.Deflate
+	}
+	if compression == CompressionOptimize {
+		limit := min(totalLen, compressionBufferLimit)
+		candidate.reset(limit)
+		optimizer.Reset(candidate)
+		crc, copyErr := writeCompressionBytesWithCRCUpdate(0, optimizer, prefix, len(buffer), ctx, nil)
+		if copyErr == nil || errors.Is(copyErr, errCompressionBuffer) {
+			crc, copyErr = writeCompressionBytesWithCRCUpdate(crc, optimizer, tail, len(buffer), ctx, copyErr)
+		}
+		closeErr := optimizer.Close()
+		if err := checkContext(ctx); err != nil {
+			return err
+		}
+		if copyErr != nil && !errors.Is(copyErr, errCompressionBuffer) {
+			return copyErr
+		}
+		if closeErr != nil && !errors.Is(closeErr, errCompressionBuffer) {
+			return closeErr
+		}
+		useDeflate := copyErr == nil && closeErr == nil && candidate.Len() < totalLen
+		header.CRC32 = crc
+		header.UncompressedSize64 = uint64(totalLen)
+		if useDeflate {
+			header.Method = zip.Deflate
+			header.CompressedSize64 = uint64(candidate.Len())
+		} else {
+			header.Method = zip.Store
+			header.CompressedSize64 = uint64(totalLen)
+		}
+		header.UncompressedSize, header.CompressedSize = 0, 0
+		if header.UncompressedSize64 < uint64(^uint32(0)) && header.CompressedSize64 < uint64(^uint32(0)) {
+			header.UncompressedSize = uint32(header.UncompressedSize64)
+			header.CompressedSize = uint32(header.CompressedSize64)
+		}
+		header.Flags &^= 0xe
+		header.ReaderVersion, header.CreatorVersion = 20, header.CreatorVersion&0xff00|20
+		prepareRawZIPHeader(&header)
+		writer, err := archive.CreateRaw(&header)
+		if err != nil {
+			return err
+		}
+		if useDeflate {
+			return writeCompressionBytes(writer, candidate.Bytes(), len(buffer), ctx)
+		}
+		if err := writeCompressionBytes(writer, prefix, len(buffer), ctx); err != nil {
+			return err
+		}
+		return writeCompressionBytes(writer, tail, len(buffer), ctx)
+	}
+	if header.Method == zip.Store && (compression == CompressionStore || header.Modified.IsZero()) {
+		crc := crc32.Update(0, crc32.IEEETable, prefix)
+		for start := 0; start < len(tail); start += len(buffer) {
+			if err := checkContext(ctx); err != nil {
+				return err
+			}
+			crc = crc32.Update(crc, crc32.IEEETable, tail[start:min(start+len(buffer), len(tail))])
+		}
+		header.Method = zip.Store
+		header.CRC32 = crc
+		header.UncompressedSize64, header.CompressedSize64 = uint64(totalLen), uint64(totalLen)
+		header.UncompressedSize, header.CompressedSize = 0, 0
+		if header.UncompressedSize64 < uint64(^uint32(0)) {
+			header.UncompressedSize, header.CompressedSize = uint32(totalLen), uint32(totalLen)
+		}
+		header.Flags &^= 0xe
+		header.ReaderVersion, header.CreatorVersion = 20, header.CreatorVersion&0xff00|20
+		prepareRawZIPHeader(&header)
+		writer, err := archive.CreateRaw(&header)
+		if err != nil {
+			return err
+		}
+		if err := writeCompressionBytes(writer, prefix, len(buffer), ctx); err != nil {
+			return err
+		}
+		return writeCompressionBytes(writer, tail, len(buffer), ctx)
+	}
+	writer, err := archive.CreateHeader(&header)
+	if err != nil {
+		return err
+	}
+	if err := writeCompressionBytes(writer, prefix, len(buffer), ctx); err != nil {
+		return err
+	}
+	return writeCompressionBytes(writer, tail, len(buffer), ctx)
 }
 
 // prepareRawZIPHeader 在CreateRaw前按PKWARE与Go archive/zip规则补齐DOS时间、0x5455扩展时间戳及UTF-8标志位
@@ -2130,16 +2337,17 @@ func (r *Reader) Write(ctx context.Context, output io.Writer, options *WriteOpti
 	copyBufHolder := acquireWriteCopyBuf()
 	defer releaseWriteCopyBuf(copyBufHolder)
 	buffer := *copyBufHolder
-	for _, file := range r.pkg.files {
+	for i, file := range r.pkg.files {
 		if _, err := writeEntryHeader(file, configuration.Compression); err != nil {
 			return 0, err
 		}
-		if err := validateWriteEntry(file, buffer, ctx); err != nil {
+		if err := validateWriteEntry(r.pkg, file, r.pkg.fileRec(i), buffer, ctx); err != nil {
 			return 0, err
 		}
 	}
 	counted := packageOutput{writer: output, context: ctx, limit: configuration.MaxBytes}
 	archive := newZIPMetadataWriter(&counted, ctx)
+	defer archive.release()
 	if err := archive.SetComment(r.pkg.comment); err != nil {
 		return 0, err
 	}
@@ -2149,7 +2357,7 @@ func (r *Reader) Write(ctx context.Context, output io.Writer, options *WriteOpti
 		optimizer = gfxgo.AcquireFlateWriter(io.Discard, gfxgo.FlateBestCompression)
 		defer gfxgo.ReleaseFlateWriter(optimizer)
 	}
-	for _, file := range r.pkg.files {
+	for i, file := range r.pkg.files {
 		if err := checkContext(ctx); err != nil {
 			return counted.count, err
 		}
@@ -2157,12 +2365,13 @@ func (r *Reader) Write(ctx context.Context, output io.Writer, options *WriteOpti
 			continue
 		}
 		var err error
+		recIdx := r.pkg.fileRec(i)
 		if configuration.Compression == CompressionOriginal {
-			err = copyWriteEntry(archive, file, buffer)
+			err = copyWriteEntry(archive, r.pkg, file, recIdx, buffer)
 		} else if configuration.Compression == CompressionOptimize {
-			err = optimizeWriteEntry(archive, file, buffer, ctx, optimizer, &candidate)
+			err = optimizeWriteEntry(archive, r.pkg, file, recIdx, buffer, ctx, optimizer, &candidate)
 		} else {
-			err = rewriteEntry(archive, file, configuration.Compression, buffer, ctx)
+			err = rewriteEntry(archive, r.pkg, file, recIdx, configuration.Compression, buffer, ctx)
 		}
 		if err != nil {
 			return counted.count, err
@@ -2291,14 +2500,41 @@ func (w *zipFlateWriter) Close() error {
 	return err
 }
 
+// Flush 将ZIP容器及底层池化写缓冲中的数据立即刷新到底层输出流
+// 返回: error 刷盘错误
+func (w *zipMetadataWriter) Flush() error {
+	if err := w.Writer.Flush(); err != nil {
+		return err
+	}
+	if w.bw != nil {
+		return w.bw.Flush()
+	}
+	return nil
+}
+
+// release 幂等归还ZIP写出器借用的64KiB池化写缓冲
+func (w *zipMetadataWriter) release() {
+	if w == nil || w.bw == nil {
+		return
+	}
+	releaseZIPBufioWriter(w.bw)
+	w.bw = nil
+}
+
 // Close 完成标准库目录写出并复核最终条目头元数据长度，越界时返回错误
 // 返回: error 标准库、取消或最终元数据长度错误
 func (w *zipMetadataWriter) Close() error {
+	defer w.release()
 	if err := checkContext(w.context); err != nil {
 		return err
 	}
 	if err := w.Writer.Close(); err != nil {
 		return err
+	}
+	if w.bw != nil {
+		if err := w.bw.Flush(); err != nil {
+			return err
+		}
 	}
 	for _, header := range w.headers {
 		if err := checkContext(w.context); err != nil {
@@ -2338,8 +2574,10 @@ func (s *directResourceScope) hasRemote() bool {
 // 入参: depth 当前XML深度
 // 返回: error 取消或复杂度错误
 func (d *directPageEncoder) step(depth int) error {
-	if err := checkContext(d.ctx); err != nil {
-		return err
+	if d.hasCancel {
+		if err := checkContext(d.ctx); err != nil {
+			return err
+		}
 	}
 	if depth > d.limits.MaxXMLDepth || d.work >= d.limits.MaxXMLNodes {
 		return fmt.Errorf("%w: page encoding complexity", ErrLimit)
@@ -3250,7 +3488,7 @@ func (d *directPageEncoder) writeGeometryAttr(attrName, elemName string, value *
 				d.scratch = append(d.scratch, "F1 "...)
 			}
 			maxLen := d.remainingBudget()
-			d.scratch, err = appendGeometryFigures(d.scratch, value.Figures, depth, d.stepFn, maxLen)
+			d.scratch, err = appendGeometryFigures(d.scratch, value.Figures, d.ctx, d.hasCancel, &d.work, d.limits.MaxXMLNodes, depth, d.limits.MaxXMLDepth, maxLen)
 			if err != nil {
 				return false, false, err
 			}
@@ -3588,7 +3826,7 @@ func (d *directPageEncoder) writeGlyphsAttrs(value *Glyphs, depth int, scope *di
 	if len(value.Indices) != 0 {
 		maxLen := d.remainingBudget()
 		var hasNonSemicolon bool
-		d.scratch, hasNonSemicolon, err = appendValidatedGlyphIndices(d.scratch[:0], value.Indices, value.Text, depth, d.stepFn, maxLen)
+		d.scratch, hasNonSemicolon, err = appendValidatedGlyphIndices(d.scratch[:0], value.Indices, value.Text, d.ctx, d.hasCancel, &d.work, d.limits.MaxXMLNodes, depth, d.limits.MaxXMLDepth, maxLen)
 		if err != nil {
 			return false, err
 		}
@@ -3961,7 +4199,7 @@ func (d *directPageEncoder) writeGeometry(value *Geometry, depth int, allowAbbre
 		}
 		if abbreviated {
 			maxLen := d.remainingBudget()
-			d.scratch, err = appendGeometryFigures(d.scratch[:0], value.Figures, depth, d.stepFn, maxLen)
+			d.scratch, err = appendGeometryFigures(d.scratch[:0], value.Figures, d.ctx, d.hasCancel, &d.work, d.limits.MaxXMLNodes, depth, d.limits.MaxXMLDepth, maxLen)
 			if err != nil {
 				return err
 			}
@@ -4390,15 +4628,6 @@ func (p *pageEncoder) prescanBrush(value *Brush, depth int) error {
 	err := p.prescanElement(value.Visual, depth+2, true)
 	delete(p.active, value)
 	return err
-}
-
-// getStepFn 惰性初始化并返回pageEncoder缓存的工作量计费函数，兼容未显式初始化stepFn的结构体构造
-// 返回: func(int) error 计费回调
-func (p *pageEncoder) getStepFn() func(int) error {
-	if p.stepFn == nil {
-		p.stepFn = p.step
-	}
-	return p.stepFn
 }
 
 // step 累计一次模型展开工作，不以共享对象数量代替实际输出复杂度
@@ -5159,7 +5388,7 @@ func (p *pageEncoder) geometryProperty(node *xmlElement, name string, value *Geo
 			if value.FillRule == GeometryNonZero {
 				p.scratch = append(p.scratch, "F1 "...)
 			}
-			p.scratch, err = appendGeometryFigures(p.scratch, value.Figures, depth, p.getStepFn(), p.limits.MaxPartBytes-p.bytes)
+			p.scratch, err = appendGeometryFigures(p.scratch, value.Figures, p.ctx, p.ctx != nil && p.ctx.Done() != nil, &p.work, p.limits.MaxXMLNodes, depth, p.limits.MaxXMLDepth, p.limits.MaxPartBytes-p.bytes)
 			if err != nil {
 				return err
 			}
@@ -5376,7 +5605,7 @@ func (p *pageEncoder) glyphs(node *xmlElement, value *Glyphs, depth int) error {
 		}
 	}
 	if len(value.Indices) != 0 {
-		p.scratch, err = appendGlyphIndices(p.scratch[:0], value.Indices, depth, p.getStepFn(), p.limits.MaxPartBytes-p.bytes)
+		p.scratch, err = appendGlyphIndices(p.scratch[:0], value.Indices, p.ctx, p.ctx != nil && p.ctx.Done() != nil, &p.work, p.limits.MaxXMLNodes, depth, p.limits.MaxXMLDepth, p.limits.MaxPartBytes-p.bytes)
 		if err != nil {
 			return err
 		}
@@ -5434,7 +5663,7 @@ func (p *pageEncoder) geometryWithMode(value *Geometry, depth int, allowAbbrevia
 			return nil, err
 		}
 		if abbreviated {
-			p.scratch, err = appendGeometryFigures(p.scratch[:0], value.Figures, depth, p.getStepFn(), p.limits.MaxPartBytes-p.bytes)
+			p.scratch, err = appendGeometryFigures(p.scratch[:0], value.Figures, p.ctx, p.ctx != nil && p.ctx.Done() != nil, &p.work, p.limits.MaxXMLNodes, depth, p.limits.MaxXMLDepth, p.limits.MaxPartBytes-p.bytes)
 			if err != nil {
 				return nil, err
 			}
@@ -5702,11 +5931,11 @@ func (r *Reader) writeInterleaved(ctx context.Context, output io.Writer, options
 	copyBufHolder := acquireWriteCopyBuf()
 	defer releaseWriteCopyBuf(copyBufHolder)
 	buffer := *copyBufHolder
-	for _, file := range r.pkg.files {
+	for i, file := range r.pkg.files {
 		if _, err := writeEntryHeader(file, CompressionDeflate); err != nil {
 			return 0, err
 		}
-		if err := validateWriteEntry(file, buffer, ctx); err != nil {
+		if err := validateWriteEntry(r.pkg, file, r.pkg.fileRec(i), buffer, ctx); err != nil {
 			return 0, err
 		}
 	}
@@ -5717,6 +5946,7 @@ func (r *Reader) writeInterleaved(ctx context.Context, output io.Writer, options
 	payload := make([]byte, int(maximum))
 	counted := packageOutput{writer: output, context: ctx, limit: options.MaxBytes}
 	archive := newZIPMetadataWriter(&counted, ctx)
+	defer archive.release()
 	if err := archive.SetComment(r.pkg.comment); err != nil {
 		return 0, err
 	}
@@ -5933,6 +6163,7 @@ func (r *Reader) writeMemory(ctx context.Context, output io.Writer, options Writ
 	}
 	counted := packageOutput{writer: output, context: ctx, limit: options.MaxBytes}
 	archive := newZIPMetadataWriter(&counted, ctx)
+	defer archive.release()
 	if err := archive.SetComment(r.pkg.comment); err != nil {
 		return 0, err
 	}
@@ -6004,11 +6235,24 @@ func (r *partNameRegistry) has(part string) bool {
 	return r.names[strings.ToLower(part)]
 }
 
+// hasKey 按已小写部件键判断是否已被占用，避免调用方重复小写转换
+// 入参: key 小写部件键
+// 返回: bool 是否已登记
+func (r *partNameRegistry) hasKey(key string) bool {
+	return r.names[key]
+}
+
 // available 检查部件名称及其祖先、后代路径是否均未被占用，强制遵守OPC M1.11派生路径约束
 // 入参: part 已规范化部件URI
 // 返回: error 同名或派生路径冲突错误
 func (r *partNameRegistry) available(part string) error {
-	key := strings.ToLower(part)
+	return r.availableKey(strings.ToLower(part), part)
+}
+
+// availableKey 按已小写部件键检查同名及祖先、后代路径冲突，避免重复分配小写字符串
+// 入参: key 小写部件键, part 原始规范化部件URI
+// 返回: error 同名或派生路径冲突错误
+func (r *partNameRegistry) availableKey(key, part string) error {
 	if r.names[key] || r.parents[key] != 0 {
 		return fmt.Errorf("%w: part name collision %s", ErrInvalid, part)
 	}
@@ -6023,8 +6267,13 @@ func (r *partNameRegistry) available(part string) error {
 // register 幂等登记部件名称并递增全部祖先路径占用计数
 // 入参: part 已规范化部件URI
 func (r *partNameRegistry) register(part string) {
+	r.registerKey(strings.ToLower(part))
+}
+
+// registerKey 按已小写部件键幂等登记并递增全部祖先路径占用计数，避免重复小写转换
+// 入参: key 小写部件键
+func (r *partNameRegistry) registerKey(key string) {
 	r.init()
-	key := strings.ToLower(part)
 	if r.names[key] {
 		return
 	}

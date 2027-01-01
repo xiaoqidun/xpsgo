@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -270,13 +270,6 @@ type streamConsumeHooks struct {
 	pinParts    []string
 	onPartReady func(string) error
 	onFinish    func(*Reader, bool) error
-}
-
-// streamConcatReaderAt 将底层顺序存储与末尾内存中央目录无缝拼接为标准io.ReaderAt
-type streamConcatReaderAt struct {
-	base    io.ReaderAt
-	baseLen int64
-	tail    []byte
 }
 
 // streamCachedResource 保存独立且不再修改的部件字节，活动读取器可在缓存淘汰后继续读取
@@ -1224,48 +1217,6 @@ func (s *streamTailInput) Read(output []byte) (int, error) {
 		return 0, io.ErrNoProgress
 	}
 	return n, err
-}
-
-// ReadAt 按拼接后的逻辑偏移读取底层顺序存储与末尾内存中央目录
-// 入参: output 读取缓冲, offset 逻辑起始偏移
-// 返回: int 已读字节数, error 越界、底层读取或EOF错误
-func (r *streamConcatReaderAt) ReadAt(output []byte, offset int64) (int, error) {
-	if offset < 0 {
-		return 0, fmt.Errorf("%w: negative concat reader offset", ErrInvalid)
-	}
-	total := r.baseLen + int64(len(r.tail))
-	if len(output) == 0 {
-		return 0, nil
-	}
-	if offset >= total {
-		return 0, io.EOF
-	}
-	written := 0
-	if offset < r.baseLen {
-		headLen := min(int64(len(output)), r.baseLen-offset)
-		n, err := r.base.ReadAt(output[:headLen], offset)
-		written += n
-		if err != nil && err != io.EOF {
-			return written, err
-		}
-		if int64(n) < headLen {
-			return written, io.EOF
-		}
-		output = output[n:]
-		offset += int64(n)
-	}
-	if len(output) > 0 && offset >= r.baseLen {
-		tailOff := int(offset - r.baseLen)
-		if tailOff < len(r.tail) {
-			n := copy(output, r.tail[tailOff:])
-			written += n
-			output = output[n:]
-		}
-	}
-	if len(output) > 0 {
-		return written, io.EOF
-	}
-	return written, nil
 }
 
 // Read 只在当前分片确认结束后请求后续分片，最后分片结束才返回逻辑EOF
@@ -4399,94 +4350,75 @@ func (p *streamPackage) finishConsume() error {
 	return nil
 }
 
-// bindVerifiedZIPFiles 基于已落盘持久化存储与已核对条目合成标准中央目录，为完流验签绑定真实可读的zip.File视图
+// bindVerifiedZIPFiles 基于已落盘持久化存储与已核对条目绑定物理槽位与zip.File视图供完流验签使用
 // 返回: error 刷盘或ZIP视图构造错误
 func (p *streamPackage) bindVerifiedZIPFiles() error {
 	if err := p.input.flush(); err != nil {
 		return err
 	}
-	cdStart := uint64(p.input.flushedCount)
-	var cd bytes.Buffer
-	var rec [46]byte
-	var z64Extra [28]byte
-	for _, entry := range p.entries {
-		h := entry.header
-		comp32 := uint32(h.CompressedSize64)
-		uncomp32 := uint32(h.UncompressedSize64)
-		off32 := uint32(entry.offset)
-		var extra []byte
-		if h.UncompressedSize64 >= 0xffffffff || h.CompressedSize64 >= 0xffffffff || uint64(entry.offset) >= 0xffffffff {
-			uncomp32, comp32, off32 = 0xffffffff, 0xffffffff, 0xffffffff
-			binary.LittleEndian.PutUint16(z64Extra[0:2], 1)
-			binary.LittleEndian.PutUint16(z64Extra[2:4], 24)
-			binary.LittleEndian.PutUint64(z64Extra[4:12], h.UncompressedSize64)
-			binary.LittleEndian.PutUint64(z64Extra[12:20], h.CompressedSize64)
-			binary.LittleEndian.PutUint64(z64Extra[20:28], uint64(entry.offset))
-			extra = z64Extra[:]
-		}
-		binary.LittleEndian.PutUint32(rec[0:4], packageZIPCentralSignature)
-		binary.LittleEndian.PutUint16(rec[4:6], h.CreatorVersion)
-		binary.LittleEndian.PutUint16(rec[6:8], h.ReaderVersion)
-		binary.LittleEndian.PutUint16(rec[8:10], h.Flags)
-		binary.LittleEndian.PutUint16(rec[10:12], h.Method)
-		binary.LittleEndian.PutUint16(rec[12:14], h.ModifiedTime)
-		binary.LittleEndian.PutUint16(rec[14:16], h.ModifiedDate)
-		binary.LittleEndian.PutUint32(rec[16:20], h.CRC32)
-		binary.LittleEndian.PutUint32(rec[20:24], comp32)
-		binary.LittleEndian.PutUint32(rec[24:28], uncomp32)
-		binary.LittleEndian.PutUint16(rec[28:30], uint16(len(h.Name)))
-		binary.LittleEndian.PutUint16(rec[30:32], uint16(len(extra)))
-		binary.LittleEndian.PutUint16(rec[32:34], 0)
-		binary.LittleEndian.PutUint16(rec[34:36], 0)
-		binary.LittleEndian.PutUint16(rec[36:38], 0)
-		binary.LittleEndian.PutUint32(rec[38:42], 0)
-		binary.LittleEndian.PutUint32(rec[42:46], off32)
-		cd.Write(rec[:])
-		cd.WriteString(h.Name)
-		cd.Write(extra)
+	if p.input.storage == nil {
+		return fmt.Errorf("%w: streamed zip storage missing", ErrInvalid)
 	}
-	cdSize := uint64(cd.Len())
-	count := uint64(len(p.entries))
-	if count >= 0xffff || cdSize >= 0xffffffff || cdStart >= 0xffffffff {
-		z64Off := cdStart + cdSize
-		var z64 [56]byte
-		binary.LittleEndian.PutUint32(z64[0:4], packageZIP64EndSignature)
-		binary.LittleEndian.PutUint64(z64[4:12], 44)
-		binary.LittleEndian.PutUint16(z64[12:14], 45)
-		binary.LittleEndian.PutUint16(z64[14:16], 45)
-		binary.LittleEndian.PutUint64(z64[24:32], count)
-		binary.LittleEndian.PutUint64(z64[32:40], count)
-		binary.LittleEndian.PutUint64(z64[40:48], cdSize)
-		binary.LittleEndian.PutUint64(z64[48:56], cdStart)
-		cd.Write(z64[:])
-		var loc [20]byte
-		binary.LittleEndian.PutUint32(loc[0:4], packageZIP64LocatorSignature)
-		binary.LittleEndian.PutUint64(loc[8:16], z64Off)
-		binary.LittleEndian.PutUint32(loc[16:20], 1)
-		cd.Write(loc[:])
-	}
-	var eocd [22]byte
-	binary.LittleEndian.PutUint32(eocd[0:4], packageZIPEndSignature)
-	binary.LittleEndian.PutUint16(eocd[8:10], uint16(min(count, 0xffff)))
-	binary.LittleEndian.PutUint16(eocd[10:12], uint16(min(count, 0xffff)))
-	binary.LittleEndian.PutUint32(eocd[12:16], uint32(min(cdSize, 0xffffffff)))
-	binary.LittleEndian.PutUint32(eocd[16:20], uint32(min(cdStart, 0xffffffff)))
-	cd.Write(eocd[:])
-	tail := cd.Bytes()
-	concat := &streamConcatReaderAt{base: p.input.storage, baseLen: p.input.flushedCount, tail: tail}
-	zr, err := zip.NewReader(concat, p.input.flushedCount+int64(len(tail)))
-	if err != nil {
-		return err
-	}
-	zr.RegisterDecompressor(zip.Deflate, openPooledFlateReader)
-	if len(zr.File) != len(p.entries) {
-		return fmt.Errorf("%w: streamed zip file binding mismatch", ErrInvalid)
-	}
-	byEntry := make(map[*streamEntry]*zip.File, len(p.entries))
+	n := len(p.entries)
+	fileArena := make([]zip.File, n)
+	files := make([]*zip.File, n)
+	fileRecs := make([]int32, n)
+	slots := make([]packageZIPLocalSlot, n)
+	byEntry := make(map[*streamEntry]int32, n)
 	for i, entry := range p.entries {
-		byEntry[entry] = zr.File[i]
+		if entry == nil {
+			return fmt.Errorf("%w: streamed zip entry nil", ErrInvalid)
+		}
+		comp := entry.header.CompressedSize64
+		if entry.offset < 0 || entry.data < entry.offset || comp > uint64(p.input.flushedCount-entry.data) {
+			return fmt.Errorf("%w: streamed zip entry range", ErrInvalid)
+		}
+		dataEnd := entry.data + int64(comp)
+		if dataEnd > entry.finish || entry.finish > p.input.flushedCount {
+			return fmt.Errorf("%w: streamed zip entry finish", ErrInvalid)
+		}
+		boundary := p.input.flushedCount
+		if i+1 < n && p.entries[i+1] != nil {
+			boundary = p.entries[i+1].offset
+		}
+		f := &fileArena[i]
+		f.FileHeader = entry.header
+		files[i] = f
+		fileRecs[i] = int32(i)
+		slots[i] = packageZIPLocalSlot{
+			state: 1,
+			rec: packageZIPLocal{
+				file:         f,
+				start:        entry.offset,
+				data:         entry.data,
+				end:          dataEnd,
+				finish:       entry.finish,
+				localVersion: entry.header.ReaderVersion,
+				zip64:        entry.localZIP64,
+			},
+			boundary: boundary,
+			fileIdx:  int32(i),
+		}
+		byEntry[entry] = int32(i)
 	}
-	p.pagePkg.files = zr.File
+	layout := packageZIPLayout{
+		base:    0,
+		central: p.input.flushedCount,
+		end:     p.input.flushedCount,
+		footer:  p.input.flushedCount,
+		count:   uint64(n),
+	}
+	zipState := &packageZIPLocalState{
+		input:  p.input.storage,
+		layout: layout,
+		slots:  slots,
+	}
+	zipState.allDone.Store(true)
+	p.pagePkg.input = p.input.storage
+	p.pagePkg.files = files
+	p.pagePkg.fileRecs = fileRecs
+	p.pagePkg.zipLayout = layout
+	p.pagePkg.zipState = zipState
 	for key, part := range p.parts {
 		if part == nil || part.reclaimed || part.last < 0 || len(part.entries) != part.last+1 {
 			continue
@@ -4496,12 +4428,14 @@ func (p *streamPackage) bindVerifiedZIPFiles() error {
 			continue
 		}
 		bound := make([]*zip.File, 0, part.last+1)
+		recs := make([]int32, 0, part.last+1)
 		for index := 0; index <= part.last; index++ {
-			zf := byEntry[part.entries[index]]
-			if zf == nil {
+			recIdx, ok := byEntry[part.entries[index]]
+			if !ok || recIdx < 0 || int(recIdx) >= len(files) {
 				return fmt.Errorf("%w: streamed zip piece binding missing", ErrInvalid)
 			}
-			bound = append(bound, zf)
+			bound = append(bound, files[recIdx])
+			recs = append(recs, recIdx)
 		}
 		entry.single = nil
 		entry.singleRec = -1
@@ -4509,8 +4443,10 @@ func (p *streamPackage) bindVerifiedZIPFiles() error {
 		entry.pieceRecs = nil
 		if len(bound) == 1 {
 			entry.single = bound[0]
+			entry.singleRec = recs[0]
 		} else {
 			entry.pieces = bound
+			entry.pieceRecs = recs
 		}
 		p.pagePkg.parts[key] = entry
 	}

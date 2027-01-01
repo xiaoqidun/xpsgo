@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -130,6 +130,12 @@ var iccXYZD65ToLinearRGB = iccDisplayD65Matrix()
 
 // iccPCSDisplayMatrix 保存D50连接空间到线性sRGB显示空间的转换矩阵
 var iccPCSDisplayMatrix = iccDisplayMatrix()
+
+// srgbByteToLinear 缓存八位无符号sRGB通道对应的线性光查找表
+var srgbByteToLinear = makeSRGBByteToLinear()
+
+// srgbEncodeThresh 保存线性光量化为八位sRGB的255个精确单调阈值
+var srgbEncodeThresh = makeSRGBEncodeThresh()
 
 // imageCICPTransform 保存已校验的H.273 CICP信号范围、线性化及基色转换参数
 type imageCICPTransform struct {
@@ -274,6 +280,7 @@ type iccStage struct {
 	segCurves   []iccSegmentedCurve
 	grid        []int
 	data        []byte
+	clut        []float64
 	precision   int
 	inputs      int
 	outputs     int
@@ -375,6 +382,9 @@ type iccTransform struct {
 	gray        bool
 	intent      uint32
 	named       []iccNamedColor
+	trc8Once    sync.Once
+	trc8        [3][256]float64
+	trc8OK      bool
 }
 
 // ResolvePartURI 按源部件URI解析并规范化包内相对或绝对引用，拒绝外部URI、查询、片段及越界路径
@@ -905,6 +915,71 @@ func renderSignedSRGBToLinear(value float64) float64 {
 	return math.Copysign(math.Pow((magnitude+0.055)/1.055, 2.4), value)
 }
 
+// makeSRGBByteToLinear 预计算八位无符号sRGB通道对应的线性光查找表
+// 返回: [256]float64 逐比特等价于renderSRGBToLinear(imageByteToUnit[v])的查找表
+func makeSRGBByteToLinear() [256]float64 {
+	var table [256]float64
+	for i := range table {
+		table[i] = renderSRGBToLinear(float64(uint16(i)*257) / 65535)
+	}
+	return table
+}
+
+// makeSRGBEncodeThresh 预计算线性光量化为八位sRGB的255个精确单调阈值
+// 返回: [255]float64 使renderLinearToSRGB8逐比特等价于原编码公式的阈值表
+func makeSRGBEncodeThresh() [255]float64 {
+	var table [255]float64
+	for k := range table {
+		v := renderSRGBToLinear((float64(k) + 0.5) / 255)
+		for v > 0 && uint8(math.Floor(colorClamp(renderLinearToSRGB(math.Nextafter(v, 0)))*255+0.5)) > uint8(k) {
+			v = math.Nextafter(v, 0)
+		}
+		for v < 1 && uint8(math.Floor(colorClamp(renderLinearToSRGB(v))*255+0.5)) <= uint8(k) {
+			v = math.Nextafter(v, 1)
+		}
+		table[k] = v
+	}
+	return table
+}
+
+// renderLinearToSRGB8 使用单调线性阈值表将线性光分量精确量化为八位sRGB字节
+// 入参: value 有限线性分量
+// 返回: uint8 逐比特等价于uint8(math.Floor(colorClamp(renderLinearToSRGB(colorClamp(value)))*255+0.5))的字节值
+func renderLinearToSRGB8(value float64) uint8 {
+	if value <= 0 {
+		return 0
+	}
+	if value >= 1 {
+		return 255
+	}
+	i := 0
+	if value >= srgbEncodeThresh[127] {
+		i = 128
+	}
+	if value >= srgbEncodeThresh[i+63] {
+		i += 64
+	}
+	if value >= srgbEncodeThresh[i+31] {
+		i += 32
+	}
+	if value >= srgbEncodeThresh[i+15] {
+		i += 16
+	}
+	if value >= srgbEncodeThresh[i+7] {
+		i += 8
+	}
+	if value >= srgbEncodeThresh[i+3] {
+		i += 4
+	}
+	if value >= srgbEncodeThresh[i+1] {
+		i += 2
+	}
+	if value >= srgbEncodeThresh[i] {
+		i++
+	}
+	return uint8(i)
+}
+
 // renderLinearToSRGB 将归一化线性分量编码为sRGB值，不变换alpha
 // 入参: value 单位区间内的有限线性分量
 // 返回: float64 对应sRGB分量
@@ -978,6 +1053,18 @@ func renderColorToNRGBA(c renderColor, space renderColorSpace) (color.NRGBA, err
 	}
 	channels := [3]float64{c.r, c.g, c.b}
 	var pixels [3]uint8
+	if space == renderScRGB {
+		for i, value := range channels {
+			if value <= 0 {
+				pixels[i] = 0
+			} else if value >= c.a {
+				pixels[i] = 255
+			} else {
+				pixels[i] = renderLinearToSRGB8(value / c.a)
+			}
+		}
+		return color.NRGBA{R: pixels[0], G: pixels[1], B: pixels[2], A: alpha}, nil
+	}
 	for i, value := range channels {
 		if value <= 0 {
 			value = 0
@@ -985,9 +1072,6 @@ func renderColorToNRGBA(c renderColor, space renderColorSpace) (color.NRGBA, err
 			value = 1
 		} else {
 			value /= c.a
-		}
-		if space == renderScRGB {
-			value = renderLinearToSRGB(value)
 		}
 		pixels[i] = uint8(math.Floor(colorClamp(value)*255 + 0.5))
 	}
@@ -1006,11 +1090,12 @@ func renderColorToNRGBAToneMapped(c renderColor, peakNits float64) (color.NRGBA,
 		return color.NRGBA{}, nil
 	}
 	mapped := renderBT2446MethodA([3]float64{c.r / c.a, c.g / c.a, c.b / c.a}, peakNits)
-	var pixels [3]uint8
-	for i, value := range mapped {
-		pixels[i] = uint8(math.Floor(colorClamp(renderLinearToSRGB(colorClamp(value)))*255 + 0.5))
-	}
-	return color.NRGBA{R: pixels[0], G: pixels[1], B: pixels[2], A: alpha}, nil
+	return color.NRGBA{
+		R: renderLinearToSRGB8(mapped[0]),
+		G: renderLinearToSRGB8(mapped[1]),
+		B: renderLinearToSRGB8(mapped[2]),
+		A: alpha,
+	}, nil
 }
 
 // parseICCNamedColor 读取namedColor2Type，区分设备坐标数与OpenXPS色调分量数
@@ -1292,6 +1377,38 @@ func iccInverseCurveSample(curve iccCurve, index int) float64 {
 	return float64(binary.BigEndian.Uint16(curve.values[index*2:])) / 65535
 }
 
+// decodeICCCLUT 将三维或四维ICC查找表一次性解码为本机序浮点切片，避免逐像素大端解码开销
+// 入参: data 查找表原始字节, precision 精度(1/2/4), grid 各轴网格点数
+// 返回: []float64 解码后的本机序查找表，非三维或四维表或超出上限时返回nil
+func decodeICCCLUT(data []byte, precision int, grid []int) []float64 {
+	if len(grid) != 3 && len(grid) != 4 {
+		return nil
+	}
+	if precision != 1 && precision != 2 && precision != 4 {
+		return nil
+	}
+	total := len(data) / precision
+	if total <= 0 || total > 1<<22 {
+		return nil
+	}
+	out := make([]float64, total)
+	switch precision {
+	case 1:
+		for i, v := range data[:total] {
+			out[i] = float64(v) / 255
+		}
+	case 2:
+		for i := range total {
+			out[i] = float64(binary.BigEndian.Uint16(data[i*2:])) / 65535
+		}
+	case 4:
+		for i := range total {
+			out[i] = float64(math.Float32frombits(binary.BigEndian.Uint32(data[i*4:])))
+		}
+	}
+	return out
+}
+
 // parseICCLUT 解析lut8Type和lut16Type，仅在XYZ输入时读取矩阵并检查全部表格范围后再建立视图
 // 入参: data 标签字节, inputXYZ 输入是否为XYZ空间
 // 返回: *iccPipeline 转换阶段, error 数据、能力或资源错误
@@ -1370,6 +1487,7 @@ func parseICCLUT(data []byte, inputXYZ bool) (*iccPipeline, error) {
 	for range inputs {
 		clut.grid = append(clut.grid, points)
 	}
+	clut.clut = decodeICCCLUT(clut.data, precision, clut.grid)
 	p.stages = append(p.stages, clut)
 	offset += len(clut.data)
 	output := iccStage{kind: iccStageCurves}
@@ -1542,6 +1660,7 @@ func iccEmbeddedCLUT(data []byte, inputs, outputs int) (iccStage, int, error) {
 	}
 	size := 20 + int(cells)*precision
 	stage.data = data[20:size]
+	stage.clut = decodeICCCLUT(stage.data, precision, stage.grid)
 	return stage, size, nil
 }
 
@@ -1666,12 +1785,25 @@ func parseICCMultiProcess(data []byte) (*iccPipeline, error) {
 			if uint64(len(elem)-28) != cells*4 {
 				return nil, fmt.Errorf("%w: ICC float CLUT length", ErrInvalid)
 			}
-			for off := 28; off < len(elem); off += 4 {
-				if binary.BigEndian.Uint32(elem[off:])&0x7f800000 == 0x7f800000 {
-					return nil, fmt.Errorf("%w: ICC float CLUT non-finite entry", ErrInvalid)
+			raw := elem[28:]
+			var clut []float64
+			if (inCh == 3 || inCh == 4) && cells <= 1<<22 {
+				clut = make([]float64, int(cells))
+				for i := range int(cells) {
+					bits := binary.BigEndian.Uint32(raw[i*4:])
+					if bits&0x7f800000 == 0x7f800000 {
+						return nil, fmt.Errorf("%w: ICC float CLUT non-finite entry", ErrInvalid)
+					}
+					clut[i] = float64(math.Float32frombits(bits))
+				}
+			} else {
+				for off := 0; off < len(raw); off += 4 {
+					if binary.BigEndian.Uint32(raw[off:])&0x7f800000 == 0x7f800000 {
+						return nil, fmt.Errorf("%w: ICC float CLUT non-finite entry", ErrInvalid)
+					}
 				}
 			}
-			p.stages = append(p.stages, iccStage{kind: iccStageCLUT, precision: 4, grid: grid, inputs: inCh, outputs: outCh, data: elem[28:]})
+			p.stages = append(p.stages, iccStage{kind: iccStageCLUT, precision: 4, grid: grid, inputs: inCh, outputs: outCh, data: raw, clut: clut})
 		case "cvst":
 			if inCh != outCh {
 				return nil, fmt.Errorf("%w: ICC curve set channels", ErrInvalid)
@@ -3882,6 +4014,54 @@ func (t *iccTransform) linearRGB(input []float64, extended bool) ([3]float64, er
 	return iccMatrixColor(iccPCSDisplayMatrix, xyz), nil
 }
 
+// isMatrixTRC 判断当前转换是否为三通道RGB矩阵加TRC模型
+// 返回: bool 是否为三通道RGB矩阵加TRC模型
+func (t *iccTransform) isMatrixTRC() bool {
+	return t != nil && t.profile != nil && len(t.named) == 0 && t.pipeline == nil && !t.gray && t.profile.channels == 3
+}
+
+// initTRC8 惰性构建三通道八位Matrix-TRC查找表，并发安全且零重复幂运算
+func (t *iccTransform) initTRC8() {
+	t.trc8Once.Do(func() {
+		if !t.isMatrixTRC() {
+			return
+		}
+		for ch := range 3 {
+			for v := range 256 {
+				out, err := t.curves[ch].evaluate(float64(uint16(v)*257) / 65535)
+				if err != nil {
+					return
+				}
+				t.trc8[ch][v] = out
+			}
+		}
+		t.trc8OK = true
+	})
+}
+
+// linearRGB8 使用预建八位Matrix-TRC查表将八位RGB快速转换为线性sRGB，逐比特等价于linearRGB
+// 入参: r 红色字节, g 绿色字节, b 蓝色字节
+// 返回: [3]float64 线性sRGB分量, bool 是否命中快路径, error 数值范围错误
+func (t *iccTransform) linearRGB8(r, g, b uint8) ([3]float64, bool, error) {
+	if !t.isMatrixTRC() {
+		return [3]float64{}, false, nil
+	}
+	t.initTRC8()
+	if !t.trc8OK {
+		return [3]float64{}, false, nil
+	}
+	xyz := iccMatrixColor(t.matrix, [3]float64{t.trc8[0][r], t.trc8[1][g], t.trc8[2][b]})
+	if t.intent == 3 && !t.absolutePCS && t.white != iccPCSWhite {
+		xyz[0] *= t.white[0] / iccPCSWhite[0]
+		xyz[1] *= t.white[1] / iccPCSWhite[1]
+		xyz[2] *= t.white[2] / iccPCSWhite[2]
+	}
+	if !finite3(xyz[0], xyz[1], xyz[2]) {
+		return [3]float64{}, false, fmt.Errorf("%w: ICC connection color range", ErrLimit)
+	}
+	return iccMatrixColor(iccPCSDisplayMatrix, xyz), true, nil
+}
+
 // evaluate 按ICC单位定义域求值并裁剪输出，不将gamma误解释为其倒数
 // 入参: value 有限输入分量
 // 返回: float64 单位区间输出, error 非实数函数或输入错误
@@ -4144,6 +4324,127 @@ func (s iccStage) lookup(input []float64) ([iccMaxChannels]float64, error) {
 	if n < 1 || n > iccMaxChannels || len(input) != n || s.outputs < 1 || s.outputs > iccMaxChannels || s.precision != 1 && s.precision != 2 && s.precision != 4 {
 		return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT layout", ErrInvalid)
 	}
+	if len(s.clut) > 0 && s.outputs == 3 {
+		if n == 3 {
+			g0, g1, g2 := s.grid[0], s.grid[1], s.grid[2]
+			if g0 >= 2 && g1 >= 2 && g2 >= 2 && g0*g1*g2*3 <= len(s.clut) {
+				if !finite3(input[0], input[1], input[2]) {
+					return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT input", ErrInvalid)
+				}
+				p0 := colorClamp(input[0]) * float64(g0-1)
+				l0 := min(int(p0), g0-2)
+				f0 := p0 - float64(l0)
+				p1 := colorClamp(input[1]) * float64(g1-1)
+				l1 := min(int(p1), g1-2)
+				f1 := p1 - float64(l1)
+				p2 := colorClamp(input[2]) * float64(g2-1)
+				l2 := min(int(p2), g2-2)
+				f2 := p2 - float64(l2)
+				s2 := 3
+				s1 := 3 * g2
+				s0 := s1 * g1
+				i000 := l0*s0 + l1*s1 + l2*s2
+				i001 := i000 + s2
+				i010 := i000 + s1
+				i011 := i010 + s2
+				i100 := i000 + s0
+				i101 := i100 + s2
+				i110 := i100 + s1
+				i111 := i110 + s2
+				clut := s.clut
+				_ = clut[i111+2]
+				rf0, rf1, rf2 := 1-f0, 1-f1, 1-f2
+				w00, w01, w10, w11 := rf0*rf1, rf0*f1, f0*rf1, f0*f1
+				w000, w001 := w00*rf2, w00*f2
+				w010, w011 := w01*rf2, w01*f2
+				w100, w101 := w10*rf2, w10*f2
+				w110, w111 := w11*rf2, w11*f2
+				var out [iccMaxChannels]float64
+				out[0] = clut[i000]*w000 + clut[i001]*w001 + clut[i010]*w010 + clut[i011]*w011 + clut[i100]*w100 + clut[i101]*w101 + clut[i110]*w110 + clut[i111]*w111
+				out[1] = clut[i000+1]*w000 + clut[i001+1]*w001 + clut[i010+1]*w010 + clut[i011+1]*w011 + clut[i100+1]*w100 + clut[i101+1]*w101 + clut[i110+1]*w110 + clut[i111+1]*w111
+				out[2] = clut[i000+2]*w000 + clut[i001+2]*w001 + clut[i010+2]*w010 + clut[i011+2]*w011 + clut[i100+2]*w100 + clut[i101+2]*w101 + clut[i110+2]*w110 + clut[i111+2]*w111
+				if !finite3(out[0], out[1], out[2]) {
+					return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT output range", ErrLimit)
+				}
+				if s.precision != 4 {
+					out[0] = colorClamp(out[0])
+					out[1] = colorClamp(out[1])
+					out[2] = colorClamp(out[2])
+				}
+				return out, nil
+			}
+		} else if n == 4 {
+			g0, g1, g2, g3 := s.grid[0], s.grid[1], s.grid[2], s.grid[3]
+			if g0 >= 2 && g1 >= 2 && g2 >= 2 && g3 >= 2 && g0*g1*g2*g3*3 <= len(s.clut) {
+				if !finite4(input[0], input[1], input[2], input[3]) {
+					return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT input", ErrInvalid)
+				}
+				p0 := colorClamp(input[0]) * float64(g0-1)
+				l0 := min(int(p0), g0-2)
+				f0 := p0 - float64(l0)
+				p1 := colorClamp(input[1]) * float64(g1-1)
+				l1 := min(int(p1), g1-2)
+				f1 := p1 - float64(l1)
+				p2 := colorClamp(input[2]) * float64(g2-1)
+				l2 := min(int(p2), g2-2)
+				f2 := p2 - float64(l2)
+				p3 := colorClamp(input[3]) * float64(g3-1)
+				l3 := min(int(p3), g3-2)
+				f3 := p3 - float64(l3)
+				s3 := 3
+				s2 := 3 * g3
+				s1 := s2 * g2
+				s0 := s1 * g1
+				i0000 := l0*s0 + l1*s1 + l2*s2 + l3*s3
+				i0001 := i0000 + s3
+				i0010 := i0000 + s2
+				i0011 := i0010 + s3
+				i0100 := i0000 + s1
+				i0101 := i0100 + s3
+				i0110 := i0100 + s2
+				i0111 := i0110 + s3
+				i1000 := i0000 + s0
+				i1001 := i1000 + s3
+				i1010 := i1000 + s2
+				i1011 := i1010 + s3
+				i1100 := i1000 + s1
+				i1101 := i1100 + s3
+				i1110 := i1100 + s2
+				i1111 := i1110 + s3
+				clut := s.clut
+				_ = clut[i1111+2]
+				rf0, rf1, rf2, rf3 := 1-f0, 1-f1, 1-f2, 1-f3
+				a00, a01, a10, a11 := rf0*rf1, rf0*f1, f0*rf1, f0*f1
+				b00, b01, b10, b11 := rf2*rf3, rf2*f3, f2*rf3, f2*f3
+				w0000, w0001, w0010, w0011 := a00*b00, a00*b01, a00*b10, a00*b11
+				w0100, w0101, w0110, w0111 := a01*b00, a01*b01, a01*b10, a01*b11
+				w1000, w1001, w1010, w1011 := a10*b00, a10*b01, a10*b10, a10*b11
+				w1100, w1101, w1110, w1111 := a11*b00, a11*b01, a11*b10, a11*b11
+				var out [iccMaxChannels]float64
+				out[0] = clut[i0000]*w0000 + clut[i0001]*w0001 + clut[i0010]*w0010 + clut[i0011]*w0011 +
+					clut[i0100]*w0100 + clut[i0101]*w0101 + clut[i0110]*w0110 + clut[i0111]*w0111 +
+					clut[i1000]*w1000 + clut[i1001]*w1001 + clut[i1010]*w1010 + clut[i1011]*w1011 +
+					clut[i1100]*w1100 + clut[i1101]*w1101 + clut[i1110]*w1110 + clut[i1111]*w1111
+				out[1] = clut[i0000+1]*w0000 + clut[i0001+1]*w0001 + clut[i0010+1]*w0010 + clut[i0011+1]*w0011 +
+					clut[i0100+1]*w0100 + clut[i0101+1]*w0101 + clut[i0110+1]*w0110 + clut[i0111+1]*w0111 +
+					clut[i1000+1]*w1000 + clut[i1001+1]*w1001 + clut[i1010+1]*w1010 + clut[i1011+1]*w1011 +
+					clut[i1100+1]*w1100 + clut[i1101+1]*w1101 + clut[i1110+1]*w1110 + clut[i1111+1]*w1111
+				out[2] = clut[i0000+2]*w0000 + clut[i0001+2]*w0001 + clut[i0010+2]*w0010 + clut[i0011+2]*w0011 +
+					clut[i0100+2]*w0100 + clut[i0101+2]*w0101 + clut[i0110+2]*w0110 + clut[i0111+2]*w0111 +
+					clut[i1000+2]*w1000 + clut[i1001+2]*w1001 + clut[i1010+2]*w1010 + clut[i1011+2]*w1011 +
+					clut[i1100+2]*w1100 + clut[i1101+2]*w1101 + clut[i1110+2]*w1110 + clut[i1111+2]*w1111
+				if !finite3(out[0], out[1], out[2]) {
+					return [iccMaxChannels]float64{}, fmt.Errorf("%w: ICC CLUT output range", ErrLimit)
+				}
+				if s.precision != 4 {
+					out[0] = colorClamp(out[0])
+					out[1] = colorClamp(out[1])
+					out[2] = colorClamp(out[2])
+				}
+				return out, nil
+			}
+		}
+	}
 	var activeFrac [iccMaxChannels]float64
 	var activeStride [iccMaxChannels]int
 	active, baseIndex, cells := 0, 0, s.outputs
@@ -4182,6 +4483,12 @@ func (s iccStage) lookup(input []float64) ([iccMaxChannels]float64, error) {
 			}
 		}
 		if weight == 0 {
+			continue
+		}
+		if len(s.clut) >= index+s.outputs {
+			for channel := range s.outputs {
+				out[channel] += s.clut[index+channel] * weight
+			}
 			continue
 		}
 		for channel := range s.outputs {

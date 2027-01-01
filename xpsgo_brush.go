@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -299,6 +299,13 @@ type gradientSampler struct {
 	radDX      float64
 	radDY      float64
 	radA       float64
+	radStepOK  bool
+	radQXx     float64
+	radQXy     float64
+	radQX0     float64
+	radQYx     float64
+	radQYy     float64
+	radQY0     float64
 	unitStops  bool
 	useBuckets bool
 	bucketLo   [gradientStopBucketCount]uint16
@@ -1408,6 +1415,14 @@ func newGradientSampler(brush *Brush, transform Matrix) (*gradientSampler, error
 			a := dx*dx + dy*dy - 1
 			if finite3(dx, dy, a) && math.Abs(a) >= 1e-12 {
 				s.radFast, s.radDX, s.radDY, s.radA = true, dx, dy, a
+				inv := s.inverse
+				qxx, qxy, qx0 := inv.A/s.radius.X, inv.C/s.radius.X, (inv.E-s.origin.X)/s.radius.X
+				qyx, qyy, qy0 := inv.B/s.radius.Y, inv.D/s.radius.Y, (inv.F-s.origin.Y)/s.radius.Y
+				if finite6(qxx, qxy, qx0, qyx, qyy, qy0) {
+					s.radStepOK = true
+					s.radQXx, s.radQXy, s.radQX0 = qxx, qxy, qx0
+					s.radQYx, s.radQYy, s.radQY0 = qyx, qyy, qy0
+				}
 			}
 		}
 	}
@@ -3154,6 +3169,46 @@ func (s *gradientSampler) linearRowParams(x0, width int, py, scale float64) (flo
 	return t0, dtDx, true
 }
 
+// radialRowParams 提取径向渐变扫描行归一化坐标常数步进参数并校验行首尾与精确逆变换一致
+// 入参: x0 起始子像素横坐标, width 扫描行子像素宽度, py 当前行设备纵坐标, scale 子像素缩放倍率
+// 返回: radialRowParams 扫描行求根参数, bool 是否可安全启用批量向量求根
+func (s *gradientSampler) radialRowParams(x0, width int, py, scale float64) (radialRowParams, bool) {
+	if s.kind != BrushRadialGradient || s.constant || !s.radFast || !s.radStepOK || width <= 0 {
+		return radialRowParams{}, false
+	}
+	dqx, dqy := s.radQXx/scale, s.radQYx/scale
+	if !finite2(dqx, dqy) {
+		return radialRowParams{}, false
+	}
+	p0 := s.inverse.Transform(Point{(float64(x0) + 0.5) / scale, py})
+	if !finite2(p0.X, p0.Y) {
+		return radialRowParams{}, false
+	}
+	qx0, qy0 := (p0.X-s.origin.X)/s.radius.X, (p0.Y-s.origin.Y)/s.radius.Y
+	if !finite2(qx0, qy0) {
+		return radialRowParams{}, false
+	}
+	if width > 1 {
+		p1 := s.inverse.Transform(Point{(float64(x0+width-1) + 0.5) / scale, py})
+		if !finite2(p1.X, p1.Y) {
+			return radialRowParams{}, false
+		}
+		qx1, qy1 := (p1.X-s.origin.X)/s.radius.X, (p1.Y-s.origin.Y)/s.radius.Y
+		if !finite2(qx1, qy1) {
+			return radialRowParams{}, false
+		}
+		fw := float64(width - 1)
+		estX := qx0 + float64(fw*dqx)
+		estY := qy0 + float64(fw*dqy)
+		tolX := 1e-12 * max(1, max(math.Abs(qx0), math.Abs(qx1)))
+		tolY := 1e-12 * max(1, max(math.Abs(qy0), math.Abs(qy1)))
+		if !finite2(estX, estY) || math.Abs(estX-qx1) > tolX || math.Abs(estY-qy1) > tolY {
+			return radialRowParams{}, false
+		}
+	}
+	return radialRowParams{qx0: qx0, qy0: qy0, dqx: dqx, dqy: dqy, dx: s.radDX, dy: s.radDY, a: s.radA}, true
+}
+
 // findStopSegment 在单位区间内定位满足lo.offset<=t<hi.offset的停靠点区间，保持与at相同的右连续查找语义
 // 入参: t 落在[0,1)内的有效渐变参数
 // 返回: gradientSampleStop 左端点, gradientSampleStop 右端点, bool 是否定位到非零宽度区间
@@ -3822,6 +3877,9 @@ func (s *imageSampler) sampleCenterRowAxisAligned(outY, outX0, outX1, samples in
 	if colCount <= 0 || activeCols == 0 {
 		return 0, false, nil
 	}
+	if colCount > 32 || len(colors) < colCount || len(xMasks) < colCount {
+		return 0, false, fmt.Errorf("%w: image row block width", ErrInvalid)
+	}
 	firstCol := bits.TrailingZeros32(activeCols)
 	lastCol := 31 - bits.LeadingZeros32(activeCols)
 	if lastCol >= colCount {
@@ -3873,6 +3931,53 @@ func (s *imageSampler) sampleCenterRowAxisAligned(outY, outX0, outX1, samples in
 	}
 	noModulate := s.space == renderSRGB && s.opacity == 1
 	anyVis := false
+	if useDirect && s.directKind == imageDirectNRGBA {
+		var srcCXs [32]float64
+		var validMask uint32
+		for col := range colCount {
+			if activeCols&(uint32(1)<<uint(col)) == 0 {
+				xMasks[col] = 0
+				continue
+			}
+			outX := outX0 + col
+			xm, err := s.axisVisMask(outX, samples, scale, s.inverse.A, s.inverse.E, s.viewport.X, s.viewport.Width, s.viewbox.X, s.viewbox.Width, s.dpiScaleX, s.dxF, s.flipX)
+			if err != nil {
+				return 0, false, err
+			}
+			xMasks[col] = xm
+			if xm == 0 {
+				continue
+			}
+			anyVis = true
+			cx := float64(outX) + 0.5
+			uCenter, _, err := imageTileCoordinate(s.inverse.A*cx+s.inverse.E, s.viewport.X, s.viewport.Width, false, false, s.tile, s.flipX)
+			if err != nil {
+				return 0, false, err
+			}
+			srcCX := (s.viewbox.X + uCenter*s.viewbox.Width) * s.dpiScaleX
+			if !finite1(srcCX) {
+				return 0, false, fmt.Errorf("%w: image source coordinates", ErrLimit)
+			}
+			srcCXs[col] = srcCX
+			validMask |= uint32(1) << uint(col)
+		}
+		if validMask != 0 {
+			bilinearNRGBARowSRGB(colors, row0, row1, srcCXs[:colCount], validMask, s.dx, ty, wy0, wy1)
+			if !noModulate {
+				rem := validMask
+				for rem != 0 {
+					col := bits.TrailingZeros32(rem)
+					rem &= rem - 1
+					c, err := renderColorModulate(colors[col], s.opacity, 1)
+					if err != nil {
+						return 0, false, err
+					}
+					colors[col] = c
+				}
+			}
+		}
+		return yMask, anyVis, nil
+	}
 	for col := range colCount {
 		if activeCols&(uint32(1)<<uint(col)) == 0 {
 			xMasks[col] = 0
@@ -4252,12 +4357,11 @@ func (s *imageSampler) pixelColorWithCache(x, y int, jxrCache *jxrRowCache) (ren
 				if s.alphaOnly {
 					return renderColor{a: imageByteToUnit[a]}, nil
 				}
-				r, g, b, av := imageByteToUnit[src.Pix[i]], imageByteToUnit[src.Pix[i+1]], imageByteToUnit[src.Pix[i+2]], imageByteToUnit[a]
 				if s.space == renderScRGB {
-					r = renderSRGBToLinear(r)
-					g = renderSRGBToLinear(g)
-					b = renderSRGBToLinear(b)
+					av := imageByteToUnit[a]
+					return renderColor{srgbByteToLinear[src.Pix[i]] * av, srgbByteToLinear[src.Pix[i+1]] * av, srgbByteToLinear[src.Pix[i+2]] * av, av}, nil
 				}
+				r, g, b, av := imageByteToUnit[src.Pix[i]], imageByteToUnit[src.Pix[i+1]], imageByteToUnit[src.Pix[i+2]], imageByteToUnit[a]
 				return renderColor{r * av, g * av, b * av, av}, nil
 			case *image.NRGBA64:
 				if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
@@ -4293,16 +4397,17 @@ func (s *imageSampler) pixelColorWithCache(x, y int, jxrCache *jxrRowCache) (ren
 				if s.alphaOnly {
 					return renderColor{a: imageByteToUnit[a]}, nil
 				}
-				var r, g, b float64
-				av := imageByteToUnit[a]
 				if a == 255 {
-					r, g, b = imageByteToUnit[src.Pix[i]], imageByteToUnit[src.Pix[i+1]], imageByteToUnit[src.Pix[i+2]]
-				} else {
-					a16 := uint32(a) * 257
-					r = float64(uint16(uint32(src.Pix[i])*257*65535/a16)) / 65535
-					g = float64(uint16(uint32(src.Pix[i+1])*257*65535/a16)) / 65535
-					b = float64(uint16(uint32(src.Pix[i+2])*257*65535/a16)) / 65535
+					if s.space == renderScRGB {
+						return renderColor{srgbByteToLinear[src.Pix[i]], srgbByteToLinear[src.Pix[i+1]], srgbByteToLinear[src.Pix[i+2]], 1}, nil
+					}
+					return renderColor{imageByteToUnit[src.Pix[i]], imageByteToUnit[src.Pix[i+1]], imageByteToUnit[src.Pix[i+2]], 1}, nil
 				}
+				av := imageByteToUnit[a]
+				a16 := uint32(a) * 257
+				r := float64(uint16(uint32(src.Pix[i])*257*65535/a16)) / 65535
+				g := float64(uint16(uint32(src.Pix[i+1])*257*65535/a16)) / 65535
+				b := float64(uint16(uint32(src.Pix[i+2])*257*65535/a16)) / 65535
 				if s.space == renderScRGB {
 					r = renderSRGBToLinear(r)
 					g = renderSRGBToLinear(g)
@@ -4316,10 +4421,12 @@ func (s *imageSampler) pixelColorWithCache(x, y int, jxrCache *jxrRowCache) (ren
 				if s.alphaOnly {
 					return renderColor{a: 1}, nil
 				}
-				v := imageByteToUnit[src.Pix[(y-src.Rect.Min.Y)*src.Stride+(x-src.Rect.Min.X)]]
+				px := src.Pix[(y-src.Rect.Min.Y)*src.Stride+(x-src.Rect.Min.X)]
 				if s.space == renderScRGB {
-					v = renderSRGBToLinear(v)
+					v := srgbByteToLinear[px]
+					return renderColor{v, v, v, 1}, nil
 				}
+				v := imageByteToUnit[px]
 				return renderColor{v, v, v, 1}, nil
 			case *image.Gray16:
 				if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
@@ -4344,13 +4451,10 @@ func (s *imageSampler) pixelColorWithCache(x, y int, jxrCache *jxrRowCache) (ren
 				yi := src.YOffset(x, y)
 				ci := src.COffset(x, y)
 				rr, gg, bb := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
-				r, g, b := imageByteToUnit[rr], imageByteToUnit[gg], imageByteToUnit[bb]
 				if s.space == renderScRGB {
-					r = renderSRGBToLinear(r)
-					g = renderSRGBToLinear(g)
-					b = renderSRGBToLinear(b)
+					return renderColor{srgbByteToLinear[rr], srgbByteToLinear[gg], srgbByteToLinear[bb], 1}, nil
 				}
-				return renderColor{r, g, b, 1}, nil
+				return renderColor{imageByteToUnit[rr], imageByteToUnit[gg], imageByteToUnit[bb], 1}, nil
 			}
 		} else if !s.alphaOnly && !s.image.linear {
 			if src, ok := s.image.pixels.(*image.Gray); ok && (s.cicp != nil || s.image.transform != nil) {
@@ -4358,6 +4462,51 @@ func (s *imageSampler) pixelColorWithCache(x, y int, jxrCache *jxrRowCache) (ren
 					s.initGrayLUT()
 					if s.grayLUTReady {
 						return s.grayLUT[src.Pix[(y-src.Rect.Min.Y)*src.Stride+(x-src.Rect.Min.X)]], nil
+					}
+				}
+			} else if s.image.transform != nil && s.cicp == nil && s.image.transform.isMatrixTRC() && imageProfileCompatible(s.image, s.image.transform) && !imageUseExtendedTRC(s.image, s.jxrMode) {
+				switch src := s.image.pixels.(type) {
+				case *image.NRGBA:
+					if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+						return renderColor{}, nil
+					}
+					i := (y-src.Rect.Min.Y)*src.Stride + (x-src.Rect.Min.X)*4
+					a := src.Pix[i+3]
+					if a == 0 {
+						return renderColor{}, nil
+					}
+					if rgb, ok, err := s.image.transform.linearRGB8(src.Pix[i], src.Pix[i+1], src.Pix[i+2]); err != nil {
+						return renderColor{}, err
+					} else if ok {
+						return imageRGBToRenderColor(rgb[0], rgb[1], rgb[2], imageByteToUnit[a], ColorScRGB, s.space, s.toneMapPeak)
+					}
+				case *image.RGBA:
+					if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+						return renderColor{}, nil
+					}
+					i := (y-src.Rect.Min.Y)*src.Stride + (x-src.Rect.Min.X)*4
+					a := src.Pix[i+3]
+					if a == 0 {
+						return renderColor{}, nil
+					}
+					if a == 255 {
+						if rgb, ok, err := s.image.transform.linearRGB8(src.Pix[i], src.Pix[i+1], src.Pix[i+2]); err != nil {
+							return renderColor{}, err
+						} else if ok {
+							return imageRGBToRenderColor(rgb[0], rgb[1], rgb[2], 1, ColorScRGB, s.space, s.toneMapPeak)
+						}
+					}
+				case *image.YCbCr:
+					if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+						return renderColor{a: 1}, nil
+					}
+					yi := src.YOffset(x, y)
+					ci := src.COffset(x, y)
+					rr, gg, bb := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
+					if rgb, ok, err := s.image.transform.linearRGB8(rr, gg, bb); err != nil {
+						return renderColor{}, err
+					} else if ok {
+						return imageRGBToRenderColor(rgb[0], rgb[1], rgb[2], 1, ColorScRGB, s.space, s.toneMapPeak)
 					}
 				}
 			}

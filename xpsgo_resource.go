@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -112,7 +112,7 @@ type OptimizationOptions struct {
 }
 
 // ResourceOptimization 记录字体子集化或图像重压缩前后的逻辑字节数及替换状态
-// Bytes不表示ZIP压缩后的大小，Err说明因格式能力或编辑许可而保留的资源；整次操作失败时返回nil且不修改包
+// Bytes不表示ZIP压缩后的大小，Err说明因格式能力而原样保留的资源；整次操作失败时返回nil且不修改包
 type ResourceOptimization struct {
 	Part          string
 	OriginalBytes int64
@@ -1818,7 +1818,7 @@ func (r *Reader) hasResourceModels(budget *resourceMergeBudget) (bool, error) {
 // DeduplicateResources 合并内容等价的标准字体、图像、ICC及远程字典并原子更新引用，失败不修改包
 // 混淆字体按解混淆内容比较，保留导航、释放提示、附属关系及含X3D模型包的原身份，不自动重签
 // 入参: ctx 取消Context，nil采用Background, options 扫描及工作参数，nil采用默认值
-// 返回: []ResourceMerge 按原部件名排列的合并记录，失败为nil, error 结构、许可、资源或取消错误
+// 返回: []ResourceMerge 按原部件名排列的合并记录，失败为nil, error 结构、资源或取消错误
 func (p *Package) DeduplicateResources(ctx context.Context, options *OptimizationOptions) ([]ResourceMerge, error) {
 	ctx = normalizeContext(ctx)
 	if err := p.lock(); err != nil {
@@ -1932,9 +1932,6 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 				return nil, err
 			}
 		} else {
-			if err := q.editable(name); err != nil {
-				return nil, err
-			}
 			wasDirty := q.dirty[key]
 			if err := q.store(name, media, updated); err != nil {
 				return nil, err
@@ -1944,9 +1941,6 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 	}
 	for _, merge := range result {
 		if err := budget.charge(1); err != nil {
-			return nil, err
-		}
-		if err := q.editable(merge.Part); err != nil {
 			return nil, err
 		}
 		q.removePart(merge.Part)
@@ -1961,7 +1955,7 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 	}
 	p.parts, p.relations, p.relationSizes, p.total = q.parts, q.relations, q.relationSizes, q.total
 	p.names, p.parents, p.allocated, p.layout = q.names, q.parents, q.allocated, q.layout
-	p.dirty, p.dirtyRels = q.dirty, q.dirtyRels
+	p.dirty, p.dirtyRels, p.deleted = q.dirty, q.dirtyRels, q.deleted
 	p.invalidatePartHashIndexLocked()
 	flush()
 	return result, nil
@@ -1970,7 +1964,7 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 // PruneResources 清理从保留根不可达的标准字体、图像、ICC与远程字典，失败不修改包
 // 保留全部非资源部件、兼容分支、导航、释放提示、签名清单及含X3D模型包的潜在依赖，不自动重签
 // 入参: ctx 取消Context，nil采用Background, options 累计扫描及遍历参数，nil采用包上限
-// 返回: []ResourceRemoval 按部件名排列的清理记录，失败为nil, error 标记、引用、许可或资源错误
+// 返回: []ResourceRemoval 按部件名排列的清理记录，失败为nil, error 标记、引用或资源错误
 func (p *Package) PruneResources(ctx context.Context, options *OptimizationOptions) ([]ResourceRemoval, error) {
 	ctx = normalizeContext(ctx)
 	if err := p.lock(); err != nil {
@@ -2004,9 +1998,6 @@ func (p *Package) PruneResources(ctx context.Context, options *OptimizationOptio
 		part := p.parts[key]
 		if standardResourceMedia(part.media) == 0 {
 			continue
-		}
-		if err := p.editable(part.name); err != nil {
-			return nil, err
 		}
 		if err := budget.part(key, len(part.data)); err != nil {
 			return nil, err
@@ -2047,7 +2038,7 @@ func (p *Package) PruneResources(ctx context.Context, options *OptimizationOptio
 	}
 	p.parts, p.relations, p.relationSizes, p.total = q.parts, q.relations, q.relationSizes, q.total
 	p.names, p.parents, p.allocated, p.layout = q.names, q.parents, q.allocated, q.layout
-	p.dirty, p.dirtyRels = q.dirty, q.dirtyRels
+	p.dirty, p.dirtyRels, p.deleted = q.dirty, q.dirtyRels, q.deleted
 	p.invalidatePartHashIndexLocked()
 	flush()
 	return result, nil
@@ -2074,7 +2065,7 @@ func (p *Package) resourceOptimizationBudget(ctx context.Context, options *Optim
 
 // resourceAliases 选择无附属关系的相同资源，按部件名确定稳定目标，不把摘要相等当作字节相等
 // 入参: r 已校验当前快照, budget 累计预算, reserved 需要保持原身份的资源
-// 返回: map[string]string 合并别名, []ResourceMerge 记录, error 数据、许可或预算错误
+// 返回: map[string]string 合并别名, []ResourceMerge 记录, error 数据或预算错误
 func (p *Package) resourceAliases(r *Reader, budget *resourceMergeBudget, reserved map[string]bool) (map[string]string, []ResourceMerge, error) {
 	aliases := make(map[string]string)
 	var candidates []resourceMergeCandidate
@@ -2109,13 +2100,6 @@ func (p *Package) resourceAliases(r *Reader, budget *resourceMergeBudget, reserv
 		candidates = append(candidates, resourceMergeCandidate{part: part, data: data, kind: kind})
 	}
 	slices.SortFunc(candidates, func(a, b resourceMergeCandidate) int {
-		ap, bp := p.protected[strings.ToLower(a.part.name)], p.protected[strings.ToLower(b.part.name)]
-		if ap != bp {
-			if ap {
-				return -1
-			}
-			return 1
-		}
 		return strings.Compare(strings.ToLower(a.part.name), strings.ToLower(b.part.name))
 	})
 	for {
@@ -2150,10 +2134,6 @@ func (p *Package) resourceAliases(r *Reader, budget *resourceMergeBudget, reserv
 				}
 				if !bytes.Equal(data, previous.data) {
 					continue
-				}
-				if p.protected[key] {
-					found = true
-					break
 				}
 				aliases[key] = previous.part.name
 				result = append(result, ResourceMerge{Part: part.name, Target: previous.part.name, Bytes: int64(len(part.data))})

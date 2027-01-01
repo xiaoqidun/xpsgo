@@ -1,4 +1,4 @@
-// Copyright 2026 肖其顿 (XIAO QI DUN)
+// Copyright 2026-2027 肖其顿 (XIAO QI DUN)
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -752,9 +752,6 @@ func (p *Package) SetPage(ctx context.Context, docIndex, pageIndex int, page *Pa
 		return fmt.Errorf("%w: document index or page", ErrInvalid)
 	}
 	part := p.documents[docIndex].Pages[pageIndex].Part
-	if err := p.editable(p.documents[docIndex].Part, part); err != nil {
-		return err
-	}
 	if page.Part != "" {
 		canonical, err := opcPartName(page.Part)
 		if err != nil {
@@ -803,9 +800,6 @@ func (p *Package) MovePage(docIndex, pageIndex, targetDocIndex, targetPageIndex 
 	if docIndex == targetDocIndex && pageIndex == targetPageIndex {
 		return nil
 	}
-	if err := p.editable(p.documents[docIndex].Part, p.documents[targetDocIndex].Part, p.documents[docIndex].Pages[pageIndex].Part); err != nil {
-		return err
-	}
 	if p.hasDocumentStructure() {
 		return p.moveStoryPage(docIndex, pageIndex, targetDocIndex, targetPageIndex)
 	}
@@ -826,9 +820,6 @@ func (p *Package) DeletePage(docIndex, pageIndex int) error {
 	defer p.mu.Unlock()
 	if docIndex < 0 || docIndex >= len(p.documents) || pageIndex < 0 || pageIndex >= len(p.documents[docIndex].Pages) {
 		return fmt.Errorf("%w: document or page index", ErrInvalid)
-	}
-	if err := p.editable(p.documents[docIndex].Part, p.documents[docIndex].Pages[pageIndex].Part); err != nil {
-		return err
 	}
 	if p.hasDocumentStructure() {
 		return p.deleteStoryPage(docIndex, pageIndex)
@@ -853,9 +844,6 @@ func (p *Package) MoveDocument(docIndex, position int) error {
 	if docIndex == position {
 		return nil
 	}
-	if err := p.editable(p.sequence); err != nil {
-		return err
-	}
 	if p.hasDocumentStructure() {
 		return p.moveStoryDocument(docIndex, position)
 	}
@@ -876,14 +864,6 @@ func (p *Package) DeleteDocument(docIndex int) error {
 	if docIndex < 0 || docIndex >= len(p.documents) {
 		return fmt.Errorf("%w: document index", ErrInvalid)
 	}
-	if err := p.editable(p.documents[docIndex].Part, p.sequence); err != nil {
-		return err
-	}
-	for _, page := range p.documents[docIndex].Pages {
-		if err := p.editable(page.Part); err != nil {
-			return err
-		}
-	}
 	if p.hasDocumentStructure() {
 		return p.deleteStoryDocument(docIndex)
 	}
@@ -895,7 +875,7 @@ func (p *Package) DeleteDocument(docIndex int) error {
 
 // DeleteCoreProperties 移除包级OPC核心属性关系，并在原属性部件不再被其他关系共享时一并清理
 // 未关联核心属性时幂等返回nil，保留其他包根关系，失败时不改变包状态
-// 返回: error 关系校验、编辑许可或资源错误
+// 返回: error 关系校验或资源错误
 func (p *Package) DeleteCoreProperties() error {
 	if err := p.lock(); err != nil {
 		return err
@@ -925,17 +905,11 @@ func (p *Package) DeleteCoreProperties() error {
 		return nil
 	}
 	q := p.signingCopy()
-	if err := q.editable("/"); err != nil {
-		return err
-	}
 	if err := q.setRelationships("/", retained); err != nil {
 		return err
 	}
 	key := strings.ToLower(target)
 	if _, exists := q.parts[key]; exists && !q.managed(target) && !opcRelationshipName(target) && !q.storyPartSharedWithOther("/", target) {
-		if err := q.editable(target); err != nil {
-			return err
-		}
 		q.removePart(target)
 		if q.deleted == nil {
 			q.deleted = make(map[string]bool)
@@ -965,9 +939,6 @@ func (p *Package) DeletePart(part string) error {
 	}
 	if _, exists := p.parts[key]; !exists {
 		return fmt.Errorf("%w: missing package part %s", ErrInvalid, canonical)
-	}
-	if err := p.editable(canonical); err != nil {
-		return err
 	}
 	remove := func(target *Package) error {
 		target.removePart(canonical)
@@ -1040,7 +1011,7 @@ func (p *Package) SetPrintTicket(source, part string) error {
 
 // SetPrintTicketSettings 编码Framework打印票据、分配唯一部件存入包中并建立与目标部件的打印票据关系
 // 入参: ctx 取消Context，nil采用Background, targetPart 源部件URI，空字符串表示文档序列, settings 打印设置模型
-// 返回: string 写入的打印票据部件URI, error 来源、编码、编辑许可、预算或取消错误
+// 返回: string 写入的打印票据部件URI, error 来源、编码、预算或取消错误
 func (p *Package) SetPrintTicketSettings(ctx context.Context, targetPart string, settings *PrintSettings) (string, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -1072,9 +1043,6 @@ func (p *Package) SetPrintTicketSettings(ctx context.Context, targetPart string,
 	const pattern = "/Metadata/PrintTicket%d.xml"
 	part, err := q.newName(pattern, ctx)
 	if err != nil {
-		return "", err
-	}
-	if err := q.editable(canonical, part); err != nil {
 		return "", err
 	}
 	if err := q.storePart(part, printTicketType, buf.Bytes(), false); err != nil {
@@ -1166,7 +1134,7 @@ func (p *Package) SetSignatureDefinitions(docIndex int, parts []string) error {
 // SetThumbnail 替换包级或页面缩略图关联，目标需由SetPart添加，空目标只移除关联
 // 按显式关系替换规则保留其他已知关系，已有缩略图沿用首个关系ID，不删除可共享图像
 // 入参: ctx 取消Context，nil采用Background, source 包根空值或/，或已有页面, part JPEG/PNG部件，空值取消关联
-// 返回: error 来源、目标、图像、许可、资源或取消错误，失败不改变包
+// 返回: error 来源、目标、图像、资源或取消错误，失败不改变包
 func (p *Package) SetThumbnail(ctx context.Context, source, part string) error {
 	ctx = normalizeContext(ctx)
 	if err := p.lock(); err != nil {
@@ -1280,9 +1248,6 @@ func (p *Package) SetThumbnailImage(ctx context.Context, targetPart string, data
 	if err := validateThumbnailPayloadWithWarning(ctx, data, media, p.limits.MaxPartBytes, p.maxImagePixels, part, collect); err != nil {
 		return "", err
 	}
-	if err := q.editable(part); err != nil {
-		return "", err
-	}
 	if err := q.storePart(part, media, data, false); err != nil {
 		return "", err
 	}
@@ -1334,7 +1299,7 @@ func (p *Package) Validate(ctx context.Context) ([]Diagnostic, error) {
 // SetDiscardControl 编码并关联包级释放提示，传入nil时移除包根释放提示关联
 // 提示须引用包内已有部件与固定页面，基于当前待写状态直接校验资源生命周期并保留其他包根关系及已有关系ID
 // 入参: ctx 取消Context，nil采用Background, hints 释放提示列表，nil移除关联，非nil空切片写入空释放提示
-// 返回: error 提示、部件、关系、许可、取消或资源错误，失败不改变包
+// 返回: error 提示、部件、关系、取消或资源错误，失败不改变包
 func (p *Package) SetDiscardControl(ctx context.Context, hints []DiscardHint) error {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -1425,9 +1390,6 @@ func (p *Package) SetDiscardControl(ctx context.Context, hints []DiscardHint) er
 	} else {
 		relations[index].Target, relations[index].TargetMode = part, TargetModeInternal
 	}
-	if err := q.editable(part); err != nil {
-		return err
-	}
 	if err := q.store(part, fixedContentType("discard-control"), buffer.Bytes()); err != nil {
 		return err
 	}
@@ -1458,7 +1420,7 @@ func (p *Package) SetDiscardControl(ctx context.Context, hints []DiscardHint) er
 // SetDocumentStructure 编码并关联指定固定文档的文档结构，传入nil时移除文档结构关联
 // 保留其他显式关系及已有关系ID，跨部件绑定在生成阅读器或写出时完整校验
 // 入参: docIndex 从零开始的固定文档序号, structure 文档结构模型，nil移除关联
-// 返回: error 序号、结构、部件、许可或资源错误，失败不改变包
+// 返回: error 序号、结构、部件或资源错误，失败不改变包
 func (p *Package) SetDocumentStructure(docIndex int, structure *DocumentStructure) error {
 	if err := p.lock(); err != nil {
 		return err
@@ -1468,9 +1430,6 @@ func (p *Package) SetDocumentStructure(docIndex int, structure *DocumentStructur
 		return fmt.Errorf("%w: document index", ErrInvalid)
 	}
 	source := p.documents[docIndex].Part
-	if err := p.editable(source); err != nil {
-		return err
-	}
 	if structure == nil {
 		q := p.storyCopy()
 		if err := q.removeStoryRelationship(source, "documentstructure"); err != nil {
@@ -1496,9 +1455,6 @@ func (p *Package) SetDocumentStructure(docIndex int, structure *DocumentStructur
 	if err != nil {
 		return err
 	}
-	if err := q.editable(part); err != nil {
-		return err
-	}
 	if err := q.store(part, fixedContentType("documentstructure"), data); err != nil {
 		return err
 	}
@@ -1515,7 +1471,7 @@ func (p *Package) SetDocumentStructure(docIndex int, structure *DocumentStructur
 // SetStoryFragments 编码并关联指定页面的故事片段，传入nil时移除故事片段关联
 // 保留其他显式关系及已有关系ID，跨部件绑定在生成阅读器或写出时完整校验
 // 入参: docIndex 固定文档序号, pageIndex 文档内页面序号, fragments 故事片段模型，nil移除关联
-// 返回: error 序号、片段、部件、许可或资源错误，失败不改变包
+// 返回: error 序号、片段、部件或资源错误，失败不改变包
 func (p *Package) SetStoryFragments(docIndex, pageIndex int, fragments *StoryFragments) error {
 	if err := p.lock(); err != nil {
 		return err
@@ -1525,9 +1481,6 @@ func (p *Package) SetStoryFragments(docIndex, pageIndex int, fragments *StoryFra
 		return fmt.Errorf("%w: document or page index", ErrInvalid)
 	}
 	source := p.documents[docIndex].Pages[pageIndex].Part
-	if err := p.editable(source); err != nil {
-		return err
-	}
 	if fragments == nil {
 		q := p.storyCopy()
 		if err := q.removeStoryRelationship(source, "storyfragments"); err != nil {
@@ -1546,9 +1499,6 @@ func (p *Package) SetStoryFragments(docIndex, pageIndex int, fragments *StoryFra
 	if err != nil {
 		return err
 	}
-	if err := q.editable(part); err != nil {
-		return err
-	}
 	if err := q.store(part, fixedContentType("storyfragments"), data); err != nil {
 		return err
 	}
@@ -1563,9 +1513,8 @@ func (p *Package) SetStoryFragments(docIndex, pageIndex int, fragments *StoryFra
 }
 
 // Edit 复制已有包为独立编辑模型，不修改源数据，未修改的XML、关系、签名和扩展部件保留原字节
-// 字体编辑限制按受限字体关系单独校验，缺少必需Restricted Font关系时返回错误
 // 入参: ctx 取消Context，nil采用Background, options 模型资源选项，nil沿用读取上限
-// 返回: *Package 独立编辑模型, error 封装、资源、字体编辑规则或取消错误
+// 返回: *Package 独立编辑模型, error 封装、资源或取消错误
 func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, error) {
 	ctx = normalizeContext(ctx)
 	if err := r.readLock(); err != nil {
@@ -1668,9 +1617,6 @@ func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, e
 			}
 		}
 	}
-	if err := p.protectImported(view, ctx); err != nil {
-		return nil, err
-	}
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -1727,7 +1673,7 @@ func (p *Package) Changes(ctx context.Context) ([]PartChange, error) {
 }
 
 // SetRelationships 替换源部件的附属关系，空列表删除附属关系，不复制被忽略的兼容性标记
-// 固定表示、必需资源和受限字体关系由模型生成，不能通过此方法覆盖
+// 固定表示和必需资源关系由模型生成，不能通过此方法覆盖
 // 入参: source 已有源部件或包根/, relations 关系列表，目标资源可在写出前补齐
 // 返回: error 来源、关系结构、名称冲突或预算错误
 func (p *Package) SetRelationships(source string, relations []Relationship) error {
@@ -1760,9 +1706,9 @@ func (p *Package) Relationships(source string) ([]Relationship, error) {
 }
 
 // ExtractDocument 提取指定固定文档及其引用资源为独立可编辑包，不修改源数据，重编序列页码
-// 新包不继承源签名与释放提示，跨文档引用、未知引用语义及受限字体改写返回错误
+// 新包不继承源签名与释放提示，跨文档引用及未知引用语义返回错误
 // 入参: ctx 取消Context，nil采用Background, docIndex 零基文档序号, options 输出资源选项，nil沿用读取上限
-// 返回: *Package 独立文档包，失败为nil, error 结构、引用、许可、资源、关闭或取消错误
+// 返回: *Package 独立文档包，失败为nil, error 结构、引用、资源、关闭或取消错误
 func (r *Reader) ExtractDocument(ctx context.Context, docIndex int, options *PackageOptions) (*Package, error) {
 	ctx = normalizeContext(ctx)
 	if err := r.readLock(); err != nil {
@@ -1844,15 +1790,6 @@ func (r *Reader) ExtractDocument(ctx context.Context, docIndex int, options *Pac
 		}
 	}
 	p.dirty[strings.ToLower(p.sequence)] = true
-	view := &Reader{pkg: p.partReader(), format: p.format, limits: p.limits, warning: p.warning, sequence: p.sequence, documents: p.documents, pages: p.documents[0].Pages}
-	if err := p.protectImported(view, ctx); err != nil {
-		return nil, err
-	}
-	for key := range p.dirty {
-		if err := p.editable(p.parts[key].name); err != nil {
-			return nil, err
-		}
-	}
 	validated, err := p.reader(ctx)
 	if err != nil {
 		return nil, err
@@ -1953,19 +1890,11 @@ func (p *Package) removePart(part string) {
 	delete(p.parts, relationKey)
 	p.unregisterName(name)
 	p.dirty[key], p.dirtyRels[key] = true, true
-	p.invalidatePartHashIndexLocked()
-}
-
-// editable 检查导入文档中受字体嵌入许可保护的部件，不把签名变化等同于禁止编辑
-// 入参: parts 将要修改的部件名
-// 返回: error 受限字体引用导致的编辑限制
-func (p *Package) editable(parts ...string) error {
-	for _, part := range parts {
-		if p.protected[strings.ToLower(part)] {
-			return &PartError{Part: part, Err: ErrRestricted}
-		}
+	if p.deleted == nil {
+		p.deleted = make(map[string]bool)
 	}
-	return nil
+	p.deleted[key] = true
+	p.invalidatePartHashIndexLocked()
 }
 
 // unregisterName 释放部件及其祖先的占用，不删除仍由其他部件占用的父路径
@@ -1987,7 +1916,7 @@ func (p *Package) printTicketScope(source string) PrintScope {
 // 返回: bool 是否为模型管理关系
 func (p *Package) modelRelationship(relation Relationship) bool {
 	namespace := formatNamespace(p.format)
-	return relation.Type == namespace+"/fixedrepresentation" || relation.Type == namespace+"/required-resource" || relation.Type == namespace+"/restricted-font"
+	return relation.Type == namespace+"/fixedrepresentation" || relation.Type == namespace+"/required-resource"
 }
 
 // composeRelationships 合成源部件关系标记，未修改时保留原文及模型关系，修改时输出消费分支标准关系
@@ -2021,12 +1950,30 @@ func (p *Package) composeRelationships(pkg *packageReader, source string, wanted
 		needed[identity] = true
 	}
 	nextID := createdRelationshipIDs(append(slices.Clone(explicit), previous...))
+	ns := formatNamespace(p.format)
+	isDeletedTarget := func(relation Relationship) bool {
+		if relation.Type != ns+"/required-resource" && relation.Type != ns+"/restricted-font" {
+			return false
+		}
+		if relation.TargetMode != "" && relation.TargetMode != TargetModeInternal {
+			return false
+		}
+		target, targetErr := resolvePart(source, relation.Target)
+		if targetErr != nil {
+			return false
+		}
+		targetKey := strings.ToLower(target)
+		_, exists := pkg.parts[targetKey]
+		return !exists && p.deleted[targetKey]
+	}
 	seen := make(map[string]bool)
 	var result []Relationship
 	for _, old := range previous {
 		if !p.modelRelationship(old) {
 			if value, present := byID[old.ID]; present {
-				result = append(result, value)
+				if !isDeletedTarget(value) {
+					result = append(result, value)
+				}
 				delete(byID, old.ID)
 			}
 			continue
@@ -2036,16 +1983,8 @@ func (p *Package) composeRelationships(pkg *packageReader, source string, wanted
 			return err
 		}
 		if !needed[identity] {
-			if p.dirty[key] {
+			if p.dirty[key] || isDeletedTarget(old) {
 				continue
-			}
-			if old.Type == formatNamespace(p.format)+"/required-resource" {
-				if target, targetErr := resolvePart(source, old.Target); targetErr == nil {
-					targetKey := strings.ToLower(target)
-					if _, exists := pkg.parts[targetKey]; !exists && p.deleted[targetKey] {
-						continue
-					}
-				}
 			}
 		}
 		if _, conflict := byID[old.ID]; conflict {
@@ -2055,7 +1994,7 @@ func (p *Package) composeRelationships(pkg *packageReader, source string, wanted
 		seen[identity] = true
 	}
 	for _, relation := range explicit {
-		if _, present := byID[relation.ID]; present {
+		if _, present := byID[relation.ID]; present && !isDeletedTarget(relation) {
 			result = append(result, relation)
 		}
 	}
@@ -2165,128 +2104,6 @@ func (p *packageReader) importItems(key string, data []byte) ([]packageItem, err
 	return result, nil
 }
 
-// protectImported 检查导入文档的预览打印字体关系，将受限文档及其传递引用资源纳入写保护
-// 入参: r 导入部件的独立视图, ctx 取消Context
-// 返回: error 页面、字体、关系或取消错误
-func (p *Package) protectImported(r *Reader, ctx context.Context) error {
-	fonts := fontCache{pkg: r.pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: p.limits.MaxPackageBytes, maxFaces: p.limits.MaxPartCount}
-	index := 0
-	for _, document := range r.documents {
-		docKey := strings.ToLower(document.Part)
-		restricted := make(map[string]bool)
-		for _, relation := range p.originalRels[docKey] {
-			if relation.Type != formatNamespace(p.format)+"/restricted-font" {
-				continue
-			}
-			if relation.TargetMode != TargetModeInternal {
-				return &PartError{Part: document.Part, Err: fmt.Errorf("%w: external restricted font", ErrInvalid)}
-			}
-			part, err := resolvePart(document.Part, relation.Target)
-			if err != nil {
-				return err
-			}
-			restricted[strings.ToLower(part)] = true
-		}
-		resources := []string{document.Part}
-		queued := map[string]bool{docKey: true}
-		enqueue := func(part string) error {
-			key := strings.ToLower(part)
-			if !queued[key] {
-				if len(queued) >= p.limits.MaxPartCount {
-					return fmt.Errorf("%w: protected resource closure", ErrLimit)
-				}
-				queued[key] = true
-				resources = append(resources, part)
-			}
-			return nil
-		}
-		for range document.Pages {
-			if err := checkContext(ctx); err != nil {
-				return err
-			}
-			page, err := r.readPage(index)
-			if err != nil {
-				return err
-			}
-			index++
-			if len(restricted) != 0 {
-				if err := enqueue(page.Part); err != nil {
-					return err
-				}
-			}
-			dependencies, err := collectRequiredResources(page.resources, p.format)
-			if err != nil {
-				return err
-			}
-			for _, dependency := range dependencies {
-				if len(restricted) != 0 {
-					if err := enqueue(dependency.Part); err != nil {
-						return err
-					}
-				}
-			}
-			for _, node := range page.resources.Nodes {
-				if node.Name.Local != "Glyphs" {
-					continue
-				}
-				if err := checkContext(ctx); err != nil {
-					return err
-				}
-				text, _ := node.attribute("FontUri")
-				uri, face, present, err := ParseFontURI(strings.Trim(text, " \t\r\n"))
-				if err != nil {
-					return err
-				}
-				part, err := resolvePart(page.resources.partOf(node), uri)
-				if err != nil {
-					return err
-				}
-				font, err := fonts.load(&Glyphs{FontPart: part, CollectionIndex: face, HasCollectionIndex: present})
-				if err != nil {
-					return err
-				}
-				if font.metrics.os2 != nil {
-					rights, err := fontEmbeddingRights(font.metrics.os2)
-					if err != nil {
-						return &PartError{Part: part, Err: err}
-					}
-					if rights&4 != 0 && !restricted[strings.ToLower(part)] {
-						return &PartError{Part: document.Part, Err: fmt.Errorf("%w: preview and print font lacks restricted font relationship", ErrInvalid)}
-					}
-				}
-			}
-		}
-		if len(restricted) == 0 {
-			continue
-		}
-		visited := make(map[string]bool)
-		for position := 0; position < len(resources); position++ {
-			if err := checkContext(ctx); err != nil {
-				return err
-			}
-			key := strings.ToLower(resources[position])
-			if visited[key] {
-				continue
-			}
-			visited[key], p.protected[key] = true, true
-			for _, relation := range p.originalRels[key] {
-				if relation.TargetMode == TargetModeInternal {
-					target, err := resolvePart(resources[position], relation.Target)
-					if err != nil {
-						return err
-					}
-					if !visited[strings.ToLower(target)] {
-						if err := enqueue(target); err != nil {
-							return err
-						}
-					}
-				}
-			}
-		}
-	}
-	return nil
-}
-
 // setRelationships 在调用方持有写锁时校验并原子替换显式关系
 // 入参: source 源部件或包根, relations 关系列表
 // 返回: error 来源、关系或预算错误，失败时不改变包
@@ -2301,9 +2118,6 @@ func (p *Package) setRelationships(source string, relations []Relationship) erro
 		}
 		source = canonical
 	}
-	if err := p.editable(source); err != nil {
-		return err
-	}
 	if part, err := printTicketTarget(source, relations, p.format); err != nil {
 		return err
 	} else if part != "" && p.printTicketScope(source) == PrintScopeUnknown {
@@ -2314,7 +2128,7 @@ func (p *Package) setRelationships(source string, relations []Relationship) erro
 			return fmt.Errorf("%w: core properties relationship source", ErrInvalid)
 		}
 		for _, namespace := range []string{xpsNamespace, openXPSNamespace} {
-			if relation.Type == namespace+"/fixedrepresentation" || relation.Type == namespace+"/required-resource" || relation.Type == namespace+"/restricted-font" {
+			if relation.Type == namespace+"/fixedrepresentation" || relation.Type == namespace+"/required-resource" {
 				return fmt.Errorf("%w: model-managed relationship", ErrInvalid)
 			}
 		}
@@ -2369,7 +2183,7 @@ func (p *Package) setRelationships(source string, relations []Relationship) erro
 
 // setRelationshipMarkup 保存已校验的完整关系标记并同步显式关系索引，调用方须持有包写锁
 // 入参: source 源部件或包根, data 原编码关系XML, ctx 取消Context
-// 返回: error 来源、标记、名称、编辑许可或资源错误，失败时不改变包
+// 返回: error 来源、标记、名称或资源错误，失败时不改变包
 func (p *Package) setRelationshipMarkup(source string, data []byte, ctx context.Context) error {
 	if source != "/" {
 		canonical, err := opcPartName(source)
@@ -2380,9 +2194,6 @@ func (p *Package) setRelationshipMarkup(source string, data []byte, ctx context.
 			return fmt.Errorf("%w: relationship markup source", ErrInvalid)
 		}
 		source = canonical
-	}
-	if err := p.editable(source); err != nil {
-		return err
 	}
 	if int64(len(data)) > min(p.limits.MaxPartBytes, p.limits.MaxMetadataBytes) {
 		return fmt.Errorf("%w: relationship markup byte budget", ErrLimit)
@@ -2448,7 +2259,7 @@ func (p *Package) hasDiscardControl() bool {
 }
 
 // syncDiscardControl 在页面或文档重排与删除后同步包级释放提示，更新移位过早的哨兵页并清理失效条目
-// 返回: error 释放提示解析、引用图、编码、编辑限制或预算错误
+// 返回: error 释放提示解析、引用图、编码或预算错误
 func (p *Package) syncDiscardControl() error {
 	part, err := discardControlTarget(p.relations["/"], p.format)
 	if err != nil || part == "" {
@@ -2530,9 +2341,6 @@ func (p *Package) syncDiscardControl() error {
 	}
 	if control.Ignored == 0 && slices.Equal(control.Hints, updated) {
 		return nil
-	}
-	if err := p.editable(part); err != nil {
-		return err
 	}
 	var buffer bytes.Buffer
 	if _, err := EncodeDiscardControl(nil, &buffer, updated, &EncodeOptions{Format: p.format, Limits: p.limits, Part: part}); err != nil {
@@ -2686,7 +2494,7 @@ func (p *Package) assignStoryPart(source, requested, kind, media, pattern string
 	}
 	if existing != "" {
 		key := strings.ToLower(existing)
-		if !p.storyPartSharedWithOther(source, existing) && !p.managed(existing) && !opcRelationshipName(existing) && !p.protected[key] {
+		if !p.storyPartSharedWithOther(source, existing) && !p.managed(existing) && !opcRelationshipName(existing) {
 			if old, exists := p.parts[key]; !exists || strings.EqualFold(old.media, media) {
 				return existing, "", nil
 			}
@@ -2701,7 +2509,7 @@ func (p *Package) assignStoryPart(source, requested, kind, media, pattern string
 
 // removeStoryRelationship 移除来源部件的指定结构关联并保留其他显式关系
 // 入参: source 来源部件, kind 结构关系种类
-// 返回: error 关系、编辑限制或资源错误
+// 返回: error 关系或资源错误
 func (p *Package) removeStoryRelationship(source, kind string) error {
 	key := strings.ToLower(source)
 	typ := formatNamespace(p.format) + "/" + kind
@@ -2864,7 +2672,7 @@ func (p *Package) setStoryPage(document, index int, page *Page, ctx context.Cont
 
 // writeStoryStructure 更新已改变的文档结构，共享部件使用独立副本以免影响其他文档
 // 入参: document 文档序号, value 待写结构, owners 原结构部件使用次数
-// 返回: error 编码、编辑限制、关联或资源错误
+// 返回: error 编码、关联或资源错误
 func (p *Package) writeStoryStructure(document int, value *DocumentStructure, owners map[string]int) error {
 	data, err := createdDocumentStructure(value, p.format, p.limits, nil)
 	if err != nil {
@@ -2891,9 +2699,6 @@ func (p *Package) writeStoryStructure(document int, value *DocumentStructure, ow
 			return err
 		}
 	}
-	if err := p.editable(part); err != nil {
-		return err
-	}
 	if err := p.store(part, fixedContentType("documentstructure"), data); err != nil {
 		return err
 	}
@@ -2913,7 +2718,7 @@ func (p *Package) writeStoryStructure(document int, value *DocumentStructure, ow
 
 // replaceStoryRelationship 替换一种结构关联并保留其他显式关系，优先沿用首个已有关系ID
 // 入参: source 来源部件, kind 结构类型, target 新目标部件
-// 返回: error 关系、编辑限制或资源错误
+// 返回: error 关系或资源错误
 func (p *Package) replaceStoryRelationship(source, kind, target string) error {
 	key := strings.ToLower(source)
 	typ := formatNamespace(p.format) + "/" + kind
@@ -3104,7 +2909,7 @@ func (p *createdStoryEncoder) markup(root *xmlElement) ([]byte, error) {
 
 // moveStoryPage 在独立候选中迁移故事引用并同步文档目录，跨文档同名故事保持独立身份
 // 入参: document 来源文档序号, index 来源页面序号, target 目标文档序号, position 移动后页面序号
-// 返回: error 结构、绑定、编辑限制或资源错误
+// 返回: error 结构、绑定或资源错误
 func (p *Package) moveStoryPage(document, index, target, position int) error {
 	collect, flush := newWarningBuffer(p.warning)
 	r, err := p.editStoryReader(nil)
@@ -3172,7 +2977,7 @@ func (p *Package) moveStoryPage(document, index, target, position int) error {
 
 // moveStoryDocument 在独立候选中调整文档顺序并同步所有保留文档的目录目标引用
 // 入参: docIndex 来源文档序号, position 移动完成后的文档序号
-// 返回: error 结构、绑定、编辑限制或资源错误
+// 返回: error 结构、绑定或资源错误
 func (p *Package) moveStoryDocument(docIndex, position int) error {
 	collect, flush := newWarningBuffer(p.warning)
 	r, err := p.editStoryReader(nil)
@@ -3222,7 +3027,7 @@ func (p *Package) moveStoryDocument(docIndex, position int) error {
 
 // deleteStoryDocument 在独立候选中删除文档及其页面并同步清理保留文档的目录目标引用
 // 入参: docIndex 待删除文档序号
-// 返回: error 结构、绑定、编辑限制或资源错误
+// 返回: error 结构、绑定或资源错误
 func (p *Package) deleteStoryDocument(docIndex int) error {
 	collect, flush := newWarningBuffer(p.warning)
 	r, err := p.editStoryReader(nil)
@@ -3272,7 +3077,7 @@ func (p *Package) deleteStoryDocument(docIndex int) error {
 
 // deleteStoryPage 删除页面引用后重排剩余页码并同步文档目录，不删除可能共享的结构资源
 // 入参: document 文档序号, index 页面序号
-// 返回: error 结构、绑定、编辑限制或资源错误
+// 返回: error 结构、绑定或资源错误
 func (p *Package) deleteStoryPage(document, index int) error {
 	collect, flush := newWarningBuffer(p.warning)
 	r, err := p.editStoryReader(nil)
@@ -3437,9 +3242,6 @@ func (p *Package) renamePageStories(r *Reader, page string, renames map[string]s
 	}
 	data, err = restoreXMLEncoding(p.parts[strings.ToLower(fragments.Part)].data, data, p.limits.MaxPartBytes, nil)
 	if err != nil {
-		return err
-	}
-	if err := p.editable(part); err != nil {
 		return err
 	}
 	if err := p.store(part, fixedContentType("storyfragments"), data); err != nil {
@@ -3619,7 +3421,7 @@ func (s *documentExtraction) relationships(source, owner string) error {
 
 // part 展开已登记部件的资源与导航引用，字典链接使用实际所属页面的地址基准
 // 入参: item 部件及其所属页面
-// 返回: error 标记、引用、许可、预算或取消错误
+// 返回: error 标记、引用、预算或取消错误
 func (s *documentExtraction) part(item extractionPart) error {
 	value, err := s.load(item.part)
 	if err != nil {
