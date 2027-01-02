@@ -16,29 +16,24 @@ package xpsgo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
-	"math/bits"
 	"slices"
 	"sort"
+	"unsafe"
 )
 
-// strokeDashMaxPattern 等常量限制描边虚线展开上限及公开描边轮廓默认参数
-const (
-	strokeDashMaxPattern          = 4096
-	strokeDashMaxWork             = 1 << 20
-	defaultStrokeOutlineTolerance = 0.25
-	defaultStrokeOutlineMaxEdges  = 200000
-)
+// defaultStrokeOutlineTolerance 定义公开描边轮廓展开的默认几何容限
+const defaultStrokeOutlineTolerance = 0.25
 
 // errStrokePathRefine 表示当前弧长界不足以确定虚线端点，需要进一步细分
-var errStrokePathRefine = fmt.Errorf("%w: stroke dash endpoint requires refinement", ErrLimit)
+var errStrokePathRefine = errors.New("stroke dash endpoint requires refinement")
 
-// StrokeOutlineOptions 设置描边转闭合轮廓几何时的逼近容限、边数预算与标称细线宽，零值采用默认配置
+// StrokeOutlineOptions 设置描边转闭合轮廓几何时的逼近容限与标称细线宽，零值采用默认配置
 type StrokeOutlineOptions struct {
 	Tolerance    float64
-	MaxEdges     int
 	NominalWidth float64
 }
 
@@ -100,15 +95,12 @@ type strokeRoundNumber[T any] interface {
 	near(float64, float64) bool
 }
 
-// strokeRoundBuilder 保存圆弧二分的数值区间及独立预算，成功前不写入公共边缓冲
+// strokeRoundBuilder 保存圆弧二分的数值区间，成功前不写入公共边缓冲
 type strokeRoundBuilder[T strokeRoundNumber[T]] struct {
-	number    T
-	source    *strokeOutlineBuilder
-	center    Point
-	points    []Point
-	splits    int
-	maxPoints int
-	maxSplits int
+	number T
+	source *strokeOutlineBuilder
+	center Point
+	points []Point
 }
 
 // strokeMiterNumber 统一常规浮点与高精度区间的尖角公式，避免两条数值路径改变裁切语义
@@ -213,7 +205,7 @@ type strokeCurve struct {
 	lengthError              float64
 }
 
-// strokeCurveBuilder 保存单段细分状态及调用者指定的误差和资源预算
+// strokeCurveBuilder 保存单段细分状态及误差容限
 type strokeCurveBuilder struct {
 	result                     strokeCurve
 	origin, last               Point
@@ -221,7 +213,6 @@ type strokeCurveBuilder struct {
 	tolerance, lengthTolerance float64
 	deviceNorm, originError    float64
 	arcVectorError             float64
-	maxPoints, splits          int
 	angularTolerance, slope    float64
 	angleSource                [4]strokeCurveExact
 	angleInput                 [4]Point
@@ -234,9 +225,9 @@ type strokeCurveBuilder struct {
 type strokeCurveExact [2]*big.Rat
 
 // StrokeOutline 将路径描边展开为非零绕数规则的闭合多边形填充几何，用于无损导出复杂端帽、虚线、局部不描边段与非均匀缩放描边
-// options为nil或零值字段采用默认容限0.25与边数上限200000，NominalWidth大于零时在StrokeThickness为零时按该标称细线宽展开轮廓
-// 入参: ctx 用于取消操作的Context, path 路径元素, transform 有效仿射变换矩阵, options 可选展开容限、边数预算与标称细线宽
-// 返回: *Geometry 非零规则闭合填充几何, error 参数、样式、数值、预算或取消错误
+// options为nil或零值字段采用默认容限0.25，NominalWidth大于零时在StrokeThickness为零时按该标称细线宽展开轮廓
+// 入参: ctx 用于取消操作的Context, path 路径元素, transform 有效仿射变换矩阵, options 可选展开容限与标称细线宽
+// 返回: *Geometry 非零规则闭合填充几何, error 参数、样式、数值或取消错误
 func StrokeOutline(ctx context.Context, path *Path, transform Matrix, options *StrokeOutlineOptions) (*Geometry, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -246,7 +237,6 @@ func StrokeOutline(ctx context.Context, path *Path, transform Matrix, options *S
 		return nil, fmt.Errorf("%w: stroke outline parameters", ErrInvalid)
 	}
 	tolerance := defaultStrokeOutlineTolerance
-	maxEdges := defaultStrokeOutlineMaxEdges
 	nominalWidth := 0.0
 	if options != nil {
 		if options.Tolerance != 0 {
@@ -254,12 +244,6 @@ func StrokeOutline(ctx context.Context, path *Path, transform Matrix, options *S
 				return nil, fmt.Errorf("%w: stroke outline tolerance", ErrInvalid)
 			}
 			tolerance = options.Tolerance
-		}
-		if options.MaxEdges < 0 {
-			return nil, fmt.Errorf("%w: stroke outline max edges", ErrInvalid)
-		}
-		if options.MaxEdges > 0 {
-			maxEdges = options.MaxEdges
 		}
 		if options.NominalWidth != 0 {
 			if !finite1(options.NominalWidth) || options.NominalWidth < 0 {
@@ -273,7 +257,7 @@ func StrokeOutline(ctx context.Context, path *Path, transform Matrix, options *S
 		normalized.Stroke = &Brush{Kind: BrushSolidColor, Opacity: 1}
 	}
 	normalizePathStrokeDefaults(&normalized)
-	edges, err := pathStrokeEdgesContext(ctx, &normalized, transform, tolerance, maxEdges, nominalWidth)
+	edges, err := pathStrokeEdgesContext(ctx, &normalized, transform, tolerance, nominalWidth)
 	if err != nil {
 		return nil, err
 	}
@@ -307,9 +291,9 @@ func strokeFloatExactMul(a, b float64) (float64, bool) {
 }
 
 // tryStrokeDashSpansFloat 使用严格误差界限与无舍入检测的float64快速滤网展开虚线区间，仅在临界不确定时回退有理数路径
-// 入参: length 连续段弧长, thickness 描边厚度, pattern 已校验非负虚线数组, offset 序列偏移, maxSpans 区间上限, bounds 可选端点范围输出
-// 返回: []strokeDashSpan 闭合虚线区间, bool 是否由快速滤网精确判定（false表示需回退big.Rat）, error 确定性预算或精度错误
-func tryStrokeDashSpansFloat(length, thickness float64, pattern []float64, offset float64, maxSpans int, bounds *[]strokeDashBounds) ([]strokeDashSpan, bool, error) {
+// 入参: ctx 取消Context, length 连续段弧长, thickness 描边厚度, pattern 已校验非负虚线数组, offset 序列偏移, bounds 可选端点范围输出
+// 返回: []strokeDashSpan 闭合虚线区间, bool 是否由快速滤网精确判定（false表示需回退big.Rat）, error 确定性溢出、精度或取消错误
+func tryStrokeDashSpansFloat(ctx context.Context, length, thickness float64, pattern []float64, offset float64, bounds *[]strokeDashBounds) ([]strokeDashSpan, bool, error) {
 	period := 0.0
 	for _, value := range pattern {
 		var ok bool
@@ -319,9 +303,6 @@ func tryStrokeDashSpansFloat(length, thickness float64, pattern []float64, offse
 		}
 	}
 	if period == 0 {
-		if maxSpans == 0 {
-			return nil, true, fmt.Errorf("%w: stroke dash span budget", ErrLimit)
-		}
 		if bounds != nil {
 			*bounds = []strokeDashBounds{{start: strokeDistanceRange{0, 0}, end: strokeDistanceRange{length, length}, startClipped: true, endClipped: true}}
 		}
@@ -356,6 +337,11 @@ func tryStrokeDashSpansFloat(length, thickness float64, pattern []float64, offse
 	total := 0
 	prefix := 0.0
 	for i := 0; i < len(pattern); i += 2 {
+		if i&255 == 0 {
+			if err := checkContext(ctx); err != nil {
+				return nil, true, err
+			}
+		}
 		start, ok := strokeFloatExactAdd(prefix, -phase)
 		if !ok {
 			return nil, false, nil
@@ -377,14 +363,11 @@ func tryStrokeDashSpansFloat(length, thickness float64, pattern []float64, offse
 		first, last := int64(fLo), int64(lLo)
 		if last >= first {
 			count := last - first + 1
-			if count > int64(maxSpans-total) {
-				return nil, true, fmt.Errorf("%w: stroke dash span budget", ErrLimit)
+			if count > int64(int(^uint(0)>>1)-total) {
+				return nil, true, fmt.Errorf("%w: stroke dash span count overflow", ErrInvalid)
 			}
 			n := int(count)
 			total += n
-			if total > (strokeDashMaxWork-2*len(pattern))/(2+bits.Len(uint(total))) {
-				return nil, true, fmt.Errorf("%w: stroke dash work budget", ErrLimit)
-			}
 			runs = append(runs, strokeDashFloatRun{start: start, end: end, first: first, count: n})
 		}
 		prefix, ok = strokeFloatExactAdd(prefix, pattern[i])
@@ -413,7 +396,12 @@ func tryStrokeDashSpansFloat(length, thickness float64, pattern []float64, offse
 		if !ok {
 			return nil, false, nil
 		}
-		for range run.count {
+		for idx := range run.count {
+			if idx&255 == 0 {
+				if err := checkContext(ctx); err != nil {
+					return nil, true, err
+				}
+			}
 			aRaw, bRaw := curStart, curEnd
 			startClipped := aRaw < 0
 			var endClipped bool
@@ -499,24 +487,21 @@ func tryStrokeDashSpansFloat(length, thickness float64, pattern []float64, offse
 }
 
 // strokeDashSpansWithBounds 用自适应浮点滤网与精确有理数回退展开连续段上的虚线区间，可选返回舍入端点范围
-// 入参: length 连续段近似弧长, thickness 描边厚度, pattern 虚线数组, offset 序列偏移, maxSpans 区间上限, bounds 可选端点范围输出
-// 返回: []strokeDashSpan 闭合虚线区间, error 参数或资源及精度错误
-func strokeDashSpansWithBounds(length, thickness float64, pattern []float64, offset float64, maxSpans int, bounds *[]strokeDashBounds) ([]strokeDashSpan, error) {
+// 入参: ctx 取消Context, length 连续段近似弧长, thickness 描边厚度, pattern 虚线数组, offset 序列偏移, bounds 可选端点范围输出
+// 返回: []strokeDashSpan 闭合虚线区间, error 参数、精度或取消错误
+func strokeDashSpansWithBounds(ctx context.Context, length, thickness float64, pattern []float64, offset float64, bounds *[]strokeDashBounds) ([]strokeDashSpan, error) {
 	if bounds != nil {
 		*bounds = nil
 	}
-	if !finite3(length, thickness, offset) || length < 0 || thickness < 0 || len(pattern)%2 != 0 || maxSpans < 0 {
+	if !finite3(length, thickness, offset) || length < 0 || thickness < 0 || len(pattern)%2 != 0 {
 		return nil, fmt.Errorf("%w: invalid stroke dash parameters", ErrInvalid)
-	}
-	if len(pattern) > strokeDashMaxPattern {
-		return nil, fmt.Errorf("%w: stroke dash pattern size", ErrLimit)
 	}
 	for _, value := range pattern {
 		if !finite1(value) || value < 0 {
 			return nil, fmt.Errorf("%w: invalid stroke dash entry", ErrInvalid)
 		}
 	}
-	if fast, ok, err := tryStrokeDashSpansFloat(length, thickness, pattern, offset, maxSpans, bounds); ok {
+	if fast, ok, err := tryStrokeDashSpansFloat(ctx, length, thickness, pattern, offset, bounds); ok {
 		return fast, err
 	}
 	period := new(big.Rat)
@@ -525,9 +510,6 @@ func strokeDashSpansWithBounds(length, thickness float64, pattern []float64, off
 		period.Add(period, tmp.SetFloat64(value))
 	}
 	if period.Sign() == 0 {
-		if maxSpans == 0 {
-			return nil, fmt.Errorf("%w: stroke dash span budget", ErrLimit)
-		}
 		if bounds != nil {
 			*bounds = []strokeDashBounds{{start: strokeDistanceRange{0, 0}, end: strokeDistanceRange{length, length}, startClipped: true, endClipped: true}}
 		}
@@ -546,6 +528,11 @@ func strokeDashSpansWithBounds(length, thickness float64, pattern []float64, off
 	var runs []strokeDashRun
 	total := 0
 	for i := 0; i < len(pattern); i += 2 {
+		if i&255 == 0 {
+			if err := checkContext(ctx); err != nil {
+				return nil, err
+			}
+		}
 		start := new(big.Rat).Sub(prefix, phase)
 		end := new(big.Rat).Add(start, tmp.SetFloat64(pattern[i]))
 		first := strokeDashInteger(tmp.Quo(tmp.Neg(end), period), true)
@@ -553,14 +540,12 @@ func strokeDashSpansWithBounds(length, thickness float64, pattern []float64, off
 		count := new(big.Int).Sub(last, first)
 		count.Add(count, big.NewInt(1))
 		if count.Sign() > 0 {
-			if count.Cmp(big.NewInt(int64(maxSpans-total))) > 0 {
-				return nil, fmt.Errorf("%w: stroke dash span budget", ErrLimit)
+			maxCount := int(^uint(0)>>1) / int(unsafe.Sizeof(strokeDashExactSpan{}))
+			if !count.IsInt64() || count.Int64() > int64(maxCount-total) {
+				return nil, fmt.Errorf("%w: stroke dash span count overflow", ErrInvalid)
 			}
 			n := int(count.Int64())
 			total += n
-			if total > (strokeDashMaxWork-2*len(pattern))/(2+bits.Len(uint(total))) {
-				return nil, fmt.Errorf("%w: stroke dash work budget", ErrLimit)
-			}
 			runs = append(runs, strokeDashRun{start, end, first, n})
 		}
 		prefix.Add(prefix, tmp.SetFloat64(pattern[i]))
@@ -569,13 +554,20 @@ func strokeDashSpansWithBounds(length, thickness float64, pattern []float64, off
 	if total == 0 {
 		return nil, nil
 	}
-	exact := make([]strokeDashExactSpan, 0, total)
+	exact := make([]strokeDashExactSpan, 0, min(total, 64))
 	var shift, curStart, curEnd big.Rat
 	for _, run := range runs {
 		shift.Mul(tmp.SetInt(run.first), period)
 		curStart.Add(run.start, &shift)
 		curEnd.Add(run.end, &shift)
+		var prevEnd *big.Rat
+		var prevEndF float64
 		for i := 0; i < run.count; i++ {
+			if i&255 == 0 {
+				if err := checkContext(ctx); err != nil {
+					return nil, err
+				}
+			}
 			a, b := new(big.Rat).Set(&curStart), new(big.Rat).Set(&curEnd)
 			startClipped, endClipped := a.Sign() < 0, b.Cmp(extent) > 0
 			if a.Sign() < 0 {
@@ -584,7 +576,24 @@ func strokeDashSpansWithBounds(length, thickness float64, pattern []float64, off
 			if b.Cmp(extent) > 0 {
 				b.Set(extent)
 			}
-			exact = append(exact, strokeDashExactSpan{a.Mul(a, width), b.Mul(b, width), startClipped, endClipped})
+			a.Mul(a, width)
+			b.Mul(b, width)
+			af, err := strokeDashCoordinate(a, distance, length)
+			if err != nil {
+				return nil, err
+			}
+			bf, err := strokeDashCoordinate(b, distance, length)
+			if err != nil {
+				return nil, err
+			}
+			if a.Cmp(b) < 0 && af >= bf {
+				return nil, fmt.Errorf("%w: stroke dash length lost to rounding", ErrInvalid)
+			}
+			if prevEnd != nil && prevEnd.Cmp(a) < 0 && prevEndF >= af {
+				return nil, fmt.Errorf("%w: stroke dash gap lost to rounding", ErrInvalid)
+			}
+			prevEnd, prevEndF = b, bf
+			exact = append(exact, strokeDashExactSpan{a, b, startClipped, endClipped})
 			curStart.Add(&curStart, period)
 			curEnd.Add(&curEnd, period)
 		}
@@ -610,10 +619,10 @@ func strokeDashSpansWithBounds(length, thickness float64, pattern []float64, off
 			return nil, err
 		}
 		if span.start.Cmp(span.end) < 0 && a >= b {
-			return nil, fmt.Errorf("%w: stroke dash length lost to rounding", ErrLimit)
+			return nil, fmt.Errorf("%w: stroke dash length lost to rounding", ErrInvalid)
 		}
 		if i > 0 && exact[i-1].end.Cmp(span.start) < 0 && spans[i-1].end >= a {
-			return nil, fmt.Errorf("%w: stroke dash gap lost to rounding", ErrLimit)
+			return nil, fmt.Errorf("%w: stroke dash gap lost to rounding", ErrInvalid)
 		}
 		spans[i] = strokeDashSpan{a, b}
 		if bounds != nil {
@@ -658,11 +667,11 @@ func strokeDashInteger(value *big.Rat, ceiling bool) *big.Int {
 
 // strokeDashCoordinate 舍入距离坐标并拒绝舍入造成的伪端点接触
 // 入参: value 精确距离, extent 精确总弧长, length 总弧长浮点值
-// 返回: float64 舍入距离, error 端点精度限制错误
+// 返回: float64 舍入距离, error 端点精度错误
 func strokeDashCoordinate(value, extent *big.Rat, length float64) (float64, error) {
 	f, _ := value.Float64()
 	if !finite1(f) || value.Sign() > 0 && f == 0 || value.Cmp(extent) < 0 && f == length {
-		return 0, fmt.Errorf("%w: stroke dash endpoint contact lost to rounding", ErrLimit)
+		return 0, fmt.Errorf("%w: stroke dash endpoint contact lost to rounding", ErrInvalid)
 	}
 	return f, nil
 }
@@ -684,7 +693,7 @@ func strokePathChordLength(a, b Point) (float64, float64, error) {
 	x, y := b.X-a.X, b.Y-a.Y
 	length := fastHypot(x, y)
 	if !finite3(x, y, length) {
-		return 0, 0, fmt.Errorf("%w: stroke chord length range", ErrLimit)
+		return 0, 0, fmt.Errorf("%w: stroke chord length range", ErrInvalid)
 	}
 	errorBound := strokeCurveUp(strokeCurveSumError(b.X, -a.X, x) + strokeCurveSumError(b.Y, -a.Y, y))
 	if x == 0 || y == 0 {
@@ -715,7 +724,7 @@ func strokePathMeasure(run *strokePathRun) error {
 		previous := run.distance[i-1]
 		next := previous + length
 		if !finite1(next) || length > 0 && next <= previous {
-			return fmt.Errorf("%w: stroke centerline length precision", ErrLimit)
+			return fmt.Errorf("%w: stroke centerline length precision", ErrInvalid)
 		}
 		arithmetic = strokeCurveUp(strokeCurveUp(arithmetic+rounding) + strokeCurveSumError(previous, length, next))
 		errorBound := arithmetic
@@ -726,7 +735,7 @@ func strokePathMeasure(run *strokePathRun) error {
 		bounds.lower = max(bounds.lower, run.lengthBounds[i-1].lower)
 		bounds.upper = max(bounds.upper, run.lengthBounds[i-1].upper)
 		if !finite2(bounds.lower, bounds.upper) {
-			return fmt.Errorf("%w: stroke length interval range", ErrLimit)
+			return fmt.Errorf("%w: stroke length interval range", ErrInvalid)
 		}
 		run.distance[i], run.lengthBounds[i] = next, bounds
 	}
@@ -734,24 +743,25 @@ func strokePathMeasure(run *strokePathRun) error {
 }
 
 // strokePathDashSpans 在真实总长范围内检查虚线接触关系，并验证内部端点的位置与方向
-// 入参: run 含累计距离界的连续段, path 虚线样式, angle 允许的切线角误差, tolerance 弧长定位误差, maxSpans 片段数量上限, work 剩余定位工作量
-// 返回: []strokeDashSpan 可在近似折线上截取的区间, error 精度或资源限制错误
-func strokePathDashSpans(run strokePathRun, path *Path, angle, tolerance float64, maxSpans int, work *int) ([]strokeDashSpan, error) {
-	cost := 2*len(path.StrokeDashArray) + 2
-	if cost > *work {
-		return nil, fmt.Errorf("%w: stroke dash localization work budget", ErrLimit)
+// 入参: ctx 取消Context, run 含累计距离界的连续段, path 虚线样式, angle 允许的切线角误差, tolerance 弧长定位误差
+// 返回: []strokeDashSpan 可在近似折线上截取的区间, error 精度或取消错误
+func strokePathDashSpans(ctx context.Context, run strokePathRun, path *Path, angle, tolerance float64) ([]strokeDashSpan, error) {
+	if err := checkContext(ctx); err != nil {
+		return nil, err
 	}
-	*work -= cost
 	last := len(run.distance) - 1
 	length, extent := run.distance[last], run.lengthBounds[last]
 	var bounds []strokeDashBounds
-	cost = 16*bits.Len(uint(len(run.points))) + 8
-	spans, err := strokeDashSpansWithBounds(extent.upper, path.StrokeThickness, path.StrokeDashArray, path.StrokeDashOffset, min(maxSpans, *work/cost), &bounds)
+	spans, err := strokeDashSpansWithBounds(ctx, extent.upper, path.StrokeThickness, path.StrokeDashArray, path.StrokeDashOffset, &bounds)
 	if err != nil {
 		return nil, err
 	}
-	*work -= cost * len(spans)
 	for i, bound := range bounds {
+		if i&63 == 0 {
+			if err := checkContext(ctx); err != nil {
+				return nil, err
+			}
+		}
 		for j, endpoint := range []strokeDistanceRange{bound.start, bound.end} {
 			clipped := j == 0 && bound.startClipped || j == 1 && bound.endClipped
 			if !clipped && extent.lower != extent.upper && endpoint.lower <= extent.upper && endpoint.upper >= extent.lower {
@@ -764,7 +774,7 @@ func strokePathDashSpans(run strokePathRun, path *Path, angle, tolerance float64
 			if j == 1 {
 				distance = spans[i].end
 			}
-			if err := strokePathDashEndpoint(run, endpoint, distance, j == 0, angle, tolerance, work); err != nil {
+			if err := strokePathDashEndpoint(ctx, run, endpoint, distance, j == 0, angle, tolerance); err != nil {
 				return nil, err
 			}
 		}
@@ -776,9 +786,9 @@ func strokePathDashSpans(run strokePathRun, path *Path, angle, tolerance float64
 }
 
 // strokePathDashEndpoint 联合检查距离范围内的候选弦方向，拒绝未确定的原始连接归属
-// 入参: run 描边连续段, target 真实虚线距离范围, distance 输出折线距离, outgoing 是否采用出射侧, angle 总切线角预算, tolerance 距离定位预算, work 剩余候选弦检查次数
-// 返回: error 需要继续细分或距离表示范围错误
-func strokePathDashEndpoint(run strokePathRun, target strokeDistanceRange, distance float64, outgoing bool, angle, tolerance float64, work *int) error {
+// 入参: ctx 取消Context, run 描边连续段, target 真实虚线距离范围, distance 输出折线距离, outgoing 是否采用出射侧, angle 总切线角预算, tolerance 距离定位预算
+// 返回: error 需要继续细分、距离表示范围或取消错误
+func strokePathDashEndpoint(ctx context.Context, run strokePathRun, target strokeDistanceRange, distance float64, outgoing bool, angle, tolerance float64) error {
 	n := len(run.points)
 	first := sort.Search(n, func(i int) bool {
 		if outgoing {
@@ -794,10 +804,11 @@ func strokePathDashEndpoint(run strokePathRun, target strokeDistanceRange, dista
 	rounding := max(distance-target.lower, target.upper-distance)
 	found := false
 	for i := max(1, first); i < n; i++ {
-		if *work == 0 {
-			return fmt.Errorf("%w: stroke dash candidate work budget", ErrLimit)
+		if i&255 == 0 {
+			if err := checkContext(ctx); err != nil {
+				return err
+			}
 		}
-		*work--
 		left, right := run.lengthBounds[i-1], run.lengthBounds[i]
 		if left.lower > target.upper || !outgoing && left.lower == target.upper {
 			break
@@ -836,7 +847,7 @@ func strokePathDashEndpoint(run strokePathRun, target strokeDistanceRange, dista
 // 返回: error 插值坐标无法满足误差预算的错误
 func strokePathPositionCheck(run strokePathRun, distance float64, outgoing bool, point Point, tolerance float64) error {
 	if !finite2(point.X, point.Y) {
-		return fmt.Errorf("%w: stroke dash interpolation range", ErrLimit)
+		return fmt.Errorf("%w: stroke dash interpolation range", ErrInvalid)
 	}
 	i := strokePathPositionIndex(run, distance, outgoing)
 	d0, d1 := run.distance[i-1], run.distance[i]
@@ -859,7 +870,7 @@ func strokePathPositionCheck(run strokePathRun, distance float64, outgoing bool,
 		exact.Mul(exact, ratio).Add(exact, new(big.Rat).SetFloat64(a))
 		exact.Sub(exact, new(big.Rat).SetFloat64(value)).Abs(exact)
 		if exact.Cmp(new(big.Rat).SetFloat64(tolerance/2)) > 0 {
-			return fmt.Errorf("%w: stroke dash interpolation precision", ErrLimit)
+			return fmt.Errorf("%w: stroke dash interpolation precision", ErrInvalid)
 		}
 	}
 	return nil
@@ -937,23 +948,20 @@ func strokeRoundNormalize[T strokeRoundNumber[T]](vector [2]T) [2]T {
 
 // strokeRoundPoints 生成带端点一致性与设备误差证书的圆弧折线，半周先沿正向垂线分为两段
 // 入参: number 区间原型, source 描边构造器, center 圆心, from 起始方向, to 终止方向, first 共享起点, last 共享终点, opposite 是否完全反向
-// 返回: []Point 圆弧点列, int 二分次数, bool 是否通过数值证书, error 资源预算错误
-func strokeRoundPoints[T strokeRoundNumber[T]](number T, source *strokeOutlineBuilder, center, from, to, first, last Point, opposite bool) ([]Point, int, bool, error) {
+// 返回: []Point 圆弧点列, bool 是否通过数值证书, error 错误信息
+func strokeRoundPoints[T strokeRoundNumber[T]](number T, source *strokeOutlineBuilder, center, from, to, first, last Point, opposite bool) ([]Point, bool, error) {
 	f := number.constant
 	u := strokeRoundNormalize([2]T{f(from.X), f(from.Y)})
 	v := strokeRoundNormalize([2]T{f(to.X), f(to.Y)})
-	b := strokeRoundBuilder[T]{number: number, source: source, center: center, points: source.roundBuf[:0], maxPoints: source.fill.maxEdges - len(source.fill.edges) - 1, maxSplits: source.fill.maxEdges - source.fill.splits}
+	b := strokeRoundBuilder[T]{number: number, source: source, center: center, points: source.roundBuf[:0]}
 	for _, entry := range []struct {
 		vector [2]T
 		point  Point
 	}{{u, first}, {v, last}} {
 		device := b.device(entry.vector, false)
 		if !device[0].near(entry.point.X, source.fill.tolerance/8) || !device[1].near(entry.point.Y, source.fill.tolerance/8) {
-			return nil, 0, false, nil
+			return nil, false, nil
 		}
-	}
-	if b.maxPoints < 2 || b.maxSplits < 0 {
-		return nil, 0, false, fmt.Errorf("%w: stroke round edge budget exceeded", ErrLimit)
 	}
 	b.points = append(b.points, first)
 	var ok bool
@@ -966,15 +974,8 @@ func strokeRoundPoints[T strokeRoundNumber[T]](number T, source *strokeOutlineBu
 			if cap(b.points) <= 1024 {
 				source.roundBuf = b.points[:0]
 			}
-			return nil, 0, false, nil
+			return nil, false, nil
 		}
-		if b.maxSplits == 0 {
-			if cap(b.points) <= 1024 {
-				source.roundBuf = b.points[:0]
-			}
-			return nil, 0, false, fmt.Errorf("%w: stroke round subdivision budget exceeded", ErrLimit)
-		}
-		b.splits = 1
 		ok, err = b.arc(u, middle, from, approximate, point, 1)
 		if ok && err == nil {
 			ok, err = b.arc(middle, v, approximate, to, last, 1)
@@ -986,9 +987,9 @@ func strokeRoundPoints[T strokeRoundNumber[T]](number T, source *strokeOutlineBu
 		source.roundBuf = b.points[:0]
 	}
 	if !ok || err != nil {
-		return nil, 0, ok, err
+		return nil, ok, err
 	}
-	return b.points, b.splits, true, nil
+	return b.points, true, nil
 }
 
 // strokeMiterCoordinates 由精确浮点射线方向归一化后计算裁切尖角，并在最终设备空间认证误差
@@ -1033,18 +1034,15 @@ func strokeMiterCoordinates[T strokeMiterNumber[T]](number T, center, incoming, 
 }
 
 // pathStrokeEdgesContext 在支持取消检查与可选标称细线宽的条件下生成闭合非零规则描边边集
-// 入参: ctx 取消Context, path 路径元素, transform 有效仿射变换矩阵, tolerance 逼近容限, maxEdges 边数上限, nominalWidth 零宽细线标称宽度（零值保持标准默认一单位）
-// 返回: []geometryEdge 闭合有向边集, error 参数、样式、数值、预算或取消错误
-func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, tolerance float64, maxEdges int, nominalWidth float64) ([]geometryEdge, error) {
+// 入参: ctx 取消Context, path 路径元素, transform 有效仿射变换矩阵, tolerance 逼近容限, nominalWidth 零宽细线标称宽度（零值保持标准默认一单位）
+// 返回: []geometryEdge 闭合有向边集, error 参数、样式、数值或取消错误
+func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, tolerance, nominalWidth float64) ([]geometryEdge, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	if path == nil || path.Data == nil || !geometryFillMatrixFinite(transform) || !finite2(tolerance, nominalWidth) || tolerance <= 0 || maxEdges < 0 || nominalWidth < 0 {
+	if path == nil || path.Data == nil || !geometryFillMatrixFinite(transform) || !finite2(tolerance, nominalWidth) || tolerance <= 0 || nominalWidth < 0 {
 		return nil, fmt.Errorf("%w: stroke path parameters", ErrInvalid)
-	}
-	if maxEdges > int(^uint(0)>>1)/4 {
-		return nil, fmt.Errorf("%w: stroke max edges", ErrLimit)
 	}
 	style := strokeOutlineStyle{path.StrokeThickness, path.StrokeStartLineCap, path.StrokeEndLineCap, path.StrokeLineJoin, path.StrokeMiterLimit}
 	if !finite3(style.thickness, style.miter, path.StrokeDashOffset) || style.thickness < 0 || style.miter < 1 || !strokeOutlineCapValid(style.startCap) || !strokeOutlineCapValid(style.endCap) || !strokeOutlineCapValid(path.StrokeDashCap) || style.join != LineJoinMiter && style.join != LineJoinBevel && style.join != LineJoinRound {
@@ -1061,7 +1059,7 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 	}
 	nominalRadius := effectiveNominalWidth / 2
 	if nominal && nominalRadius == 0 {
-		return nil, fmt.Errorf("%w: stroke nominal radius underflow", ErrLimit)
+		return nil, fmt.Errorf("%w: stroke nominal radius underflow", ErrInvalid)
 	}
 	geometry := IdentityMatrix()
 	if path.Data.Transform != nil {
@@ -1070,7 +1068,7 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 	if !geometryFillMatrixFinite(geometry) {
 		return nil, fmt.Errorf("%w: stroke geometry transform", ErrInvalid)
 	}
-	segments, segmentLimit := 0, max(rasterMaxEdges, maxEdges)
+	segments := 0
 	for _, figure := range path.Data.Figures {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -1078,8 +1076,8 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
 			return nil, fmt.Errorf("%w: stroke figure start", ErrInvalid)
 		}
-		if segments >= segmentLimit || len(figure.Segments) > segmentLimit-1-segments {
-			return nil, fmt.Errorf("%w: stroke segment budget", ErrLimit)
+		if segments == int(^uint(0)>>1) || len(figure.Segments) > int(^uint(0)>>1)-1-segments {
+			return nil, fmt.Errorf("%w: stroke segment count overflow", ErrInvalid)
 		}
 		segments += len(figure.Segments) + 1
 		for idx, segment := range figure.Segments {
@@ -1100,25 +1098,25 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 	transform.F = geometryLinearCombination(transform.F, transform.B, geometry.E, transform.D, geometry.F)
 	geometry.E, geometry.F = 0, 0
 	if !geometryFillMatrixFinite(transform) {
-		return nil, fmt.Errorf("%w: stroke translation composition", ErrLimit)
+		return nil, fmt.Errorf("%w: stroke translation composition", ErrInvalid)
 	}
 	if style.thickness == 0 && !nominal {
 		return nil, nil
 	}
 	scale := fastHypot(fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D))
 	if !finite1(scale) {
-		return nil, fmt.Errorf("%w: stroke metric tolerance", ErrLimit)
+		return nil, fmt.Errorf("%w: stroke metric tolerance", ErrInvalid)
 	}
 	lengthTolerance := 1.0
 	if dashed {
 		lengthTolerance = tolerance / max(1, scale) / float64(max(1, segments)) / 8
 		if lengthTolerance == 0 {
-			return nil, fmt.Errorf("%w: stroke metric tolerance", ErrLimit)
+			return nil, fmt.Errorf("%w: stroke metric tolerance", ErrInvalid)
 		}
 	}
-	builder := strokeOutlineBuilder{fill: geometryFillBuilder{tolerance: tolerance / 4, maxEdges: maxEdges}, transform: transform, radius: style.thickness / 2}
+	builder := strokeOutlineBuilder{fill: geometryFillBuilder{tolerance: tolerance / 4}, transform: transform, radius: style.thickness / 2}
 	if builder.radius == 0 && !nominal {
-		return nil, fmt.Errorf("%w: stroke radius underflow", ErrLimit)
+		return nil, fmt.Errorf("%w: stroke radius underflow", ErrInvalid)
 	}
 	curveGeometry, curveDevice := geometry, transform
 	planningPath := *path
@@ -1132,11 +1130,11 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 		if dashed {
 			lengthTolerance = tolerance / float64(max(1, segments)) / 8
 			if lengthTolerance == 0 {
-				return nil, fmt.Errorf("%w: stroke metric tolerance", ErrLimit)
+				return nil, fmt.Errorf("%w: stroke metric tolerance", ErrInvalid)
 			}
 		}
 		if !geometryFillMatrixFinite(curveGeometry) || !geometrySingular && geometryMatrixSingular(curveGeometry) || !geometryZero && curveGeometry.A == 0 && curveGeometry.B == 0 && curveGeometry.C == 0 && curveGeometry.D == 0 {
-			return nil, fmt.Errorf("%w: nominal stroke transform precision", ErrLimit)
+			return nil, fmt.Errorf("%w: nominal stroke transform precision", ErrInvalid)
 		}
 	}
 	var angularTolerance float64
@@ -1148,14 +1146,12 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 	if err != nil {
 		return nil, err
 	}
-	remaining := maxEdges
-	dashWork := max(strokeDashMaxWork, maxEdges)
 	metric := curveDevice
 	curveAngle := angularTolerance
 	if dashed {
 		norm := strokeCurveUp(fastHypot(fastHypot(metric.A, metric.B), fastHypot(metric.C, metric.D)) * (1 + 0x1p-45))
 		if !finite1(norm) {
-			return nil, fmt.Errorf("%w: stroke dash metric range", ErrLimit)
+			return nil, fmt.Errorf("%w: stroke dash metric range", ErrInvalid)
 		}
 		metric = Matrix{A: norm, D: norm}
 		curveAngle /= 2
@@ -1166,28 +1162,31 @@ func pathStrokeEdgesContext(ctx context.Context, path *Path, transform Matrix, t
 		}
 		var pieces []strokePathPiece
 		if !dashed {
-			pieces, err = strokePathSolidPiecesContext(ctx, figure, curveGeometry, metric, tolerance/2, curveAngle, &planningPath, &remaining)
+			pieces, err = strokePathSolidPiecesContext(ctx, figure, curveGeometry, metric, tolerance/2, curveAngle, &planningPath)
 		} else {
 			precision := lengthTolerance
 			for attempt := 0; ; attempt++ {
 				if err := checkContext(ctx); err != nil {
 					return nil, err
 				}
-				runs, runErr := strokePathRunsContext(ctx, figure, curveGeometry, metric, tolerance/4, precision, curveAngle, &remaining)
+				runs, runErr := strokePathRunsContext(ctx, figure, curveGeometry, metric, tolerance/4, precision, curveAngle)
 				if runErr != nil {
 					return nil, runErr
 				}
-				pieces, err = strokePathPiecesContext(ctx, runs, figure.IsClosed, &planningPath, true, angularTolerance, lengthTolerance*float64(max(1, segments)), maxEdges-len(builder.fill.edges), &dashWork)
+				pieces, err = strokePathPiecesContext(ctx, runs, figure.IsClosed, &planningPath, true, angularTolerance, lengthTolerance*float64(max(1, segments)))
 				if err != errStrokePathRefine || attempt == 11 {
 					break
 				}
 				precision /= 4
 				if precision == 0 {
-					return nil, errStrokePathRefine
+					return nil, fmt.Errorf("%w: %v", ErrInvalid, errStrokePathRefine)
 				}
 			}
 		}
 		if err != nil {
+			if err == errStrokePathRefine {
+				return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
+			}
 			return nil, err
 		}
 		for _, piece := range pieces {
@@ -1241,19 +1240,19 @@ func strokePathAngleBudgetWidth(radius float64, transform Matrix, tolerance floa
 			linear.E, linear.F = 0, 0
 			inverse, err := linear.Inverse()
 			if err != nil {
-				return 0, fmt.Errorf("%w: nominal stroke direction conditioning", ErrLimit)
+				return 0, fmt.Errorf("%w: nominal stroke direction conditioning", ErrInvalid)
 			}
 			inverseScale := fastHypot(fastHypot(inverse.A, inverse.B), fastHypot(inverse.C, inverse.D))
 			condition := scale * inverseScale
 			if !finite1(condition) || condition == 0 {
-				return 0, fmt.Errorf("%w: nominal stroke direction range", ErrLimit)
+				return 0, fmt.Errorf("%w: nominal stroke direction range", ErrInvalid)
 			}
 			angle = min(angle, strokePathRadiusAngle(tolerance, nominalRadius*2, condition))
 			angle = min(angle, 2*math.Asin(math.Sin(math.Pi/16)/condition/2))
 		}
 	}
 	if angle <= 0 || !finite1(angle) {
-		return 0, fmt.Errorf("%w: stroke angular precision", ErrLimit)
+		return 0, fmt.Errorf("%w: stroke angular precision", ErrInvalid)
 	}
 	return angle, nil
 }
@@ -1286,19 +1285,19 @@ func strokePathSolidAngleBudgetWidth(radius float64, transform Matrix, tolerance
 			linear.E, linear.F = 0, 0
 			inverse, err := linear.Inverse()
 			if err != nil {
-				return 0, fmt.Errorf("%w: nominal stroke direction conditioning", ErrLimit)
+				return 0, fmt.Errorf("%w: nominal stroke direction conditioning", ErrInvalid)
 			}
 			inverseScale := fastHypot(fastHypot(inverse.A, inverse.B), fastHypot(inverse.C, inverse.D))
 			condition := scale * inverseScale
 			if !finite1(condition) || condition == 0 {
-				return 0, fmt.Errorf("%w: nominal stroke direction range", ErrLimit)
+				return 0, fmt.Errorf("%w: nominal stroke direction range", ErrInvalid)
 			}
 			angle = min(angle, strokePathSolidRadiusAngle(tolerance, nominalRadius*2, condition))
 			angle = min(angle, 2*math.Asin(math.Sin(math.Pi/16)/condition/2))
 		}
 	}
 	if angle <= 0 || !finite1(angle) {
-		return 0, fmt.Errorf("%w: stroke angular precision", ErrLimit)
+		return 0, fmt.Errorf("%w: stroke angular precision", ErrInvalid)
 	}
 	return angle, nil
 }
@@ -1318,9 +1317,9 @@ func strokePathSolidRadiusAngle(tolerance, radius, scale float64) float64 {
 }
 
 // strokePathSolidPiecesContext 按屏幕像素平坦度与二阶角度容限直接展开实线描边片段，跳过弧长与虚线切分
-// 入参: ctx 取消Context, figure 原始子路径, geometry 几何变换, device 设备误差度量变换, tolerance 设备展开误差, angularTolerance 切线角度上限, path 原始描边样式, remaining 剩余中心线点数
-// 返回: []strokePathPiece 实线描边片段, error 展开、数值限制或取消错误
-func strokePathSolidPiecesContext(ctx context.Context, figure GeometryFigure, geometry, device Matrix, tolerance, angularTolerance float64, path *Path, remaining *int) ([]strokePathPiece, error) {
+// 入参: ctx 取消Context, figure 原始子路径, geometry 几何变换, device 设备误差度量变换, tolerance 设备展开误差, angularTolerance 切线角度上限, path 原始描边样式
+// 返回: []strokePathPiece 实线描边片段, error 展开、数值或取消错误
+func strokePathSolidPiecesContext(ctx context.Context, figure GeometryFigure, geometry, device Matrix, tolerance, angularTolerance float64, path *Path) ([]strokePathPiece, error) {
 	var pieces []strokePathPiece
 	var piece strokePathPiece
 	flush := func() {
@@ -1371,14 +1370,10 @@ func strokePathSolidPiecesContext(ctx context.Context, figure GeometryFigure, ge
 		count++
 	}
 	if count == 0 {
-		if *remaining < 2 {
-			return nil, fmt.Errorf("%w: stroke centerline budget", ErrLimit)
-		}
 		point, err := geometryFillPoint(geometry, current)
 		if err != nil {
 			return nil, err
 		}
-		*remaining -= 2
 		startCap, endCap := LineCapFlat, LineCapFlat
 		if !figure.IsClosed {
 			startCap, endCap = path.StrokeStartLineCap, path.StrokeEndLineCap
@@ -1410,11 +1405,10 @@ func strokePathSolidPiecesContext(ctx context.Context, figure GeometryFigure, ge
 			current = segment.Point
 			continue
 		}
-		curve, err := strokeFlattenSegmentSolid(current, segment, geometry, device, tolerance, angularTolerance, *remaining)
+		curve, err := strokeFlattenSegmentSolid(current, segment, geometry, device, tolerance, angularTolerance)
 		if err != nil {
 			return nil, err
 		}
-		*remaining -= len(curve.points)
 		if len(piece.points) == 0 {
 			piece.points = append(piece.points, curve.points[0])
 			piece.joins = append(piece.joins, false)
@@ -1524,20 +1518,17 @@ func strokePathDeviceDirection(direction Point, transform Matrix) (Point, error)
 	x := geometryLinearCombination(0, transform.A, direction.X, transform.C, direction.Y)
 	y := geometryLinearCombination(0, transform.B, direction.X, transform.D, direction.Y)
 	if !finite2(x, y) || x == 0 && y == 0 {
-		return Point{}, fmt.Errorf("%w: nominal stroke tangent precision", ErrLimit)
+		return Point{}, fmt.Errorf("%w: nominal stroke tangent precision", ErrInvalid)
 	}
 	return strokeOutlineDirection(Point{}, Point{x, y}), nil
 }
 
 // strokePathDashMode 在相位归一化前精确判定虚线间隙与标称线宽模式
 // 入参: pattern 原始虚线数组, offset 原始偏移
-// 返回: bool 是否存在非零间隙, bool 是否使用标称线宽约定, error 数组或资源限制错误
+// 返回: bool 是否存在非零间隙, bool 是否使用标称线宽约定, error 数组错误
 func strokePathDashMode(pattern []float64, offset float64) (bool, bool, error) {
 	if len(pattern)%2 != 0 || !finite1(offset) {
 		return false, false, fmt.Errorf("%w: stroke dash mode", ErrInvalid)
-	}
-	if len(pattern) > strokeDashMaxPattern {
-		return false, false, fmt.Errorf("%w: stroke dash pattern size", ErrLimit)
 	}
 	period := new(big.Rat)
 	dashed := false
@@ -1553,9 +1544,9 @@ func strokePathDashMode(pattern []float64, offset float64) (bool, bool, error) {
 }
 
 // strokePathRunsContext 在支持取消检查的条件下展开原始段并在未描边段处分组
-// 入参: ctx 取消Context, figure 原始子路径, geometry 几何变换, device 设备误差度量变换, tolerance 设备展开误差, lengthTolerance 单段弧长误差, angularTolerance 切线角度上限, remaining 剩余中心线点数
-// 返回: []strokePathRun 按原始顺序排列的描边连续段, error 展开、数值限制或取消错误
-func strokePathRunsContext(ctx context.Context, figure GeometryFigure, geometry, device Matrix, tolerance, lengthTolerance, angularTolerance float64, remaining *int) ([]strokePathRun, error) {
+// 入参: ctx 取消Context, figure 原始子路径, geometry 几何变换, device 设备误差度量变换, tolerance 设备展开误差, lengthTolerance 单段弧长误差, angularTolerance 切线角度上限
+// 返回: []strokePathRun 按原始顺序排列的描边连续段, error 展开、数值或取消错误
+func strokePathRunsContext(ctx context.Context, figure GeometryFigure, geometry, device Matrix, tolerance, lengthTolerance, angularTolerance float64) ([]strokePathRun, error) {
 	var runs []strokePathRun
 	var run strokePathRun
 	current := figure.StartPoint
@@ -1564,14 +1555,10 @@ func strokePathRunsContext(ctx context.Context, figure GeometryFigure, geometry,
 		count++
 	}
 	if count == 0 {
-		if *remaining < 2 {
-			return nil, fmt.Errorf("%w: stroke centerline budget", ErrLimit)
-		}
 		point, err := geometryFillPoint(geometry, current)
 		if err != nil {
 			return nil, err
 		}
-		*remaining -= 2
 		return []strokePathRun{{points: []Point{point, point}, joins: []bool{false, false}, distance: []float64{0, 0}, lengthBounds: make([]strokeDistanceRange, 2), start: true, end: true}}, nil
 	}
 	for i := range count {
@@ -1590,11 +1577,10 @@ func strokePathRunsContext(ctx context.Context, figure GeometryFigure, geometry,
 			current = segment.Point
 			continue
 		}
-		curve, err := strokeFlattenSegmentAngle(current, segment, geometry, device, tolerance, lengthTolerance, angularTolerance, *remaining)
+		curve, err := strokeFlattenSegmentAngle(current, segment, geometry, device, tolerance, lengthTolerance, angularTolerance)
 		if err != nil {
 			return nil, err
 		}
-		*remaining -= len(curve.points)
 		if len(run.points) == 0 {
 			run.points = append(run.points, curve.points[0])
 			run.joins = append(run.joins, false)
@@ -1631,12 +1617,11 @@ func strokePathRunsContext(ctx context.Context, figure GeometryFigure, geometry,
 }
 
 // strokePathPiecesContext 在支持取消检查的条件下按连续段独立重启虚线相位并切分片段
-// 入参: ctx 取消Context, runs 有弧长定位的描边连续段, closed 原始子路径是否闭合, path 原始描边样式, dashed 是否需要虚线切分, angle 切线角预算, tolerance 弧长定位预算, maxPieces 非负片段数量上限, work 剩余虚线定位工作量
-// 返回: []strokePathPiece 描边片段, error 虚线、资源限制或取消错误
-func strokePathPiecesContext(ctx context.Context, runs []strokePathRun, closed bool, path *Path, dashed bool, angle, tolerance float64, maxPieces int, work *int) ([]strokePathPiece, error) {
+// 入参: ctx 取消Context, runs 有弧长定位的描边连续段, closed 原始子路径是否闭合, path 原始描边样式, dashed 是否需要虚线切分, angle 切线角预算, tolerance 弧长定位预算
+// 返回: []strokePathPiece 描边片段, error 虚线、精度或取消错误
+func strokePathPiecesContext(ctx context.Context, runs []strokePathRun, closed bool, path *Path, dashed bool, angle, tolerance float64) ([]strokePathPiece, error) {
 	var pieces []strokePathPiece
 	firstRunEnd := 0
-	remaining := maxPieces
 	for i, run := range runs {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -1645,13 +1630,10 @@ func strokePathPiecesContext(ctx context.Context, runs []strokePathRun, closed b
 		spans := []strokeDashSpan{{0, length}}
 		if dashed {
 			var err error
-			spans, err = strokePathDashSpans(run, path, angle, tolerance, maxPieces-len(pieces), work)
+			spans, err = strokePathDashSpans(ctx, run, path, angle, tolerance)
 			if err != nil {
 				return nil, err
 			}
-		}
-		if len(spans) > maxPieces-len(pieces) {
-			return nil, fmt.Errorf("%w: stroke piece budget", ErrLimit)
 		}
 		for spanIdx, span := range spans {
 			if spanIdx&63 == 0 {
@@ -1659,11 +1641,7 @@ func strokePathPiecesContext(ctx context.Context, runs []strokePathRun, closed b
 					return nil, err
 				}
 			}
-			piece, err := strokePathSlice(run, span, remaining)
-			if err != nil {
-				return nil, err
-			}
-			remaining -= len(piece.points)
+			piece := strokePathSlice(run, span)
 			piece.figureStart = span.start == 0 && run.start
 			piece.figureEnd = span.end == length && run.end
 			piece.positive = span.end > span.start
@@ -1733,9 +1711,9 @@ func strokePathClosePieces(pieces []strokePathPiece, firstRunEnd int) []strokePa
 }
 
 // strokePathSlice 用累计距离截取折线，原始连接点及零长度段保留在片段内
-// 入参: run 描边连续段, span 已限制到连续段距离范围的闭区间, maxPoints 片段点数上限
-// 返回: strokePathPiece 独立的中心线片段, error 点数超出预算错误
-func strokePathSlice(run strokePathRun, span strokeDashSpan, maxPoints int) (strokePathPiece, error) {
+// 入参: run 描边连续段, span 已限制到连续段距离范围的闭区间
+// 返回: strokePathPiece 独立的中心线片段
+func strokePathSlice(run strokePathRun, span strokeDashSpan) strokePathPiece {
 	n := len(run.points)
 	begin := sort.Search(n, func(i int) bool { return run.distance[i] > span.start })
 	finish := sort.Search(n, func(i int) bool { return run.distance[i] >= span.end })
@@ -1747,9 +1725,6 @@ func strokePathSlice(run strokePathRun, span strokeDashSpan, maxPoints int) (str
 	}
 	begin, finish = max(1, begin), min(n-1, finish)
 	count := max(0, finish-begin) + 2
-	if count > maxPoints {
-		return strokePathPiece{}, fmt.Errorf("%w: stroke piece point budget", ErrLimit)
-	}
 	start, startDir := strokePathPosition(run, span.start, true)
 	end, endDir := strokePathPosition(run, span.end, false)
 	piece := strokePathPiece{points: make([]Point, 1, count), joins: make([]bool, 1, count), directions: make([]strokePathDirection, 1, count), startDir: startDir, endDir: endDir}
@@ -1767,7 +1742,7 @@ func strokePathSlice(run strokePathRun, span strokeDashSpan, maxPoints int) (str
 	piece.points = append(piece.points, end)
 	piece.joins = append(piece.joins, false)
 	piece.directions = append(piece.directions, strokePathDirection{incoming: endDir})
-	return piece, nil
+	return piece
 }
 
 // strokePathPosition 在累计距离中定位坐标和单侧方向，完全退化时采用正横轴
@@ -1897,7 +1872,7 @@ func edgesToClosedGeometryContext(ctx context.Context, edges []geometryEdge, can
 				}
 			}
 			if !finite4(edge.start.X, edge.start.Y, edge.end.X, edge.end.Y) {
-				return nil, fmt.Errorf("%w: non-finite stroke outline edge", ErrLimit)
+				return nil, fmt.Errorf("%w: non-finite stroke outline edge", ErrInvalid)
 			}
 			if edge.start == edge.end {
 				continue
@@ -2049,31 +2024,28 @@ func edgesToClosedGeometryContext(ctx context.Context, edges []geometryEdge, can
 }
 
 // strokeFlattenSegmentAngle 以独立位置、长度和描边空间切线角度约束展开原始段，pi禁用角度检查
-// 入参: start 原始起点, segment 原始段, geometryTransform 几何变换, deviceTransform 设备变换, tolerance 设备位置容差, lengthTolerance 长度容差, angularTolerance 弧度角容差, maxPoints 点数及细分预算
-// 返回: strokeCurve 中心线及原始端点切线, error 非法输入或无法证明误差界的资源及精度错误
-func strokeFlattenSegmentAngle(start Point, segment GeometrySegment, geometryTransform, deviceTransform Matrix, tolerance, lengthTolerance, angularTolerance float64, maxPoints int) (strokeCurve, error) {
-	return strokeFlattenSegmentMode(start, segment, geometryTransform, deviceTransform, tolerance, lengthTolerance, angularTolerance, maxPoints, false)
+// 入参: start 原始起点, segment 原始段, geometryTransform 几何变换, deviceTransform 设备变换, tolerance 设备位置容差, lengthTolerance 长度容差, angularTolerance 弧度角容差
+// 返回: strokeCurve 中心线及原始端点切线, error 非法输入或精度错误
+func strokeFlattenSegmentAngle(start Point, segment GeometrySegment, geometryTransform, deviceTransform Matrix, tolerance, lengthTolerance, angularTolerance float64) (strokeCurve, error) {
+	return strokeFlattenSegmentMode(start, segment, geometryTransform, deviceTransform, tolerance, lengthTolerance, angularTolerance, false)
 }
 
 // strokeFlattenSegmentSolid 以设备平坦度和切线角度约束展开实线原始段，跳过虚线专用弧长约束
-// 入参: start 原始起点, segment 原始段, geometryTransform 几何变换, deviceTransform 设备变换, tolerance 设备位置容差, angularTolerance 弧度角容差, maxPoints 点数及细分预算
-// 返回: strokeCurve 中心线及原始端点切线, error 非法输入或资源及精度错误
-func strokeFlattenSegmentSolid(start Point, segment GeometrySegment, geometryTransform, deviceTransform Matrix, tolerance, angularTolerance float64, maxPoints int) (strokeCurve, error) {
-	return strokeFlattenSegmentMode(start, segment, geometryTransform, deviceTransform, tolerance, 1, angularTolerance, maxPoints, true)
+// 入参: start 原始起点, segment 原始段, geometryTransform 几何变换, deviceTransform 设备变换, tolerance 设备位置容差, angularTolerance 弧度角容差
+// 返回: strokeCurve 中心线及原始端点切线, error 非法输入或精度错误
+func strokeFlattenSegmentSolid(start Point, segment GeometrySegment, geometryTransform, deviceTransform Matrix, tolerance, angularTolerance float64) (strokeCurve, error) {
+	return strokeFlattenSegmentMode(start, segment, geometryTransform, deviceTransform, tolerance, 1, angularTolerance, true)
 }
 
 // strokeFlattenSegmentMode 按是否跳过弧长误差约束展开原始段
-// 入参: start 原始起点, segment 原始段, geometryTransform 几何变换, deviceTransform 设备变换, tolerance 设备位置容差, lengthTolerance 长度容差, angularTolerance 弧度角容差, maxPoints 点数及细分预算, skipLength 是否跳过弧长误差约束
-// 返回: strokeCurve 中心线及原始端点切线, error 非法输入或无法证明误差界的资源及精度错误
-func strokeFlattenSegmentMode(start Point, segment GeometrySegment, geometryTransform, deviceTransform Matrix, tolerance, lengthTolerance, angularTolerance float64, maxPoints int, skipLength bool) (strokeCurve, error) {
-	if !(finite4(start.X, start.Y, tolerance, lengthTolerance) && finite1(angularTolerance)) || tolerance <= 0 || !skipLength && lengthTolerance <= 0 || angularTolerance <= 0 || angularTolerance > math.Pi || maxPoints < 0 || !geometryFillMatrixFinite(geometryTransform) || !geometryFillMatrixFinite(deviceTransform) {
+// 入参: start 原始起点, segment 原始段, geometryTransform 几何变换, deviceTransform 设备变换, tolerance 设备位置容差, lengthTolerance 长度容差, angularTolerance 弧度角容差, skipLength 是否跳过弧长误差约束
+// 返回: strokeCurve 中心线及原始端点切线, error 非法输入或精度错误
+func strokeFlattenSegmentMode(start Point, segment GeometrySegment, geometryTransform, deviceTransform Matrix, tolerance, lengthTolerance, angularTolerance float64, skipLength bool) (strokeCurve, error) {
+	if !(finite4(start.X, start.Y, tolerance, lengthTolerance) && finite1(angularTolerance)) || tolerance <= 0 || !skipLength && lengthTolerance <= 0 || angularTolerance <= 0 || angularTolerance > math.Pi || !geometryFillMatrixFinite(geometryTransform) || !geometryFillMatrixFinite(deviceTransform) {
 		return strokeCurve{}, fmt.Errorf("%w: invalid stroke flattening parameters", ErrInvalid)
 	}
 	if err := geometryFillValidateSegment(segment); err != nil {
 		return strokeCurve{}, err
-	}
-	if maxPoints < 2 {
-		return strokeCurve{}, fmt.Errorf("%w: stroke point budget exceeded", ErrLimit)
 	}
 	first, firstError, err := strokeCurveAffine(geometryTransform, start, Point{}, false)
 	if err != nil {
@@ -2088,7 +2060,7 @@ func strokeFlattenSegmentMode(start Point, segment GeometrySegment, geometryTran
 	if deviceTransform.B == 0 && deviceTransform.C == 0 {
 		norm = max(math.Abs(deviceTransform.A), math.Abs(deviceTransform.D))
 	}
-	b := strokeCurveBuilder{origin: first, last: last, device: deviceTransform, deviceNorm: norm, originError: firstError, tolerance: tolerance, lengthTolerance: lengthTolerance, maxPoints: maxPoints, angularTolerance: angularTolerance, skipLength: skipLength}
+	b := strokeCurveBuilder{origin: first, last: last, device: deviceTransform, deviceNorm: norm, originError: firstError, tolerance: tolerance, lengthTolerance: lengthTolerance, angularTolerance: angularTolerance, skipLength: skipLength}
 	if angularTolerance < math.Pi {
 		b.slope = max(0, math.Nextafter(math.Tan(min(angularTolerance, math.Pi/2))*(1-0x1p-45), 0))
 	}
@@ -2142,10 +2114,10 @@ func strokeFlattenSegmentMode(start Point, segment GeometrySegment, geometryTran
 				margin = 0
 			}
 			if e != nil || !finite3(fastHypot(p[1].X, p[1].Y), bound, margin) || !skipLength && bound > lengthTolerance || margin > tolerance {
-				return strokeCurve{}, fmt.Errorf("%w: stroke line precision or length range exhausted", ErrLimit)
+				return strokeCurve{}, fmt.Errorf("%w: stroke line precision or length range exhausted", ErrInvalid)
 			}
 			if !b.bezierAngle(p, radius, n, first, last, 0, 1) {
-				return strokeCurve{}, fmt.Errorf("%w: stroke line angular precision exhausted", ErrLimit)
+				return strokeCurve{}, fmt.Errorf("%w: stroke line angular precision exhausted", ErrInvalid)
 			}
 			err = b.appendPoint(last, bound)
 		} else {
@@ -2156,7 +2128,7 @@ func strokeFlattenSegmentMode(start Point, segment GeometrySegment, geometryTran
 		return strokeCurve{}, err
 	}
 	if !skipLength && (!finite1(b.result.lengthError) || b.result.lengthError > lengthTolerance) {
-		return strokeCurve{}, fmt.Errorf("%w: stroke length precision exhausted", ErrLimit)
+		return strokeCurve{}, fmt.Errorf("%w: stroke length precision exhausted", ErrInvalid)
 	}
 	return b.result, nil
 }
@@ -2220,7 +2192,7 @@ func strokeCurveAffineExact(m Matrix, p, base Point, vector bool) (Point, float6
 		x.Add(x, y).Add(x, new(big.Rat).SetFloat64(e))
 		v, exact := x.Float64()
 		if !finite1(v) {
-			return Point{}, 0, fmt.Errorf("%w: stroke coordinate overflow", ErrLimit)
+			return Point{}, 0, fmt.Errorf("%w: stroke coordinate overflow", ErrInvalid)
 		}
 		if !exact {
 			x.Sub(x, new(big.Rat).SetFloat64(v)).Abs(x)
@@ -2252,7 +2224,7 @@ func strokeCurveTangent(m Matrix, start, end Point) (Point, error) {
 	}
 	if v == (Point{}) {
 		if radius != 0 {
-			return Point{}, fmt.Errorf("%w: stroke tangent underflow", ErrLimit)
+			return Point{}, fmt.Errorf("%w: stroke tangent underflow", ErrInvalid)
 		}
 		return Point{}, nil
 	}
@@ -2379,7 +2351,7 @@ func strokeCurveExactFloat(value strokeCurveExact) (Point, float64, error) {
 	for axis := range p {
 		v, exact := value[axis].Float64()
 		if !finite1(v) {
-			return Point{}, 0, fmt.Errorf("%w: stroke angular control overflow", ErrLimit)
+			return Point{}, 0, fmt.Errorf("%w: stroke angular control overflow", ErrInvalid)
 		}
 		p[axis] = v
 		if !exact {
@@ -2530,7 +2502,7 @@ func strokeCurveRootIntervals(p [3]*big.Rat) ([][2]*big.Rat, error) {
 			continue
 		}
 		if root[0].Sign() <= 0 || root[1].Cmp(big.NewRat(1, 1)) >= 0 {
-			return nil, fmt.Errorf("%w: stroke stationary root isolation exhausted", ErrLimit)
+			return nil, fmt.Errorf("%w: stroke stationary root isolation exhausted", ErrInvalid)
 		}
 		inside = append(inside, root)
 	}
@@ -2574,7 +2546,7 @@ func strokeCurveArcPreciseDirection(x, y, rx, ry, sin, cos float64, chordExponen
 	x2, y2, rx2, ry2 := mul(xr, xr), mul(yr, yr), mul(rxx, rxx), mul(ryy, ryy)
 	denominator := add(mul(rx2, y2), mul(ry2, x2))
 	if denominator.Sign() == 0 {
-		return Point{}, fmt.Errorf("%w: stroke arc tangent normalization exhausted", ErrLimit)
+		return Point{}, fmt.Errorf("%w: stroke arc tangent normalization exhausted", ErrInvalid)
 	}
 	radical := new(big.Rat).Quo(mul(rx2, ry2), denominator)
 	radical.Sub(radical, rat(1))
@@ -2614,7 +2586,7 @@ func strokeCurveArcPreciseDirection(x, y, rx, ry, sin, cos float64, chordExponen
 		magnitude := new(big.Float).SetPrec(256).Add(new(big.Float).Abs(fu), new(big.Float).Abs(f))
 		threshold := new(big.Float).SetPrec(256).SetMantExp(magnitude, -200)
 		if new(big.Float).Abs(values[axis]).Cmp(threshold) <= 0 {
-			return Point{}, fmt.Errorf("%w: stroke arc tangent precision exhausted", ErrLimit)
+			return Point{}, fmt.Errorf("%w: stroke arc tangent precision exhausted", ErrInvalid)
 		}
 	}
 	scale := new(big.Float).Abs(values[0])
@@ -2660,7 +2632,7 @@ func strokeCurveArcTangent(p, q Point, angle, span float64, end bool) Point {
 func (b *strokeOutlineBuilder) polygon(center Point, points []Point, scale float64) error {
 	for _, p := range points {
 		if !finite2(p.X, p.Y) {
-			return fmt.Errorf("%w: stroke outline coordinate overflow", ErrLimit)
+			return fmt.Errorf("%w: stroke outline coordinate overflow", ErrInvalid)
 		}
 	}
 	sign := 0
@@ -2727,17 +2699,16 @@ func (b *strokeOutlineBuilder) round(center, from, to Point) error {
 	if err != nil {
 		return err
 	}
-	points, splits, ok, err := strokeRoundPoints(strokeMiterInterval{}, b, center, from, to, first, last, turn == 0)
+	points, ok, err := strokeRoundPoints(strokeMiterInterval{}, b, center, from, to, first, last, turn == 0)
 	for precision := uint(128); !ok && err == nil && precision <= 4096; precision *= 2 {
-		points, splits, ok, err = strokeRoundPoints(strokeMiterWide{precision: precision}, b, center, from, to, first, last, turn == 0)
+		points, ok, err = strokeRoundPoints(strokeMiterWide{precision: precision}, b, center, from, to, first, last, turn == 0)
 	}
 	if err != nil {
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("%w: stroke round coordinate precision exceeds tolerance", ErrLimit)
+		return fmt.Errorf("%w: stroke round coordinate precision exceeds tolerance", ErrInvalid)
 	}
-	b.fill.splits += splits
 	previous := c
 	for _, point := range points {
 		if err := b.fill.edge(previous, point); err != nil {
@@ -2879,11 +2850,11 @@ func (b *strokeOutlineBuilder) outlineCombination(center, offset, extra Point, s
 				xr.Add(xr, yr).Add(xr, new(big.Rat).SetFloat64(e))
 				value, _ = xr.Float64()
 				if !finite1(value) {
-					return Point{}, fmt.Errorf("%w: stroke outline coordinate overflow", ErrLimit)
+					return Point{}, fmt.Errorf("%w: stroke outline coordinate overflow", ErrInvalid)
 				}
 				xr.Sub(xr, new(big.Rat).SetFloat64(value)).Abs(xr)
 				if xr.Cmp(new(big.Rat).SetFloat64(tolQuarter)) > 0 {
-					return Point{}, fmt.Errorf("%w: stroke outline coordinate precision exceeds tolerance", ErrLimit)
+					return Point{}, fmt.Errorf("%w: stroke outline coordinate precision exceeds tolerance", ErrInvalid)
 				}
 			}
 		}
@@ -3037,9 +3008,6 @@ func (b *strokeRoundBuilder[T]) arc(u, v [2]T, approximateU, approximateV, last 
 		}
 		bound := math.Nextafter(fastHypot(delta[0].upperAbs(), delta[1].upperAbs()), math.Inf(1))
 		if bound <= b.source.fill.tolerance/2 {
-			if len(b.points) >= b.maxPoints {
-				return false, fmt.Errorf("%w: stroke round edge budget exceeded", ErrLimit)
-			}
 			b.points = append(b.points, last)
 			return true, nil
 		}
@@ -3053,10 +3021,6 @@ func (b *strokeRoundBuilder[T]) arc(u, v [2]T, approximateU, approximateV, last 
 	if !ok {
 		return false, nil
 	}
-	if b.splits >= b.maxSplits {
-		return false, fmt.Errorf("%w: stroke round subdivision budget exceeded", ErrLimit)
-	}
-	b.splits++
 	if ok, err := b.arc(u, middle, approximateU, approximate, point, depth+1); !ok || err != nil {
 		return ok, err
 	}
@@ -3290,7 +3254,7 @@ func (b *strokeOutlineBuilder) miter(p, incoming, outgoing Point, limit float64)
 		points, ok = strokeMiterCoordinates(strokeMiterWide{precision: precision}, p, incoming, outgoing, b.radius, limit, b.transform, tolerance, turn)
 	}
 	if !ok {
-		return fmt.Errorf("%w: stroke miter coordinate precision exceeds tolerance", ErrLimit)
+		return fmt.Errorf("%w: stroke miter coordinate precision exceeds tolerance", ErrInvalid)
 	}
 	return b.devicePolygon(points[:])
 }
@@ -3360,7 +3324,7 @@ func (b *strokeOutlineBuilder) pathPieceContext(ctx context.Context, piece strok
 		}
 		dot := segs[k-1].endDir.X*segs[k].startDir.X + segs[k-1].endDir.Y*segs[k].startDir.Y
 		if math.Abs(dot) < 0.5 {
-			return fmt.Errorf("%w: stroke subdivision direction continuity", ErrLimit)
+			return fmt.Errorf("%w: stroke subdivision direction continuity", ErrInvalid)
 		}
 		if dot < 0 {
 			reversals[k] = true
@@ -3511,7 +3475,7 @@ func (b *strokeOutlineBuilder) pathPieceContext(ctx context.Context, piece strok
 func (b *strokeCurveBuilder) output(p Point, final bool) (Point, float64, error) {
 	q := Point{b.origin.X + p.X, b.origin.Y + p.Y}
 	if !finite2(q.X, q.Y) {
-		return Point{}, 0, fmt.Errorf("%w: stroke output coordinate overflow", ErrLimit)
+		return Point{}, 0, fmt.Errorf("%w: stroke output coordinate overflow", ErrInvalid)
 	}
 	e := fastHypot(strokeCurveSumError(b.origin.X, p.X, q.X), strokeCurveSumError(b.origin.Y, p.Y, q.Y))
 	if final {
@@ -3521,24 +3485,20 @@ func (b *strokeCurveBuilder) output(p Point, final bool) (Point, float64, error)
 	return q, strokeCurveUp(e), nil
 }
 
-// split 检查深度、输出点数及累计二分工作预算
+// split 检查浮点二分精度深度上限
 // 入参: depth 当前深度
-// 返回: error 资源预算错误
+// 返回: error 细分精度耗尽错误
 func (b *strokeCurveBuilder) split(depth int) error {
-	if depth >= 64 || b.splits >= b.maxPoints-2 {
-		return fmt.Errorf("%w: stroke subdivision budget exceeded", ErrLimit)
+	if depth >= 64 {
+		return fmt.Errorf("%w: stroke subdivision precision exhausted", ErrInvalid)
 	}
-	b.splits++
 	return nil
 }
 
 // appendPoint 同步追加端点与外舍入的累计误差，源参数连续叶的局部误差按三角不等式累加
 // 入参: p 输出点, bound 当前真实叶弧长与相邻输出点精确弦长之差的绝对上界
-// 返回: error 输出预算错误
+// 返回: error 错误信息
 func (b *strokeCurveBuilder) appendPoint(p Point, bound float64) error {
-	if len(b.result.points) >= b.maxPoints {
-		return fmt.Errorf("%w: stroke point budget exceeded", ErrLimit)
-	}
 	b.result.points = append(b.result.points, p)
 	b.result.lengthError = strokeCurveUp(b.result.lengthError + bound)
 	b.result.lengthErrors = append(b.result.lengthErrors, b.result.lengthError)
@@ -3616,7 +3576,7 @@ func (b *strokeCurveBuilder) bezier(p [4]Point, radius [4]float64, n, depth int,
 	}
 	mid := (lo + hi) / 2
 	if b.angularTolerance < math.Pi && (mid == lo || mid == hi) {
-		return fmt.Errorf("%w: stroke angular parameter precision exhausted", ErrLimit)
+		return fmt.Errorf("%w: stroke angular parameter precision exhausted", ErrInvalid)
 	}
 	if err := b.bezier(left, le, n, depth+1, budget/2, lo, mid, false); err != nil {
 		return err
@@ -3760,7 +3720,7 @@ func (b *strokeCurveBuilder) collinearBezier(n, axis int) error {
 	lipschitz.Mul(lipschitz, big.NewRat(int64(n-1), 1))
 	for i, interval := range roots {
 		if previousParameter.Cmp(interval[0]) >= 0 {
-			return fmt.Errorf("%w: stroke stationary roots overlap", ErrLimit)
+			return fmt.Errorf("%w: stroke stationary roots overlap", ErrInvalid)
 		}
 		if i < len(roots)-1 {
 			if err := b.split(0); err != nil {
@@ -3794,7 +3754,7 @@ func (b *strokeCurveBuilder) collinearBezier(n, axis int) error {
 			position = 0
 		}
 		if !finite2(position, errorRadius) || position > b.tolerance || !strokeCurveExactCone(direction, b.result.points[len(b.result.points)-1], end, b.slope) {
-			return fmt.Errorf("%w: stroke collinear angular or output precision exhausted", ErrLimit)
+			return fmt.Errorf("%w: stroke collinear angular or output precision exhausted", ErrInvalid)
 		}
 		if err := b.appendPoint(end, strokeCurveUp(previousError+errorRadius)); err != nil {
 			return err
@@ -3818,7 +3778,7 @@ func (b *strokeCurveBuilder) arc(start Point, s GeometrySegment, m Matrix) error
 		for _, coefficient := range []*float64{&m.A, &m.B, &m.C, &m.D} {
 			scaled := math.Ldexp(*coefficient, -512)
 			if scaled == 0 && *coefficient != 0 {
-				return fmt.Errorf("%w: stroke arc transform underflow", ErrLimit)
+				return fmt.Errorf("%w: stroke arc transform underflow", ErrInvalid)
 			}
 			*coefficient = scaled
 		}
@@ -3833,11 +3793,11 @@ func (b *strokeCurveBuilder) arc(start Point, s GeometrySegment, m Matrix) error
 	}
 	x, y := geometryLinearCombination(0, cos, dx, sin, dy), geometryLinearCombination(0, -sin, dx, cos, dy)
 	if !finite2(x, y) {
-		return fmt.Errorf("%w: stroke arc chord overflow", ErrLimit)
+		return fmt.Errorf("%w: stroke arc chord overflow", ErrInvalid)
 	}
 	u, v, norm, exponent := geometryArcRatios(x, rx, y, ry)
 	if !finite3(u, v, norm) || norm <= 0 {
-		return fmt.Errorf("%w: stroke arc normalization precision exhausted", ErrLimit)
+		return fmt.Errorf("%w: stroke arc normalization precision exhausted", ErrInvalid)
 	}
 	exponent += chordExponent
 	h := math.Ldexp(norm, exponent)
@@ -3861,7 +3821,7 @@ func (b *strokeCurveBuilder) arc(start Point, s GeometrySegment, m Matrix) error
 		h = 1
 	}
 	if !finite2(rx, ry) || h == 0 {
-		return fmt.Errorf("%w: stroke arc radius or angle range exhausted", ErrLimit)
+		return fmt.Errorf("%w: stroke arc radius or angle range exhausted", ErrInvalid)
 	}
 	k := math.Sqrt((1 - h) * (1 + h))
 	if root >= 0 {
@@ -3882,7 +3842,7 @@ func (b *strokeCurveBuilder) arc(start Point, s GeometrySegment, m Matrix) error
 		return err
 	}
 	if (a == (Point{}) && ae != 0) || (d == (Point{}) && de != 0) {
-		return fmt.Errorf("%w: stroke arc basis underflow", ErrLimit)
+		return fmt.Errorf("%w: stroke arc basis underflow", ErrInvalid)
 	}
 	p, pe, err := strokeCurveAffine(Matrix{A: a.X, B: a.Y, C: d.X, D: d.Y}, Point{nx, ny}, Point{}, true)
 	if err != nil {
@@ -3960,7 +3920,7 @@ func (b *strokeCurveBuilder) collinearArc(p, q Point, span float64, m Matrix) er
 	amplitude := fastHypot(a, c)
 	uncertainty := strokeCurveUp(4*b.arcVectorError + 8*strokeCurveRound(max(math.Abs(a), math.Abs(c))))
 	if !finite2(amplitude, uncertainty) || amplitude <= uncertainty {
-		return fmt.Errorf("%w: stroke projected arc amplitude precision exhausted", ErrLimit)
+		return fmt.Errorf("%w: stroke projected arc amplitude precision exhausted", ErrInvalid)
 	}
 	phase := math.Atan2(c, a)
 	guard := strokeCurveUp(8*uncertainty/amplitude + 0x1p-44)
@@ -3971,13 +3931,13 @@ func (b *strokeCurveBuilder) collinearArc(p, q Point, span float64, m Matrix) er
 			if b.arcStartZero {
 				continue
 			}
-			return fmt.Errorf("%w: stroke projected arc start root unresolved", ErrLimit)
+			return fmt.Errorf("%w: stroke projected arc start root unresolved", ErrInvalid)
 		}
 		if math.Abs(angle-span) <= guard {
 			if b.arcEndZero {
 				continue
 			}
-			return fmt.Errorf("%w: stroke projected arc end root unresolved", ErrLimit)
+			return fmt.Errorf("%w: stroke projected arc end root unresolved", ErrInvalid)
 		}
 		if angle/span > 0 && angle/span < 1 {
 			cuts = append(cuts, angle)
@@ -3996,7 +3956,7 @@ func (b *strokeCurveBuilder) collinearArc(p, q Point, span float64, m Matrix) er
 		mid := (previousAngle + angle) / 2
 		velocity := geometryLinearCombination(0, -a, math.Sin(mid), c, math.Cos(mid)) * math.Copysign(1, span)
 		if math.Abs(velocity) <= uncertainty {
-			return fmt.Errorf("%w: stroke projected arc direction unresolved", ErrLimit)
+			return fmt.Errorf("%w: stroke projected arc direction unresolved", ErrInvalid)
 		}
 		sign := math.Copysign(1, velocity) * math.Copysign(1, component)
 		v := strokeCurveExact{new(big.Rat).SetFloat64(sign * direction.X), new(big.Rat).SetFloat64(sign * direction.Y)}
@@ -4005,7 +3965,7 @@ func (b *strokeCurveBuilder) collinearArc(p, q Point, span float64, m Matrix) er
 			s := math.Sin(angle / 2)
 			value := geometryLinearCombination(0, -2*s*s, a, math.Sin(angle), c)
 			if !finite1(value) {
-				return fmt.Errorf("%w: stroke projected arc endpoint overflow", ErrLimit)
+				return fmt.Errorf("%w: stroke projected arc endpoint overflow", ErrInvalid)
 			}
 			scalar = new(big.Rat).SetFloat64(value)
 		} else {
@@ -4030,7 +3990,7 @@ func (b *strokeCurveBuilder) collinearArc(p, q Point, span float64, m Matrix) er
 			position = 0
 		}
 		if !finite2(position, errorRadius) || position > b.tolerance || !strokeCurveExactCone(v, b.result.points[len(b.result.points)-1], end, b.slope) {
-			return fmt.Errorf("%w: stroke projected arc angular or output precision exhausted", ErrLimit)
+			return fmt.Errorf("%w: stroke projected arc angular or output precision exhausted", ErrInvalid)
 		}
 		if err := b.appendPoint(end, strokeCurveUp(previousError+errorRadius)); err != nil {
 			return err
@@ -4116,7 +4076,7 @@ func (b *strokeCurveBuilder) arcInterval(p, q Point, lo, hi float64, depth int, 
 	}
 	mid := (lo + hi) / 2
 	if mid == lo || mid == hi {
-		return fmt.Errorf("%w: stroke arc subdivision precision exhausted", ErrLimit)
+		return fmt.Errorf("%w: stroke arc subdivision precision exhausted", ErrInvalid)
 	}
 	if err := b.arcInterval(p, q, lo, mid, depth+1, budget/2, false); err != nil {
 		return err

@@ -31,35 +31,11 @@ import (
 	"unicode/utf8"
 )
 
-// trueTypeMaxDepth 等常量限制TrueType字形解析资源上限
-const (
-	trueTypeMaxDepth      = 64
-	trueTypeMaxPoints     = 1 << 18
-	trueTypeMaxContours   = 1 << 16
-	trueTypeMaxComponents = 4096
-)
-
-// fontBitmapMaxStrikes 等常量限制字体位图解析资源上限
-const (
-	fontBitmapMaxStrikes    = 256
-	fontBitmapMaxSubtables  = 65536
-	fontBitmapMaxRecords    = 1 << 20
-	fontBitmapMaxDepth      = 64
-	fontBitmapMaxComponents = 65536
-	fontBitmapMaxPixels     = 16 << 20
-)
-
-// fontBitmapMaxScaleRecords 限制位图缩放记录的解析数量上限
-const fontBitmapMaxScaleRecords = 65536
-
 // fontBitmapFlagHorizontal和fontBitmapFlagVertical表示EBLC BitmapSizeTable的横竖排标志
 const (
 	fontBitmapFlagHorizontal = 0x01
 	fontBitmapFlagVertical   = 0x02
 )
-
-// fontGlyphRunesLimit 限制单次GlyphRunes反向查询返回的最大Unicode码点数量，防止Format 13单组展开内存放大
-const fontGlyphRunesLimit = 1024
 
 // fontOutlineCacheMaxEntries 等常量定义单字体源轮廓、粗体轮廓与平坦化边集缓存的有界条目、字节上限与分片配置
 const (
@@ -93,11 +69,9 @@ type cffFont struct {
 	paintType      float64
 }
 
-// cffFontParser 在字体字典间共享解析预算及相同私有字典的只读结果
+// cffFontParser 在字体字典间共享相同私有字典的只读解析结果
 type cffFontParser struct {
 	set     *cffSet
-	entries int
-	subrs   int
 	private map[[2]uint32]cffPrivate
 }
 
@@ -115,12 +89,14 @@ type cachedBoldResult struct {
 	err  error
 }
 
-// fontOutlineShard 保存轮廓缓存单个哈希分片的读写锁与有界淘汰状态
+// fontOutlineShard 保存轮廓缓存单个哈希分片的读写锁、定长环形FIFO队列与有界淘汰状态
 type fontOutlineShard struct {
 	mu    sync.RWMutex
 	items map[uint16]*Geometry
-	order []uint16
 	sizes map[uint16]int64
+	ring  [fontOutlineCacheMaxEntries / fontOutlineCacheShards]uint16
+	head  int
+	count int
 	bytes int64
 }
 
@@ -130,12 +106,14 @@ type fontOutlineCache struct {
 	shards [fontOutlineCacheShards]fontOutlineShard
 }
 
-// fontBoldOutlineShard 保存粗体轮廓缓存单个哈希分片的读写锁与有界淘汰状态
+// fontBoldOutlineShard 保存粗体轮廓缓存单个哈希分片的读写锁、定长环形FIFO队列与有界淘汰状态
 type fontBoldOutlineShard struct {
 	mu    sync.RWMutex
 	items map[boldOutlineCacheKey]cachedBoldResult
-	order []boldOutlineCacheKey
 	sizes map[boldOutlineCacheKey]int64
+	ring  [fontBoldOutlineCacheMaxEntries / fontOutlineCacheShards]boldOutlineCacheKey
+	head  int
+	count int
 	bytes int64
 }
 
@@ -158,18 +136,20 @@ type glyphFlatEdgeKey struct {
 	boldRadius uint64
 }
 
-// cachedFlatGlyphEdges 保存零平移采样空间平坦化相对边集及预算核算元数据，调用方平移复用不得修改原切片
+// cachedFlatGlyphEdges 保存零平移采样空间平坦化相对边集、可选Y轴索引及填充规则，调用方平移复用不得修改原切片
 type cachedFlatGlyphEdges struct {
-	edges []geometryEdge
-	rule  GeometryFillRule
-	work  uint64
+	edges  []geometryEdge
+	rule   GeometryFillRule
+	yIndex *rasterRegionYIndex
 }
 
-// fontFlatEdgeShard 保存平坦化相对边集缓存单个哈希分片的读写锁与有界淘汰状态
+// fontFlatEdgeShard 保存平坦化相对边集缓存单个哈希分片的读写锁、定长环形FIFO队列与有界淘汰状态
 type fontFlatEdgeShard struct {
 	mu    sync.RWMutex
 	items map[glyphFlatEdgeKey]cachedFlatGlyphEdges
-	order []glyphFlatEdgeKey
+	ring  [fontFlatEdgeCacheMaxEntries / fontOutlineCacheShards]glyphFlatEdgeKey
+	head  int
+	count int
 	bytes int64
 }
 
@@ -178,7 +158,7 @@ type fontFlatEdgeCache struct {
 	shards [fontOutlineCacheShards]fontFlatEdgeShard
 }
 
-// fontSource 持有共享的只读字体数据，字符映射、轮廓、粗体轮廓、平坦化边集和位图索引分别按需解析与缓存
+// fontSource 持有共享的只读字体数据，字符映射、轮廓、粗体轮廓、平坦化边集、竖排yMax与位图索引分别按需解析与缓存
 type fontSource struct {
 	face             *fontFace
 	metrics          *fontMetrics
@@ -199,6 +179,8 @@ type fontSource struct {
 	outlineCache     fontOutlineCache
 	boldOutlineCache fontBoldOutlineCache
 	flatEdgeCache    fontFlatEdgeCache
+	yMaxMu           sync.RWMutex
+	yMaxCache        map[uint16]float64
 	bitmapMutex      sync.Mutex
 	bitmapLoaded     bool
 	bitmaps          *fontBitmaps
@@ -251,16 +233,11 @@ type trueTypeComponent struct {
 	transform Matrix
 }
 
-// trueTypeBudget 限制单次字形展开的累计工作量及活动引用路径
-type trueTypeBudget struct {
-	metrics    *fontMetrics
-	points     int
-	contours   int
-	components int
-	path       []uint16
-	context    context.Context
-	work       int
-	workLimit  int
+// trueTypeLoadState 保存单次字形展开的度量缓存、活动引用路径与取消Context
+type trueTypeLoadState struct {
+	metrics *fontMetrics
+	path    []uint16
+	context context.Context
 }
 
 // trueTypeCursor 以错误状态记录字形数据的有界读取位置
@@ -324,14 +301,12 @@ type fontBitmapDecoded struct {
 	metrics fontBitmapMetrics
 }
 
-// fontBitmapDecode 保存单次组件展开的路径、缓存及总工作量预算
+// fontBitmapDecode 保存单次组件展开的循环路径与结果缓存
 type fontBitmapDecode struct {
-	font       *fontBitmaps
-	strike     *fontBitmapStrike
-	path       map[uint16]bool
-	cache      map[uint16]fontBitmapDecoded
-	components int
-	pixels     int
+	font   *fontBitmaps
+	strike *fontBitmapStrike
+	path   map[uint16]bool
+	cache  map[uint16]fontBitmapDecoded
 }
 
 // fontBitmapScale 保存EBSC表的位图缩放原始记录及目标行度量
@@ -429,7 +404,7 @@ func parseCFFFontWithOptions(set *cffSet, index int, tolerateEncoding bool) (*cf
 	if !font.cid && encodings > 1 && !tolerateEncoding {
 		return nil, fmt.Errorf("%w: repeated CFF Encoding operator", ErrInvalid)
 	}
-	parser := cffFontParser{set: set, entries: cffMaxDictEntries, subrs: 1 << 20, private: make(map[[2]uint32]cffPrivate)}
+	parser := cffFontParser{set: set, private: make(map[[2]uint32]cffPrivate)}
 	var err error
 	font.top, err = parser.fontDict(dict, !font.cid)
 	if err != nil {
@@ -482,11 +457,10 @@ func parseCFFFontWithOptions(set *cffSet, index int, tolerateEncoding bool) (*cf
 	}
 	font.fontDict = make([]cffFontDict, len(dictionaries))
 	for i, data := range dictionaries {
-		fd, err := parseCFFDictLimit(data, parser.entries)
+		fd, err := parseCFFDict(data)
 		if err != nil {
 			return nil, fmt.Errorf("CFF Font DICT %d: %w", i, err)
 		}
-		parser.entries -= len(fd)
 		font.fontDict[i], err = parser.fontDict(fd, true)
 		if err != nil {
 			return nil, fmt.Errorf("CFF Font DICT %d: %w", i, err)
@@ -534,7 +508,7 @@ func cffTranslateGlyph(geometry *Geometry, offset Point) error {
 		figure.StartPoint.X += offset.X
 		figure.StartPoint.Y += offset.Y
 		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
-			return fmt.Errorf("%w: CFF component translation overflow", ErrLimit)
+			return fmt.Errorf("%w: CFF component translation overflow", ErrInvalid)
 		}
 		for j := range figure.Segments {
 			segment := &figure.Segments[j]
@@ -546,7 +520,7 @@ func cffTranslateGlyph(geometry *Geometry, offset Point) error {
 				point.X += offset.X
 				point.Y += offset.Y
 				if !finite2(point.X, point.Y) {
-					return fmt.Errorf("%w: CFF component translation overflow", ErrLimit)
+					return fmt.Errorf("%w: CFF component translation overflow", ErrInvalid)
 				}
 			}
 		}
@@ -674,7 +648,7 @@ func fontBitmapMaskToGeometry(mask *image.Alpha, designX, designY func(int) floa
 		x0, x1 := designX(rect.x0), designX(rect.x1)
 		yTop, yBot := designY(rect.y0), designY(rect.y1)
 		if !finite4(x0, x1, yTop, yBot) {
-			return nil, fmt.Errorf("%w: bitmap outline coordinate overflow", ErrLimit)
+			return nil, fmt.Errorf("%w: bitmap outline coordinate overflow", ErrInvalid)
 		}
 		if yBot > yTop {
 			yBot, yTop = yTop, yBot
@@ -701,7 +675,7 @@ func fontTransformOutline(geometry *Geometry, matrix Matrix) error {
 		figure := &geometry.Figures[i]
 		figure.StartPoint = matrix.Transform(figure.StartPoint)
 		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
-			return fmt.Errorf("%w: transformed font contour overflow", ErrLimit)
+			return fmt.Errorf("%w: transformed font contour overflow", ErrInvalid)
 		}
 		for j := range figure.Segments {
 			segment := &figure.Segments[j]
@@ -719,7 +693,7 @@ func fontTransformOutline(geometry *Geometry, matrix Matrix) error {
 			for _, point := range points[:count] {
 				*point = matrix.Transform(*point)
 				if !finite2(point.X, point.Y) {
-					return fmt.Errorf("%w: transformed font curve overflow", ErrLimit)
+					return fmt.Errorf("%w: transformed font curve overflow", ErrInvalid)
 				}
 			}
 		}
@@ -727,11 +701,11 @@ func fontTransformOutline(geometry *Geometry, matrix Matrix) error {
 	return nil
 }
 
-// fontBitmapRetry 判断初始化是否因当前请求预算或取消而失败，不将该状态缓存为字体缺陷
+// fontBitmapRetry 判断初始化是否因当前请求取消而失败，不将该状态缓存为字体缺陷
 // 入参: err 初始化错误
 // 返回: bool 是否应允许后续请求重试
 func fontBitmapRetry(err error) bool {
-	return errors.Is(err, ErrLimit) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // parseTrueType 解析TrueType的head、maxp、loca及glyf索引，不执行字体指令
@@ -895,18 +869,14 @@ func parseFontBitmapsWithWork(face *fontFace, numGlyphs uint32, charge func(uint
 		return nil, fmt.Errorf("%w: bitmap table version", ErrUnsupported)
 	}
 	count := uint64(binary.BigEndian.Uint32(location[4:]))
-	if count > fontBitmapMaxStrikes {
-		return nil, fmt.Errorf("%w: bitmap strike count", ErrLimit)
-	}
-	headerEnd := 8 + count*48
-	if headerEnd > uint64(len(location)) {
+	if count > (uint64(len(location))-8)/48 {
 		return nil, fmt.Errorf("%w: truncated bitmap strikes", ErrInvalid)
 	}
+	headerEnd := 8 + count*48
 	if err := fontBitmapWork(charge, count); err != nil {
 		return nil, err
 	}
 	b := &fontBitmaps{data: data, strikes: make([]fontBitmapStrike, int(count))}
-	remaining, subtables := fontBitmapMaxRecords, fontBitmapMaxSubtables
 	for i := range b.strikes {
 		if err := fontBitmapWork(charge, 0); err != nil {
 			return nil, err
@@ -923,11 +893,7 @@ func parseFontBitmapsWithWork(face *fontFace, numGlyphs uint32, charge func(uint
 		}
 		base, size := uint64(binary.BigEndian.Uint32(raw)), uint64(binary.BigEndian.Uint32(raw[4:]))
 		n := uint64(binary.BigEndian.Uint32(raw[8:]))
-		if n > uint64(subtables) {
-			return nil, fmt.Errorf("%w: bitmap subtable count", ErrLimit)
-		}
-		subtables -= int(n)
-		if base < headerEnd || base%4 != 0 || base+size > uint64(len(location)) || n*8 > size {
+		if base < headerEnd || base > uint64(len(location)) || base%4 != 0 || size > uint64(len(location))-base || n > size/8 {
 			return nil, fmt.Errorf("%w: bitmap strike %d index range", ErrInvalid, i)
 		}
 		area := location[base : base+size]
@@ -944,7 +910,7 @@ func parseFontBitmapsWithWork(face *fontFace, numGlyphs uint32, charge func(uint
 			if first > last || first < startGlyph || last > endGlyph || offset < n*8 || offset%4 != 0 || offset+8 > size {
 				return nil, fmt.Errorf("%w: bitmap strike %d subtable range", ErrInvalid, i)
 			}
-			if err := s.parseIndex(area[offset:], first, last, uint64(len(data)), &remaining, charge); err != nil {
+			if err := s.parseIndex(area[offset:], first, last, uint64(len(data)), charge); err != nil {
 				return nil, fmt.Errorf("bitmap strike %d subtable %d: %w", i, j, err)
 			}
 		}
@@ -1032,10 +998,7 @@ func parseFontBitmapScalesWithWork(face *fontFace, charge func(uint64) error) (*
 		return nil, fmt.Errorf("%w: EBSC version", ErrUnsupported)
 	}
 	count := uint64(binary.BigEndian.Uint32(data[4:]))
-	if count > fontBitmapMaxScaleRecords {
-		return nil, fmt.Errorf("%w: EBSC record count", ErrLimit)
-	}
-	if 8+count*28 > uint64(len(data)) {
+	if count > (uint64(len(data))-8)/28 {
 		return nil, fmt.Errorf("%w: truncated EBSC records", ErrInvalid)
 	}
 	if err := fontBitmapWork(charge, count); err != nil {
@@ -1110,11 +1073,6 @@ func (p *cffFontParser) fontDict(dict cffDict, private bool) (cffFontDict, error
 	if err != nil {
 		return result, err
 	}
-	if len(parsed.dict) > p.entries || len(parsed.localSubr) > p.subrs {
-		return result, fmt.Errorf("%w: CFF font dictionary expansion", ErrLimit)
-	}
-	p.entries -= len(parsed.dict)
-	p.subrs -= len(parsed.localSubr)
 	p.private[key] = parsed
 	result.private = parsed
 	return result, nil
@@ -1202,7 +1160,7 @@ func (f *cffFont) designMatrix(gid uint16, unitsPerEm uint16) (Matrix, error) {
 	u := float64(unitsPerEm)
 	matrix = (Matrix{A: u, D: u}).Mul(matrix)
 	if !finite6(matrix.A, matrix.B, matrix.C, matrix.D, matrix.E, matrix.F) {
-		return Matrix{}, fmt.Errorf("%w: CFF design matrix overflow", ErrLimit)
+		return Matrix{}, fmt.Errorf("%w: CFF design matrix overflow", ErrInvalid)
 	}
 	return matrix, nil
 }
@@ -1272,7 +1230,7 @@ func (f *fontSource) variationGlyphIndex(char, selector rune) (uint16, bool, err
 	return f.cmap.unicodeVariationGlyph(char, selector)
 }
 
-// glyphRunes 按需扫描源字体cmap中映射到指定非零字形编号的升序去重Unicode码点并受条目上限约束
+// glyphRunes 按需扫描源字体cmap中映射到指定非零字形编号的升序去重Unicode码点
 // 入参: gid 字形编号
 // 返回: []rune 升序去重Unicode码点切片，无映射或无cmap时返回nil
 func (f *fontSource) glyphRunes(gid uint16) []rune {
@@ -1286,7 +1244,7 @@ func (f *fontSource) glyphRunes(gid uint16) []rune {
 	if !f.deferCmapWarn {
 		f.flushCmapWarnings()
 	}
-	return f.cmap.runesForGlyph(gid, fontGlyphRunesLimit)
+	return f.cmap.runesForGlyph(gid)
 }
 
 // loadBitmaps 初始化嵌入位图目录，只缓存完整结果及确定性错误
@@ -1389,7 +1347,7 @@ func (f *fontSource) trueTypeOriginShift(glyph *trueTypeGlyph) (float64, error) 
 		origin = glyph.metricsTransform.Transform(origin)
 	}
 	if !finite1(origin.X) {
-		return 0, fmt.Errorf("%w: non-finite composite metrics origin", ErrLimit)
+		return 0, fmt.Errorf("%w: non-finite composite metrics origin", ErrInvalid)
 	}
 	return -origin.X, nil
 }
@@ -1458,9 +1416,9 @@ func (f *fontSource) glyphOutline(gid uint16) (Geometry, error) {
 }
 
 // glyphBoldOutlineCached 按字形编号、扩张半径与容差缓存粗体向量扩张结果，返回不可变只读几何指针
-// 入参: ctx 取消Context, gid 字形编号, radius 正的设计单位扩张半径, tolerance 扁平化容差, edges 剩余边数预算指针, work 剩余工作量预算指针, exact 剩余精确计算预算指针, sorted 是否按边序排序后再闭合
-// 返回: *Geometry 不可变加粗轮廓, error 字形、轮廓、数值、预算或取消错误
-func (f *fontSource) glyphBoldOutlineCached(ctx context.Context, gid uint16, radius, tolerance float64, edges *int, work *uint64, exact *int, sorted bool) (*Geometry, error) {
+// 入参: ctx 取消Context, gid 字形编号, radius 正的设计单位扩张半径, tolerance 扁平化容差, sorted 是否按边序排序后再闭合
+// 返回: *Geometry 不可变加粗轮廓, error 字形、轮廓、数值或取消错误
+func (f *fontSource) glyphBoldOutlineCached(ctx context.Context, gid uint16, radius, tolerance float64, sorted bool) (*Geometry, error) {
 	outline, err := f.glyphOutlineCached(gid)
 	if err != nil {
 		return nil, err
@@ -1475,26 +1433,8 @@ func (f *fontSource) glyphBoldOutlineCached(ctx context.Context, gid uint16, rad
 	options := defaultSceneRenderOptions()
 	options.context = ctx
 	options.tolerance = tolerance
-	renderer := sceneRenderer{options: options, edges: options.edges, work: options.work, exact: rasterMaxExact}
-	if edges != nil {
-		renderer.edges = *edges
-	}
-	if work != nil {
-		renderer.work = *work
-	}
-	if exact != nil {
-		renderer.exact = *exact
-	}
+	renderer := sceneRenderer{options: options}
 	region, err := renderer.bold(outline, radius, IdentityMatrix(), true)
-	if edges != nil {
-		*edges = max(0, renderer.edges)
-	}
-	if work != nil {
-		*work = renderer.work
-	}
-	if exact != nil {
-		*exact = max(0, renderer.exact)
-	}
 	if err != nil {
 		if !fontBitmapRetry(err) && ctx.Err() == nil {
 			f.boldOutlineCache.put(key, cachedBoldResult{err: err})
@@ -1528,10 +1468,10 @@ func (f *fontSource) glyphBoldOutlineCached(ctx context.Context, gid uint16, rad
 
 // glyphBoldOutline 对指定字形的设计单位轮廓执行粗体向量扩张并返回非零填充闭合几何
 // 入参: gid 字形编号, radius 正的设计单位扩张半径
-// 返回: Geometry 独立加粗矢量轮廓, error 字形、轮廓、数值或预算错误
+// 返回: Geometry 独立加粗矢量轮廓, error 字形、轮廓或数值错误
 func (f *fontSource) glyphBoldOutline(gid uint16, radius float64) (Geometry, error) {
 	tolerance := min(max(0.25, float64(f.metrics.unitsPerEm)/256), max(0.25, radius/2))
-	cached, err := f.glyphBoldOutlineCached(context.Background(), gid, radius, tolerance, nil, nil, nil, true)
+	cached, err := f.glyphBoldOutlineCached(context.Background(), gid, radius, tolerance, true)
 	if err != nil {
 		return Geometry{}, err
 	}
@@ -1550,12 +1490,10 @@ func (f *fontSource) glyphBitmapOutline(gid uint16, ppem uint16, vertical bool) 
 		return nil, err
 	}
 	decoder := fontBitmapDecode{
-		font:       f.bitmaps,
-		strike:     &f.bitmaps.strikes[selection.strike],
-		path:       make(map[uint16]bool),
-		cache:      make(map[uint16]fontBitmapDecoded),
-		components: fontBitmapMaxComponents,
-		pixels:     fontBitmapMaxPixels,
+		font:   f.bitmaps,
+		strike: &f.bitmaps.strikes[selection.strike],
+		path:   make(map[uint16]bool),
+		cache:  make(map[uint16]fontBitmapDecoded),
 	}
 	decoded, present, err := decoder.decode(gid)
 	if err != nil {
@@ -1635,12 +1573,10 @@ func (f *fontSource) bitmapGlyphYMax(gid uint16) (float64, error) {
 		return 0, err
 	}
 	decoder := fontBitmapDecode{
-		font:       f.bitmaps,
-		strike:     &f.bitmaps.strikes[selection.strike],
-		path:       make(map[uint16]bool),
-		cache:      make(map[uint16]fontBitmapDecoded),
-		components: fontBitmapMaxComponents,
-		pixels:     fontBitmapMaxPixels,
+		font:   f.bitmaps,
+		strike: &f.bitmaps.strikes[selection.strike],
+		path:   make(map[uint16]bool),
+		cache:  make(map[uint16]fontBitmapDecoded),
 	}
 	decoded, present, err := decoder.decode(gid)
 	if err != nil || !present || decoded.mask == nil || decoded.mask.Rect.Empty() || decoded.metrics.width == 0 || decoded.metrics.height == 0 {
@@ -1759,7 +1695,7 @@ func (f *fontSource) glyphDesignBox(gid uint16) (Rect, bool, error) {
 			return Rect{}, false, fmt.Errorf("%w: invalid TrueType glyph bounds", ErrInvalid)
 		}
 		if contours < 0 {
-			glyph, err := f.trueType.load(gid, &trueTypeBudget{})
+			glyph, err := f.trueType.load(gid, &trueTypeLoadState{})
 			if err != nil {
 				return Rect{}, false, err
 			}
@@ -1772,7 +1708,7 @@ func (f *fontSource) glyphDesignBox(gid uint16) (Rect, bool, error) {
 			}
 			x := glyph.bounds.X + shiftX
 			if !finite1(x) {
-				return Rect{}, false, fmt.Errorf("%w: non-finite composite glyph bounds", ErrLimit)
+				return Rect{}, false, fmt.Errorf("%w: non-finite composite glyph bounds", ErrInvalid)
 			}
 			return Rect{X: x, Y: glyph.bounds.Y, Width: glyph.bounds.Width, Height: glyph.bounds.Height}, true, nil
 		}
@@ -1864,41 +1800,32 @@ func (f *fontSource) selectBitmapStrikeWithWork(ppemX, ppemY uint16, vertical bo
 	return f.bitmaps.selectStrike(scales, ppemX, ppemY, vertical)
 }
 
-// runesForGlyph 针对单个目标字形按需扫描选中的cmap子表并返回有界升序去重Unicode码点列表
-// 入参: target 目标非零字形编号, limit 返回码点条数上限
+// runesForGlyph 针对单个目标字形按需扫描选中的cmap子表并返回升序去重Unicode码点列表
+// 入参: target 目标非零字形编号
 // 返回: []rune 升序去重Unicode码点列表，无匹配时返回nil
-func (c *fontCmap) runesForGlyph(target uint16, limit int) []rune {
-	if c == nil || len(c.data) < 2 || c.numGlyphs == 0 || target == 0 || uint32(target) >= c.numGlyphs || limit <= 0 {
+func (c *fontCmap) runesForGlyph(target uint16) []rune {
+	if c == nil || len(c.data) < 2 || c.numGlyphs == 0 || target == 0 || uint32(target) >= c.numGlyphs {
 		return nil
 	}
 	var result []rune
-	collectLimit := limit
-	if c.platform == 3 && c.encoding == 0 {
-		collectLimit = limit * 2
-	}
 	add := func(r rune) bool {
 		if !utf8.ValidRune(r) {
 			return true
 		}
 		result = append(result, r)
-		return len(result) < collectLimit
+		return true
 	}
 	switch {
 	case c.platform == 3 && c.encoding >= 2 && c.encoding <= 5:
-		done := false
-		for r := rune(0); r < 0x80 && !done; r++ {
-			if c.lookup(uint32(r)) == target && !add(r) {
-				done = true
+		for r := rune(0); r < 0x80; r++ {
+			if c.lookup(uint32(r)) == target {
+				add(r)
 			}
 		}
 		for _, rg := range fontCmapLegacyTables[c.encoding-2].load() {
-			if done {
-				break
-			}
 			for u := uint32(rg.first); u <= uint32(rg.last); u++ {
-				if c.lookup(uint32(rg.code)+(u-uint32(rg.first))) == target && !add(rune(u)) {
-					done = true
-					break
+				if c.lookup(uint32(rg.code)+(u-uint32(rg.first))) == target {
+					add(rune(u))
 				}
 			}
 		}
@@ -1911,9 +1838,7 @@ func (c *fontCmap) runesForGlyph(target uint16, limit int) []rune {
 			if code >= 0x80 {
 				r = fontCmapMacRoman[code-0x80]
 			}
-			if !add(r) {
-				break
-			}
+			add(r)
 		}
 	case c.platform == 0 || c.platform == 3 && (c.encoding == 0 || c.encoding == 1 || c.encoding == 10):
 		symbol := c.platform == 3 && c.encoding == 0
@@ -1934,14 +1859,10 @@ func (c *fontCmap) runesForGlyph(target uint16, limit int) []rune {
 				return true
 			}
 			if code <= utf8.MaxRune {
-				if !add(rune(code)) {
-					return false
-				}
+				add(rune(code))
 			}
 			if symbol && code >= 0xf020 && code <= 0xf0ff && c.lookup(code-0xf000) == 0 {
-				if !add(rune(code - 0xf000)) {
-					return false
-				}
+				add(rune(code - 0xf000))
 			}
 			return true
 		}
@@ -1951,11 +1872,7 @@ func (c *fontCmap) runesForGlyph(target uint16, limit int) []rune {
 		return nil
 	}
 	slices.Sort(result)
-	result = slices.Compact(result)
-	if len(result) > limit {
-		result = result[:limit]
-	}
-	return result
+	return slices.Compact(result)
 }
 
 // walkMappingsForGlyph 按子表原生结构定向扫描映射到目标字形编号的编码，避免Format 13全范围展开
@@ -2094,7 +2011,7 @@ func (c *fontOutlineCache) get(gid uint16) (*Geometry, bool) {
 	return geom, ok
 }
 
-// put 将不可变字形几何写入分片有界缓存，超出分片条目或字节上限时按先入先出淘汰旧项
+// put 将不可变字形几何写入分片有界缓存，超出分片条目或字节上限时按定长环形FIFO淘汰旧项
 // 入参: gid 字形编号, geom 不可变几何指针
 func (c *fontOutlineCache) put(gid uint16, geom *Geometry) {
 	const shardMaxEntries = fontOutlineCacheMaxEntries / fontOutlineCacheShards
@@ -2113,9 +2030,10 @@ func (c *fontOutlineCache) put(gid uint16, geom *Geometry) {
 		shard.items = make(map[uint16]*Geometry, 16)
 		shard.sizes = make(map[uint16]int64, 16)
 	}
-	for len(shard.order) > 0 && (len(shard.items) >= shardMaxEntries || shard.bytes+cost > shardMaxBytes) {
-		evict := shard.order[0]
-		shard.order = shard.order[1:]
+	for shard.count > 0 && (shard.count >= shardMaxEntries || shard.bytes+cost > shardMaxBytes) {
+		evict := shard.ring[shard.head]
+		shard.head = (shard.head + 1) & (shardMaxEntries - 1)
+		shard.count--
 		delete(shard.items, evict)
 		shard.bytes -= shard.sizes[evict]
 		delete(shard.sizes, evict)
@@ -2125,7 +2043,8 @@ func (c *fontOutlineCache) put(gid uint16, geom *Geometry) {
 	}
 	shard.items[gid] = geom
 	shard.sizes[gid] = cost
-	shard.order = append(shard.order, gid)
+	shard.ring[(shard.head+shard.count)&(shardMaxEntries-1)] = gid
+	shard.count++
 	shard.bytes += cost
 	if int(gid) < fontOutlineFastSlots && geom != nil {
 		c.fast[gid].Store(geom)
@@ -2143,7 +2062,7 @@ func (c *fontBoldOutlineCache) get(key boldOutlineCacheKey) (cachedBoldResult, b
 	return res, ok
 }
 
-// put 将粗体扩张结果或确定性错误写入16分片有界缓存，超出分片条目或字节上限时按先入先出淘汰旧项
+// put 将粗体扩张结果或确定性错误写入16分片有界缓存，超出分片条目或字节上限时按定长环形FIFO淘汰旧项
 // 入参: key 粗体轮廓缓存键, res 只读结果或确定性错误
 func (c *fontBoldOutlineCache) put(key boldOutlineCacheKey, res cachedBoldResult) {
 	const shardMaxEntries = fontBoldOutlineCacheMaxEntries / fontOutlineCacheShards
@@ -2162,16 +2081,18 @@ func (c *fontBoldOutlineCache) put(key boldOutlineCacheKey, res cachedBoldResult
 		shard.items = make(map[boldOutlineCacheKey]cachedBoldResult, 8)
 		shard.sizes = make(map[boldOutlineCacheKey]int64, 8)
 	}
-	for len(shard.order) > 0 && (len(shard.items) >= shardMaxEntries || shard.bytes+cost > shardMaxBytes) {
-		evict := shard.order[0]
-		shard.order = shard.order[1:]
+	for shard.count > 0 && (shard.count >= shardMaxEntries || shard.bytes+cost > shardMaxBytes) {
+		evict := shard.ring[shard.head]
+		shard.head = (shard.head + 1) & (shardMaxEntries - 1)
+		shard.count--
 		delete(shard.items, evict)
 		shard.bytes -= shard.sizes[evict]
 		delete(shard.sizes, evict)
 	}
 	shard.items[key] = res
 	shard.sizes[key] = cost
-	shard.order = append(shard.order, key)
+	shard.ring[(shard.head+shard.count)&(shardMaxEntries-1)] = key
+	shard.count++
 	shard.bytes += cost
 }
 
@@ -2186,7 +2107,7 @@ func (c *fontFlatEdgeCache) get(key glyphFlatEdgeKey) (cachedFlatGlyphEdges, boo
 	return res, ok
 }
 
-// put 将零平移字形平坦化相对边集写入16分片有界缓存，超限时按先入先出淘汰旧项
+// put 将零平移字形平坦化相对边集写入16分片有界缓存，超限时按定长环形FIFO淘汰旧项
 // 入参: key 平坦化边集缓存键, res 只读相对边集结果
 func (c *fontFlatEdgeCache) put(key glyphFlatEdgeKey, res cachedFlatGlyphEdges) {
 	const shardMaxEntries = fontFlatEdgeCacheMaxEntries / fontOutlineCacheShards
@@ -2204,16 +2125,18 @@ func (c *fontFlatEdgeCache) put(key glyphFlatEdgeKey, res cachedFlatGlyphEdges) 
 	if shard.items == nil {
 		shard.items = make(map[glyphFlatEdgeKey]cachedFlatGlyphEdges, 16)
 	}
-	for len(shard.order) > 0 && (len(shard.items) >= shardMaxEntries || shard.bytes+cost > shardMaxBytes) {
-		evict := shard.order[0]
-		shard.order = shard.order[1:]
+	for shard.count > 0 && (shard.count >= shardMaxEntries || shard.bytes+cost > shardMaxBytes) {
+		evict := shard.ring[shard.head]
+		shard.head = (shard.head + 1) & (shardMaxEntries - 1)
+		shard.count--
 		if ev, ok := shard.items[evict]; ok {
 			shard.bytes -= int64(len(ev.edges))*32 + 128
 			delete(shard.items, evict)
 		}
 	}
 	shard.items[key] = res
-	shard.order = append(shard.order, key)
+	shard.ring[(shard.head+shard.count)&(shardMaxEntries-1)] = key
+	shard.count++
 	shard.bytes += cost
 }
 
@@ -2249,7 +2172,7 @@ func (s *fontSourceBitmapScale) load(face *fontFace, charge func(uint64) error) 
 
 // glyph 展开TrueType简单或复合字形，返回独立设计单位轮廓、原始声明边界及独立指令副本
 // 入参: gid 字形索引
-// 返回: *trueTypeGlyph y向上的NonZero轮廓, error 结构错误或资源上限错误
+// 返回: *trueTypeGlyph y向上的NonZero轮廓, error 结构或取消错误
 func (f *trueTypeFont) glyph(gid uint16) (*trueTypeGlyph, error) {
 	g, err := f.glyphOutline(gid)
 	if err != nil {
@@ -2261,12 +2184,12 @@ func (f *trueTypeFont) glyph(gid uint16) (*trueTypeGlyph, error) {
 
 // glyphOutline 仅抽取TrueType简单或复合字形的设计单位轮廓与边界，跳过hinting指令切片克隆
 // 入参: gid 字形索引
-// 返回: *trueTypeGlyph y向上的NonZero轮廓, error 结构错误或资源上限错误
+// 返回: *trueTypeGlyph y向上的NonZero轮廓, error 结构或取消错误
 func (f *trueTypeFont) glyphOutline(gid uint16) (*trueTypeGlyph, error) {
 	if f == nil || gid >= f.numGlyphs {
 		return nil, fmt.Errorf("%w: TrueType glyph index %d", ErrInvalid, gid)
 	}
-	g, err := f.load(gid, &trueTypeBudget{})
+	g, err := f.load(gid, &trueTypeLoadState{})
 	if err != nil {
 		return nil, err
 	}
@@ -2274,26 +2197,23 @@ func (f *trueTypeFont) glyphOutline(gid uint16) (*trueTypeGlyph, error) {
 	return g, nil
 }
 
-// load 递归读取字形并保留控制点编号，所有展开过程共享资源预算
-// 入参: gid 字形索引, budget 本次调用的资源预算
-// 返回: *trueTypeGlyph 尚未转换几何的字形, error 结构或资源错误
-func (f *trueTypeFont) load(gid uint16, budget *trueTypeBudget) (*trueTypeGlyph, error) {
-	if err := budget.charge(1); err != nil {
+// load 递归读取字形并保留控制点编号，所有展开过程共享活动路径与取消状态
+// 入参: gid 字形索引, state 本次调用的展开状态
+// 返回: *trueTypeGlyph 尚未转换几何的字形, error 结构或取消错误
+func (f *trueTypeFont) load(gid uint16, state *trueTypeLoadState) (*trueTypeGlyph, error) {
+	if err := state.checkCancel(); err != nil {
 		return nil, err
 	}
 	if gid >= f.numGlyphs {
 		return nil, fmt.Errorf("%w: component glyph index %d", ErrInvalid, gid)
 	}
-	for _, ancestor := range budget.path {
+	for _, ancestor := range state.path {
 		if ancestor == gid {
 			return nil, fmt.Errorf("%w: cyclic TrueType component %d", ErrInvalid, gid)
 		}
 	}
-	if len(budget.path) > trueTypeMaxDepth {
-		return nil, fmt.Errorf("%w: TrueType component depth exceeds %d", ErrLimit, trueTypeMaxDepth)
-	}
-	budget.path = append(budget.path, gid)
-	defer func() { budget.path = budget.path[:len(budget.path)-1] }()
+	state.path = append(state.path, gid)
+	defer func() { state.path = state.path[:len(state.path)-1] }()
 	start, end := f.locations[int(gid)], f.locations[int(gid)+1]
 	g := &trueTypeGlyph{metricsGlyph: gid, metricsTransform: IdentityMatrix(), metricsPositionKnown: true}
 	if start == end {
@@ -2313,9 +2233,9 @@ func (f *trueTypeFont) load(gid uint16, budget *trueTypeBudget) (*trueTypeGlyph,
 	g.metricsBounds = g.bounds
 	var err error
 	if contours >= 0 {
-		err = g.readSimple(r, contours, budget)
+		err = g.readSimple(r, contours, state)
 	} else {
-		err = f.readComposite(g, r, budget)
+		err = f.readComposite(g, r, state)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("TrueType glyph %d: %w", gid, err)
@@ -2324,9 +2244,9 @@ func (f *trueTypeFont) load(gid uint16, budget *trueTypeBudget) (*trueTypeGlyph,
 }
 
 // readComposite 展开组件、应用线性变换并按偏移或原始编号控制点定位
-// 入参: g 正在构造的父字形, r 字形数据读取器, budget 资源预算
-// 返回: error 结构或资源错误
-func (f *trueTypeFont) readComposite(g *trueTypeGlyph, r *trueTypeCursor, budget *trueTypeBudget) error {
+// 入参: g 正在构造的父字形, r 字形数据读取器, state 展开状态
+// 返回: error 结构或取消错误
+func (f *trueTypeFont) readComposite(g *trueTypeGlyph, r *trueTypeCursor, state *trueTypeLoadState) error {
 	hasInstructions := false
 	for {
 		component := trueTypeComponent{flags: r.word(), glyph: r.word(), transform: IdentityMatrix()}
@@ -2360,14 +2280,10 @@ func (f *trueTypeFont) readComposite(g *trueTypeGlyph, r *trueTypeCursor, budget
 		if r.err != nil {
 			return r.err
 		}
-		budget.components++
-		if err := budget.charge(1); err != nil {
+		if err := state.checkCancel(); err != nil {
 			return err
 		}
-		if budget.components > trueTypeMaxComponents {
-			return fmt.Errorf("%w: TrueType component expansion exceeds %d", ErrLimit, trueTypeMaxComponents)
-		}
-		child, err := f.load(component.glyph, budget)
+		child, err := f.load(component.glyph, state)
 		if err != nil {
 			return err
 		}
@@ -2384,25 +2300,25 @@ func (f *trueTypeFont) readComposite(g *trueTypeGlyph, r *trueTypeCursor, budget
 			if component.argument1 >= len(g.points)+4 || component.argument2 >= len(child.points)+4 {
 				return fmt.Errorf("%w: component attachment point out of range", ErrInvalid)
 			}
-			parentPoint, err := f.attachmentPoint(g, component.argument1, budget)
+			parentPoint, err := f.attachmentPoint(g, component.argument1, state)
 			if err != nil {
 				return err
 			}
-			childPoint, err := f.attachmentPoint(child, component.argument2, budget)
+			childPoint, err := f.attachmentPoint(child, component.argument2, state)
 			if err != nil {
 				return err
 			}
 			childPoint = m.Transform(childPoint)
 			m.E, m.F = parentPoint.X-childPoint.X, parentPoint.Y-childPoint.Y
 		}
-		if err := budget.reserve(len(child.points), len(child.endPoints)); err != nil {
+		if err := state.checkCancel(); err != nil {
 			return err
 		}
 		base := len(g.points)
 		for _, point := range child.points {
 			point.point = m.Transform(point.point)
 			if !finite2(point.point.X, point.point.Y) {
-				return fmt.Errorf("%w: non-finite composite point", ErrLimit)
+				return fmt.Errorf("%w: non-finite composite point", ErrInvalid)
 			}
 			g.points = append(g.points, point)
 		}
@@ -2414,7 +2330,7 @@ func (f *trueTypeFont) readComposite(g *trueTypeGlyph, r *trueTypeCursor, budget
 			g.metricsBounds = child.metricsBounds
 			g.metricsTransform = m.Mul(child.metricsTransform)
 			if !finite6(g.metricsTransform.A, g.metricsTransform.B, g.metricsTransform.C, g.metricsTransform.D, g.metricsTransform.E, g.metricsTransform.F) {
-				return fmt.Errorf("%w: non-finite composite metrics transform", ErrLimit)
+				return fmt.Errorf("%w: non-finite composite metrics transform", ErrInvalid)
 			}
 			g.metricsPositionKnown = child.metricsPositionKnown && *m == IdentityMatrix()
 		}
@@ -2432,9 +2348,9 @@ func (f *trueTypeFont) readComposite(g *trueTypeGlyph, r *trueTypeCursor, budget
 }
 
 // attachmentPoint 返回原始控制点编号对应的轮廓点或未hint的水平phantom附着点
-// 入参: g 当前字形或部分构造的父字形, index 点号, budget 本次调用的度量解析缓存
+// 入参: g 当前字形或部分构造的父字形, index 点号, state 本次调用的度量解析缓存
 // 返回: Point 设计单位附着点, error 结构错误或尚未支持的phantom定位
-func (f *trueTypeFont) attachmentPoint(g *trueTypeGlyph, index int, budget *trueTypeBudget) (Point, error) {
+func (f *trueTypeFont) attachmentPoint(g *trueTypeGlyph, index int, state *trueTypeLoadState) (Point, error) {
 	if index < 0 || index >= len(g.points)+4 {
 		return Point{}, fmt.Errorf("%w: component attachment point out of range", ErrInvalid)
 	}
@@ -2448,14 +2364,14 @@ func (f *trueTypeFont) attachmentPoint(g *trueTypeGlyph, index int, budget *true
 	if !g.metricsPositionKnown {
 		return Point{}, fmt.Errorf("%w: phantom attachment after transformed USE_MY_METRICS", ErrUnsupported)
 	}
-	if budget.metrics == nil {
+	if state.metrics == nil {
 		h, data, err := parseFontMetricAxis(f.face, "hhea", "hmtx", f.numGlyphs)
 		if err != nil {
 			return Point{}, err
 		}
-		budget.metrics = &fontMetrics{numGlyphs: f.numGlyphs, hhea: h, hmtx: data}
+		state.metrics = &fontMetrics{numGlyphs: f.numGlyphs, hhea: h, hmtx: data}
 	}
-	advance, bearing, err := budget.metrics.horizontal(g.metricsGlyph)
+	advance, bearing, err := state.metrics.horizontal(g.metricsGlyph)
 	if err != nil {
 		return Point{}, err
 	}
@@ -2467,9 +2383,9 @@ func (f *trueTypeFont) attachmentPoint(g *trueTypeGlyph, index int, budget *true
 }
 
 // readSimple 解码轮廓端点、重复标志及先横后竖的坐标差分
-// 入参: r 字形数据读取器, contours 轮廓数, budget 资源预算
-// 返回: error 结构或资源错误
-func (g *trueTypeGlyph) readSimple(r *trueTypeCursor, contours int, budget *trueTypeBudget) error {
+// 入参: r 字形数据读取器, contours 轮廓数, state 展开状态
+// 返回: error 结构或取消错误
+func (g *trueTypeGlyph) readSimple(r *trueTypeCursor, contours int, state *trueTypeLoadState) error {
 	if contours == 0 && r.pos == len(r.data) {
 		return nil
 	}
@@ -2490,7 +2406,7 @@ func (g *trueTypeGlyph) readSimple(r *trueTypeCursor, contours int, budget *true
 	if r.err != nil {
 		return r.err
 	}
-	if err := budget.reserve(count, contours); err != nil {
+	if err := state.checkCancel(); err != nil {
 		return err
 	}
 	g.endPoints = make([]int, contours)
@@ -2544,38 +2460,10 @@ func (g *trueTypeGlyph) readSimple(r *trueTypeCursor, contours int, budget *true
 	return nil
 }
 
-// reserve 在分配及复制控制点之前扣除累计展开预算
-// 入参: points 新增点处理数, contours 新增轮廓处理数
-// 返回: error 实现资源上限错误
-func (b *trueTypeBudget) reserve(points, contours int) error {
-	if points > trueTypeMaxPoints-b.points || contours > trueTypeMaxContours-b.contours {
-		return fmt.Errorf("%w: TrueType point or contour expansion budget", ErrLimit)
-	}
-	if err := b.charge(points + contours); err != nil {
-		return err
-	}
-	b.points += points
-	b.contours += contours
-	return nil
-}
-
-// charge 在分配或展开字形数据前检查取消及可选累计工作上限，不改变原有单字形安全限制
-// 入参: count 本步骤的工作单元数量
-// 返回: error 取消、数量或累计预算错误
-func (b *trueTypeBudget) charge(count int) error {
-	if err := checkContext(b.context); err != nil {
-		return err
-	}
-	if count < 0 {
-		return fmt.Errorf("%w: negative TrueType work", ErrInvalid)
-	}
-	if b.workLimit != 0 {
-		if count > b.workLimit-b.work {
-			return fmt.Errorf("%w: TrueType cumulative glyph work", ErrLimit)
-		}
-		b.work += count
-	}
-	return nil
+// checkCancel 在展开字形数据前检查取消状态
+// 返回: error 取消错误
+func (s *trueTypeLoadState) checkCancel() error {
+	return checkContext(s.context)
 }
 
 // take 返回指定长度的字形数据片段，截断时记录结构错误
@@ -2614,10 +2502,10 @@ func (r *trueTypeCursor) byte() byte {
 	return data[0]
 }
 
-// parseIndex 将EBLC索引子表展开为有界位图字形记录
-// 入参: data 当前strike范围内的子表数据, first 最小编号, last 最大编号, dataSize EBDT长度, remaining 剩余解析记录预算, charge 可选预算及取消回调
-// 返回: error 索引结构或资源上限错误
-func (s *fontBitmapStrike) parseIndex(data []byte, first, last uint16, dataSize uint64, remaining *int, charge func(uint64) error) error {
+// parseIndex 将EBLC索引子表展开为位图字形记录
+// 入参: data 当前strike范围内的子表数据, first 最小编号, last 最大编号, dataSize EBDT长度, charge 可选取消回调
+// 返回: error 索引结构或取消错误
+func (s *fontBitmapStrike) parseIndex(data []byte, first, last uint16, dataSize uint64, charge func(uint64) error) error {
 	format, imageFormat := binary.BigEndian.Uint16(data), binary.BigEndian.Uint16(data[2:])
 	base := uint64(binary.BigEndian.Uint32(data[4:]))
 	n := uint64(last) - uint64(first) + 1
@@ -2650,12 +2538,14 @@ func (s *fontBitmapStrike) parseIndex(data []byte, first, last uint16, dataSize 
 	default:
 		return fmt.Errorf("%w: bitmap index format %d", ErrUnsupported, format)
 	}
-	if n > uint64(*remaining) {
-		return fmt.Errorf("%w: bitmap index record budget", ErrLimit)
+	if stride > 0 && n > (uint64(len(data))-pos)/stride {
+		return fmt.Errorf("%w: bitmap index or image base range", ErrInvalid)
 	}
-	*remaining -= int(n)
 	required := pos + n*stride
 	if !fixed {
+		if required > uint64(len(data))-stride {
+			return fmt.Errorf("%w: bitmap index or image base range", ErrInvalid)
+		}
 		required += stride
 	}
 	if required > uint64(len(data)) || base < 4 || base > dataSize {
@@ -2738,12 +2628,8 @@ func (s *fontBitmapStrike) imageMetrics(entry fontBitmapEntry, data []byte) (fon
 
 // decode 展开单个字形，缓存仅包含已完成结果，循环路径不会因缓存而隐藏
 // 入参: gid 字形编号
-// 返回: fontBitmapDecoded 位图及度量, bool 是否存在, error 解码或资源错误
+// 返回: fontBitmapDecoded 位图及度量, bool 是否存在, error 解码错误
 func (d *fontBitmapDecode) decode(gid uint16) (fontBitmapDecoded, bool, error) {
-	if d.components == 0 || len(d.path) >= fontBitmapMaxDepth {
-		return fontBitmapDecoded{}, false, fmt.Errorf("%w: bitmap component work or depth", ErrLimit)
-	}
-	d.components--
 	if d.path[gid] {
 		return fontBitmapDecoded{}, false, fmt.Errorf("%w: cyclic bitmap component %d", ErrInvalid, gid)
 	}
@@ -2766,10 +2652,6 @@ func (d *fontBitmapDecode) decode(gid uint16) (fontBitmapDecoded, bool, error) {
 		return fontBitmapDecoded{}, true, err
 	}
 	w, h := int(metrics.width), int(metrics.height)
-	if w*h > d.pixels {
-		return fontBitmapDecoded{}, true, fmt.Errorf("%w: bitmap pixel expansion", ErrLimit)
-	}
-	d.pixels -= w * h
 	result := fontBitmapDecoded{mask: image.NewAlpha(image.Rect(0, 0, w, h)), metrics: metrics}
 	d.path[gid] = true
 	defer delete(d.path, gid)
@@ -2785,10 +2667,6 @@ func (d *fontBitmapDecode) decode(gid uint16) (fontBitmapDecoded, bool, error) {
 		skip += 2
 		if n > (len(data)-skip)/4 {
 			err = fmt.Errorf("%w: truncated bitmap components", ErrInvalid)
-			break
-		}
-		if n > d.components {
-			err = fmt.Errorf("%w: bitmap component expansion", ErrLimit)
 			break
 		}
 		for j := 0; j < n; j++ {
@@ -2817,13 +2695,9 @@ func (d *fontBitmapDecode) decode(gid uint16) (fontBitmapDecoded, bool, error) {
 
 // place 按组件左上角偏移写入主字形掩码并裁剪越界像素，拒绝未定义的部分灰度重叠
 // 入参: dst 主字形掩码, src 组件掩码, x 水平偏移, y 向下为正的竖向偏移
-// 返回: error 像素工作量或灰度重叠能力错误
+// 返回: error 灰度重叠能力错误
 func (d *fontBitmapDecode) place(dst, src *image.Alpha, x, y int) error {
 	r := src.Rect.Add(image.Pt(x, y)).Intersect(dst.Rect)
-	if r.Dx()*r.Dy() > d.pixels {
-		return fmt.Errorf("%w: bitmap component pixel work", ErrLimit)
-	}
-	d.pixels -= r.Dx() * r.Dy()
 	for row := r.Min.Y; row < r.Max.Y; row++ {
 		for col := r.Min.X; col < r.Max.X; col++ {
 			a := &dst.Pix[row*dst.Stride+col]

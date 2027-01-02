@@ -49,6 +49,9 @@ const streamXMLBatchSize = 128
 // streamRetainedPageTickets 规定无DiscardControl覆盖时为兼容相邻共享而保留的最近单引用紧凑票据窗口上限
 const streamRetainedPageTickets = 16
 
+// streamCompactBytes 规定纯前向消费模式迁出轻量元数据至紧凑缓冲时的软目标总字节数
+const streamCompactBytes = 4 << 20
+
 // StreamTicketsStrict 等常量表示前向流交付页面前对打印票据的等待策略
 const (
 	// StreamTicketsStrict 严格等待所有潜在关系及打印票据部件到达后再交付页面
@@ -60,16 +63,13 @@ const (
 // StreamTicketPolicy 控制前向流交付页面前对打印票据及关系部件的等待策略
 type StreamTicketPolicy uint8
 
-// StreamReadOptions 设置前向流读取的存储、预算、票据等待策略、核心属性选项、非标准警告回调与消费回调，MaxInputBytes与MaxMemoryBytes零值沿用MaxPackageBytes（默认1GiB）
-// Storage为nil使用有界内存并在Reader.Close或ConsumeStream结束时释放，外部Storage不由库关闭；MaxCacheBytes默认16MiB，MaxXMLStreams默认16
+// StreamReadOptions 设置前向流读取的存储、缓存容量、票据等待策略、核心属性选项、非标准警告回调与消费回调
+// Storage为nil使用内部内存存储并在Reader.Close或ConsumeStream结束时释放，外部Storage不由库关闭；MaxCacheBytes默认16MiB，MaxXMLStreams默认16
 // TicketPolicy零值为StreamTicketsStrict，Windows交错假脱机流推荐使用StreamTicketsInterleaved
 // Warning为nil时严格遵循标准；非nil时对可确定的非标准图像零密度、跨方言结构命名空间、非Macintosh平台cmap语言字段、孤立无ContentType包条目及非标JPEG XR码流执行恢复并回调通知
 // OnPart、OnPage、OnDiscard、OnXML、OnCoreProperties、OnDocumentStructure、OnStoryFragments、OnJobPrintTicket、OnDocumentStart与OnDocumentEnd回调交付临时视图，Read或ConsumeStream成功返回后方确认整包完整有效
 type StreamReadOptions struct {
-	Limits              Limits
 	Warning             func(Diagnostic)
-	MaxInputBytes       int64
-	MaxMemoryBytes      int64
 	MaxCacheBytes       int64
 	MaxXMLStreams       int
 	TicketPolicy        StreamTicketPolicy
@@ -174,13 +174,10 @@ type streamDeliveredPage struct {
 	tickets       []string
 }
 
-// streamTicketCacheKey 标识按票据部件、作用域及解析预算区分的缓存键
+// streamTicketCacheKey 标识按票据部件与作用域区分的缓存键
 type streamTicketCacheKey struct {
-	part                 string
-	scope                PrintScope
-	limits               Limits
-	maxNumericDigits     int
-	maxOptionComparisons int
+	part  string
+	scope PrintScope
 }
 
 // streamCachedTicket 保存已解析并校验通过的打印设置及原始票据字节数
@@ -203,7 +200,6 @@ type streamPackage struct {
 	seen                 map[string]bool
 	types                *packageReader
 	typesComplete        bool
-	bytes                uint64
 	deferred             bool
 	pagePkg              *packageReader
 	index                *Reader
@@ -226,8 +222,6 @@ type streamPackage struct {
 	discard              *streamDiscardState
 	discardTarget        string
 	xmlActive            int
-	xmlNodes             int
-	xmlBindings          int
 	xmlQueue             []*streamPart
 	xmlResuming          bool
 	corePropsDelivered   bool
@@ -323,9 +317,7 @@ type streamInput struct {
 	reader       *bufio.Reader
 	storage      StreamStorage
 	ownedMemory  *streamMemory
-	onLimit      func() int64
 	context      context.Context
-	limit        int64
 	count        int64
 	flushedCount int64
 	pending      []byte
@@ -369,16 +361,14 @@ type streamMemory struct {
 	size       int64
 	live       int64
 	compact    int64
-	limit      int64
 	closed     bool
 	reclaim    bool
 }
 
-// streamTailInput 为纯前向消费模式校验ZIP中央目录与结束记录提供受限计数读取，不占用压缩载荷内存
+// streamTailInput 为纯前向消费模式校验ZIP中央目录与结束记录提供计数读取，不占用压缩载荷内存
 type streamTailInput struct {
 	reader  *bufio.Reader
 	context context.Context
-	limit   int64
 	count   int64
 }
 
@@ -428,21 +418,17 @@ type streamXMLInput struct {
 // DefaultStreamReadOptions 返回默认流式读取选项
 // 返回: StreamReadOptions 流式读取选项
 func DefaultStreamReadOptions() StreamReadOptions {
-	limits := DefaultLimits()
 	return StreamReadOptions{
-		Limits:         limits,
-		MaxInputBytes:  limits.MaxPackageBytes,
-		MaxMemoryBytes: limits.MaxPackageBytes,
-		MaxCacheBytes:  streamCacheBytes,
-		MaxXMLStreams:  streamXMLSlots,
-		TicketPolicy:   StreamTicketsStrict,
+		MaxCacheBytes: streamCacheBytes,
+		MaxXMLStreams: streamXMLSlots,
+		TicketPolicy:  StreamTicketsStrict,
 	}
 }
 
 // Read 从前向输入流式消费XPS或OpenXPS，在完整校验目录与载荷后返回支持随机读取的Reader，失败时返回nil
 // 压缩容器保留于存储按需解压，不关闭输入与外部存储；回调交付均为临时结果，外部存储须在Reader期间保持不变
-// 入参: ctx 取消Context，nil采用Background, input 前向输入, options 存储、预算及回调参数，nil采用默认值
-// 返回: *Reader 完整验证的封装及文档索引，失败为nil, error 输入、封装、存储、回调、预算或取消错误
+// 入参: ctx 取消Context，nil采用Background, input 前向输入, options 存储、缓存及回调参数，nil采用默认值
+// 返回: *Reader 完整验证的封装及文档索引，失败为nil, error 输入、封装、存储、回调或取消错误
 func Read(ctx context.Context, input io.Reader, options *StreamReadOptions) (*Reader, error) {
 	ctx, configuration, err := normalizeStreamReadOptions(ctx, input, options)
 	if err != nil {
@@ -458,7 +444,7 @@ func Read(ctx context.Context, input io.Reader, options *StreamReadOptions) (*Re
 	var owned *streamMemory
 	storage := configuration.Storage
 	if storage == nil {
-		owned = &streamMemory{limit: min(configuration.MaxMemoryBytes, configuration.MaxInputBytes)}
+		owned = &streamMemory{}
 		storage = owned
 	}
 	success := false
@@ -467,15 +453,11 @@ func Read(ctx context.Context, input io.Reader, options *StreamReadOptions) (*Re
 			_ = owned.Close()
 		}
 	}()
-	inputBytes := configuration.MaxInputBytes
-	if inputBytes < math.MaxInt64 {
-		inputBytes++
-	}
-	feed := &streamInput{reader: bufio.NewReaderSize(io.LimitReader(input, inputBytes), streamBufferBytes), storage: storage, context: ctx, limit: configuration.MaxInputBytes, pending: make([]byte, 0, streamBufferBytes)}
+	feed := &streamInput{reader: bufio.NewReaderSize(input, streamBufferBytes), storage: storage, context: ctx, pending: make([]byte, 0, streamBufferBytes)}
 	p := streamPackage{input: feed, options: configuration, context: ctx, parts: make(map[string]*streamPart), seen: make(map[string]bool)}
 	defer p.closeXML()
 	if configuration.OnPage != nil {
-		p.cache = &streamResourceCache{limit: min(configuration.MaxCacheBytes, configuration.Limits.MaxPartBytes, configuration.Limits.MaxPackageBytes)}
+		p.cache = &streamResourceCache{limit: configuration.MaxCacheBytes}
 		defer p.cache.clear()
 		p.discard = &streamDiscardState{started: make(map[string]bool), waiting: make(map[string][]int)}
 	}
@@ -486,7 +468,7 @@ func Read(ctx context.Context, input io.Reader, options *StreamReadOptions) (*Re
 		return nil, err
 	}
 	readerCollect, readerFlush := newWarningBuffer(configuration.Warning)
-	r, err := NewReader(ctx, storage, feed.count, &ReaderOptions{Limits: configuration.Limits, Warning: readerCollect})
+	r, err := NewReader(ctx, storage, feed.count, &ReaderOptions{Warning: readerCollect})
 	if err != nil {
 		return nil, err
 	}
@@ -517,29 +499,22 @@ func Read(ctx context.Context, input io.Reader, options *StreamReadOptions) (*Re
 }
 
 // ConsumeStream 以纯前向恒定低内存模式消费XPS或OpenXPS流，不构造最终随机访问Reader
-// 当Storage为nil时，收到DiscardControl哨兵或完成固定页面交付后立即释放已消费压缩分片并回收内存配额
-// 入参: ctx 取消Context，nil采用Background, input 前向输入, options 存储、预算、票据策略及回调参数，nil采用默认值
-// 返回: error 输入、封装、结构、存储、回调、预算或取消错误
+// 当Storage为nil时，收到DiscardControl哨兵或完成固定页面交付后立即释放已消费压缩分片并回收内存
+// 入参: ctx 取消Context，nil采用Background, input 前向输入, options 存储、缓存、票据策略及回调参数，nil采用默认值
+// 返回: error 输入、封装、结构、存储、回调或取消错误
 func ConsumeStream(ctx context.Context, input io.Reader, options *StreamReadOptions) error {
 	return consumeStreamInternal(ctx, input, options, nil)
 }
 
-// normalizeStreamReadOptions 合并并校验前向流读取参数，确保预算与策略合法
+// normalizeStreamReadOptions 合并并校验前向流读取参数，确保策略合法
 // 入参: ctx 取消Context, input 前向输入, options 调用方选项，nil采用默认值
 // 返回: context.Context 规范化Context, StreamReadOptions 合并后选项, error 参数或取消错误
 func normalizeStreamReadOptions(ctx context.Context, input io.Reader, options *StreamReadOptions) (context.Context, StreamReadOptions, error) {
 	ctx = normalizeContext(ctx)
-	configuration := StreamReadOptions{Limits: DefaultLimits()}
+	configuration := StreamReadOptions{}
 	if options != nil {
 		configuration = *options
-		configuration.Limits = mergeLimits(DefaultLimits(), options.Limits)
 		configuration.Warning = wrapWarning(options.Warning)
-	}
-	if configuration.MaxInputBytes == 0 {
-		configuration.MaxInputBytes = configuration.Limits.MaxPackageBytes
-	}
-	if configuration.MaxMemoryBytes == 0 {
-		configuration.MaxMemoryBytes = configuration.MaxInputBytes
 	}
 	if configuration.MaxCacheBytes == 0 {
 		configuration.MaxCacheBytes = streamCacheBytes
@@ -547,11 +522,8 @@ func normalizeStreamReadOptions(ctx context.Context, input io.Reader, options *S
 	if configuration.MaxXMLStreams == 0 {
 		configuration.MaxXMLStreams = streamXMLSlots
 	}
-	if input == nil || configuration.MaxInputBytes < 1 || configuration.MaxMemoryBytes < 1 || configuration.MaxCacheBytes < 0 || configuration.MaxXMLStreams < 1 || configuration.OnDiscard != nil && configuration.OnPage == nil || configuration.TicketPolicy != StreamTicketsStrict && configuration.TicketPolicy != StreamTicketsInterleaved {
+	if input == nil || configuration.MaxCacheBytes < 0 || configuration.MaxXMLStreams < 1 || configuration.OnDiscard != nil && configuration.OnPage == nil || configuration.TicketPolicy != StreamTicketsStrict && configuration.TicketPolicy != StreamTicketsInterleaved {
 		return nil, StreamReadOptions{}, fmt.Errorf("%w: stream read parameters", ErrInvalid)
-	}
-	if err := validateLimits(configuration.Limits); err != nil {
-		return nil, StreamReadOptions{}, err
 	}
 	if err := checkContext(ctx); err != nil {
 		return nil, StreamReadOptions{}, err
@@ -568,7 +540,7 @@ func hasStreamReadCallbacks(o StreamReadOptions) bool {
 
 // consumeStreamInternal 执行纯前向流式消费并在消费期间维护外部预锁定部件、部件就绪钩子与流收尾完成钩子
 // 入参: ctx 取消Context, input 前向输入, options 读取选项, hooks 可选内部钩子与预锁定部件配置
-// 返回: error 输入、封装、结构、存储、回调、预算或取消错误
+// 返回: error 输入、封装、结构、存储、回调或取消错误
 func consumeStreamInternal(ctx context.Context, input io.Reader, options *StreamReadOptions, hooks *streamConsumeHooks) error {
 	ctx, configuration, err := normalizeStreamReadOptions(ctx, input, options)
 	if err != nil {
@@ -582,21 +554,12 @@ func consumeStreamInternal(ctx context.Context, input io.Reader, options *Stream
 	}
 	var owned *streamMemory
 	storage := configuration.Storage
-	pendingCap := streamBufferBytes
 	if storage == nil {
-		owned = &streamMemory{limit: min(configuration.MaxMemoryBytes, configuration.MaxInputBytes), reclaim: true}
+		owned = &streamMemory{reclaim: true}
 		storage = owned
 		defer owned.Close()
-		capLimit := min(int64(streamBufferBytes), max(owned.limit/4, 1))
-		if int64(pendingCap) > capLimit {
-			pendingCap = int(capLimit)
-		}
 	}
-	inputBytes := configuration.MaxInputBytes
-	if inputBytes < math.MaxInt64 {
-		inputBytes++
-	}
-	feed := &streamInput{reader: bufio.NewReaderSize(io.LimitReader(input, inputBytes), streamBufferBytes), storage: storage, ownedMemory: owned, context: ctx, limit: configuration.MaxInputBytes, pending: make([]byte, 0, pendingCap)}
+	feed := &streamInput{reader: bufio.NewReaderSize(input, streamBufferBytes), storage: storage, ownedMemory: owned, context: ctx, pending: make([]byte, 0, streamBufferBytes)}
 	p := streamPackage{input: feed, options: configuration, context: ctx, consumeOnly: true, ownedMemory: owned, parts: make(map[string]*streamPart), seen: make(map[string]bool)}
 	if hooks != nil {
 		p.onPartReady = hooks.onPartReady
@@ -610,12 +573,9 @@ func consumeStreamInternal(ctx context.Context, input io.Reader, options *Stream
 			}
 		}()
 	}
-	if owned != nil {
-		feed.onLimit = p.reclaimPendingStorage
-	}
 	defer p.closeXML()
 	if configuration.OnPage != nil {
-		p.cache = &streamResourceCache{limit: min(configuration.MaxCacheBytes, configuration.Limits.MaxPartBytes, configuration.Limits.MaxPackageBytes)}
+		p.cache = &streamResourceCache{limit: configuration.MaxCacheBytes}
 		defer p.cache.clear()
 		p.discard = &streamDiscardState{started: make(map[string]bool), waiting: make(map[string][]int)}
 	}
@@ -636,7 +596,7 @@ func consumeStreamInternal(ctx context.Context, input io.Reader, options *Stream
 		return err
 	}
 	readerCollect, readerFlush := newWarningBuffer(configuration.Warning)
-	r, err := NewReader(ctx, storage, feed.count, &ReaderOptions{Limits: configuration.Limits, Warning: readerCollect})
+	r, err := NewReader(ctx, storage, feed.count, &ReaderOptions{Warning: readerCollect})
 	if err != nil {
 		return err
 	}
@@ -727,10 +687,10 @@ func validateStreamPayload(record packageZIPLocal, storage StreamStorage, buffer
 	return checkContext(ctx)
 }
 
-// newStreamXMLParser 启动单个有界XML解析状态，按批量词元切片回传并复用批次缓冲，wantNamespaces控制是否为所有词元深拷贝命名空间快照
-// 入参: limits XML复杂度及字节上限, ctx 取消Context, wantNamespaces 是否为每个词元生成独立命名空间快照
+// newStreamXMLParser 启动单个XML解析状态，按批量词元切片回传并复用批次缓冲，wantNamespaces控制是否为所有词元深拷贝命名空间快照
+// 入参: ctx 取消Context, wantNamespaces 是否为每个词元生成独立命名空间快照
 // 返回: *streamXMLParser 持续解析状态
-func newStreamXMLParser(limits Limits, ctx context.Context, wantNamespaces bool) *streamXMLParser {
+func newStreamXMLParser(ctx context.Context, wantNamespaces bool) *streamXMLParser {
 	ctx, cancel := context.WithCancel(normalizeContext(ctx))
 	p := &streamXMLParser{context: ctx, cancel: cancel, chunks: make(chan streamXMLChunk), events: make(chan streamXMLEvent), recycle: make(chan []StreamXMLToken, 2), stop: make(chan struct{}), done: make(chan struct{})}
 	go func() {
@@ -772,7 +732,7 @@ func newStreamXMLParser(limits Limits, ctx context.Context, wantNamespaces bool)
 		depth := 0
 		var ownerStack []*xmlElement
 		var nsStack []map[string]string
-		err := scanXMLReader(input, limits, ctx, func(token xml.Token, node *xmlElement, start, end int64) error {
+		err := scanXMLReader(input, ctx, func(token xml.Token, node *xmlElement, start, end int64) error {
 			var event StreamXMLToken
 			if wantNamespaces {
 				event = streamXMLToken(token, node, depth, start, end)
@@ -872,7 +832,7 @@ func xmlMedia(media string) bool {
 // 入参: ctx 取消Context, data 原始票据XML字节, configuration 归一化打印设置解析参数
 // 返回: *PrintSettings 解析后的打印设置, error 解码、结构、命名空间或取消错误
 func decodeStreamPrintTicket(ctx context.Context, data []byte, configuration printSettingsConfig) (*PrintSettings, error) {
-	root, err := decodeXMLVisit(data, configuration.Limits, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
+	root, err := decodeXMLVisit(data, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
 	if err != nil {
 		return nil, err
 	}
@@ -959,29 +919,15 @@ func (s *streamLimitedInput) ReadByte() (byte, error) {
 	return value[0], err
 }
 
-// Read 消费输入并保存实际字节，取消及输入预算在调用底层读取前检查
+// Read 消费输入并保存实际字节，取消检查在调用底层读取前执行
 // 入参: output 读取缓冲
-// 返回: int 已读字节数, error 输入、存储、预算或取消错误
+// 返回: int 已读字节数, error 输入、存储或取消错误
 func (s *streamInput) Read(output []byte) (int, error) {
 	if err := checkContext(s.context); err != nil {
 		return 0, err
 	}
 	if len(output) == 0 {
 		return 0, nil
-	}
-	if s.count == s.limit {
-		var extra [1]byte
-		n, err := s.reader.Read(extra[:])
-		if n != 0 {
-			return 0, fmt.Errorf("%w: stream input bytes", ErrLimit)
-		}
-		if err == nil {
-			return 0, io.ErrNoProgress
-		}
-		return 0, err
-	}
-	if int64(len(output)) > s.limit-s.count {
-		output = output[:int(s.limit-s.count)]
 	}
 	n, err := s.reader.Read(output)
 	if n != 0 {
@@ -1074,7 +1020,7 @@ func (s *streamLogicalReader) Close() error {
 
 // WriteAt 顺序追加到已占用范围之后，不接受会改写早期临时部件的随机覆盖
 // 入参: data 输入字节, offset 顺序写入偏移
-// 返回: int 已存字节数, error 顺序、容量或关闭错误
+// 返回: int 已存字节数, error 顺序或关闭错误
 func (s *streamMemory) WriteAt(data []byte, offset int64) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1084,13 +1030,12 @@ func (s *streamMemory) WriteAt(data []byte, offset int64) (int, error) {
 	if offset != s.size || offset < 0 {
 		return 0, fmt.Errorf("%w: stream storage append offset", ErrInvalid)
 	}
+	if int64(len(data)) > math.MaxInt64-s.size {
+		return 0, fmt.Errorf("%w: stream storage offset overflow", ErrInvalid)
+	}
 	if s.reclaim {
-		if int64(len(data)) > s.limit-s.live {
-			return 0, fmt.Errorf("%w: stream memory bytes", ErrLimit)
-		}
 		if s.chunkSize <= 0 {
-			capSize := min(int64(streamBufferBytes), max(s.limit/4, 1))
-			s.chunkSize = min(capSize, max(s.limit/32, 4096))
+			s.chunkSize = streamBufferBytes
 		}
 		if s.liveChunks == nil {
 			s.liveChunks = make(map[int][]byte)
@@ -1113,16 +1058,12 @@ func (s *streamMemory) WriteAt(data []byte, offset int64) (int, error) {
 		}
 		return count, nil
 	}
-	if int64(len(data)) > s.limit-s.size {
-		return 0, fmt.Errorf("%w: stream memory bytes", ErrLimit)
-	}
 	count := 0
 	for len(data) != 0 {
 		index := int(s.size / streamBufferBytes)
 		position := int(s.size % streamBufferBytes)
 		if index == len(s.chunks) {
-			capacity := int(min(int64(streamBufferBytes), s.limit-int64(index)*streamBufferBytes))
-			s.chunks = append(s.chunks, make([]byte, capacity))
+			s.chunks = append(s.chunks, make([]byte, streamBufferBytes))
 		}
 		n := copy(s.chunks[index][position:], data)
 		s.size += int64(n)
@@ -1187,9 +1128,9 @@ func (s *streamMemory) Close() error {
 	return nil
 }
 
-// Read 从缓冲流读取中央目录及结束记录并严格校验MaxInputBytes与取消状态，不写入压缩存储
+// Read 从缓冲流读取中央目录及结束记录并校验取消状态，不写入压缩存储
 // 入参: output 读取缓冲
-// 返回: int 已读字节数, error 输入、预算或取消错误
+// 返回: int 已读字节数, error 输入或取消错误
 func (s *streamTailInput) Read(output []byte) (int, error) {
 	if err := checkContext(s.context); err != nil {
 		return 0, err
@@ -1197,21 +1138,10 @@ func (s *streamTailInput) Read(output []byte) (int, error) {
 	if len(output) == 0 {
 		return 0, nil
 	}
-	if s.count == s.limit {
-		var extra [1]byte
-		n, err := s.reader.Read(extra[:])
-		if n != 0 {
-			return 0, fmt.Errorf("%w: stream input bytes", ErrLimit)
-		}
-		if err == nil {
-			return 0, io.ErrNoProgress
-		}
-		return 0, err
-	}
-	if int64(len(output)) > s.limit-s.count {
-		output = output[:int(s.limit-s.count)]
-	}
 	n, err := s.reader.Read(output)
+	if int64(n) > math.MaxInt64-s.count {
+		return n, fmt.Errorf("%w: stream input offset overflow", ErrInvalid)
+	}
 	s.count += int64(n)
 	if n == 0 && err == nil {
 		return 0, io.ErrNoProgress
@@ -1357,7 +1287,7 @@ func (p *streamPackage) consume() error {
 			return err
 		}
 		offset := p.input.count
-		if p.consumeOnly && offset != 0 && p.input.limit-p.input.count >= 4 {
+		if p.consumeOnly && offset != 0 {
 			if peeked, peekErr := p.input.reader.Peek(4); peekErr == nil {
 				sig := binary.LittleEndian.Uint32(peeked)
 				if sig == packageZIPCentralSignature || sig == packageZIPEndSignature || sig == packageZIP64EndSignature || sig == packageZIPDigitalSignature {
@@ -1380,9 +1310,6 @@ func (p *streamPackage) consume() error {
 				return normalizeStreamError(p.context, err)
 			}
 			return nil
-		}
-		if len(p.entries) >= p.options.Limits.MaxPartCount {
-			return fmt.Errorf("%w: streamed ZIP entry count", ErrLimit)
 		}
 		entry, unknown, err := p.readEntry(offset, buffer)
 		if err != nil {
@@ -1479,16 +1406,13 @@ func (p *streamPackage) accept(entry *streamEntry) error {
 			}
 		}
 	}
-	if entry.header.UncompressedSize64 > uint64(p.options.Limits.MaxPartBytes)-part.bytes {
-		return fmt.Errorf("%w: streamed logical part bytes", ErrLimit)
+	if entry.header.UncompressedSize64 > uint64(math.MaxInt64)-part.bytes {
+		return fmt.Errorf("%w: streamed logical part size overflow", ErrInvalid)
 	}
 	part.bytes += entry.header.UncompressedSize64
 	part.entries[index] = entry
 	part.pieceCount++
 	if key == strings.ToLower(opcTypesName) {
-		if part.bytes > uint64(p.options.Limits.MaxMetadataBytes) {
-			return fmt.Errorf("%w: streamed content types bytes", ErrLimit)
-		}
 		if p.options.OnPart == nil && !p.needsIndex() && p.options.OnXML == nil && !p.consumeOnly {
 			if part.isComplete() {
 				part.emitted = true
@@ -1500,11 +1424,7 @@ func (p *streamPackage) accept(entry *streamEntry) error {
 				return err
 			}
 			reader := p.partReader(part)
-			limit := p.options.Limits.MaxMetadataBytes
-			if limit < math.MaxInt64 {
-				limit++
-			}
-			data, err := io.ReadAll(io.LimitReader(reader, limit))
+			data, err := io.ReadAll(reader)
 			closeErr := reader.Close()
 			if err != nil {
 				return err
@@ -1512,10 +1432,7 @@ func (p *streamPackage) accept(entry *streamEntry) error {
 			if closeErr != nil {
 				return closeErr
 			}
-			if int64(len(data)) > p.options.Limits.MaxMetadataBytes {
-				return fmt.Errorf("%w: streamed content types bytes", ErrLimit)
-			}
-			p.types = &packageReader{limits: p.options.Limits, warning: p.options.Warning, defaults: make(map[string]string), overrides: make(map[string]string)}
+			p.types = &packageReader{warning: p.options.Warning, defaults: make(map[string]string), overrides: make(map[string]string)}
 			if err := p.types.parseContentTypesContext(p.context, data); err != nil {
 				return err
 			}
@@ -1539,16 +1456,16 @@ func (p *streamPackage) accept(entry *streamEntry) error {
 
 // advanceContentTypes 增量解析交错分片到达的[Content_Types].xml，及时登记Default与Override并释放已消费分片
 // 入参: part 内容类型逻辑部件
-// 返回: error 内容类型、XML、冲突、预算或回调错误
+// 返回: error 内容类型、XML、冲突或回调错误
 func (p *streamPackage) advanceContentTypes(part *streamPart) error {
 	if p.types == nil {
-		p.types = &packageReader{limits: p.options.Limits, warning: p.options.Warning, defaults: make(map[string]string), overrides: make(map[string]string)}
+		p.types = &packageReader{warning: p.options.Warning, defaults: make(map[string]string), overrides: make(map[string]string)}
 	}
 	if part.xmlNext == 0 && part.entries[0] == nil {
 		return nil
 	}
 	if part.xml == nil && !part.xmlDone {
-		part.xml = newStreamXMLParser(p.options.Limits, p.context, false)
+		part.xml = newStreamXMLParser(p.context, false)
 		if err := p.drainContentTypes(part); err != nil {
 			return err
 		}
@@ -1595,20 +1512,13 @@ func (p *streamPackage) advanceContentTypes(part *streamPart) error {
 	if part.xmlDone {
 		if part.types != nil && part.types.deferred {
 			reader := p.partReader(part)
-			limit := p.options.Limits.MaxMetadataBytes
-			if limit < math.MaxInt64 {
-				limit++
-			}
-			data, err := io.ReadAll(io.LimitReader(reader, limit))
+			data, err := io.ReadAll(reader)
 			closeErr := reader.Close()
 			if err != nil {
 				return err
 			}
 			if closeErr != nil {
 				return closeErr
-			}
-			if int64(len(data)) > p.options.Limits.MaxMetadataBytes {
-				return fmt.Errorf("%w: streamed content types bytes", ErrLimit)
 			}
 			if err := p.types.parseContentTypesContext(p.context, data); err != nil {
 				return err
@@ -1813,12 +1723,12 @@ func (p *streamPackage) emitContentTypeUpdates(complete bool) error {
 	return nil
 }
 
-// streamInputError 透传取消、限额、关闭及短写错误，其余底层流读取错误归类为格式无效
+// streamInputError 透传取消、关闭及短写错误，其余底层流读取错误归类为格式无效
 // 入参: label 错误位置说明, err 原始错误
 // 返回: error 保留原分类或归类为ErrInvalid的错误
 func (p *streamPackage) streamInputError(label string, err error) error {
 	err = normalizeStreamError(p.context, err)
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) || errors.Is(err, io.ErrShortWrite) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrClosed) || errors.Is(err, io.ErrShortWrite) {
 		return err
 	}
 	return fmt.Errorf("%w: %s: %w", ErrInvalid, label, err)
@@ -2272,12 +2182,6 @@ func (p *streamPackage) readEntry(offset int64, buffer []byte) (*streamEntry, bo
 	if wide && header.ReaderVersion < 45 {
 		return nil, false, fmt.Errorf("%w: streamed ZIP64 local extraction version", ErrInvalid)
 	}
-	if uncompressed > uint64(p.options.Limits.MaxPartBytes) || uncompressed > uint64(p.options.Limits.MaxPackageBytes)-p.bytes {
-		return nil, false, fmt.Errorf("%w: streamed local declared bytes", ErrLimit)
-	}
-	if compressed > uint64(p.input.limit-p.input.count) {
-		return nil, false, fmt.Errorf("%w: streamed local compressed bytes", ErrLimit)
-	}
 	if descriptor && header.Method == zip.Store && compressed == 0 {
 		return p.readStoreDescriptorEntry(offset, header, uncompressed, wide, buffer)
 	}
@@ -2301,11 +2205,10 @@ func (p *streamPackage) readEntry(offset int64, buffer []byte) (*streamEntry, bo
 			return nil, false, err
 		}
 		n, readErr := source.Read(buffer)
-		if uint64(n) > uint64(p.options.Limits.MaxPartBytes)-count || uint64(n) > uint64(p.options.Limits.MaxPackageBytes)-p.bytes {
-			return nil, false, fmt.Errorf("%w: streamed decoded bytes", ErrLimit)
+		if uint64(n) > math.MaxUint64-count {
+			return nil, false, fmt.Errorf("%w: streamed decoded size overflow", ErrInvalid)
 		}
 		count += uint64(n)
-		p.bytes += uint64(n)
 		_, _ = checksum.Write(buffer[:n])
 		if readErr != nil {
 			if readErr != io.EOF {
@@ -2345,10 +2248,9 @@ func (p *streamPackage) allowRandomAccess() bool {
 
 // readStoreDescriptorEntry 流式读取Store加Data Descriptor条目，在滑动窗口中以CRC、双尺寸与后续ZIP签名联合确认边界
 // 入参: offset 本地头起点偏移, header 本地头, uncompressed 本地头声明未压缩尺寸, wide 是否启用ZIP64扩展, buffer 复用缓冲
-// 返回: *streamEntry 已校验条目, bool 未找到签名描述符需延迟至中央目录, error 预算、输入或取消错误
+// 返回: *streamEntry 已校验条目, bool 未找到签名描述符需延迟至中央目录, error 输入或取消错误
 func (p *streamPackage) readStoreDescriptorEntry(offset int64, header zip.FileHeader, uncompressed uint64, wide bool, buffer []byte) (*streamEntry, bool, error) {
 	dataStart := p.input.count
-	startBytes := p.bytes
 	widths := []int{4}
 	if wide {
 		widths = []int{8}
@@ -2360,36 +2262,22 @@ func (p *streamPackage) readStoreDescriptorEntry(offset int64, header zip.FileHe
 	var descBuf [24]byte
 	sawBadSigned := false
 	sawEOCD := false
-	consumePayload := func(size int) (bool, error) {
+	consumePayload := func(size int) error {
 		for size > 0 {
 			step := min(size, len(buffer))
-			partRemain := uint64(p.options.Limits.MaxPartBytes) - count
-			pkgRemain := uint64(p.options.Limits.MaxPackageBytes) - p.bytes
-			if uint64(step) > partRemain || uint64(step) > pkgRemain {
-				return true, nil
+			if uint64(step) > math.MaxUint64-count {
+				return fmt.Errorf("%w: streamed decoded size overflow", ErrInvalid)
 			}
 			if _, err := io.ReadFull(p.input, buffer[:step]); err != nil {
-				return false, p.streamInputError("streamed ZIP payload", err)
+				return p.streamInputError("streamed ZIP payload", err)
 			}
 			count += uint64(step)
-			p.bytes += uint64(step)
 			_, _ = checksum.Write(buffer[:step])
 			size -= step
 		}
-		return false, nil
-	}
-	deferPartLimit := func() (*streamEntry, bool, error) {
-		p.bytes = startBytes
-		if !p.allowRandomAccess() {
-			if sawBadSigned {
-				return nil, false, fmt.Errorf("%w: streamed descriptor CRC or sizes", ErrInvalid)
-			}
-			return nil, false, fmt.Errorf("%w: streamed entry requires random access after memory reclamation", ErrUnsupported)
-		}
-		return nil, true, nil
+		return nil
 	}
 	finishEOF := func() (*streamEntry, bool, error) {
-		p.bytes = startBytes
 		if !p.allowRandomAccess() && (sawBadSigned || !sawEOCD) {
 			return nil, false, fmt.Errorf("%w: streamed descriptor CRC or sizes", ErrInvalid)
 		}
@@ -2421,22 +2309,14 @@ func (p *streamPackage) readStoreDescriptorEntry(offset int64, header zip.FileHe
 		}
 		idx := bytes.IndexByte(peeked, 0x50)
 		if idx < 0 {
-			exceeded, err := consumePayload(len(peeked))
-			if err != nil {
+			if err := consumePayload(len(peeked)); err != nil {
 				return nil, false, err
-			}
-			if exceeded {
-				return deferPartLimit()
 			}
 			continue
 		}
 		if idx > 0 {
-			exceeded, err := consumePayload(idx)
-			if err != nil {
+			if err := consumePayload(idx); err != nil {
 				return nil, false, err
-			}
-			if exceeded {
-				return deferPartLimit()
 			}
 		}
 		sig4, sigErr := p.input.reader.Peek(4)
@@ -2444,12 +2324,8 @@ func (p *streamPackage) readStoreDescriptorEntry(offset int64, header zip.FileHe
 			return nil, false, p.streamInputError("streamed ZIP payload", sigErr)
 		}
 		if len(sig4) < 4 {
-			exceeded, err := consumePayload(1)
-			if err != nil {
+			if err := consumePayload(1); err != nil {
 				return nil, false, err
-			}
-			if exceeded {
-				return deferPartLimit()
 			}
 			continue
 		}
@@ -2458,12 +2334,8 @@ func (p *streamPackage) readStoreDescriptorEntry(offset int64, header zip.FileHe
 			sawEOCD = true
 		}
 		if sigVal != packageZIPDescriptorSignature {
-			exceeded, err := consumePayload(1)
-			if err != nil {
+			if err := consumePayload(1); err != nil {
 				return nil, false, err
-			}
-			if exceeded {
-				return deferPartLimit()
 			}
 			continue
 		}
@@ -2507,12 +2379,8 @@ func (p *streamPackage) readStoreDescriptorEntry(offset int64, header zip.FileHe
 			entry.header.CRC32, entry.header.CompressedSize64, entry.header.UncompressedSize64 = actualCRC, count, count
 			return entry, false, nil
 		}
-		exceeded, err := consumePayload(1)
-		if err != nil {
+		if err := consumePayload(1); err != nil {
 			return nil, false, err
-		}
-		if exceeded {
-			return deferPartLimit()
 		}
 	}
 }
@@ -2549,11 +2417,7 @@ func (p *streamPackage) readDescriptor(checksum uint32, compressed, uncompressed
 			}
 			peeked, err := p.input.reader.Peek(length)
 			if err != nil {
-				if err == io.EOF && int64(len(peeked)) > p.input.limit-p.input.count {
-					inputErr = fmt.Errorf("%w: stream input bytes", ErrLimit)
-				} else {
-					inputErr = err
-				}
+				inputErr = err
 				continue
 			}
 			fields := peeked
@@ -2597,6 +2461,9 @@ func (p *streamPackage) readDescriptor(checksum uint32, compressed, uncompressed
 // 入参: data 实际输入字节
 // 返回: error 存储或取消错误
 func (s *streamInput) store(data []byte) error {
+	if int64(len(data)) > math.MaxInt64-s.count {
+		return fmt.Errorf("%w: stream input offset overflow", ErrInvalid)
+	}
 	for len(data) != 0 {
 		count := min(len(data), cap(s.pending)-len(s.pending))
 		s.pending = append(s.pending, data[:count]...)
@@ -2611,8 +2478,8 @@ func (s *streamInput) store(data []byte) error {
 	return nil
 }
 
-// flushAvailable 按可回收内存存储当前剩余可用配额增量刷出待写缓冲前缀，不触发递归回收或ErrLimit
-// 返回: int64 本次实际刷入存储的字节数, error 存储或取消错误
+// flushAvailable 将待写数据写入内部内存存储，供回收前落盘使用
+// 返回: int64 本次实际写入存储的字节数, error 存储或取消错误
 func (s *streamInput) flushAvailable() (int64, error) {
 	if err := checkContext(s.context); err != nil {
 		return 0, err
@@ -2620,33 +2487,22 @@ func (s *streamInput) flushAvailable() (int64, error) {
 	if len(s.pending) == 0 || s.ownedMemory == nil {
 		return 0, nil
 	}
-	var total int64
-	for len(s.pending) > 0 {
-		avail := s.ownedMemory.availableBytes()
-		if avail <= 0 {
-			break
-		}
-		chunk := int(min(int64(len(s.pending)), avail))
-		n, err := s.storage.WriteAt(s.pending[:chunk], s.flushedCount)
-		if n < 0 || n > chunk {
-			return total, fmt.Errorf("%w: stream storage write count", ErrInvalid)
-		}
-		if err != nil {
-			return total, err
-		}
-		if n != chunk {
-			return total, io.ErrShortWrite
-		}
-		s.flushedCount += int64(n)
-		remaining := len(s.pending) - n
-		copy(s.pending, s.pending[n:])
-		s.pending = s.pending[:remaining]
-		total += int64(n)
+	n, err := s.storage.WriteAt(s.pending, s.flushedCount)
+	if n < 0 || n > len(s.pending) {
+		return 0, fmt.Errorf("%w: stream storage write count", ErrInvalid)
 	}
-	return total, nil
+	if err != nil {
+		return 0, err
+	}
+	if n != len(s.pending) {
+		return int64(n), io.ErrShortWrite
+	}
+	s.flushedCount += int64(n)
+	s.pending = s.pending[:0]
+	return int64(n), nil
 }
 
-// flush 将当前缓冲完整写入随机存储，在可回收内存模式下遇配额不足先推进待回收前缀再续写
+// flush 将当前缓冲完整写入随机存储
 // 返回: error 存储、计数或取消错误
 func (s *streamInput) flush() error {
 	if err := checkContext(s.context); err != nil {
@@ -2655,37 +2511,18 @@ func (s *streamInput) flush() error {
 	if len(s.pending) == 0 {
 		return nil
 	}
-	if s.ownedMemory == nil {
-		n, err := s.storage.WriteAt(s.pending, s.flushedCount)
-		if n < 0 || n > len(s.pending) {
-			return fmt.Errorf("%w: stream storage write count", ErrInvalid)
-		}
-		if err != nil {
-			return err
-		}
-		if n != len(s.pending) {
-			return io.ErrShortWrite
-		}
-		s.flushedCount += int64(n)
-		s.pending = s.pending[:0]
-		return nil
+	n, err := s.storage.WriteAt(s.pending, s.flushedCount)
+	if n < 0 || n > len(s.pending) {
+		return fmt.Errorf("%w: stream storage write count", ErrInvalid)
 	}
-	for len(s.pending) > 0 {
-		wrote, err := s.flushAvailable()
-		if err != nil {
-			return err
-		}
-		if len(s.pending) == 0 {
-			return nil
-		}
-		var freed int64
-		if s.onLimit != nil {
-			freed = s.onLimit()
-		}
-		if wrote == 0 && freed == 0 {
-			return fmt.Errorf("%w: stream memory bytes", ErrLimit)
-		}
+	if err != nil {
+		return err
 	}
+	if n != len(s.pending) {
+		return io.ErrShortWrite
+	}
+	s.flushedCount += int64(n)
+	s.pending = s.pending[:0]
 	return nil
 }
 
@@ -3027,7 +2864,7 @@ func (p *streamPackage) emitRemaining(r *Reader) error {
 		if known := p.parts[strings.ToLower(part.Name)]; known != nil && known.emitted {
 			continue
 		}
-		reader, err := r.OpenPart(p.context, part.Name, nil)
+		reader, err := r.OpenPart(p.context, part.Name)
 		if err != nil {
 			return err
 		}
@@ -3047,20 +2884,6 @@ func (p *streamPackage) emitRemaining(r *Reader) error {
 		}
 	}
 	return nil
-}
-
-// availableBytes 返回可回收内存存储当前剩余可用驻留字节配额
-// 返回: int64 剩余可用字节配额
-func (s *streamMemory) availableBytes() int64 {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed {
-		return 0
-	}
-	if s.reclaim {
-		return max(s.limit-s.live, 0)
-	}
-	return max(s.limit-s.size, 0)
 }
 
 // writtenSize 返回当前已落入内存存储的逻辑总字节数
@@ -3376,8 +3199,8 @@ func (p *streamPackage) compactPartStorage(part *streamPart, allowFlush bool) in
 	if !p.consumeOnly || !p.ownedMemory.isReclaimable() || part == nil || part.reclaimed || part.partiallyReclaimed || part.compactData != nil || !part.isComplete() || len(part.entries) != part.last+1 || part.xml != nil {
 		return 0
 	}
-	maxCompactSingle := min(int64(streamBufferBytes), max(p.ownedMemory.limit/4, 1))
-	maxCompactTotal := max(p.ownedMemory.limit/2, 1)
+	maxCompactSingle := int64(streamBufferBytes)
+	maxCompactTotal := int64(streamCompactBytes)
 	if part.bytes > uint64(maxCompactSingle) {
 		return 0
 	}
@@ -3701,7 +3524,7 @@ func (p *streamPackage) enqueueReclaimableTicket(key string) {
 			p.requestReclaimPart(oldest)
 		}
 	}
-	softLimit := max(p.ownedMemory.limit/4, 1)
+	softLimit := int64(streamCompactBytes / 2)
 	if excess := p.ownedMemory.compactBytes() - softLimit; excess > 0 {
 		p.evictReclaimableTickets(excess, true)
 	}
@@ -3928,9 +3751,9 @@ func (p *streamPackage) reclaimCompletedDocument(source *Reader, docIndex int) e
 
 // verifyStreamCentralDirectory 在纯前向消费模式下流式核对中央目录、ZIP64结束记录及EOCD，不占用载荷内存
 // 入参: firstSig 首个非本地头4字节签名, centralOffset 中央目录起始逻辑偏移
-// 返回: error 结构、字段冲突、截断、尾随垃圾、预算或取消错误
+// 返回: error 结构、字段冲突、截断、尾随垃圾或取消错误
 func (p *streamPackage) verifyStreamCentralDirectory(firstSig uint32, centralOffset int64) error {
-	tail := &streamTailInput{reader: p.input.reader, context: p.context, limit: p.input.limit, count: p.input.count}
+	tail := &streamTailInput{reader: p.input.reader, context: p.context, count: p.input.count}
 	known := make(map[int64]*streamEntry, len(p.entries))
 	for _, entry := range p.entries {
 		known[entry.offset] = entry
@@ -3942,9 +3765,6 @@ func (p *streamPackage) verifyStreamCentralDirectory(firstSig uint32, centralOff
 			return err
 		}
 		entryCount++
-		if entryCount > uint64(p.options.Limits.MaxPartCount) {
-			return fmt.Errorf("%w: ZIP central entry count", ErrLimit)
-		}
 		var fixed [42]byte
 		if _, err := io.ReadFull(tail, fixed[:]); err != nil {
 			return p.streamInputError("streamed central record", err)
@@ -4036,9 +3856,6 @@ func (p *streamPackage) verifyStreamCentralDirectory(firstSig uint32, centralOff
 	}
 	cdEnd := tail.count - 4
 	cdSize := uint64(cdEnd - centralOffset)
-	if cdSize > uint64(p.options.Limits.MaxPackageBytes) {
-		return fmt.Errorf("%w: ZIP central metadata budget", ErrLimit)
-	}
 	cdSizeWithSig := cdSize
 	if sig == packageZIPDigitalSignature {
 		var lengthBuf [2]byte
@@ -4050,9 +3867,6 @@ func (p *streamPackage) verifyStreamCentralDirectory(firstSig uint32, centralOff
 			return p.streamInputError("streamed ZIP digital signature", err)
 		}
 		cdSizeWithSig = cdSize + 6 + uint64(dsLen)
-		if cdSizeWithSig > uint64(p.options.Limits.MaxPackageBytes) {
-			return fmt.Errorf("%w: ZIP central metadata budget", ErrLimit)
-		}
 		var nextSig [4]byte
 		if _, err := io.ReadFull(tail, nextSig[:]); err != nil {
 			return p.streamInputError("streamed ZIP post-signature record", err)
@@ -4069,7 +3883,7 @@ func (p *streamPackage) verifyStreamCentralDirectory(firstSig uint32, centralOff
 			return p.streamInputError("streamed ZIP64 end record", err)
 		}
 		recordSize := binary.LittleEndian.Uint64(z64[:8])
-		if recordSize < 44 || recordSize > uint64(p.options.Limits.MaxPackageBytes) {
+		if recordSize < 44 || recordSize-44 > math.MaxInt64 {
 			return fmt.Errorf("%w: ZIP64 end size", ErrInvalid)
 		}
 		if binary.LittleEndian.Uint16(z64[10:12]) >= 62 {
@@ -4614,9 +4428,9 @@ func (p *streamXMLParser) recycleBatch(batch []StreamXMLToken) {
 	}
 }
 
-// deliverXML 在调用线程交付词元，仅当订阅OnXML时累计全包词元及命名空间快照预算
+// deliverXML 在调用线程交付词元
 // 入参: part 逻辑部件信息，尚未完成时Size为负一, event 独立词元
-// 返回: error 预算、回调或取消错误
+// 返回: error 回调或取消错误
 func (p *streamPackage) deliverXML(part PartInfo, event StreamXMLToken) error {
 	if err := checkContext(p.context); err != nil {
 		return err
@@ -4624,16 +4438,6 @@ func (p *streamPackage) deliverXML(part PartInfo, event StreamXMLToken) error {
 	if p.options.OnXML == nil {
 		return nil
 	}
-	if _, begin := event.Token.(xml.StartElement); begin {
-		p.xmlNodes++
-		if p.xmlNodes > p.options.Limits.MaxXMLNodes {
-			return fmt.Errorf("%w: streamed XML element budget", ErrLimit)
-		}
-	}
-	if len(event.Namespaces) > p.options.Limits.MaxXMLBindings-p.xmlBindings {
-		return fmt.Errorf("%w: streamed XML namespace snapshot budget", ErrLimit)
-	}
-	p.xmlBindings += len(event.Namespaces)
 	if err := p.options.OnXML(p.context, part, event); err != nil {
 		return err
 	}
@@ -4741,15 +4545,12 @@ func (p *streamPackage) resumeDeferredXML() error {
 
 // advanceXML 保持跨分片解析状态，乱序分片等待缺口补齐；满槽入队等待并在槽位释放后自动恢复
 // 入参: part 当前逻辑部件, media 已声明媒体类型
-// 返回: error XML、输入、预算、回调或取消错误
+// 返回: error XML、输入、回调或取消错误
 func (p *streamPackage) advanceXML(part *streamPart, media string) error {
 	layout := p.selectedLayout(part.name, media)
 	discard := p.selectedDiscard(part.name, media)
 	relations := p.selectedRelationships(part.name, media)
 	metadata := discard || layout || relations || p.selectedPage(part.name, media)
-	if (discard || relations) && part.bytes > uint64(min(p.options.Limits.MaxMetadataBytes, p.options.Limits.MaxPartBytes, p.options.Limits.MaxPackageBytes)) {
-		return fmt.Errorf("%w: streamed metadata bytes", ErrLimit)
-	}
 	if !metadata && p.options.OnXML == nil || !xmlMedia(media) || part.xmlDone || part.reclaimed {
 		return nil
 	}
@@ -4773,7 +4574,7 @@ func (p *streamPackage) advanceXML(part *streamPart, media string) error {
 			p.xmlQueue = append(p.xmlQueue, part)
 			return nil
 		}
-		part.xml = newStreamXMLParser(p.options.Limits, p.context, p.options.OnXML != nil)
+		part.xml = newStreamXMLParser(p.context, p.options.OnXML != nil)
 		part.xmlMetadata = metadata
 		p.xmlActive++
 		if err := p.drainXML(part, media); err != nil {
@@ -4877,12 +4678,12 @@ func (p *streamPackage) finishXML(r *Reader) error {
 			part.control = nil
 			part.layout = nil
 		}
-		input, err := r.OpenPart(p.context, info.Name, nil)
+		input, err := r.OpenPart(p.context, info.Name)
 		if err != nil {
 			return err
 		}
 		depth := 0
-		err = scanXMLReader(input, p.options.Limits, p.context, func(token xml.Token, node *xmlElement, start, end int64) error {
+		err = scanXMLReader(input, p.context, func(token xml.Token, node *xmlElement, start, end int64) error {
 			var event StreamXMLToken
 			if wantNS {
 				event = streamXMLToken(token, node, depth, start, end)
@@ -5160,7 +4961,7 @@ func (p *streamPackage) activateStreamIndex() error {
 	} else if _, complete := p.pagePkg.parts["/_rels/.rels"]; !complete {
 		return nil
 	}
-	index := &Reader{pkg: p.pagePkg, limits: p.options.Limits, warning: p.options.Warning}
+	index := &Reader{pkg: p.pagePkg, warning: p.options.Warning}
 	if err := index.readFixedRepresentation(); err != nil {
 		return err
 	}
@@ -5550,11 +5351,11 @@ func (p *streamPackage) verifyConsumeTicketPart(target string, scope PrintScope)
 	if _, exists := p.pagePkg.parts[key]; !exists {
 		return &PartError{Part: target, Err: fmt.Errorf("%w: part %q: %w", ErrNotFound, key, fs.ErrNotExist)}
 	}
-	data, err := p.pagePkg.readItemsContext(p.context, key, min(p.options.Limits.MaxMetadataBytes, p.options.Limits.MaxPartBytes))
+	data, err := p.pagePkg.readItemsContext(p.context, key)
 	if err != nil {
 		return &PartError{Part: target, Err: err}
 	}
-	configuration, err := printSettingsOptions(p.context, &PrintSettingsOptions{Limits: p.options.Limits, Scope: scope})
+	configuration, err := printSettingsOptions(p.context, &PrintSettingsOptions{Scope: scope})
 	if err != nil {
 		return err
 	}

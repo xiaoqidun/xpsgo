@@ -80,8 +80,8 @@ type StreamImageRowOptions struct {
 	TIFFCompression TIFFCompression
 }
 
-// StreamWriteOptions 设置前向流式写出器的压缩策略、交错分片大小、自动释放提示、前置内容类型表、紧凑编码、资源预算、非标准警告回调与固定时间戳
-// InterleaveBytes为零时按整部件直接落盘，非零时按至多8MiB分片交错落盘；AutoDiscard启用后按页生命周期自动生成DiscardControl
+// StreamWriteOptions 设置前向流式写出器的压缩策略、交错分片大小、自动释放提示、前置内容类型表、紧凑编码、非标准警告回调与固定时间戳
+// InterleaveBytes为零时按整部件直接落盘，非零时按指定分片大小交错落盘；AutoDiscard启用后按页生命周期自动生成DiscardControl
 // EarlyContentTypes启用后在流起始即写入[Content_Types].xml并以交错分片增量推进索引、关系与释放提示，供ConsumeStream实时逐页交付
 // EarlyExcludePrintTicket启用后前置Default表不预声明xml打印票据类型，使无票据包在StreamTicketsStrict下零阻塞实时交付
 // EarlyDefaultTypes允许在EarlyContentTypes下扩展或覆写前置Default扩展名到媒体类型映射，Compact启用后使用紧凑属性编码
@@ -94,8 +94,6 @@ type StreamWriteOptions struct {
 	EarlyExcludePrintTicket bool
 	EarlyDefaultTypes       map[string]string
 	Compact                 bool
-	Limits                  Limits
-	MaxImagePixels          uint64
 	Warning                 func(Diagnostic)
 	FixedTime               time.Time
 }
@@ -118,7 +116,6 @@ type streamPieceSink struct {
 	writer   *StreamWriter
 	ctx      context.Context
 	part     string
-	maxBytes int64
 	written  int64
 	pieceIdx int
 	direct   io.Writer
@@ -181,7 +178,6 @@ type streamOpenPart struct {
 	part     string
 	media    string
 	pieceIdx int
-	bytes    int64
 	closing  string
 	closed   bool
 }
@@ -261,9 +257,7 @@ type streamPreparedFont struct {
 type StreamWriter struct {
 	mu                 sync.Mutex
 	format             Format
-	limits             Limits
 	warning            func(Diagnostic)
-	maxImagePixels     uint64
 	compression        Compression
 	interleaveBytes    int64
 	autoDiscard        bool
@@ -307,8 +301,6 @@ type StreamWriter struct {
 	signatureSpotIDs   map[string]bool
 	activeStreamPart   string
 	discardPart        string
-	partBytes          int64
-	entryCount         int
 	closed             bool
 	closeErr           error
 	failed             error
@@ -344,12 +336,12 @@ type PreparedPage struct {
 // DefaultStreamWriteOptions 返回前向流式写出器的默认配置
 // 返回: StreamWriteOptions 默认流式写出选项
 func DefaultStreamWriteOptions() StreamWriteOptions {
-	return StreamWriteOptions{Compression: CompressionDeflate, Limits: DefaultLimits(), MaxImagePixels: DefaultImageOptions().MaxPixels}
+	return StreamWriteOptions{Compression: CompressionDeflate}
 }
 
 // NewStreamWriter 创建前向流式交错写出器，不接管底层输出流关闭责任，结束前必须调用Close
 // 入参: ctx 取消Context，nil采用Background, w 底层输出流, format 文档方言，FormatUnknown默认OpenXPS, options 流式写出选项，nil采用默认值
-// 返回: *StreamWriter 流式写出器, error 参数、预算或取消错误
+// 返回: *StreamWriter 流式写出器, error 参数或取消错误
 func NewStreamWriter(ctx context.Context, w io.Writer, format Format, options *StreamWriteOptions) (*StreamWriter, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -373,21 +365,14 @@ func NewStreamWriter(ctx context.Context, w io.Writer, format Format, options *S
 		cfg.EarlyExcludePrintTicket = options.EarlyExcludePrintTicket
 		cfg.EarlyDefaultTypes = options.EarlyDefaultTypes
 		cfg.Compact = options.Compact
-		cfg.Limits = mergeLimits(cfg.Limits, options.Limits)
-		if options.MaxImagePixels != 0 {
-			cfg.MaxImagePixels = options.MaxImagePixels
-		}
 		cfg.Warning = wrapWarning(options.Warning)
 		cfg.FixedTime = options.FixedTime
 	}
 	if cfg.Compression == CompressionOriginal {
 		cfg.Compression = CompressionDeflate
 	}
-	if cfg.Compression > CompressionOptimize || cfg.InterleaveBytes < 0 || cfg.InterleaveBytes > compressionBufferLimit {
+	if cfg.Compression > CompressionOptimize || cfg.InterleaveBytes < 0 || cfg.InterleaveBytes > int64(math.MaxInt) {
 		return nil, fmt.Errorf("%w: invalid stream write options", ErrInvalid)
-	}
-	if err := validateLimits(cfg.Limits); err != nil {
-		return nil, err
 	}
 	var earlyDefaults map[string]string
 	if cfg.EarlyContentTypes {
@@ -399,9 +384,7 @@ func NewStreamWriter(ctx context.Context, w io.Writer, format Format, options *S
 	}
 	sw := &StreamWriter{
 		format:             format,
-		limits:             cfg.Limits,
 		warning:            cfg.Warning,
-		maxImagePixels:     cfg.MaxImagePixels,
 		compression:        cfg.Compression,
 		interleaveBytes:    cfg.InterleaveBytes,
 		autoDiscard:        cfg.AutoDiscard,
@@ -438,7 +421,7 @@ func NewStreamWriter(ctx context.Context, w io.Writer, format Format, options *S
 	if cfg.Compression == CompressionOptimize {
 		sw.optimizer = gfxgo.AcquireFlateWriter(io.Discard, gfxgo.FlateBestCompression)
 	}
-	sw.counted = packageOutput{writer: w, context: ctx, limit: cfg.Limits.MaxPackageBytes}
+	sw.counted = packageOutput{writer: w, context: ctx}
 	sw.archive = newZIPMetadataWriter(&sw.counted, ctx)
 	sw.registry.register(sw.sequence)
 	sw.registry.register("/_rels/.rels")
@@ -519,12 +502,11 @@ func setGIDBit(words *[]uint64, gid uint16) {
 }
 
 // collectDeferredGlyphBitsFromModel 无闭包将单条Glyphs的引用字形编号写入紧凑uint64位图
-// 入参: metrics 字体度量, cmap 可选字符映射, text 已去转义纯文本, indices 已解析字形簇切片, maxNodes 字形预算上限, dst 输出位图条目
-func collectDeferredGlyphBitsFromModel(metrics *fontMetrics, cmap *fontCmap, text string, indices []GlyphCluster, maxNodes int, dst *preparedFontFaceGIDs) {
+// 入参: metrics 字体度量, cmap 可选字符映射, text 已去转义纯文本, indices 已解析字形簇切片, dst 输出位图条目
+func collectDeferredGlyphBitsFromModel(metrics *fontMetrics, cmap *fontCmap, text string, indices []GlyphCluster, dst *preparedFontFaceGIDs) {
 	numGlyphs := metrics.numGlyphs
 	remaining := text
 	hasText := text != ""
-	emitted := 0
 	for _, cluster := range indices {
 		var first rune
 		if hasText {
@@ -552,10 +534,6 @@ func collectDeferredGlyphBitsFromModel(metrics *fontMetrics, cmap *fontCmap, tex
 			}
 		}
 		for _, entry := range cluster.Glyphs {
-			emitted++
-			if emitted > maxNodes {
-				break
-			}
 			if entry.HasIndex {
 				if entry.Index < numGlyphs {
 					setGIDBit(&dst.words, entry.Index)
@@ -577,10 +555,6 @@ func collectDeferredGlyphBitsFromModel(metrics *fontMetrics, cmap *fontCmap, tex
 			return
 		}
 		for _, r := range remaining {
-			emitted++
-			if emitted > maxNodes {
-				break
-			}
 			if gid, err := cmap.unicodeGlyph(r); err == nil && gid < numGlyphs {
 				setGIDBit(&dst.words, gid)
 			}
@@ -589,8 +563,8 @@ func collectDeferredGlyphBitsFromModel(metrics *fontMetrics, cmap *fontCmap, tex
 }
 
 // collectDeferredGlyphsFromNode 从单个Glyphs节点解析显式Indices或经UnicodeString查cmap收集目标字体面的引用GID
-// 入参: df 延迟字体状态, faceIdx 字体面索引, node Glyphs元素节点, maxNodes 最大允许的字形展开上限
-func collectDeferredGlyphsFromNode(df *streamDeferredFont, faceIdx uint32, node *xmlElement, maxNodes int) {
+// 入参: df 延迟字体状态, faceIdx 字体面索引, node Glyphs元素节点
+func collectDeferredGlyphsFromNode(df *streamDeferredFont, faceIdx uint32, node *xmlElement) {
 	text, _ := node.attribute("UnicodeString")
 	if strings.HasPrefix(text, "{}") {
 		text = text[2:]
@@ -601,12 +575,12 @@ func collectDeferredGlyphsFromNode(df *streamDeferredFont, faceIdx uint32, node 
 			indices = parsed
 		}
 	}
-	collectDeferredGlyphsFromModel(df, faceIdx, text, indices, maxNodes)
+	collectDeferredGlyphsFromModel(df, faceIdx, text, indices)
 }
 
 // collectDeferredGlyphsFromModel 直接根据Glyphs模型的原始文本与字形簇收集目标字体面的引用GID
-// 入参: df 延迟字体状态, faceIdx 字体面索引, text 原始Unicode文本, indices 已解析字形簇切片, maxNodes 最大允许的字形展开上限
-func collectDeferredGlyphsFromModel(df *streamDeferredFont, faceIdx uint32, text string, indices []GlyphCluster, maxNodes int) {
+// 入参: df 延迟字体状态, faceIdx 字体面索引, text 原始Unicode文本, indices 已解析字形簇切片
+func collectDeferredGlyphsFromModel(df *streamDeferredFont, faceIdx uint32, text string, indices []GlyphCluster) {
 	metrics := df.faceMetrics[faceIdx]
 	if metrics == nil {
 		return
@@ -622,7 +596,7 @@ func collectDeferredGlyphsFromModel(df *streamDeferredFont, faceIdx uint32, text
 	if cmap != nil {
 		lookup = cmap.unicodeGlyph
 	}
-	if _, err := glyphRunCount(g, max(1, maxNodes)); err == nil {
+	if _, err := glyphRunCount(g); err == nil {
 		missingCmap := false
 		_ = walkGlyphRun(g, func(entry GlyphIndex, r rune, _, _, _ int) error {
 			if !entry.HasIndex && lookup == nil {
@@ -701,11 +675,11 @@ func collectDeferredFaceGlyphList(wordBits []uint64, glyphSet map[uint16]bool) [
 }
 
 // validateStreamAddedFontPart 单遍校验经AddPart直接写入的字体封装与各面格式合法性
-// 入参: ctx 已规范化取消Context, cache 可选字体结构元数据缓存, data 原始未混淆字体字节, maxBytes 字节上限
-// 返回: error 封装、格式、预算或取消错误
-func validateStreamAddedFontPart(ctx context.Context, cache *map[[32]byte]*parsedFontInfo, data []byte, maxBytes int64) error {
+// 入参: ctx 已规范化取消Context, cache 可选字体结构元数据缓存, data 原始未混淆字体字节
+// 返回: error 封装、格式或取消错误
+func validateStreamAddedFontPart(ctx context.Context, cache *map[[32]byte]*parsedFontInfo, data []byte) error {
 	digest := sha256.Sum256(data)
-	info, _, err := parseEmbeddedFontInfoWithFaces(ctx, cache, digest, cache != nil, data, maxBytes, 0, false)
+	info, _, err := parseEmbeddedFontInfoWithFaces(ctx, cache, digest, cache != nil, data, 0, false)
 	if err != nil {
 		return err
 	}
@@ -714,9 +688,9 @@ func validateStreamAddedFontPart(ctx context.Context, cache *map[[32]byte]*parse
 }
 
 // validateStreamAddedFontPartObfuscated 在栈上解混淆前32字节并两段计算摘要，零拷贝校验经AddPart写入的ODTTF字体
-// 入参: ctx 已规范化取消Context, cache 可选字体结构元数据缓存, part 规范化字体部件URI, data 混淆字体字节, maxBytes 字节上限
-// 返回: error 封装、格式、预算或取消错误
-func validateStreamAddedFontPartObfuscated(ctx context.Context, cache *map[[32]byte]*parsedFontInfo, part string, data []byte, maxBytes int64) error {
+// 入参: ctx 已规范化取消Context, cache 可选字体结构元数据缓存, part 规范化字体部件URI, data 混淆字体字节
+// 返回: error 封装、格式或取消错误
+func validateStreamAddedFontPartObfuscated(ctx context.Context, cache *map[[32]byte]*parsedFontInfo, part string, data []byte) error {
 	prefix, err := xorFontHeaderPrefix(part, data)
 	if err != nil {
 		return err
@@ -726,7 +700,7 @@ func validateStreamAddedFontPartObfuscated(ctx context.Context, cache *map[[32]b
 	_, _ = h.Write(data[32:])
 	var digest [32]byte
 	h.Sum(digest[:0])
-	info, _, err := parseEmbeddedFontInfoWithFacesPrefix(ctx, cache, digest, cache != nil, data, &prefix, maxBytes, 0, false)
+	info, _, err := parseEmbeddedFontInfoWithFacesPrefix(ctx, cache, digest, cache != nil, data, &prefix, 0, false)
 	if err != nil {
 		return err
 	}
@@ -734,15 +708,15 @@ func validateStreamAddedFontPartObfuscated(ctx context.Context, cache *map[[32]b
 	return err
 }
 
-// validateStreamImageCommonOptions 校验逐行流式PNG/TIFF图像共用的尺寸、像素上限、DPI与ICC色彩空间一致性
-// 入参: ctx 已规范化取消Context, options 流式图像选项, maxPixels 像素总数上限, iccSpace 目标ICC四字节空间签名
-// 返回: float64 规范化水平DPI, float64 规范化垂直DPI, error 参数、配置或预算错误
-func validateStreamImageCommonOptions(ctx context.Context, options StreamImageRowOptions, maxPixels uint64, iccSpace string) (float64, float64, error) {
+// validateStreamImageCommonOptions 校验逐行流式PNG/TIFF图像共用的尺寸、DPI与ICC色彩空间一致性
+// 入参: ctx 已规范化取消Context, options 流式图像选项, iccSpace 目标ICC四字节空间签名
+// 返回: float64 规范化水平DPI, float64 规范化垂直DPI, error 参数或配置错误
+func validateStreamImageCommonOptions(ctx context.Context, options StreamImageRowOptions, iccSpace string) (float64, float64, error) {
 	if options.Width < 1 || options.Height < 1 {
 		return 0, 0, fmt.Errorf("%w: invalid streaming image dimensions", ErrInvalid)
 	}
-	if options.Width > rasterMaxDimension || options.Height > rasterMaxDimension || uint64(options.Width) > maxPixels/uint64(options.Height) {
-		return 0, 0, fmt.Errorf("%w: image exceeds MaxImagePixels", ErrLimit)
+	if uint64(options.Width) > math.MaxUint64/uint64(options.Height) {
+		return 0, 0, fmt.Errorf("%w: streaming image pixel count overflow", ErrInvalid)
 	}
 	dpix, dpiy := options.DPIX, options.DPIY
 	if dpix < 0 || dpiy < 0 || math.IsNaN(dpix) || math.IsInf(dpix, 0) || math.IsNaN(dpiy) || math.IsInf(dpiy, 0) {
@@ -769,9 +743,9 @@ func validateStreamImageCommonOptions(ctx context.Context, options StreamImageRo
 }
 
 // validateStreamPNGRowOptions 校验逐行流式PNG写入选项并返回规范化DPI、位深、PNG色彩类型与单行字节数
-// 入参: ctx 已规范化取消Context, options 流式图像选项, maxPixels 像素总数上限
-// 返回: float64 水平DPI, float64 垂直DPI, int 采样位深, uint8 PNG色彩类型, int 单行字节数, error 参数或预算错误
-func validateStreamPNGRowOptions(ctx context.Context, options StreamImageRowOptions, maxPixels uint64) (float64, float64, int, uint8, int, error) {
+// 入参: ctx 已规范化取消Context, options 流式图像选项
+// 返回: float64 水平DPI, float64 垂直DPI, int 采样位深, uint8 PNG色彩类型, int 单行字节数, error 参数错误
+func validateStreamPNGRowOptions(ctx context.Context, options StreamImageRowOptions) (float64, float64, int, uint8, int, error) {
 	bitDepth := options.BitDepth
 	if bitDepth == 0 {
 		bitDepth = 8
@@ -794,24 +768,28 @@ func validateStreamPNGRowOptions(ctx context.Context, options StreamImageRowOpti
 	default:
 		return 0, 0, 0, 0, 0, fmt.Errorf("%w: unsupported streaming PNG color model %s", ErrInvalid, options.ColorModel)
 	}
-	dpix, dpiy, err := validateStreamImageCommonOptions(ctx, options, maxPixels, iccSpace)
+	dpix, dpiy, err := validateStreamImageCommonOptions(ctx, options, iccSpace)
 	if err != nil {
 		return 0, 0, 0, 0, 0, err
 	}
 	if _, _, err := encodePNGPhysPixels(dpix, dpiy); err != nil {
 		return 0, 0, 0, 0, 0, err
 	}
-	rowBytes64 := int64(options.Width) * int64(channels) * int64(bitDepth/8)
-	if rowBytes64 <= 0 || rowBytes64 > int64(^uint(0)>>1) {
-		return 0, 0, 0, 0, 0, fmt.Errorf("%w: streaming PNG row length overflow", ErrLimit)
+	stride := int64(channels) * int64(bitDepth/8)
+	if int64(options.Width) > math.MaxInt64/stride {
+		return 0, 0, 0, 0, 0, fmt.Errorf("%w: streaming PNG row length overflow", ErrInvalid)
+	}
+	rowBytes64 := int64(options.Width) * stride
+	if rowBytes64 <= 0 || rowBytes64 > int64(math.MaxInt) {
+		return 0, 0, 0, 0, 0, fmt.Errorf("%w: streaming PNG row length overflow", ErrInvalid)
 	}
 	return dpix, dpiy, bitDepth, colorType, int(rowBytes64), nil
 }
 
 // validateStreamTIFFRowOptions 校验逐行流式TIFF写入选项并构造tiffStripSpec与单行字节数
-// 入参: ctx 已规范化取消Context, options 流式图像选项, maxPixels 像素总数上限
-// 返回: tiffStripSpec TIFF条带规格, int 单行字节数, error 参数或预算错误
-func validateStreamTIFFRowOptions(ctx context.Context, options StreamImageRowOptions, maxPixels uint64) (tiffStripSpec, int, error) {
+// 入参: ctx 已规范化取消Context, options 流式图像选项
+// 返回: tiffStripSpec TIFF条带规格, int 单行字节数, error 参数错误
+func validateStreamTIFFRowOptions(ctx context.Context, options StreamImageRowOptions) (tiffStripSpec, int, error) {
 	if options.TIFFCompression > TIFFCompressionCCITTGroup4 {
 		return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF compression %d", ErrInvalid, options.TIFFCompression)
 	}
@@ -846,35 +824,55 @@ func validateStreamTIFFRowOptions(ctx context.Context, options StreamImageRowOpt
 			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF gray bit depth %d", ErrInvalid, bitDepth)
 		}
 		spec.spp, spec.bps, spec.photometric, iccSpace = 1, uint16(bitDepth), 1, "GRAY"
-		rowBytes64 = int64(options.Width) * int64(bitDepth/8)
+		stride := int64(bitDepth / 8)
+		if int64(options.Width) > math.MaxInt64/stride {
+			return tiffStripSpec{}, 0, fmt.Errorf("%w: streaming TIFF row length overflow", ErrInvalid)
+		}
+		rowBytes64 = int64(options.Width) * stride
 	case StreamColorGrayAlpha:
 		if bitDepth != 8 && bitDepth != 16 {
 			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF gray alpha bit depth %d", ErrInvalid, bitDepth)
 		}
 		spec.spp, spec.bps, spec.photometric, spec.extraSample, spec.hasExtra, iccSpace = 2, uint16(bitDepth), 1, 2, true, "GRAY"
-		rowBytes64 = int64(options.Width) * 2 * int64(bitDepth/8)
+		stride := int64(2) * int64(bitDepth/8)
+		if int64(options.Width) > math.MaxInt64/stride {
+			return tiffStripSpec{}, 0, fmt.Errorf("%w: streaming TIFF row length overflow", ErrInvalid)
+		}
+		rowBytes64 = int64(options.Width) * stride
 	case StreamColorRGB:
 		if bitDepth != 8 && bitDepth != 16 {
 			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF RGB bit depth %d", ErrInvalid, bitDepth)
 		}
 		spec.spp, spec.bps, spec.photometric, iccSpace = 3, uint16(bitDepth), 2, "RGB "
-		rowBytes64 = int64(options.Width) * 3 * int64(bitDepth/8)
+		stride := int64(3) * int64(bitDepth/8)
+		if int64(options.Width) > math.MaxInt64/stride {
+			return tiffStripSpec{}, 0, fmt.Errorf("%w: streaming TIFF row length overflow", ErrInvalid)
+		}
+		rowBytes64 = int64(options.Width) * stride
 	case StreamColorRGBA:
 		if bitDepth != 8 && bitDepth != 16 {
 			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF RGBA bit depth %d", ErrInvalid, bitDepth)
 		}
 		spec.spp, spec.bps, spec.photometric, spec.extraSample, spec.hasExtra, iccSpace = 4, uint16(bitDepth), 2, 2, true, "RGB "
-		rowBytes64 = int64(options.Width) * 4 * int64(bitDepth/8)
+		stride := int64(4) * int64(bitDepth/8)
+		if int64(options.Width) > math.MaxInt64/stride {
+			return tiffStripSpec{}, 0, fmt.Errorf("%w: streaming TIFF row length overflow", ErrInvalid)
+		}
+		rowBytes64 = int64(options.Width) * stride
 	case StreamColorCMYK:
 		if bitDepth != 8 && bitDepth != 16 {
 			return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported TIFF CMYK bit depth %d", ErrInvalid, bitDepth)
 		}
 		spec.spp, spec.bps, spec.photometric, iccSpace = 4, uint16(bitDepth), 5, "CMYK"
-		rowBytes64 = int64(options.Width) * 4 * int64(bitDepth/8)
+		stride := int64(4) * int64(bitDepth/8)
+		if int64(options.Width) > math.MaxInt64/stride {
+			return tiffStripSpec{}, 0, fmt.Errorf("%w: streaming TIFF row length overflow", ErrInvalid)
+		}
+		rowBytes64 = int64(options.Width) * stride
 	default:
 		return tiffStripSpec{}, 0, fmt.Errorf("%w: unsupported streaming TIFF color model %s", ErrInvalid, options.ColorModel)
 	}
-	dpix, dpiy, err := validateStreamImageCommonOptions(ctx, options, maxPixels, iccSpace)
+	dpix, dpiy, err := validateStreamImageCommonOptions(ctx, options, iccSpace)
 	if err != nil {
 		return tiffStripSpec{}, 0, err
 	}
@@ -882,8 +880,8 @@ func validateStreamTIFFRowOptions(ctx context.Context, options StreamImageRowOpt
 	if dpix > 0 && !(math.Round(dpix*1000) <= math.MaxUint32) || dpiy > 0 && !(math.Round(dpiy*1000) <= math.MaxUint32) {
 		return tiffStripSpec{}, 0, fmt.Errorf("%w: TIFF DPI exceeds rational range", ErrInvalid)
 	}
-	if rowBytes64 <= 0 || rowBytes64 > int64(^uint(0)>>1) {
-		return tiffStripSpec{}, 0, fmt.Errorf("%w: streaming TIFF row length overflow", ErrLimit)
+	if rowBytes64 <= 0 || rowBytes64 > int64(math.MaxInt) {
+		return tiffStripSpec{}, 0, fmt.Errorf("%w: streaming TIFF row length overflow", ErrInvalid)
 	}
 	return spec, int(rowBytes64), nil
 }
@@ -894,20 +892,6 @@ func swapUint16Bytes(data []byte) {
 	for i := 0; i+1 < len(data); i += 2 {
 		data[i], data[i+1] = data[i+1], data[i]
 	}
-}
-
-// streamMaxPhysicalEntries 计算与逻辑MaxPartCount解耦的物理ZIP条目安全上限，避免交错分片与EarlyContentTypes多片提前耗尽逻辑部件配额
-// 入参: maxPartCount 逻辑部件数量上限
-// 返回: int 物理ZIP条目数量安全上限
-func streamMaxPhysicalEntries(maxPartCount int) int {
-	limit := int64(maxPartCount) * 64
-	if limit < 65536 {
-		limit = 65536
-	}
-	if limit > int64(^uint(0)>>1) {
-		return int(^uint(0) >> 1)
-	}
-	return int(limit)
 }
 
 // collectStreamNodeDependencies 统一复用resourceAttributeReferences扫描FixedPage或ResourceDictionary树收集直接资源依赖及字体面索引
@@ -991,15 +975,12 @@ func collectStreamNodeNavigateURIs(root *xmlElement) []string {
 }
 
 // collectStreamStoryNamedRefs 递归收集StoryFragment语义树中全部NamedElement与列表Marker引用的页面元素名称
-// 入参: content 故事语义结构节点切片, maxDepth 允许的最大递归深度
-// 返回: []string 引用的页面元素名称切片, error 深度超限错误
-func collectStreamStoryNamedRefs(content []ContentStructure, maxDepth int) ([]string, error) {
+// 入参: content 故事语义结构节点切片
+// 返回: []string 引用的页面元素名称切片
+func collectStreamStoryNamedRefs(content []ContentStructure) []string {
 	var refs []string
-	var walk func(nodes []ContentStructure, depth int) error
-	walk = func(nodes []ContentStructure, depth int) error {
-		if depth >= maxDepth {
-			return fmt.Errorf("%w: story link depth", ErrLimit)
-		}
+	var walk func(nodes []ContentStructure)
+	walk = func(nodes []ContentStructure) {
 		for _, node := range nodes {
 			if node.Kind == StructureNamedElement {
 				refs = append(refs, node.NameReference)
@@ -1007,17 +988,12 @@ func collectStreamStoryNamedRefs(content []ContentStructure, maxDepth int) ([]st
 				refs = append(refs, *node.Marker)
 			}
 			if len(node.Children) != 0 {
-				if err := walk(node.Children, depth+1); err != nil {
-					return err
-				}
+				walk(node.Children)
 			}
 		}
-		return nil
 	}
-	if err := walk(content, 0); err != nil {
-		return nil, err
-	}
-	return refs, nil
+	walk(content)
+	return refs
 }
 
 // earlyStreamDefaultTypes 按OPC 10.1.2.2构建指定方言前置Default内容类型表，支持排除默认xml打印票据映射及合并用户自定义映射
@@ -1086,11 +1062,11 @@ func matchEarlyDefaultContentType(format Format, media, expected string) bool {
 }
 
 // encodeStreamChildXML 将单个标准子元素编码为继承父级默认命名空间的UTF-8 XML片段
-// 入参: ctx 已规范化取消Context, node 目标子元素节点, maxBytes 输出字节上限
-// 返回: []byte XML元素片段字节, error 编码、预算或取消错误
-func encodeStreamChildXML(ctx context.Context, node *xmlElement, maxBytes int64) ([]byte, error) {
+// 入参: ctx 已规范化取消Context, node 目标子元素节点
+// 返回: []byte XML元素片段字节, error 编码或取消错误
+func encodeStreamChildXML(ctx context.Context, node *xmlElement) ([]byte, error) {
 	var buf bytes.Buffer
-	if _, err := writeEncodedXMLNode(ctx, &buf, node, maxBytes); err != nil {
+	if _, err := writeEncodedXMLNode(ctx, &buf, node); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -1368,9 +1344,6 @@ func (w *StreamWriter) RegisterDeferredFont(ctx context.Context, data []byte, op
 	if err := w.validateEarlyContentTypeLocked(prep.part, prep.media); err != nil {
 		return "", err
 	}
-	if w.registry.count() >= w.limits.MaxPartCount {
-		return "", fmt.Errorf("%w: stream package part count", ErrLimit)
-	}
 	owned := bytes.Clone(prep.data)
 	collect, flush := newWarningBuffer(w.warning)
 	df, err := buildStreamDeferredFont(owned, prep.faces, prep.part, prep.media, prep.obfuscate, prep.isCollection, collect)
@@ -1429,9 +1402,6 @@ func (w *StreamWriter) AddImageWithOptions(ctx context.Context, data []byte, opt
 	if err != nil {
 		return "", err
 	}
-	if int64(len(data)) > w.limits.MaxPartBytes {
-		return "", fmt.Errorf("%w: image byte budget", ErrLimit)
-	}
 	dedup := options != nil && options.Deduplicate
 	var digest [32]byte
 	if dedup {
@@ -1454,15 +1424,14 @@ func (w *StreamWriter) AddImageWithOptions(ctx context.Context, data []byte, opt
 			pendingWarnings = append(pendingWarnings, diag)
 		}
 	}
-	maxProfileBytes := max(int64(64<<20), w.limits.MaxPartBytes)
-	meta, err := inspectImageMetadata(ctx, data, media, w.maxImagePixels, uint64(w.limits.MaxPartBytes), maxProfileBytes, "", collect)
+	meta, err := inspectImageMetadata(ctx, data, media, "", collect)
 	if err != nil {
 		return "", err
 	}
 	if len(meta.profile) != 0 {
 		profile := meta.profile
 		if meta.profileCompressed {
-			profile, err = inflatePNGProfile(profile, w.limits.MaxMetadataBytes)
+			profile, err = inflatePNGProfile(profile)
 			if err != nil {
 				return "", err
 			}
@@ -1519,10 +1488,10 @@ func (w *StreamWriter) AddImageWithOptions(ctx context.Context, data []byte, opt
 	return part, nil
 }
 
-// AddGoImage 编码Go标准图像并立即落盘至底层流，支持MaxImagePixels像素上限控制与可选内容去重
+// AddGoImage 编码Go标准图像并立即落盘至底层流，支持可选内容去重
 // options非nil且Deduplicate为true时按内容摘要在启用去重的调用之间复用已落盘图像，否则直接写入且不计算或登记内容摘要
 // 入参: ctx 取消Context，nil采用Background, img 标准Go图像, options 编码与去重选项，nil自动选择格式且不启用去重
-// 返回: string 图像部件URI, error 编码、预算、取消或写出错误
+// 返回: string 图像部件URI, error 编码、取消或写出错误
 func (w *StreamWriter) AddGoImage(ctx context.Context, img image.Image, options *ImageEncodeOptions) (string, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -1532,7 +1501,7 @@ func (w *StreamWriter) AddGoImage(ctx context.Context, img image.Image, options 
 		return "", err
 	}
 	defer w.mu.Unlock()
-	data, media, ext, err := encodeGoImageWithLimits(ctx, img, options, w.limits.MaxPartBytes, w.maxImagePixels)
+	data, media, ext, err := encodeGoImage(ctx, img, options)
 	if err != nil {
 		return "", err
 	}
@@ -1541,7 +1510,7 @@ func (w *StreamWriter) AddGoImage(ctx context.Context, img image.Image, options 
 
 // AddImageFromRows 通过逐行流式回调对接jxrgo.EncodeRows直接流式写入底层ZIP，前置参数校验失败不毒死写出器
 // 入参: ctx 取消Context，nil采用Background, info JPEG XR图像头信息, read 逐行像素回调, options JPEG XR编码选项，nil采用默认值
-// 返回: string 图像部件URI, error 编码、预算、取消或写出错误
+// 返回: string 图像部件URI, error 编码、取消或写出错误
 func (w *StreamWriter) AddImageFromRows(ctx context.Context, info jxrgo.Info, read jxrgo.RasterRowReader, options *jxrgo.EncodeOptions) (string, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -1554,12 +1523,12 @@ func (w *StreamWriter) AddImageFromRows(ctx context.Context, info jxrgo.Info, re
 		return "", err
 	}
 	defer w.mu.Unlock()
-	if err := validateImageRowsInfoLimits(info, w.maxImagePixels); err != nil {
-		return "", err
+	if info.Bounds.Empty() {
+		return "", fmt.Errorf("%w: empty image bounds", ErrInvalid)
 	}
 	const pattern = "/Resources/Images/%d.jxr"
 	const media = "image/vnd.ms-photo"
-	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
+	part, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
 	if err != nil {
 		return "", err
 	}
@@ -1567,13 +1536,7 @@ func (w *StreamWriter) AddImageFromRows(ctx context.Context, info jxrgo.Info, re
 	if options != nil {
 		cfg = *options
 	}
-	if cfg.MaxOutputBytes == 0 || cfg.MaxOutputBytes > uint64(maxPart) {
-		cfg.MaxOutputBytes = uint64(maxPart)
-	}
-	if cfg.Limits.MaxPixels == 0 || cfg.Limits.MaxPixels > w.maxImagePixels {
-		cfg.Limits.MaxPixels = w.maxImagePixels
-	}
-	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
+	sink := &streamPieceSink{writer: w, ctx: ctx, part: part}
 	if err := jxrgo.EncodeRows(ctx, sink, info, read, &cfg); err != nil {
 		mapped := jxrImageError(err)
 		if sink.touched {
@@ -1594,7 +1557,7 @@ func (w *StreamWriter) AddImageFromRows(ctx context.Context, info jxrgo.Info, re
 
 // AddPNGFromRows 通过逐行扫描回调将图像直接流式编码为标准PNG并写入底层ZIP流，仅占用单扫描行与zlib窗口内存
 // 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、分辨率与ICC配置, readRow 按零基行号填充单行原始像素的回调，16位样本按大端字节序
-// 返回: string 图像部件URI, error 参数、回调、编码、预算、取消或写出错误
+// 返回: string 图像部件URI, error 参数、回调、编码、取消或写出错误
 func (w *StreamWriter) AddPNGFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -1607,17 +1570,17 @@ func (w *StreamWriter) AddPNGFromRows(ctx context.Context, options StreamImageRo
 		return "", err
 	}
 	defer w.mu.Unlock()
-	dpix, dpiy, bitDepth, colorType, rowBytes, err := validateStreamPNGRowOptions(ctx, options, w.maxImagePixels)
+	dpix, dpiy, bitDepth, colorType, rowBytes, err := validateStreamPNGRowOptions(ctx, options)
 	if err != nil {
 		return "", err
 	}
 	const pattern = "/Resources/Images/%d.png"
 	const media = "image/png"
-	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
+	part, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
 	if err != nil {
 		return "", err
 	}
-	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
+	sink := &streamPieceSink{writer: w, ctx: ctx, part: part}
 	if err := encodePNGFromValidatedRowsTo(ctx, sink, options, dpix, dpiy, bitDepth, colorType, rowBytes, readRow); err != nil {
 		if sink.touched {
 			w.failed = err
@@ -1638,7 +1601,7 @@ func (w *StreamWriter) AddPNGFromRows(ctx context.Context, options StreamImageRo
 // AddTIFFFromRows 通过逐行扫描回调将图像按多Strip编码为Little-Endian Baseline TIFF并写入底层ZIP流
 // 无压缩模式采用恒定单条带内存直接前向流式落盘，压缩模式逐条带压缩并直写流式通道，落盘前失败不标记失效写出器
 // 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、压缩方式、分辨率与ICC配置, readRow 按零基行号填充单行原始像素的回调，16位样本按大端字节序
-// 返回: string 图像部件URI, error 参数、回调、编码、预算、取消或写出错误
+// 返回: string 图像部件URI, error 参数、回调、编码、取消或写出错误
 func (w *StreamWriter) AddTIFFFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -1651,18 +1614,18 @@ func (w *StreamWriter) AddTIFFFromRows(ctx context.Context, options StreamImageR
 		return "", err
 	}
 	defer w.mu.Unlock()
-	spec, rowBytes, err := validateStreamTIFFRowOptions(ctx, options, w.maxImagePixels)
+	spec, rowBytes, err := validateStreamTIFFRowOptions(ctx, options)
 	if err != nil {
 		return "", err
 	}
 	const pattern = "/Resources/Images/%d.tif"
 	const media = "image/tiff"
-	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
+	part, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
 	if err != nil {
 		return "", err
 	}
-	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
-	if err := encodeTIFFFromValidatedRowsTo(ctx, sink, spec, rowBytes, maxPart, readRow); err != nil {
+	sink := &streamPieceSink{writer: w, ctx: ctx, part: part}
+	if err := encodeTIFFFromValidatedRowsTo(ctx, sink, spec, rowBytes, readRow); err != nil {
 		if sink.touched {
 			w.failed = err
 		}
@@ -1682,7 +1645,7 @@ func (w *StreamWriter) AddTIFFFromRows(ctx context.Context, options StreamImageR
 // BeginJXRImage 打开一个推式JPEG XR逐行图像写入句柄并直接对接jxrgo.NewRowEncoder写入底层ZIP流
 // 句柄打开期间不得交错调用宿主StreamWriter的其他写方法，全部像素行写入后须调用Close提交部件元数据
 // 入参: ctx 取消Context，nil采用Background, info JPEG XR图像头信息, options JPEG XR编码选项，nil采用默认值
-// 返回: *StreamJXRImageWriter 推式行流图像写入句柄, error 参数、预算、取消或初始化错误
+// 返回: *StreamJXRImageWriter 推式行流图像写入句柄, error 参数、取消或初始化错误
 func (w *StreamWriter) BeginJXRImage(ctx context.Context, info jxrgo.Info, options *jxrgo.EncodeOptions) (*StreamJXRImageWriter, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -1692,12 +1655,12 @@ func (w *StreamWriter) BeginJXRImage(ctx context.Context, info jxrgo.Info, optio
 		return nil, err
 	}
 	defer w.mu.Unlock()
-	if err := validateImageRowsInfoLimits(info, w.maxImagePixels); err != nil {
-		return nil, err
+	if info.Bounds.Empty() {
+		return nil, fmt.Errorf("%w: empty image bounds", ErrInvalid)
 	}
 	const pattern = "/Resources/Images/%d.jxr"
 	const media = "image/vnd.ms-photo"
-	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
+	part, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
 	if err != nil {
 		return nil, err
 	}
@@ -1705,13 +1668,7 @@ func (w *StreamWriter) BeginJXRImage(ctx context.Context, info jxrgo.Info, optio
 	if options != nil {
 		cfg = *options
 	}
-	if cfg.MaxOutputBytes == 0 || cfg.MaxOutputBytes > uint64(maxPart) {
-		cfg.MaxOutputBytes = uint64(maxPart)
-	}
-	if cfg.Limits.MaxPixels == 0 || cfg.Limits.MaxPixels > w.maxImagePixels {
-		cfg.Limits.MaxPixels = w.maxImagePixels
-	}
-	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
+	sink := &streamPieceSink{writer: w, ctx: ctx, part: part}
 	enc, err := jxrgo.NewRowEncoder(ctx, sink, info, &cfg)
 	if err != nil {
 		mapped := jxrImageError(err)
@@ -1948,17 +1905,17 @@ func (w *StreamWriter) BeginPNGImage(ctx context.Context, options StreamImageRow
 		return nil, err
 	}
 	defer w.mu.Unlock()
-	dpix, dpiy, bitDepth, colorType, rowBytes, err := validateStreamPNGRowOptions(ctx, options, w.maxImagePixels)
+	dpix, dpiy, bitDepth, colorType, rowBytes, err := validateStreamPNGRowOptions(ctx, options)
 	if err != nil {
 		return nil, err
 	}
 	const pattern = "/Resources/Images/%d.png"
 	const media = "image/png"
-	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
+	part, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
 	if err != nil {
 		return nil, err
 	}
-	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
+	sink := &streamPieceSink{writer: w, ctx: ctx, part: part}
 	enc, err := newPNGRowEncoder(ctx, sink, options.Width, options.Height, uint8(bitDepth), colorType, dpix, dpiy, options.ICCProfile)
 	if err != nil {
 		if sink.touched {
@@ -2147,11 +2104,11 @@ func (w *StreamWriter) AddImageFromReader(ctx context.Context, r io.Reader) (str
 		return "", err
 	}
 	pattern := "/Resources/Images/%d." + ext
-	part, maxPart, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
+	part, err := w.prepareStreamImagePartLocked(ctx, pattern, media)
 	if err != nil {
 		return "", err
 	}
-	sink := &streamPieceSink{writer: w, ctx: ctx, part: part, maxBytes: maxPart}
+	sink := &streamPieceSink{writer: w, ctx: ctx, part: part}
 	if err := w.copyStreamToSinkLocked(ctx, sink, head[:n], r); err != nil {
 		if sink.touched {
 			w.failed = err
@@ -2192,9 +2149,6 @@ func (w *StreamWriter) AddColorProfileWithOptions(ctx context.Context, data []by
 	if len(data) == 0 {
 		return "", fmt.Errorf("%w: empty color profile data", ErrInvalid)
 	}
-	if int64(len(data)) > w.limits.MaxPartBytes {
-		return "", fmt.Errorf("%w: color profile byte budget", ErrLimit)
-	}
 	if _, err := validateCreatedICCProfile(data, ctx); err != nil {
 		return "", err
 	}
@@ -2226,7 +2180,7 @@ func (w *StreamWriter) AddResourceDictionaryWithOptions(ctx context.Context, dic
 	defer w.mu.Unlock()
 	const pattern = "/Resources/Dictionaries/%d.dict"
 	const probePart = "/Resources/Dictionaries/0.dict"
-	buf, _, encoded, err := encodeResourceDictionaryDirectBuffer(ctx, dict, &EncodeOptions{Format: w.format, Limits: w.limits, Part: probePart, Compact: w.compact}, true)
+	buf, encoded, err := encodeResourceDictionaryDirectBuffer(ctx, dict, &EncodeOptions{Format: w.format, Part: probePart, Compact: w.compact}, true)
 	if err != nil {
 		return "", err
 	}
@@ -2289,9 +2243,9 @@ func (w *StreamWriter) AddPart(ctx context.Context, part, media string, data []b
 }
 
 // AddPartFromReader 按OPC规则与媒体类型校验后将自定义或扩展部件流式写入底层ZIP，普通二进制载荷采用恒定内存直通拷贝
-// 远程资源字典与字体部件受限于MaxPartBytes有界读入以执行完整结构与格式校验，不绕过安全约束
+// 远程资源字典与字体部件完整读入以执行结构与格式校验
 // 入参: ctx 取消Context，nil采用Background, part 部件URI, media 内容类型, r 部件数据流
-// 返回: error 名称冲突、媒体类型、字典结构、字体格式、读取、预算、取消或写出错误
+// 返回: error 名称冲突、媒体类型、字典结构、字体格式、读取、取消或写出错误
 func (w *StreamWriter) AddPartFromReader(ctx context.Context, part, media string, r io.Reader) error {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -2309,23 +2263,14 @@ func (w *StreamWriter) AddPartFromReader(ctx context.Context, part, media string
 		return err
 	}
 	if requiredResourceMedia(requiredDictionary, media) || requiredResourceMedia(requiredFont, media) {
-		maxBytes := min(w.limits.MaxPartBytes, w.limits.MaxPackageBytes-w.partBytes)
-		if maxBytes < 0 {
-			return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
-		}
 		var buf bytes.Buffer
-		var total int64
 		for {
 			if err := checkContext(ctx); err != nil {
 				return err
 			}
 			n, readErr := r.Read(w.copyBuf)
 			if n > 0 {
-				if int64(n) > maxBytes-total {
-					return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-				}
 				buf.Write(w.copyBuf[:n])
-				total += int64(n)
 			}
 			if readErr == io.EOF {
 				break
@@ -2336,14 +2281,7 @@ func (w *StreamWriter) AddPartFromReader(ctx context.Context, part, media string
 		}
 		return w.addPartLocked(ctx, canonical, media, buf.Bytes())
 	}
-	if !w.registry.has(canonical) && w.registry.count() >= w.limits.MaxPartCount {
-		return fmt.Errorf("%w: stream package part count", ErrLimit)
-	}
-	maxPart := min(w.limits.MaxPartBytes, w.limits.MaxPackageBytes-w.partBytes)
-	if maxPart < 0 {
-		return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
-	}
-	sink := &streamPieceSink{writer: w, ctx: ctx, part: canonical, maxBytes: maxPart}
+	sink := &streamPieceSink{writer: w, ctx: ctx, part: canonical}
 	if err := w.copyStreamToSinkLocked(ctx, sink, nil, r); err != nil {
 		if sink.touched {
 			w.failed = err
@@ -2385,15 +2323,11 @@ func (w *StreamWriter) PreparePage(ctx context.Context, page *Page) (*PreparedPa
 		value.Part = part
 		encodedPart = part
 	}
-	buf, _, encoded, err := encodePageDirectBuffer(ctx, &value, &EncodeOptions{Format: w.format, Limits: w.limits, Compact: w.compact}, true)
+	buf, encoded, err := encodePageDirectBuffer(ctx, &value, &EncodeOptions{Format: w.format, Compact: w.compact}, true)
 	if err != nil {
 		return nil, err
 	}
 	rawLen := buf.Len()
-	if int64(rawLen) > w.limits.MaxPartBytes {
-		releaseEncodeBuffer(buf)
-		return nil, fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-	}
 	var data []byte
 	var rawBufHolder *bytes.Buffer
 	var precompressed []byte
@@ -2476,10 +2410,6 @@ func (w *StreamWriter) AddPage(ctx context.Context, page *Page) (string, error) 
 		if err := w.lock(ctx); err != nil {
 			return "", err
 		}
-		if len(w.allPages) >= w.limits.MaxPageCount {
-			w.mu.Unlock()
-			return "", fmt.Errorf("%w: stream page count", ErrLimit)
-		}
 		w.mu.Unlock()
 		prepared, err := w.PreparePage(ctx, page)
 		if err != nil {
@@ -2490,10 +2420,6 @@ func (w *StreamWriter) AddPage(ctx context.Context, page *Page) (string, error) 
 	}
 	if err := w.lock(ctx); err != nil {
 		return "", err
-	}
-	if len(w.allPages) >= w.limits.MaxPageCount {
-		w.mu.Unlock()
-		return "", fmt.Errorf("%w: stream page count", ErrLimit)
 	}
 	startDoc := w.currentDoc
 	var docPart string
@@ -2592,9 +2518,6 @@ func (w *StreamWriter) SetCoreProperties(ctx context.Context, props CoreProperti
 	if err != nil {
 		return err
 	}
-	if int64(len(data)) > min(w.limits.MaxPartBytes, w.limits.MaxMetadataBytes) {
-		return fmt.Errorf("%w: core properties byte budget", ErrLimit)
-	}
 	part := "/docProps/core.xml"
 	fallback := "/docProps/core%d.xml"
 	if w.earlyContentTypes {
@@ -2610,7 +2533,7 @@ func (w *StreamWriter) SetCoreProperties(ctx context.Context, props CoreProperti
 			return err
 		}
 	}
-	if err := w.canWritePartWithRelLocked(part, "/", opcCoreType, int64(len(data))); err != nil {
+	if err := w.canWritePartWithRelLocked(part, opcCoreType); err != nil {
 		return err
 	}
 	if err := w.writePartLocked(ctx, part, opcCoreType, data, true); err != nil {
@@ -2646,7 +2569,7 @@ func (w *StreamWriter) SetPrintTicket(ctx context.Context, targetPart string, se
 		return "", err
 	}
 	var buf bytes.Buffer
-	if _, err := EncodePrintSettings(ctx, &buf, settings, &PrintSettingsOptions{Limits: w.limits}); err != nil {
+	if _, err := EncodePrintSettings(ctx, &buf, settings, nil); err != nil {
 		return "", err
 	}
 	return w.writeBoundPrintTicketLocked(ctx, canonical, printTicketType, buf.Bytes())
@@ -2654,7 +2577,7 @@ func (w *StreamWriter) SetPrintTicket(ctx context.Context, targetPart string, se
 
 // SetRawPrintTicket 校验原始打印票据载荷、立即落盘并绑定至文档序列、固定文档或固定页面，OpenXPS支持自定义媒体类型与非XML票据字节
 // 入参: ctx 取消Context，nil采用Background, targetPart 目标来源部件，空字符串表示文档序列, contentType 票据内容类型，空字符串默认标准PrintTicket媒体类型, data 原始票据字节
-// 返回: string 写入的打印票据部件URI, error 来源、重复设置、媒体类型、XML结构、预算、取消或写出错误
+// 返回: string 写入的打印票据部件URI, error 来源、重复设置、媒体类型、XML结构、取消或写出错误
 func (w *StreamWriter) SetRawPrintTicket(ctx context.Context, targetPart, contentType string, data []byte) (string, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -2668,7 +2591,7 @@ func (w *StreamWriter) SetRawPrintTicket(ctx context.Context, targetPart, conten
 	if err != nil {
 		return "", err
 	}
-	resolvedType, err := validatePrintTicketPayload(ctx, w.format, scope, contentType, data, w.limits)
+	resolvedType, err := validatePrintTicketPayload(ctx, w.format, scope, contentType, data)
 	if err != nil {
 		return "", err
 	}
@@ -2721,10 +2644,10 @@ func (w *StreamWriter) SetThumbnail(ctx context.Context, targetPart string, data
 		return "", err
 	}
 	collect, flush := newWarningBuffer(w.warning)
-	if err := validateThumbnailPayloadWithWarning(ctx, data, media, w.limits.MaxPartBytes, w.maxImagePixels, part, collect); err != nil {
+	if err := validateThumbnailPayloadWithWarning(ctx, data, media, part, collect); err != nil {
 		return "", err
 	}
-	if err := w.canWritePartWithRelLocked(part, source, media, int64(len(data))); err != nil {
+	if err := w.canWritePartWithRelLocked(part, media); err != nil {
 		return "", err
 	}
 	if err := w.writePartLocked(ctx, part, media, data, true); err != nil {
@@ -2791,7 +2714,7 @@ func (w *StreamWriter) SetDocumentStructure(ctx context.Context, docIndex int, s
 			}
 		}
 	}
-	data, err := createdDocumentStructure(structure, w.format, w.limits, ctx)
+	data, err := createdDocumentStructure(structure, w.format, ctx)
 	if err != nil {
 		return err
 	}
@@ -2813,7 +2736,7 @@ func (w *StreamWriter) SetDocumentStructure(ctx context.Context, docIndex int, s
 			return err
 		}
 	}
-	if err := w.canWritePartWithRelLocked(part, source, fixedContentType("documentstructure"), int64(len(data))); err != nil {
+	if err := w.canWritePartWithRelLocked(part, fixedContentType("documentstructure")); err != nil {
 		return err
 	}
 	if err := w.writePartLocked(ctx, part, fixedContentType("documentstructure"), data, true); err != nil {
@@ -2863,13 +2786,9 @@ func (w *StreamWriter) SetStoryFragments(ctx context.Context, docIndex, pageInde
 			storyName:    cloneOptionalString(frag.StoryName),
 			fragmentName: cloneOptionalString(frag.FragmentName),
 		})
-		refs, err := collectStreamStoryNamedRefs(frag.Content, w.limits.MaxXMLDepth)
-		if err != nil {
-			return err
-		}
-		storyInfo.namedRefs = append(storyInfo.namedRefs, refs...)
+		storyInfo.namedRefs = append(storyInfo.namedRefs, collectStreamStoryNamedRefs(frag.Content)...)
 	}
-	data, err := createdStoryFragments(fragments, w.format, w.limits, ctx)
+	data, err := createdStoryFragments(fragments, w.format, ctx)
 	if err != nil {
 		return err
 	}
@@ -2891,7 +2810,7 @@ func (w *StreamWriter) SetStoryFragments(ctx context.Context, docIndex, pageInde
 			return err
 		}
 	}
-	if err := w.canWritePartWithRelLocked(part, source, fixedContentType("storyfragments"), int64(len(data))); err != nil {
+	if err := w.canWritePartWithRelLocked(part, fixedContentType("storyfragments")); err != nil {
 		return err
 	}
 	if err := w.writePartLocked(ctx, part, fixedContentType("storyfragments"), data, true); err != nil {
@@ -2932,7 +2851,7 @@ func (w *StreamWriter) SetSignatureDefinitions(ctx context.Context, docIndex int
 		return "", err
 	}
 	var encoded bytes.Buffer
-	if _, err := EncodeSignatureDefinitions(ctx, &encoded, definitions, &EncodeOptions{Format: w.format, Limits: w.limits}); err != nil {
+	if _, err := EncodeSignatureDefinitions(ctx, &encoded, definitions, &EncodeOptions{Format: w.format}); err != nil {
 		return "", err
 	}
 	batchIDs := make(map[string]bool, len(definitions))
@@ -2944,9 +2863,6 @@ func (w *StreamWriter) SetSignatureDefinitions(ctx context.Context, docIndex int
 		batchIDs[id] = true
 	}
 	data := encoded.Bytes()
-	if int64(len(data)) > min(w.limits.MaxPartBytes, w.limits.MaxMetadataBytes) {
-		return "", fmt.Errorf("%w: signature definitions byte budget", ErrLimit)
-	}
 	media := signatureDefinitionsContentType(w.format)
 	ext := "xml"
 	if w.earlyContentTypes {
@@ -2965,7 +2881,7 @@ func (w *StreamWriter) SetSignatureDefinitions(ctx context.Context, docIndex int
 	if err != nil {
 		return "", err
 	}
-	if err := w.canWritePartWithRelLocked(part, source, media, int64(len(data))); err != nil {
+	if err := w.canWritePartWithRelLocked(part, media); err != nil {
 		return "", err
 	}
 	if err := w.writePartLocked(ctx, part, media, data, true); err != nil {
@@ -3021,21 +2937,17 @@ func (w *StreamWriter) Close(ctx context.Context) error {
 
 // Write 接收流式编码器输出的字节块，无分片Deflate直写、无分片Store/Optimize受控缓冲走CreateRaw、分片模式滞后刷新上一满片消除0字节尾片
 // 入参: p 待写字节切片
-// 返回: int 已接收字节数, error 预算、取消或ZIP写出错误
+// 返回: int 已接收字节数, error 取消或ZIP写出错误
 func (s *streamPieceSink) Write(p []byte) (int, error) {
 	if err := checkContext(s.ctx); err != nil {
 		return 0, err
 	}
-	if int64(len(p)) > s.maxBytes-s.written {
-		return 0, fmt.Errorf("%w: streaming image exceeds byte budget", ErrLimit)
+	if int64(len(p)) > math.MaxInt64-s.written {
+		return 0, fmt.Errorf("%w: streaming image byte size overflow", ErrInvalid)
 	}
 	pieceLimit := s.pieceSize()
 	if pieceLimit == 0 && s.writer.compression == CompressionDeflate {
 		if s.direct == nil {
-			if s.writer.entryCount >= streamMaxPhysicalEntries(s.writer.limits.MaxPartCount) {
-				return 0, fmt.Errorf("%w: stream ZIP entry count", ErrLimit)
-			}
-			s.writer.entryCount++
 			method := zip.Deflate
 			if isPrecompressedMediaEntry(s.part) {
 				method = zip.Store
@@ -3080,9 +2992,9 @@ func (s *streamPieceSink) Write(p []byte) (int, error) {
 	return total, nil
 }
 
-// beginDocumentLocked 在持有互斥锁时分配并开启新固定文档，EarlyContentTypes模式下预检预算并同步推进分片流
+// beginDocumentLocked 在持有互斥锁时分配并开启新固定文档，EarlyContentTypes模式下同步推进分片流
 // 入参: ctx 已规范化取消Context
-// 返回: int 新固定文档序号, error 名称、类型、预算、取消或写出错误
+// 返回: int 新固定文档序号, error 名称、类型、取消或写出错误
 func (w *StreamWriter) beginDocumentLocked(ctx context.Context) (int, error) {
 	if w.currentDoc >= 0 && len(w.documents[w.currentDoc].Pages) == 0 {
 		return 0, fmt.Errorf("%w: stream document %s requires at least one page", ErrInvalid, w.documents[w.currentDoc].Part)
@@ -3091,9 +3003,6 @@ func (w *StreamWriter) beginDocumentLocked(ctx context.Context) (int, error) {
 	part, err := w.newNameLocked(pattern, ctx)
 	if err != nil {
 		return 0, err
-	}
-	if w.registry.count() >= w.limits.MaxPartCount {
-		return 0, fmt.Errorf("%w: stream package part count", ErrLimit)
 	}
 	if w.earlyContentTypes {
 		if err := w.validateEarlyContentTypeLocked(part, fixedContentType("fixeddocument")); err != nil {
@@ -3106,28 +3015,11 @@ func (w *StreamWriter) beginDocumentLocked(ctx context.Context) (int, error) {
 		}
 		refNode := createdNode(ns, "DocumentReference")
 		refNode.Attr = []xml.Attr{{Name: xml.Name{Local: "Source"}, Value: docSrc}}
-		refXML, err := encodeStreamChildXML(ctx, refNode, w.limits.MaxPartBytes)
+		refXML, err := encodeStreamChildXML(ctx, refNode)
 		if err != nil {
 			return 0, err
 		}
 		opening := `<FixedDocument xmlns="` + ns + `">`
-		if err := w.checkAppendStreamBudgetLocked(w.sequence, int64(len(refXML))); err != nil {
-			return 0, err
-		}
-		if int64(len(opening)) > w.limits.MaxPartBytes {
-			return 0, fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-		}
-		extraBytes := int64(len(refXML)) + int64(len(opening)) + w.pendingReadyPageRelClosingBytesLocked()
-		if w.currentDoc >= 0 {
-			prevPart := w.documents[w.currentDoc].Part
-			extraBytes += w.streamClosingBytesLocked(prevPart)
-			if !w.lateDictSources[strings.ToLower(prevPart)] {
-				extraBytes += w.streamClosingBytesLocked(createdRelationshipPart(prevPart))
-			}
-		}
-		if extraBytes > w.limits.MaxPackageBytes-w.partBytes {
-			return 0, fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
-		}
 		if err := w.flushResolvedLateSourcesLocked(ctx); err != nil {
 			return 0, w.failLocked(err)
 		}
@@ -3176,7 +3068,7 @@ func (w *StreamWriter) prepareEmbeddedFontLocked(ctx context.Context, data []byt
 		extractFace = options.ExtractCollectionFace
 	}
 	inputDigest := sha256.Sum256(data)
-	info, faces, err := parseEmbeddedFontInfoWithFaces(ctx, &w.fontInfoCache, inputDigest, true, data, w.limits.MaxPartBytes, collectionIndex, extractFace)
+	info, faces, err := parseEmbeddedFontInfoWithFaces(ctx, &w.fontInfoCache, inputDigest, true, data, collectionIndex, extractFace)
 	if err != nil {
 		return streamPreparedFont{}, err
 	}
@@ -3191,7 +3083,7 @@ func (w *StreamWriter) prepareEmbeddedFontLocked(ctx context.Context, data []byt
 		if collectionIndex < len(faces) {
 			targetFace = faces[collectionIndex]
 		}
-		extracted, faceCFF, extractErr := extractCollectionFaceFromParsed(ctx, targetFace, data, uint32(collectionIndex), w.limits.MaxPartBytes)
+		extracted, faceCFF, extractErr := extractCollectionFaceFromParsed(ctx, targetFace, data, uint32(collectionIndex))
 		if extractErr != nil {
 			return streamPreparedFont{}, extractErr
 		}
@@ -3251,7 +3143,7 @@ func (w *StreamWriter) recordDeferredFontGlyphsLocked(sourcePart string, root *x
 				if err == nil {
 					if fontPart, rErr := resolvePart(sourcePart, uri); rErr == nil {
 						if df := w.deferredFonts[strings.ToLower(fontPart)]; df != nil && !df.flushed {
-							collectDeferredGlyphsFromNode(df, faceIdx, node, w.limits.MaxXMLNodes)
+							collectDeferredGlyphsFromNode(df, faceIdx, node)
 						}
 					}
 				}
@@ -3283,7 +3175,6 @@ func (w *StreamWriter) collectPreparedDeferredGIDs(usages []encodedGlyphUsage) (
 	lastPart := ""
 	lastKey := ""
 	var lastMeta *streamDeferredFontMeta
-	maxNodes := max(1, w.limits.MaxXMLNodes)
 	for _, usage := range usages {
 		var partKey string
 		var meta *streamDeferredFontMeta
@@ -3317,7 +3208,7 @@ func (w *StreamWriter) collectPreparedDeferredGIDs(usages []encodedGlyphUsage) (
 			setGIDBit(&entry.words, 0)
 			out = append(out, entry)
 		}
-		collectDeferredGlyphBitsFromModel(metrics, meta.faceCmaps[usage.faceIndex], usage.text, usage.indices, maxNodes, &out[idx])
+		collectDeferredGlyphBitsFromModel(metrics, meta.faceCmaps[usage.faceIndex], usage.text, usage.indices, &out[idx])
 	}
 	w.deferredMetaMu.RUnlock()
 	return out, unresolved
@@ -3383,7 +3274,7 @@ func (w *StreamWriter) recordDeferredFontGlyphUsagesLocked(usages []encodedGlyph
 	}
 	for _, usage := range usages {
 		if df := w.deferredFonts[strings.ToLower(usage.fontPart)]; df != nil && !df.flushed {
-			collectDeferredGlyphsFromModel(df, usage.faceIndex, usage.text, usage.indices, w.limits.MaxXMLNodes)
+			collectDeferredGlyphsFromModel(df, usage.faceIndex, usage.text, usage.indices)
 		}
 	}
 }
@@ -3431,7 +3322,6 @@ func (w *StreamWriter) flushDeferredFontsLocked(ctx context.Context, releasedOnl
 		if df.subsettable[0] {
 			glyphs := collectDeferredFaceGlyphList(df.usedBits[0], df.usedGlyphs[0])
 			subOpts := &FontSubsetOptions{
-				MaxBytes:         w.limits.MaxPartBytes,
 				AllowMissingCmap: true,
 				CompactGIDs:      false,
 			}
@@ -3592,25 +3482,18 @@ func (w *StreamWriter) copyStreamToSinkLocked(ctx context.Context, sink *streamP
 	}
 }
 
-// prepareStreamImagePartLocked 为流式图像写入预检名称、前置内容类型表、逻辑部件数与剩余字节预算
+// prepareStreamImagePartLocked 为流式图像写入预检名称与前置内容类型表
 // 入参: ctx 已规范化取消Context, pattern 图像路径模板, media 目标媒体类型
-// 返回: string 分配的规范部件URI, int64 允许写出的单部件最大字节数, error 名称、类型或预算错误
-func (w *StreamWriter) prepareStreamImagePartLocked(ctx context.Context, pattern, media string) (string, int64, error) {
+// 返回: string 分配的规范部件URI, error 名称或类型错误
+func (w *StreamWriter) prepareStreamImagePartLocked(ctx context.Context, pattern, media string) (string, error) {
 	part, err := w.newNameLocked(pattern, ctx)
 	if err != nil {
-		return "", 0, err
+		return "", err
 	}
 	if err := w.validateEarlyContentTypeLocked(part, media); err != nil {
-		return "", 0, err
+		return "", err
 	}
-	if w.registry.count() >= w.limits.MaxPartCount {
-		return "", 0, fmt.Errorf("%w: stream package part count", ErrLimit)
-	}
-	maxPart := min(w.limits.MaxPartBytes, w.limits.MaxPackageBytes-w.partBytes)
-	if maxPart <= 0 {
-		return "", 0, fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
-	}
-	return part, maxPart, nil
+	return part, nil
 }
 
 // writeDeduplicatedResourceLocked 在持有互斥锁时按可选SHA-256摘要去重并分配路径写入资源部件
@@ -3670,10 +3553,7 @@ func (w *StreamWriter) addPartLocked(ctx context.Context, canonical, media strin
 	var parsedDictNavs []string
 	isDict := requiredResourceMedia(requiredDictionary, media)
 	if isDict {
-		if int64(len(data)) > w.limits.MaxPartBytes {
-			return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-		}
-		root, err := decodeXMLReader(bytes.NewReader(data), w.limits, ctx, nil)
+		root, err := decodeXMLReader(bytes.NewReader(data), ctx, nil)
 		if err != nil {
 			return err
 		}
@@ -3689,10 +3569,10 @@ func (w *StreamWriter) addPartLocked(ctx context.Context, canonical, media strin
 			return err
 		}
 		parser := &resourceParser{
-			format: w.format, ns: ns, keyNS: ns + "/resourcedictionary-key", limits: w.limits, context: ctx,
+			format: w.format, ns: ns, keyNS: ns + "/resourcedictionary-key", context: ctx,
 			graph: &resourceGraph{PagePart: canonical},
 		}
-		if _, err := parser.dictionary(root, canonical, nil, true, 1); err != nil {
+		if _, err := parser.dictionary(root, canonical, nil, true); err != nil {
 			return err
 		}
 		parsedDictDeps, err = collectStreamNodeDependencies(canonical, root)
@@ -3709,11 +3589,11 @@ func (w *StreamWriter) addPartLocked(ctx context.Context, canonical, media strin
 	}
 	if requiredResourceMedia(requiredFont, media) {
 		if matchStandardContentType(w.format, media, "application/vnd.ms-package.obfuscated-opentype") {
-			if fontErr := validateStreamAddedFontPartObfuscated(ctx, &w.fontInfoCache, canonical, data, w.limits.MaxPartBytes); fontErr != nil {
+			if fontErr := validateStreamAddedFontPartObfuscated(ctx, &w.fontInfoCache, canonical, data); fontErr != nil {
 				return fontErr
 			}
 		} else {
-			if fontErr := validateStreamAddedFontPart(ctx, &w.fontInfoCache, data, w.limits.MaxPartBytes); fontErr != nil {
+			if fontErr := validateStreamAddedFontPart(ctx, &w.fontInfoCache, data); fontErr != nil {
 				return fontErr
 			}
 		}
@@ -3734,13 +3614,10 @@ func (w *StreamWriter) addPartLocked(ctx context.Context, canonical, media strin
 	return nil
 }
 
-// addPageCoreLocked 在持有互斥锁时完成页面部件分配、预算校验、依赖记录与流式写盘，预备编码匹配目标部件时直接复用
+// addPageCoreLocked 在持有互斥锁时完成页面部件分配、依赖记录与流式写盘，预备编码匹配目标部件时直接复用
 // 入参: ctx 已规范化取消Context, value 页面模型快照, prepared 可选预备页面结果
-// 返回: string 写入的固定页面部件URI, error 模型、链接目标、编码、预算、取消或写出错误
+// 返回: string 写入的固定页面部件URI, error 模型、链接目标、编码、取消或写出错误
 func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepared *PreparedPage) (string, error) {
-	if len(w.allPages) >= w.limits.MaxPageCount {
-		return "", fmt.Errorf("%w: stream page count", ErrLimit)
-	}
 	implicitDoc := w.currentDoc < 0
 	var docPart string
 	var docIdx int
@@ -3801,12 +3678,9 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 		deferredGIDs = prepared.deferredGIDs
 		unresolvedUsages = prepared.unresolvedUsages
 	} else {
-		encoded, err := encodePageDirect(ctx, &value, &EncodeOptions{Format: w.format, Limits: w.limits, Compact: w.compact})
+		encoded, err := encodePageDirect(ctx, &value, &EncodeOptions{Format: w.format, Compact: w.compact})
 		if err != nil {
 			return "", err
-		}
-		if int64(len(encoded.data)) > w.limits.MaxPartBytes {
-			return "", fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
 		}
 		data = encoded.data
 		rawLen = len(data)
@@ -3833,21 +3707,11 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 			return "", fmt.Errorf("%w: deferred font %s was already flushed after ReleaseResource", ErrInvalid, dep.part)
 		}
 	}
-	neededParts := 1
-	if implicitDoc {
-		neededParts++
-	}
 	pageRelPart := createdRelationshipPart(part)
 	if len(expandedDeps) != 0 {
 		if err := w.canReserveRelationPartLocked(part); err != nil {
 			return "", err
 		}
-		if !w.registry.has(pageRelPart) {
-			neededParts++
-		}
-	}
-	if w.registry.count()+neededParts > w.limits.MaxPartCount {
-		return "", fmt.Errorf("%w: stream package part count", ErrLimit)
 	}
 	if implicitDoc {
 		probe := w.registry.clone()
@@ -3869,44 +3733,15 @@ func (w *StreamWriter) addPageCoreLocked(ctx context.Context, value Page, prepar
 		if err != nil {
 			return "", err
 		}
-		pageContentXML, err = encodeStreamChildXML(ctx, pageContentNode, w.limits.MaxPartBytes)
+		pageContentXML, err = encodeStreamChildXML(ctx, pageContentNode)
 		if err != nil {
 			return "", err
 		}
-		extraBytes := int64(rawLen) + int64(len(pageContentXML)) + w.pendingReadyPageRelClosingBytesLocked()
 		if implicitDoc {
 			if err := w.validateEarlyContentTypeLocked(docPart, fixedContentType("fixeddocument")); err != nil {
 				return "", err
 			}
-			ns := formatNamespace(w.format)
-			docSrc, err := relativePart(w.sequence, docPart)
-			if err != nil {
-				return "", err
-			}
-			refNode := createdNode(ns, "DocumentReference")
-			refNode.Attr = []xml.Attr{{Name: xml.Name{Local: "Source"}, Value: docSrc}}
-			refXML, err := encodeStreamChildXML(ctx, refNode, w.limits.MaxPartBytes)
-			if err != nil {
-				return "", err
-			}
-			opening := `<FixedDocument xmlns="` + ns + `">`
-			if err := w.checkAppendStreamBudgetLocked(w.sequence, int64(len(refXML))); err != nil {
-				return "", err
-			}
-			if int64(len(opening))+int64(len(pageContentXML))+int64(len(`</FixedDocument>`)) > w.limits.MaxPartBytes {
-				return "", fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-			}
-			extraBytes += int64(len(refXML)) + int64(len(opening))
-		} else {
-			if err := w.checkAppendStreamBudgetLocked(docPart, int64(len(pageContentXML))); err != nil {
-				return "", err
-			}
 		}
-		if extraBytes > w.limits.MaxPackageBytes-w.partBytes {
-			return "", fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
-		}
-	} else if int64(rawLen) > w.limits.MaxPackageBytes-w.partBytes {
-		return "", fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
 	}
 	if implicitDoc {
 		if docIdx, err = w.beginDocumentLocked(ctx); err != nil {
@@ -4065,7 +3900,7 @@ func (w *StreamWriter) writeBoundPrintTicketLocked(ctx context.Context, canonica
 	if err != nil {
 		return "", err
 	}
-	if err := w.canWritePartWithRelLocked(part, canonical, contentType, int64(len(data))); err != nil {
+	if err := w.canWritePartWithRelLocked(part, contentType); err != nil {
 		return "", err
 	}
 	if err := w.writePartLocked(ctx, part, contentType, data, true); err != nil {
@@ -4148,7 +3983,7 @@ func (w *StreamWriter) finalizeLocked(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		docData, err := createdMarkup(docRoot, w.limits, ctx)
+		docData, err := createdMarkup(docRoot, ctx)
 		if err != nil {
 			return err
 		}
@@ -4160,7 +3995,7 @@ func (w *StreamWriter) finalizeLocked(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	seqData, err := createdMarkup(sequence, w.limits, ctx)
+	seqData, err := createdMarkup(sequence, ctx)
 	if err != nil {
 		return err
 	}
@@ -4177,7 +4012,7 @@ func (w *StreamWriter) finalizeLocked(ctx context.Context) error {
 			}
 		}
 		var discardBuf bytes.Buffer
-		if _, err := EncodeDiscardControl(ctx, &discardBuf, hints, &EncodeOptions{Format: w.format, Limits: w.limits, Part: discardPart}); err != nil {
+		if _, err := EncodeDiscardControl(ctx, &discardBuf, hints, &EncodeOptions{Format: w.format, Part: discardPart}); err != nil {
 			return err
 		}
 		if err := w.writePartLocked(ctx, discardPart, fixedContentType("discard-control"), discardBuf.Bytes(), true); err != nil {
@@ -4200,7 +4035,7 @@ func (w *StreamWriter) finalizeLocked(ctx context.Context) error {
 		}
 		source := w.resolveSourceCaseLocked(sourceKey)
 		relPart := createdRelationshipPart(source)
-		relData, err := createdRelationshipMarkup(rels, w.limits, ctx)
+		relData, err := createdRelationshipMarkup(rels, ctx)
 		if err != nil {
 			return err
 		}
@@ -4215,7 +4050,7 @@ func (w *StreamWriter) finalizeLocked(ctx context.Context) error {
 		child.Attr = []xml.Attr{{Name: xml.Name{Local: "PartName"}, Value: part.name}, {Name: xml.Name{Local: "ContentType"}, Value: part.media}}
 		typesRoot.Children = append(typesRoot.Children, child)
 	}
-	typesData, err := createdMarkup(typesRoot, w.limits, ctx)
+	typesData, err := createdMarkup(typesRoot, ctx)
 	if err != nil {
 		return err
 	}
@@ -4411,19 +4246,13 @@ func (w *StreamWriter) lock(ctx context.Context) error {
 
 // writePartStorePreCRCLocked 使用锁外预计算的IEEE CRC32以无压缩Store方式校验并直写整部件至ZIP流
 // 入参: ctx 已规范化取消Context, part 已规范化部件URI, media 内容类型, data 部件字节, crc 预计算CRC32
-// 返回: error 类型、冲突、预算、取消或写出错误
+// 返回: error 类型、冲突、取消或写出错误
 func (w *StreamWriter) writePartStorePreCRCLocked(ctx context.Context, part, media string, data []byte, crc uint32) error {
 	if err := validatePackageMediaForFormat(w.format, media); err != nil {
 		return err
 	}
 	if err := w.validateEarlyContentTypeLocked(part, media); err != nil {
 		return err
-	}
-	if int64(len(data)) > w.limits.MaxPartBytes {
-		return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-	}
-	if int64(len(data)) > w.limits.MaxPackageBytes-w.partBytes {
-		return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
 	}
 	key := strings.ToLower(part)
 	if _, exists := w.parts[key]; exists {
@@ -4433,14 +4262,7 @@ func (w *StreamWriter) writePartStorePreCRCLocked(ctx context.Context, part, med
 		if err := w.registry.available(part); err != nil {
 			return err
 		}
-		if w.registry.count() >= w.limits.MaxPartCount {
-			return fmt.Errorf("%w: stream package part count", ErrLimit)
-		}
 	}
-	if w.entryCount >= streamMaxPhysicalEntries(w.limits.MaxPartCount) {
-		return fmt.Errorf("%w: stream ZIP entry count", ErrLimit)
-	}
-	w.entryCount++
 	header := zip.FileHeader{Name: strings.TrimPrefix(part, "/"), Method: zip.Store, Modified: w.fixedTime}
 	if err := writeZIPStoreRawEntry(ctx, w.archive, header, data, crc, w.copyBuf); err != nil {
 		w.failed = err
@@ -4450,21 +4272,15 @@ func (w *StreamWriter) writePartStorePreCRCLocked(ctx context.Context, part, med
 	return nil
 }
 
-// writePrecompressedPartLocked 校验部件预算与注册状态后直接通过CreateRaw写入已并发预压缩的原始ZIP载荷，零锁内压缩开销
+// writePrecompressedPartLocked 校验部件注册状态后直接通过CreateRaw写入已并发预压缩的原始ZIP载荷，零锁内压缩开销
 // 入参: ctx 取消Context, part 已规范化部件URI, media 内容类型, rawSize 原始未压缩字节数, payload 预压缩ZIP载荷, crc 原始数据CRC32, method ZIP压缩方法
-// 返回: error 类型、冲突、预算、取消或写出错误
+// 返回: error 类型、冲突、取消或写出错误
 func (w *StreamWriter) writePrecompressedPartLocked(ctx context.Context, part, media string, rawSize int, payload []byte, crc uint32, method uint16) error {
 	if err := validatePackageMediaForFormat(w.format, media); err != nil {
 		return err
 	}
 	if err := w.validateEarlyContentTypeLocked(part, media); err != nil {
 		return err
-	}
-	if int64(rawSize) > w.limits.MaxPartBytes {
-		return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-	}
-	if int64(rawSize) > w.limits.MaxPackageBytes-w.partBytes {
-		return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
 	}
 	key := strings.ToLower(part)
 	if _, exists := w.parts[key]; exists {
@@ -4474,17 +4290,10 @@ func (w *StreamWriter) writePrecompressedPartLocked(ctx context.Context, part, m
 		if err := w.registry.available(part); err != nil {
 			return err
 		}
-		if w.registry.count() >= w.limits.MaxPartCount {
-			return fmt.Errorf("%w: stream package part count", ErrLimit)
-		}
 	}
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	if w.entryCount >= streamMaxPhysicalEntries(w.limits.MaxPartCount) {
-		return fmt.Errorf("%w: stream ZIP entry count", ErrLimit)
-	}
-	w.entryCount++
 	header := zip.FileHeader{
 		Name:               strings.TrimPrefix(part, "/"),
 		Method:             method,
@@ -4525,21 +4334,15 @@ func (w *StreamWriter) writePrecompressedPartLocked(ctx context.Context, part, m
 	return nil
 }
 
-// writePartLocked 校验媒体类型、前置类型表、派生路径冲突与字节预算后将单个逻辑部件立即写入ZIP流并登记轻量元数据
+// writePartLocked 校验媒体类型、前置类型表与派生路径冲突后将单个逻辑部件立即写入ZIP流并登记轻量元数据
 // 入参: ctx 取消Context, part 已规范化部件URI, media 内容类型, data 部件字节, allowInterleave 是否允许按InterleaveBytes分片
-// 返回: error 类型、冲突、预算、取消或写出错误
+// 返回: error 类型、冲突、取消或写出错误
 func (w *StreamWriter) writePartLocked(ctx context.Context, part, media string, data []byte, allowInterleave bool) error {
 	if err := validatePackageMediaForFormat(w.format, media); err != nil {
 		return err
 	}
 	if err := w.validateEarlyContentTypeLocked(part, media); err != nil {
 		return err
-	}
-	if int64(len(data)) > w.limits.MaxPartBytes {
-		return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-	}
-	if int64(len(data)) > w.limits.MaxPackageBytes-w.partBytes {
-		return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
 	}
 	key := strings.ToLower(part)
 	if _, exists := w.parts[key]; exists {
@@ -4548,9 +4351,6 @@ func (w *StreamWriter) writePartLocked(ctx context.Context, part, media string, 
 	if !w.registry.hasKey(key) {
 		if err := w.registry.availableKey(key, part); err != nil {
 			return err
-		}
-		if w.registry.count() >= w.limits.MaxPartCount {
-			return fmt.Errorf("%w: stream package part count", ErrLimit)
 		}
 	}
 	if err := w.writeRawEntryLocked(ctx, part, data, allowInterleave); err != nil {
@@ -4563,7 +4363,7 @@ func (w *StreamWriter) writePartLocked(ctx context.Context, part, media string, 
 
 // writePartWithPrefixLocked 将前导字节与主体两段载荷零拷贝校验并立即写入ZIP流，避免混淆大字体整文件拷贝
 // 入参: ctx 取消Context, part 已规范化部件URI, media 内容类型, prefix 前导字节, tail 主体尾部字节, allowInterleave 是否允许按InterleaveBytes分片
-// 返回: error 类型、冲突、预算、取消或写出错误
+// 返回: error 类型、冲突、取消或写出错误
 func (w *StreamWriter) writePartWithPrefixLocked(ctx context.Context, part, media string, prefix, tail []byte, allowInterleave bool) error {
 	if err := validatePackageMediaForFormat(w.format, media); err != nil {
 		return err
@@ -4572,12 +4372,6 @@ func (w *StreamWriter) writePartWithPrefixLocked(ctx context.Context, part, medi
 		return err
 	}
 	totalLen := int64(len(prefix)) + int64(len(tail))
-	if totalLen > w.limits.MaxPartBytes {
-		return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-	}
-	if totalLen > w.limits.MaxPackageBytes-w.partBytes {
-		return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
-	}
 	key := strings.ToLower(part)
 	if _, exists := w.parts[key]; exists {
 		return fmt.Errorf("%w: duplicate stream part %s", ErrInvalid, part)
@@ -4585,9 +4379,6 @@ func (w *StreamWriter) writePartWithPrefixLocked(ctx context.Context, part, medi
 	if !w.registry.hasKey(key) {
 		if err := w.registry.availableKey(key, part); err != nil {
 			return err
-		}
-		if w.registry.count() >= w.limits.MaxPartCount {
-			return fmt.Errorf("%w: stream package part count", ErrLimit)
 		}
 	}
 	if err := w.writeRawEntryWithPrefixLocked(ctx, part, prefix, tail, allowInterleave); err != nil {
@@ -4598,18 +4389,17 @@ func (w *StreamWriter) writePartWithPrefixLocked(ctx context.Context, part, medi
 	return nil
 }
 
-// registerPartMetaLocked 登记已落盘部件的轻量名称与媒体类型并累计解压字节统计
+// registerPartMetaLocked 登记已落盘部件的轻量名称与媒体类型
 // 入参: part 规范化部件URI, media 内容类型, size 逻辑字节长度
 func (w *StreamWriter) registerPartMetaLocked(part, media string, size int64) {
 	w.registerPartMetaKeyLocked(part, strings.ToLower(part), media, size)
 }
 
-// registerPartMetaKeyLocked 使用已转换的小写部件键登记已落盘部件元数据并累计解压字节统计
+// registerPartMetaKeyLocked 使用已转换的小写部件键登记已落盘部件元数据
 // 入参: part 规范化部件URI, key 已小写部件键, media 内容类型, size 逻辑字节长度
-func (w *StreamWriter) registerPartMetaKeyLocked(part, key, media string, size int64) {
+func (w *StreamWriter) registerPartMetaKeyLocked(part, key, media string, _ int64) {
 	w.parts[key] = streamWrittenPart{name: part, media: media}
 	w.registry.registerKey(key)
-	w.partBytes += size
 }
 
 // writeRawEntryWithPrefixLocked 将前缀与主体两段载荷按整部件或OPC分片方式零拷贝写入底层ZIP流
@@ -4660,10 +4450,6 @@ func (w *StreamWriter) writeZIPPayloadPrefixLocked(ctx context.Context, entryNam
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	if w.entryCount >= streamMaxPhysicalEntries(w.limits.MaxPartCount) {
-		return fmt.Errorf("%w: stream ZIP entry count", ErrLimit)
-	}
-	w.entryCount++
 	totalLen := len(prefix) + len(tail)
 	header := zip.FileHeader{Name: entryName, Method: zip.Deflate, Modified: w.fixedTime}
 	precompressed := isPrecompressedMediaEntry(entryName)
@@ -4744,10 +4530,6 @@ func (w *StreamWriter) writeZIPPayloadLocked(ctx context.Context, entryName stri
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	if w.entryCount >= streamMaxPhysicalEntries(w.limits.MaxPartCount) {
-		return fmt.Errorf("%w: stream ZIP entry count", ErrLimit)
-	}
-	w.entryCount++
 	header := zip.FileHeader{Name: entryName, Method: zip.Deflate, Modified: w.fixedTime}
 	precompressed := isPrecompressedMediaEntry(entryName)
 	if w.compression == CompressionDeflate && !precompressed && len(data) <= compressionBufferLimit {
@@ -4898,7 +4680,7 @@ func (w *StreamWriter) initEarlyStreamLocked(ctx context.Context) error {
 		child.Attr = []xml.Attr{{Name: xml.Name{Local: "Extension"}, Value: ext}, {Name: xml.Name{Local: "ContentType"}, Value: w.earlyDefaults[ext]}}
 		typesRoot.Children = append(typesRoot.Children, child)
 	}
-	typesData, err := createdMarkup(typesRoot, w.limits, ctx)
+	typesData, err := createdMarkup(typesRoot, ctx)
 	if err != nil {
 		return err
 	}
@@ -4935,9 +4717,6 @@ func (w *StreamWriter) ensureEarlyDiscardStreamLocked(ctx context.Context) error
 			return err
 		}
 	}
-	if w.registry.count() >= w.limits.MaxPartCount {
-		return fmt.Errorf("%w: stream package part count", ErrLimit)
-	}
 	ns := formatNamespace(w.format)
 	w.discardPart = discardPart
 	w.registry.register(discardPart)
@@ -4962,7 +4741,7 @@ func (w *StreamWriter) appendEarlyDiscardHintsLocked(ctx context.Context, hints 
 	for _, hint := range hints {
 		node := createdNode(ns, "Discard")
 		node.Attr = []xml.Attr{{Name: xml.Name{Local: "SentinelPage"}, Value: hint.SentinelPage}, {Name: xml.Name{Local: "Target"}, Value: hint.Target}}
-		chunk, err := encodeStreamChildXML(ctx, node, w.limits.MaxPartBytes)
+		chunk, err := encodeStreamChildXML(ctx, node)
 		if err != nil {
 			return err
 		}
@@ -5055,81 +4834,14 @@ func (w *StreamWriter) failLocked(err error) error {
 	return err
 }
 
-// checkAppendStreamBudgetLocked 预检向已打开分片流追加指定字节数是否满足单部件与整包字节预算
-// 入参: part 目标分片流部件URI, addBytes 待追加字节数
-// 返回: error 状态或预算超限错误
-func (w *StreamWriter) checkAppendStreamBudgetLocked(part string, addBytes int64) error {
-	if addBytes <= 0 {
-		return nil
-	}
-	stream := w.openStreams[strings.ToLower(part)]
-	if stream == nil || stream.closed {
-		return fmt.Errorf("%w: stream part %s is not open", ErrInvalid, part)
-	}
-	maxPart := w.limits.MaxPartBytes
-	if opcRelationshipName(stream.part) {
-		maxPart = min(maxPart, w.limits.MaxMetadataBytes)
-	}
-	if addBytes > maxPart-stream.bytes {
-		return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-	}
-	if addBytes > w.limits.MaxPackageBytes-w.partBytes {
-		return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
-	}
-	return nil
-}
-
-// streamClosingBytesLocked 返回指定打开分片流闭合尾标签所需的字节长度，未打开或已闭合返回0
-// 入参: part 目标部件URI
-// 返回: int64 闭合尾标签字节数
-func (w *StreamWriter) streamClosingBytesLocked(part string) int64 {
-	stream := w.openStreams[strings.ToLower(part)]
-	if stream == nil || stream.closed {
-		return 0
-	}
-	return int64(len(stream.closing))
-}
-
-// pendingReadyPageRelClosingBytesLocked 统计当前全部可立即闭合页面.fpage.rels尾标签总字节数
-// 返回: int64 待闭合页面关系尾标签总字节数
-func (w *StreamWriter) pendingReadyPageRelClosingBytesLocked() int64 {
-	var total int64
-	for key, pagePart := range w.openPageRels {
-		if !w.lateDictSources[key] {
-			total += w.streamClosingBytesLocked(createdRelationshipPart(pagePart))
-		}
-	}
-	return total
-}
-
-// canWritePartWithRelLocked 写前统一预检新部件及伴生.rels逻辑部件总数、单部件与整包字节预算及前置内容类型表
-// 入参: part 目标新部件URI, relSource 关系源部件URI或/, media 新部件内容类型, size 新部件字节长度
-// 返回: error 类型、预算或部件上限错误
-func (w *StreamWriter) canWritePartWithRelLocked(part, relSource, media string, size int64) error {
+// canWritePartWithRelLocked 写前校验新部件媒体类型及前置内容类型表
+// 入参: part 目标新部件URI, media 新部件内容类型
+// 返回: error 类型错误
+func (w *StreamWriter) canWritePartWithRelLocked(part, media string) error {
 	if err := validatePackageMediaForFormat(w.format, media); err != nil {
 		return err
 	}
-	if err := w.validateEarlyContentTypeLocked(part, media); err != nil {
-		return err
-	}
-	if size > w.limits.MaxPartBytes {
-		return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-	}
-	if size > w.limits.MaxPackageBytes-w.partBytes {
-		return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
-	}
-	needed := 0
-	if !w.registry.has(part) {
-		needed++
-	}
-	relPart := createdRelationshipPart(relSource)
-	if !w.registry.has(relPart) && !strings.EqualFold(relPart, part) {
-		needed++
-	}
-	if w.registry.count()+needed > w.limits.MaxPartCount {
-		return fmt.Errorf("%w: stream package part count", ErrLimit)
-	}
-	return nil
+	return w.validateEarlyContentTypeLocked(part, media)
 }
 
 // trackOpenPageRelLocked 在EarlyContentTypes模式下将已打开的页面.fpage.rels登记至待闭合集合，确保无依赖页后补元数据可及时闭合
@@ -5400,7 +5112,7 @@ func (w *StreamWriter) validateStreamNavigationAndStoriesLocked(ctx context.Cont
 
 // openPieceStreamLocked 在底层ZIP打开OPC分片XML部件并写入[0].piece起始片
 // 入参: ctx 已规范化取消Context, part 规范化部件URI, media 内容类型, opening 起始XML内容, closing 闭合XML尾标签
-// 返回: error 冲突、类型、预算、取消或写出错误
+// 返回: error 冲突、类型、取消或写出错误
 func (w *StreamWriter) openPieceStreamLocked(ctx context.Context, part, media, opening, closing string) error {
 	if err := validatePackageMediaForFormat(w.format, media); err != nil {
 		return err
@@ -5419,35 +5131,21 @@ func (w *StreamWriter) openPieceStreamLocked(ctx context.Context, part, media, o
 		if err := w.registry.available(part); err != nil {
 			return err
 		}
-		if w.registry.count() >= w.limits.MaxPartCount {
-			return fmt.Errorf("%w: stream package part count", ErrLimit)
-		}
 	}
 	raw := []byte(opening)
-	maxPart := w.limits.MaxPartBytes
-	if opcRelationshipName(part) {
-		maxPart = min(maxPart, w.limits.MaxMetadataBytes)
-	}
-	if int64(len(raw)) > maxPart {
-		return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-	}
-	if int64(len(raw)) > w.limits.MaxPackageBytes-w.partBytes {
-		return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
-	}
 	entryName := strings.TrimPrefix(part, "/") + "/[0].piece"
 	if err := w.writeZIPPayloadLocked(ctx, entryName, raw); err != nil {
 		w.failed = err
 		return err
 	}
 	w.registry.register(part)
-	w.partBytes += int64(len(raw))
-	w.openStreams[key] = &streamOpenPart{part: part, media: media, pieceIdx: 1, bytes: int64(len(raw)), closing: closing}
+	w.openStreams[key] = &streamOpenPart{part: part, media: media, pieceIdx: 1, closing: closing}
 	return nil
 }
 
 // appendPieceStreamLocked 向已打开的OPC分片XML部件追加下一序号分片
 // 入参: ctx 已规范化取消Context, part 规范化部件URI, chunk 追加XML片段字节
-// 返回: error 状态、预算、取消或写出错误
+// 返回: error 状态、取消或写出错误
 func (w *StreamWriter) appendPieceStreamLocked(ctx context.Context, part string, chunk []byte) error {
 	if len(chunk) == 0 {
 		return nil
@@ -5456,30 +5154,18 @@ func (w *StreamWriter) appendPieceStreamLocked(ctx context.Context, part string,
 	if stream == nil || stream.closed {
 		return fmt.Errorf("%w: stream part %s is not open", ErrInvalid, part)
 	}
-	maxPart := w.limits.MaxPartBytes
-	if opcRelationshipName(part) {
-		maxPart = min(maxPart, w.limits.MaxMetadataBytes)
-	}
-	if int64(len(chunk)) > maxPart-stream.bytes {
-		return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-	}
-	if int64(len(chunk)) > w.limits.MaxPackageBytes-w.partBytes {
-		return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
-	}
 	entryName := strings.TrimPrefix(stream.part, "/") + "/[" + strconv.Itoa(stream.pieceIdx) + "].piece"
 	if err := w.writeZIPPayloadLocked(ctx, entryName, chunk); err != nil {
 		w.failed = err
 		return err
 	}
 	stream.pieceIdx++
-	stream.bytes += int64(len(chunk))
-	w.partBytes += int64(len(chunk))
 	return nil
 }
 
 // closePieceStreamLocked 向已打开的OPC分片XML部件写出最终.last.piece闭合片并登记逻辑元数据
 // 入参: ctx 已规范化取消Context, part 规范化部件URI
-// 返回: error 预算、取消或写出错误
+// 返回: error 取消或写出错误
 func (w *StreamWriter) closePieceStreamLocked(ctx context.Context, part string) error {
 	key := strings.ToLower(part)
 	stream := w.openStreams[key]
@@ -5487,31 +5173,19 @@ func (w *StreamWriter) closePieceStreamLocked(ctx context.Context, part string) 
 		return nil
 	}
 	raw := []byte(stream.closing)
-	maxPart := w.limits.MaxPartBytes
-	if opcRelationshipName(stream.part) {
-		maxPart = min(maxPart, w.limits.MaxMetadataBytes)
-	}
-	if int64(len(raw)) > maxPart-stream.bytes {
-		return fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-	}
-	if int64(len(raw)) > w.limits.MaxPackageBytes-w.partBytes {
-		return fmt.Errorf("%w: stream package exceeds MaxPackageBytes", ErrLimit)
-	}
 	entryName := strings.TrimPrefix(stream.part, "/") + "/[" + strconv.Itoa(stream.pieceIdx) + "].last.piece"
 	if err := w.writeZIPPayloadLocked(ctx, entryName, raw); err != nil {
 		w.failed = err
 		return err
 	}
 	stream.closed = true
-	stream.bytes += int64(len(raw))
-	w.partBytes += int64(len(raw))
 	w.parts[key] = streamWrittenPart{name: stream.part, media: stream.media}
 	return nil
 }
 
 // flushStreamRelationsLocked 在EarlyContentTypes模式下将指定源新增尚未落盘的关系条目标记作为分片立即写入ZIP流
 // 入参: ctx 已规范化取消Context, source 规范源部件URI或/
-// 返回: error 编码、预算、取消或写出错误
+// 返回: error 编码、取消或写出错误
 func (w *StreamWriter) flushStreamRelationsLocked(ctx context.Context, source string) error {
 	sourceKey := strings.ToLower(source)
 	rels := w.relations[sourceKey]
@@ -5526,7 +5200,7 @@ func (w *StreamWriter) flushStreamRelationsLocked(ctx context.Context, source st
 		if rel.TargetMode != "" {
 			child.Attr = append(child.Attr, xml.Attr{Name: xml.Name{Local: "TargetMode"}, Value: string(rel.TargetMode)})
 		}
-		chunk, err := encodeStreamChildXML(ctx, child, w.limits.MaxMetadataBytes)
+		chunk, err := encodeStreamChildXML(ctx, child)
 		if err != nil {
 			return err
 		}
@@ -5545,9 +5219,9 @@ func (w *StreamWriter) flushStreamRelationsLocked(ctx context.Context, source st
 	return nil
 }
 
-// canReserveRelationPartLocked 预检源部件对应伴生.rels路径是否尚未闭合、无OPC M1.11派生冲突且满足部件数量上限
+// canReserveRelationPartLocked 预检源部件对应伴生.rels路径是否尚未闭合且无OPC M1.11派生冲突
 // 入参: source 源部件URI或/
-// 返回: error 已闭合、派生路径冲突或部件上限错误
+// 返回: error 已闭合或派生路径冲突错误
 func (w *StreamWriter) canReserveRelationPartLocked(source string) error {
 	relPart := createdRelationshipPart(source)
 	if stream := w.openStreams[strings.ToLower(relPart)]; stream != nil && stream.closed {
@@ -5556,13 +5230,7 @@ func (w *StreamWriter) canReserveRelationPartLocked(source string) error {
 	if w.registry.has(relPart) {
 		return nil
 	}
-	if err := w.registry.available(relPart); err != nil {
-		return err
-	}
-	if w.registry.count() >= w.limits.MaxPartCount {
-		return fmt.Errorf("%w: stream package part count", ErrLimit)
-	}
-	return nil
+	return w.registry.available(relPart)
 }
 
 // reserveRelationPartLocked 首次为源部件建立关系时强制校验无OPC M1.11派生冲突并登记伴生.rels路径
@@ -5698,7 +5366,7 @@ func (w *StreamWriter) newFontPartLocked() (string, error) {
 
 // newNameLocked 按含%d占位符的路径模板顺序分配不冲突的规范部件URI
 // 入参: pattern 含唯一%d占位的路径模板, ctx 取消Context
-// 返回: string 规范化可用部件URI, error 模板、冲突、预算或取消错误
+// 返回: string 规范化可用部件URI, error 模板、冲突或取消错误
 func (w *StreamWriter) newNameLocked(pattern string, ctx context.Context) (string, error) {
 	prefix, suffix, err := packageNamePattern(pattern, ctx)
 	if err != nil {
@@ -5706,14 +5374,11 @@ func (w *StreamWriter) newNameLocked(pattern string, ctx context.Context) (strin
 	}
 	index := w.allocated[pattern]
 	if index < 0 || index == math.MaxInt {
-		return "", fmt.Errorf("%w: stream part index exhausted", ErrLimit)
+		return "", fmt.Errorf("%w: stream part index exhausted", ErrInvalid)
 	}
-	for range w.limits.MaxPartCount {
+	for index < math.MaxInt {
 		if err := checkContext(ctx); err != nil {
 			return "", err
-		}
-		if index == math.MaxInt {
-			break
 		}
 		index++
 		part := prefix + strconv.Itoa(index) + suffix
@@ -5721,7 +5386,7 @@ func (w *StreamWriter) newNameLocked(pattern string, ctx context.Context) (strin
 			return part, nil
 		}
 	}
-	return "", fmt.Errorf("%w: stream part name search exhausted", ErrLimit)
+	return "", fmt.Errorf("%w: stream part name search exhausted", ErrInvalid)
 }
 
 // commitNameLocked 提交最近一次模板分配的编号以加速后续分配

@@ -53,17 +53,6 @@ const (
 	FontEmbeddingEditable
 )
 
-// fontGlyphClusterMax 限制单次字形簇解算允许展开的最大字形数量
-const fontGlyphClusterMax = 1 << 20
-
-// cffMaxDictEntries 等常量限制CFF字体字典条目数与浮点操作数编码长度上限
-const (
-	// cffMaxDictEntries 限制单个CFF字典允许的最大条目数
-	cffMaxDictEntries = 1 << 16
-	// cffMaxRealBytes 限制单个CFF浮点操作数编码的最大字节数
-	cffMaxRealBytes = 4096
-)
-
 // cffStandardEncoding 保存CFF标准编码的字符码到SID映射表
 var cffStandardEncoding = [256]uint16{
 	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -164,7 +153,7 @@ type fontCacheKey struct {
 	index uint32
 }
 
-// fontCache 保存单次处理的字体数据、字体面预算与可选跨页共享阅读器字体缓存引用
+// fontCache 保存单次处理的字体数据与可选跨页共享阅读器字体缓存引用
 type fontCache struct {
 	pkg       *packageReader
 	reader    *Reader
@@ -172,8 +161,6 @@ type fontCache struct {
 	locked    bool
 	data      map[string][]byte
 	faces     map[fontCacheKey]*fontSource
-	remaining int64
-	maxFaces  int
 	created   map[fontCacheKey]bool
 	checksums map[string]fontChecksums
 }
@@ -329,7 +316,6 @@ type fontUsageCollector struct {
 	fonts    fontCache
 	usage    map[fontCacheKey]map[uint16]bool
 	implicit map[fontCacheKey]map[rune]uint16
-	work     int
 	context  context.Context
 }
 
@@ -393,17 +379,15 @@ type cffCharset struct {
 	cid     bool
 }
 
-// type2Context 保存当前字体字典的只读子程序、宽度参数及执行与几何构建预算
+// type2Context 保存当前字体字典的只读子程序、宽度参数与取消Context
 type type2Context struct {
-	globalSubr    [][]byte
-	localSubr     [][]byte
-	defaultWidth  float64
-	nominalWidth  float64
-	randomSeed    int32
-	maxOperations int
-	context       context.Context
-	work          *int
-	geometryStep  func(int) error
+	globalSubr   [][]byte
+	localSubr    [][]byte
+	defaultWidth float64
+	nominalWidth float64
+	randomSeed   int32
+	context      context.Context
+	geometryStep func(int) error
 }
 
 // type2Glyph 保存未应用FontMatrix且y向上的非零填充轮廓及字形宽度
@@ -438,13 +422,17 @@ type cffType2Callbacks struct {
 	onEndChar  func(args []float64) error
 }
 
-// cffType2Engine 封装Type2字形程序的共享字节码解码、操作数栈、暂存区、提示与子程序调度内核
+// cffType2Engine 封装Type2字形程序的共享字节码解码、动态操作数栈、暂存区、提示与防循环子程序调度内核
 type cffType2Engine struct {
 	globalSubr    [][]byte
 	localSubr     [][]byte
-	stack         [48]float64
-	meta          [48]cffType2OperandMeta
+	stackBuf      [48]float64
+	metaBuf       [48]cffType2OperandMeta
+	stack         []float64
+	meta          []cffType2OperandMeta
 	n             int
+	callStackBuf  [16]uint64
+	callStack     []uint64
 	transient     [32]float64
 	transientMeta [32]cffType2OperandMeta
 	initialized   uint32
@@ -459,11 +447,10 @@ type cffType2Engine struct {
 
 // type2Interpreter 保存一个字形跨子程序共享的轮廓构建状态并复用共享Type2内核
 type type2Interpreter struct {
-	context   type2Context
-	glyph     type2Glyph
-	point     Point
-	remaining int
-	engine    cffType2Engine
+	context type2Context
+	glyph   type2Glyph
+	point   Point
+	engine  cffType2Engine
 }
 
 // ExtractFontFace 从单面SFNT或TTC/OTC字体集合中无损提取指定索引的独立单面TTF/OTF字节
@@ -481,7 +468,7 @@ func ExtractFontFace(data []byte, collectionIndex uint32) ([]byte, error) {
 	}
 	tags := slices.Sorted(maps.Keys(face.tables))
 	tags = slices.DeleteFunc(tags, func(tag string) bool { return tag == "DSIG" })
-	return assembleSFNT(nil, face, tags, nil, 0, 12)
+	return assembleSFNT(nil, face, tags, nil, 12)
 }
 
 // ParseFontURI 分离包内字体URI与TrueType Collection的零基字体索引，拒绝外部地址、查询与空片段
@@ -627,7 +614,7 @@ func DeobfuscateFont(fontURI string, data []byte) ([]byte, error) {
 // ResolveGlyphClusters 严格按ECMA-388 5.1解析Glyphs的ClusterMap、已去转义文本与Indices并输出结构化字形簇
 // 视Glyphs.Text为已按ECMA-388 [M5.7]完成前导{}去转义的逻辑Unicode文本，正确处理UTF-16代理对，各字形Origin为相对Glyphs.Origin的局部偏移
 // 入参: ctx 取消Context，nil采用Background, glyphs 待解算字形元素, font 关联字体资源
-// 返回: []ResolvedGlyphCluster 按逻辑顺序排列的结构化字形簇, error 参数、字体、度量、结构、资源或取消错误
+// 返回: []ResolvedGlyphCluster 按逻辑顺序排列的结构化字形簇, error 参数、字体、度量、结构或取消错误
 func ResolveGlyphClusters(ctx context.Context, glyphs *Glyphs, font *FontResource) ([]ResolvedGlyphCluster, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -644,28 +631,27 @@ func ResolveGlyphClusters(ctx context.Context, glyphs *Glyphs, font *FontResourc
 	if run.rtl {
 		direction = -1
 	}
-	buildItem := func(p positionedGlyph) ResolvedGlyphItem {
-		return ResolvedGlyphItem{
-			GlyphID:        p.gid,
-			Origin:         Point{X: p.origin.X - glyphs.Origin.X, Y: p.origin.Y - glyphs.Origin.Y},
-			DeltaX:         direction * p.advance,
-			DeltaY:         0,
-			Advance:        p.advance,
-			VerticalOrigin: p.verticalOrigin,
-			Transform:      p.matrix,
-			IsRTL:          run.rtl,
-			IsSideways:     run.sideways,
-		}
+	totalGlyphs := len(run.glyphs)
+	explicitGlyphs := 0
+	for _, cluster := range glyphs.Indices {
+		explicitGlyphs += len(cluster.Glyphs)
 	}
-	var clusters []ResolvedGlyphCluster
+	totalClusters := len(glyphs.Indices) + max(0, totalGlyphs-explicitGlyphs)
+	clusters := make([]ResolvedGlyphCluster, 0, totalClusters)
+	allIDs := make([]uint16, totalGlyphs)
+	allItems := make([]ResolvedGlyphItem, totalGlyphs)
+	hasCancel := ctx.Done() != nil
+	originX, originY := glyphs.Origin.X, glyphs.Origin.Y
 	text := glyphs.Text
 	runePos, utf8Pos, glyphPos := 0, 0, 0
 	for _, cluster := range glyphs.Indices {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		runeStart, utf8Start := runePos, utf8Pos
-		if glyphs.Text != "" {
+		if text != "" {
 			for remaining := cluster.CodeUnitCount; remaining > 0; {
 				r, size := utf8.DecodeRuneInString(text[utf8Pos:])
 				width := 1
@@ -680,16 +666,26 @@ func ResolveGlyphClusters(ctx context.Context, glyphs *Glyphs, font *FontResourc
 		glyphStart := glyphPos
 		glyphCount := len(cluster.Glyphs)
 		glyphPos += glyphCount
-		ids := make([]uint16, glyphCount)
-		items := make([]ResolvedGlyphItem, glyphCount)
+		ids := allIDs[glyphStart : glyphStart+glyphCount : glyphStart+glyphCount]
+		items := allItems[glyphStart : glyphStart+glyphCount : glyphStart+glyphCount]
 		deltaX := 0.0
 		for i := range glyphCount {
-			item := buildItem(run.glyphs[glyphStart+i])
+			p := run.glyphs[glyphStart+i]
+			item := ResolvedGlyphItem{
+				GlyphID:        p.gid,
+				Origin:         Point{X: p.origin.X - originX, Y: p.origin.Y - originY},
+				DeltaX:         direction * p.advance,
+				Advance:        p.advance,
+				VerticalOrigin: p.verticalOrigin,
+				Transform:      p.matrix,
+				IsRTL:          run.rtl,
+				IsSideways:     run.sideways,
+			}
 			ids[i] = item.GlyphID
 			items[i] = item
 			deltaX += item.DeltaX
 		}
-		entry := ResolvedGlyphCluster{
+		clusters = append(clusters, ResolvedGlyphCluster{
 			RuneStart:      runeStart,
 			RuneCount:      runePos - runeStart,
 			UTF8Start:      utf8Start,
@@ -704,15 +700,28 @@ func ResolveGlyphClusters(ctx context.Context, glyphs *Glyphs, font *FontResourc
 			DeltaX:         deltaX,
 			IsRTL:          run.rtl,
 			IsSideways:     run.sideways,
-		}
-		clusters = append(clusters, entry)
+		})
 	}
 	for utf8Pos < len(text) {
-		if err := checkContext(ctx); err != nil {
-			return nil, err
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		_, size := utf8.DecodeRuneInString(text[utf8Pos:])
-		item := buildItem(run.glyphs[glyphPos])
+		p := run.glyphs[glyphPos]
+		item := ResolvedGlyphItem{
+			GlyphID:        p.gid,
+			Origin:         Point{X: p.origin.X - originX, Y: p.origin.Y - originY},
+			DeltaX:         direction * p.advance,
+			Advance:        p.advance,
+			VerticalOrigin: p.verticalOrigin,
+			Transform:      p.matrix,
+			IsRTL:          run.rtl,
+			IsSideways:     run.sideways,
+		}
+		allIDs[glyphPos] = item.GlyphID
+		allItems[glyphPos] = item
 		clusters = append(clusters, ResolvedGlyphCluster{
 			RuneStart:      runePos,
 			RuneCount:      1,
@@ -721,8 +730,8 @@ func ResolveGlyphClusters(ctx context.Context, glyphs *Glyphs, font *FontResourc
 			Text:           text[utf8Pos : utf8Pos+size],
 			GlyphStart:     glyphPos,
 			GlyphCount:     1,
-			GlyphIDs:       []uint16{item.GlyphID},
-			Glyphs:         []ResolvedGlyphItem{item},
+			GlyphIDs:       allIDs[glyphPos : glyphPos+1 : glyphPos+1],
+			Glyphs:         allItems[glyphPos : glyphPos+1 : glyphPos+1],
 			Origin:         item.Origin,
 			DeltaX:         item.DeltaX,
 			VerticalOrigin: item.VerticalOrigin,
@@ -1003,15 +1012,15 @@ func buildFontResource(part string, collectionIndex uint32, hasCollectionIndex, 
 }
 
 // assembleSFNT 按已筛选并排序的表标识列表装配独立单面SFNT二进制，四字节零填充对齐并重算表校验和与head整文件校验和调整值
-// 入参: ctx 可选取消Context, face 原字体面, tags 按ASCII升序排列的目标表标识, replacements 可选替换或新增表数据, maxBytes 可选输出字节上限，非正数时不额外限制, minHeadLen head表最小允许长度
-// 返回: []byte 独立单面SFNT字节, error 表缺失、截断、预算或取消错误
-func assembleSFNT(ctx context.Context, face *fontFace, tags []string, replacements map[string][]byte, maxBytes int64, minHeadLen int) ([]byte, error) {
+// 入参: ctx 可选取消Context, face 原字体面, tags 按ASCII升序排列的目标表标识, replacements 可选替换或新增表数据, minHeadLen head表最小允许长度
+// 返回: []byte 独立单面SFNT字节, error 表缺失、截断、溢出或取消错误
+func assembleSFNT(ctx context.Context, face *fontFace, tags []string, replacements map[string][]byte, minHeadLen int) ([]byte, error) {
 	count := len(tags)
 	if count == 0 {
 		return nil, fmt.Errorf("%w: empty font table directory", ErrInvalid)
 	}
 	if count > 4095 {
-		return nil, fmt.Errorf("%w: font table directory range", ErrLimit)
+		return nil, fmt.Errorf("%w: font table directory range", ErrInvalid)
 	}
 	total := uint64(12 + count*16)
 	hasHead := false
@@ -1028,9 +1037,13 @@ func assembleSFNT(ctx context.Context, face *fontFace, tags []string, replacemen
 			}
 			hasHead = true
 		}
-		total += (length + 3) &^ uint64(3)
-		if maxBytes > 0 && total > uint64(maxBytes) || total > uint64(int(^uint(0)>>1)) || total > uint64(^uint32(0)) {
-			return nil, fmt.Errorf("%w: font output size budget", ErrLimit)
+		padded := (length + 3) &^ uint64(3)
+		if padded > ^uint64(0)-total {
+			return nil, fmt.Errorf("%w: font output size overflow", ErrInvalid)
+		}
+		total += padded
+		if total > uint64(int(^uint(0)>>1)) || total > uint64(^uint32(0)) {
+			return nil, fmt.Errorf("%w: font output size overflow", ErrInvalid)
 		}
 	}
 	if !hasHead {
@@ -1767,11 +1780,11 @@ func fontMetricAt(data []byte, count, gid uint16) (uint16, int16) {
 	return binary.BigEndian.Uint16(data[4*(n-1):]), int16(binary.BigEndian.Uint16(data[4*n+2*(i-n):]))
 }
 
-// resolveGlyphRunWithStep 在每个字形定位前检查调用方预算或取消信号，不改变既有字形顺序与度量
-// 入参: glyphs 字形元素, metrics 字体度量, lookup Unicode查询, yMax 字形顶部查询, maxGlyphs 字形上限, step 单步检查，nil不附加检查
-// 返回: *glyphRun 完整定位结果, error 结构、回调、资源或取消错误
-func resolveGlyphRunWithStep(glyphs *Glyphs, metrics *fontMetrics, lookup func(rune) (uint16, error), yMax func(uint16) (float64, error), maxGlyphs int, step func() error) (*glyphRun, error) {
-	count, err := glyphRunCount(glyphs, maxGlyphs)
+// resolveGlyphRunWithStep 在每个字形定位前检查调用方取消信号，不改变既有字形顺序与度量
+// 入参: glyphs 字形元素, metrics 字体度量, lookup Unicode查询, yMax 字形顶部查询, step 单步检查，nil不附加检查
+// 返回: *glyphRun 完整定位结果, error 结构、回调或取消错误
+func resolveGlyphRunWithStep(glyphs *Glyphs, metrics *fontMetrics, lookup func(rune) (uint16, error), yMax func(uint16) (float64, error), step func() error) (*glyphRun, error) {
+	count, err := glyphRunCount(glyphs)
 	if err != nil {
 		return nil, err
 	}
@@ -1964,41 +1977,33 @@ func glyphRunIndex(entry GlyphIndex, character rune, glyphs uint16, lookup func(
 }
 
 // glyphRunCountFast 在可信已校验内部Glyphs上直接复用缓存计数，否则执行完整glyphRunCount校验
-// 入参: glyphs 字形元素, limit 最大输出字形数, trusted 是否为内部独占未暴露修改的页面元素
-// 返回: int 输出字形数量, error 结构、代理对或资源错误
-func glyphRunCountFast(glyphs *Glyphs, limit int, trusted bool) (int, error) {
+// 入参: glyphs 字形元素, trusted 是否为内部独占未暴露修改的页面元素
+// 返回: int 输出字形数量, error 结构或代理对错误
+func glyphRunCountFast(glyphs *Glyphs, trusted bool) (int, error) {
 	if trusted && glyphs != nil && glyphs.validated && glyphs.glyphCount > 0 {
-		if limit <= 0 {
-			return 0, fmt.Errorf("%w: glyph run limit must be positive", ErrLimit)
-		}
-		if glyphs.glyphCount > limit {
-			return 0, fmt.Errorf("%w: glyph run exceeds %d glyphs", ErrLimit, limit)
-		}
 		return glyphs.glyphCount, nil
 	}
-	return glyphRunCount(glyphs, limit)
+	return glyphRunCount(glyphs)
 }
 
 // glyphRunCount 校验已解码文本及簇结构，在任何字体回调与输出分配之前确定字形数量
-// 入参: glyphs 字形元素, limit 最大输出字形数
-// 返回: int 输出字形数量, error 结构、代理对或资源错误
-func glyphRunCount(glyphs *Glyphs, limit int) (int, error) {
-	if limit <= 0 {
-		return 0, fmt.Errorf("%w: glyph run limit must be positive", ErrLimit)
-	}
+// 入参: glyphs 字形元素
+// 返回: int 输出字形数量, error 结构、代理对或整型溢出错误
+func glyphRunCount(glyphs *Glyphs) (int, error) {
 	if glyphs == nil || !finite3(glyphs.FontRenderingEmSize, glyphs.Origin.X, glyphs.Origin.Y) || glyphs.FontRenderingEmSize < 0 || glyphs.BidiLevel < 0 || glyphs.BidiLevel > 61 || glyphs.IsSideways && glyphs.BidiLevel&1 != 0 {
 		return 0, fmt.Errorf("%w: invalid glyph run parameters", ErrInvalid)
 	}
 	if !utf8.ValidString(glyphs.Text) {
 		return 0, fmt.Errorf("%w: glyph text is not UTF-8", ErrInvalid)
 	}
+	const maxInt = int(^uint(0) >> 1)
 	remaining, count := glyphs.Text, 0
 	for _, cluster := range glyphs.Indices {
 		if cluster.CodeUnitCount <= 0 || len(cluster.Glyphs) == 0 || !cluster.HasMapping && (cluster.CodeUnitCount != 1 || len(cluster.Glyphs) != 1 || cluster.HasGlyphCount) || !cluster.HasGlyphCount && len(cluster.Glyphs) != 1 {
 			return 0, fmt.Errorf("%w: invalid glyph cluster structure", ErrInvalid)
 		}
-		if len(cluster.Glyphs) > limit-count {
-			return 0, fmt.Errorf("%w: glyph run exceeds %d glyphs", ErrLimit, limit)
+		if len(cluster.Glyphs) > maxInt-count {
+			return 0, fmt.Errorf("%w: glyph run count overflow", ErrInvalid)
 		}
 		count += len(cluster.Glyphs)
 		for _, entry := range cluster.Glyphs {
@@ -2034,8 +2039,8 @@ func glyphRunCount(glyphs *Glyphs, limit int) (int, error) {
 		if r > 0xffff {
 			return 0, fmt.Errorf("%w: supplementary character lacks an explicit cluster", ErrInvalid)
 		}
-		if count == limit {
-			return 0, fmt.Errorf("%w: glyph run exceeds %d glyphs", ErrLimit, limit)
+		if count == maxInt {
+			return 0, fmt.Errorf("%w: glyph run count overflow", ErrInvalid)
 		}
 		count++
 	}
@@ -2046,29 +2051,17 @@ func glyphRunCount(glyphs *Glyphs, limit int) (int, error) {
 }
 
 // collectFontUsage 单遍扫描固定布局及资源字典中的字体与字形使用，按需同步收集隐式cmap查表码点映射
-// 入参: ctx 已规范化取消Context, r 只读阅读器, options 累计资源上限，nil采用阅读器上限, collectImplicit 是否收集隐式码点映射
-// 返回: []FontUsage 按部件名和字体面索引排列的使用结果, map[string]map[uint32]map[rune]uint16 可选小写部件键到各面隐式码点映射, error 标记、字体、资源或取消错误
-func collectFontUsage(ctx context.Context, r *Reader, options *OptimizationOptions, collectImplicit bool) ([]FontUsage, map[string]map[uint32]map[rune]uint16, error) {
+// 入参: ctx 已规范化取消Context, r 只读阅读器, collectImplicit 是否收集隐式码点映射
+// 返回: []FontUsage 按部件名和字体面索引排列的使用结果, map[string]map[uint32]map[rune]uint16 可选小写部件键到各面隐式码点映射, error 标记、字体或取消错误
+func collectFontUsage(ctx context.Context, r *Reader, collectImplicit bool) ([]FontUsage, map[string]map[uint32]map[rune]uint16, error) {
 	if err := r.readLock(); err != nil {
 		return nil, nil, err
 	}
 	defer r.mu.RUnlock()
-	configuration := OptimizationOptions{MaxBytes: r.limits.MaxPackageBytes, MaxWork: r.limits.MaxXMLNodes}
-	if options != nil {
-		if options.MaxBytes != 0 {
-			configuration.MaxBytes = options.MaxBytes
-		}
-		if options.MaxWork != 0 {
-			configuration.MaxWork = options.MaxWork
-		}
-	}
-	if configuration.MaxBytes < 1 || configuration.MaxWork < 1 {
-		return nil, nil, fmt.Errorf("%w: font usage limits", ErrInvalid)
-	}
 	collect, flush := newWarningBuffer(r.pkg.warning)
 	pkg := *r.pkg
 	pkg.warning = collect
-	c := fontUsageCollector{reader: r, fonts: fontCache{pkg: &pkg, reader: r, ctx: ctx, locked: true, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: configuration.MaxBytes, maxFaces: r.limits.MaxPartCount}, usage: make(map[fontCacheKey]map[uint16]bool), work: configuration.MaxWork, context: ctx}
+	c := fontUsageCollector{reader: r, fonts: fontCache{pkg: &pkg, reader: r, ctx: ctx, locked: true, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource)}, usage: make(map[fontCacheKey]map[uint16]bool), context: ctx}
 	if collectImplicit {
 		c.implicit = make(map[fontCacheKey]map[rune]uint16)
 	}
@@ -2077,7 +2070,7 @@ func collectFontUsage(ctx context.Context, r *Reader, options *OptimizationOptio
 		return nil, nil, err
 	}
 	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
-		if err := c.charge(1); err != nil {
+		if err := checkContext(c.context); err != nil {
 			return nil, nil, err
 		}
 		part := r.pkg.parts[key].name
@@ -2102,16 +2095,14 @@ func collectFontUsage(ctx context.Context, r *Reader, options *OptimizationOptio
 		if !markup {
 			continue
 		}
-		limit := min(signaturePartByteLimit(part, opcMediaTypeBase(media), r.limits), c.fonts.remaining)
-		data, err := r.pkg.readItemsContext(ctx, key, limit)
+		data, holder, err := r.pkg.readItemsViewContext(ctx, key)
 		if err != nil {
 			return nil, nil, err
 		}
-		c.fonts.remaining -= int64(len(data))
 		checker := fontUsageMCEChecker{tracker: newResourceMarkupScopeTracker(r.format, r.format == FormatOpenXPS, ctx).withRelaxStructure(r.warning != nil)}
-		_, err = decodeXMLVisit(data, r.limits, func(token xml.Token, node *xmlElement) error {
+		_, err = decodeXMLVisit(data, func(token xml.Token, node *xmlElement) error {
 			if _, start := token.(xml.StartElement); start {
-				if err := c.charge(1); err != nil {
+				if err := checkContext(c.context); err != nil {
 					return err
 				}
 			}
@@ -2127,6 +2118,7 @@ func collectFontUsage(ctx context.Context, r *Reader, options *OptimizationOptio
 			}
 			return c.element(part, node)
 		})
+		releasePackageZIPReadBuf(holder)
 		if err != nil {
 			return nil, nil, &PartError{Part: part, Err: err}
 		}
@@ -2232,13 +2224,11 @@ func parseCFFSet(data []byte) (*cffSet, error) {
 		return nil, fmt.Errorf("%w: CFF Name and Top DICT counts must match and be nonzero", ErrInvalid)
 	}
 	set.top = make([]cffDict, len(top))
-	remaining := cffMaxDictEntries
 	for i, dict := range top {
-		set.top[i], err = parseCFFDictLimit(dict, remaining)
+		set.top[i], err = parseCFFDict(dict)
 		if err != nil {
 			return nil, fmt.Errorf("CFF Top DICT %d: %w", i, err)
 		}
-		remaining -= len(set.top[i])
 	}
 	return set, nil
 }
@@ -2254,7 +2244,7 @@ func parseCFFIndex(data []byte, offset uint32) ([][]byte, uint32, error) {
 	count := uint64(binary.BigEndian.Uint16(data[start:]))
 	if count == 0 {
 		if start+2 > math.MaxUint32 {
-			return nil, 0, fmt.Errorf("%w: CFF INDEX exceeds offset range", ErrLimit)
+			return nil, 0, fmt.Errorf("%w: CFF INDEX exceeds offset range", ErrInvalid)
 		}
 		return nil, uint32(start + 2), nil
 	}
@@ -2273,7 +2263,7 @@ func parseCFFIndex(data []byte, offset uint32) ([][]byte, uint32, error) {
 	}
 	end := base + last - 1
 	if end > math.MaxUint32 {
-		return nil, 0, fmt.Errorf("%w: CFF INDEX exceeds offset range", ErrLimit)
+		return nil, 0, fmt.Errorf("%w: CFF INDEX exceeds offset range", ErrInvalid)
 	}
 	objects := make([][]byte, int(count))
 	previous := first
@@ -2302,23 +2292,13 @@ func cffOffset(data []byte) uint32 {
 
 // parseCFFDict 解析CFF1字典的操作符与数值，保留条目顺序及数值编码类型
 // 入参: data 字典字节
-// 返回: cffDict 字典条目, error 非法编码、截断或操作数过多错误
+// 返回: cffDict 字典条目, error 非法编码或截断错误
 func parseCFFDict(data []byte) (cffDict, error) {
-	return parseCFFDictLimit(data, cffMaxDictEntries)
-}
-
-// parseCFFDictLimit 在共享条目预算内解析字典，限制字体集的累计内存占用
-// 入参: data 字典字节, limit 剩余条目数
-// 返回: cffDict 字典条目, error 编码错误或资源上限错误
-func parseCFFDictLimit(data []byte, limit int) (cffDict, error) {
 	var dict cffDict
 	var stack []cffOperand
 	for position := 0; position < len(data); {
 		b := data[position]
 		if b <= 21 {
-			if len(dict) >= limit {
-				return nil, fmt.Errorf("%w: CFF DICT entry count", ErrLimit)
-			}
 			operator := uint16(b)
 			position++
 			if b == 12 {
@@ -2335,9 +2315,6 @@ func parseCFFDictLimit(data []byte, limit int) (cffDict, error) {
 		operand, next, err := cffNumber(data, position)
 		if err != nil {
 			return nil, err
-		}
-		if len(stack) == 48 {
-			return nil, fmt.Errorf("%w: CFF DICT operand stack exceeds 48", ErrInvalid)
 		}
 		stack = append(stack, operand)
 		position = next
@@ -2395,11 +2372,7 @@ func cffNumber(data []byte, position int) (cffOperand, int, error) {
 // 返回: float64 有限实数, int 数值结束位置, error 非法词法或截断错误
 func cffReal(data []byte, position int) (float64, int, error) {
 	var text []byte
-	start := position
 	for position < len(data) {
-		if position-start >= cffMaxRealBytes {
-			return 0, 0, fmt.Errorf("%w: CFF DICT real length", ErrLimit)
-		}
 		b := data[position]
 		position++
 		for i, nibble := range [2]byte{b >> 4, b & 15} {
@@ -2729,23 +2702,16 @@ func cffType2SubrBias(count int) int {
 
 // parseType2 执行CFF1的Type2字形程序并生成设计单位轮廓，不执行hint网格调整或FontMatrix变换
 // 入参: data 字形charstring, context 当前字体字典Type2执行Context
-// 返回: *type2Glyph 完整轮廓及待外部解析的seac, error 数据、能力或执行限制错误
+// 返回: *type2Glyph 完整轮廓及待外部解析的seac, error 数据、能力或执行错误
 func parseType2(data []byte, context type2Context) (*type2Glyph, error) {
-	if context.maxOperations < 0 || !finite2(context.defaultWidth, context.nominalWidth) {
+	if !finite2(context.defaultWidth, context.nominalWidth) {
 		return nil, fmt.Errorf("%w: invalid Type2 context", ErrInvalid)
-	}
-	if len(context.globalSubr) > 65536 || len(context.localSubr) > 65536 {
-		return nil, fmt.Errorf("%w: Type2 subroutine count", ErrLimit)
-	}
-	budget := context.maxOperations
-	if budget == 0 {
-		budget = 1 << 20
 	}
 	seed := uint32(0x6d2b79f5)
 	if context.randomSeed != 0 {
 		seed = uint32(context.randomSeed)
 	}
-	p := &type2Interpreter{context: context, remaining: budget}
+	p := &type2Interpreter{context: context}
 	p.glyph.width = context.defaultWidth
 	p.glyph.geometry.FillRule = GeometryNonZero
 	p.engine = cffType2Engine{
@@ -2845,7 +2811,6 @@ func (r *Reader) Font(ctx context.Context, fontURI string) (*FontResource, error
 	if err := r.readLock(); err != nil {
 		return nil, err
 	}
-	maxPartBytes := r.pkg.limits.MaxPartBytes
 	r.mu.RUnlock()
 	partURI, collectionIndex, hasCollectionIndex, err := ParseFontURI(strings.Trim(fontURI, " \t\r\n"))
 	if err != nil {
@@ -2855,7 +2820,7 @@ func (r *Reader) Font(ctx context.Context, fontURI string) (*FontResource, error
 	if err != nil {
 		return nil, err
 	}
-	source, obfuscated, err := r.loadCachedFontSource(ctx, part, collectionIndex, maxPartBytes)
+	source, obfuscated, err := r.loadCachedFontSource(ctx, part, collectionIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -2870,11 +2835,11 @@ func (r *Reader) Font(ctx context.Context, fontURI string) (*FontResource, error
 }
 
 // FontUsage 汇总所有固定布局及资源字典中的字体与字形使用，遇到未支持保留标记或外部字体时返回错误
-// 遍历期间检查ctx取消信号及options资源上限，返回按部件名和字体面索引排序的独立结果
-// 入参: ctx 取消Context，nil采用Background, options 累计资源上限，nil采用阅读器上限
+// 遍历期间检查ctx取消信号，返回按部件名和字体面索引排序的独立结果
+// 入参: ctx 取消Context，nil采用Background
 // 返回: []FontUsage 按部件名和字体面索引排列的独立结果，失败为nil, error 标记、字体、资源或取消错误
-func (r *Reader) FontUsage(ctx context.Context, options *OptimizationOptions) ([]FontUsage, error) {
-	usage, _, err := collectFontUsage(normalizeContext(ctx), r, options, false)
+func (r *Reader) FontUsage(ctx context.Context) ([]FontUsage, error) {
+	usage, _, err := collectFontUsage(normalizeContext(ctx), r, false)
 	return usage, err
 }
 
@@ -3105,25 +3070,18 @@ func (f *FontResource) RuneVariationGlyph(r, variationSelector rune) (uint16, bo
 	return gid, true
 }
 
-// readFontFaceLimit 按实际解压数据限制字体读取，不仅依赖ZIP声明的部件长度
-// 入参: part 字体部件URI, index 字体面索引, maximum 本次读取上限
-// 返回: *fontFace 已解除混淆的字体面, error 字体、封装或预算错误
-func (p *packageReader) readFontFaceLimit(part string, index uint32, maximum int64) (*fontFace, error) {
-	return p.readFontFaceLimitContext(nil, part, index, maximum)
-}
-
-// readFontFaceLimitContext 在取消Context保护下按实际解压数据限制字体读取，不仅依赖ZIP声明的部件长度
-// 入参: ctx 可选取消Context, part 字体部件URI, index 字体面索引, maximum 本次读取上限
-// 返回: *fontFace 已解除混淆的字体面, error 字体、封装、取消或预算错误
-func (p *packageReader) readFontFaceLimitContext(ctx context.Context, part string, index uint32, maximum int64) (*fontFace, error) {
-	face, _, err := p.readFontFaceInfo(ctx, part, index, maximum)
+// readFontFaceContext 在取消Context保护下读取并解混淆指定字体面
+// 入参: ctx 可选取消Context, part 字体部件URI, index 字体面索引
+// 返回: *fontFace 已解除混淆的字体面, error 字体、封装或取消错误
+func (p *packageReader) readFontFaceContext(ctx context.Context, part string, index uint32) (*fontFace, error) {
+	face, _, err := p.readFontFaceInfo(ctx, part, index)
 	return face, err
 }
 
-// readFontFaceInfo 合并内容类型与部件规范化查表，按实际解压上限读取并解除混淆字体面
-// 入参: ctx 可选取消Context, part 字体部件URI, index 字体面索引, maximum 本次读取上限
-// 返回: *fontFace 已解除混淆的字体面, bool 原部件是否为ODTTF混淆字体, error 字体、封装、取消或预算错误
-func (p *packageReader) readFontFaceInfo(ctx context.Context, part string, index uint32, maximum int64) (*fontFace, bool, error) {
+// readFontFaceInfo 合并内容类型与部件规范化查表，读取并解除混淆字体面
+// 入参: ctx 可选取消Context, part 字体部件URI, index 字体面索引
+// 返回: *fontFace 已解除混淆的字体面, bool 原部件是否为ODTTF混淆字体, error 字体、封装或取消错误
+func (p *packageReader) readFontFaceInfo(ctx context.Context, part string, index uint32) (*fontFace, bool, error) {
 	canonical, err := opcPartName(part)
 	if err != nil {
 		return nil, false, &PartError{Part: part, Err: err}
@@ -3135,7 +3093,7 @@ func (p *packageReader) readFontFaceInfo(ctx context.Context, part string, index
 	if !requiredResourceMedia(requiredFont, media) {
 		return nil, false, &PartError{Part: part, Err: fmt.Errorf("%w: unexpected font content type %q", ErrInvalid, media)}
 	}
-	data, err := p.readItemsContext(ctx, strings.ToLower(canonical), min(maximum, p.limits.MaxPartBytes))
+	data, err := p.readItemsContext(ctx, strings.ToLower(canonical))
 	if err != nil {
 		return nil, false, &PartError{Part: part, Err: err}
 	}
@@ -3322,9 +3280,9 @@ func (c *fontCache) validateCreated(key fontCacheKey, face *fontFace) error {
 	return nil
 }
 
-// load 按字体预算加载并缓存解混淆后的只读字体访问器，优先复用Reader跨页共享LRU字体缓存并严格执行本次预算
+// load 加载并缓存解混淆后的只读字体访问器，优先复用Reader跨页共享Clock字体缓存
 // 入参: glyphs 已解析并绑定字体部件的字形元素
-// 返回: *fontSource 只读字体访问器, error 字体或资源预算错误
+// 返回: *fontSource 只读字体访问器, error 字体错误
 func (c *fontCache) load(glyphs *Glyphs) (*fontSource, error) {
 	part, err := opcPartName(glyphs.FontPart)
 	if err != nil {
@@ -3334,27 +3292,15 @@ func (c *fontCache) load(glyphs *Glyphs) (*fontSource, error) {
 	if face := c.faces[key]; face != nil {
 		return face, nil
 	}
-	if len(c.faces) >= c.maxFaces {
-		return nil, fmt.Errorf("%w: font face budget", ErrLimit)
-	}
-	if c.reader != nil && c.reader.fontCache != nil && c.pkg != nil && c.pkg.beforeRead == nil && c.pkg.open == nil && c.pkg.cache == nil {
-		_, charged := c.data[key.part]
-		limit := int64(-1)
-		if !charged {
-			if c.remaining < 0 {
-				return nil, &PartError{Part: part, Err: fmt.Errorf("%w: font byte budget", ErrLimit)}
-			}
-			limit = c.remaining
-		}
-		source, _, loadErr := c.reader.loadCachedFontSourceMode(normalizeContext(c.ctx), part, key.index, limit, c.locked)
+	if c.reader != nil && c.reader.fontCache != nil && c.pkg != nil && c.pkg.open == nil && c.pkg.cache == nil {
+		source, _, loadErr := c.reader.loadCachedFontSourceMode(normalizeContext(c.ctx), part, key.index, c.locked)
 		if loadErr != nil {
 			if problem, ok := loadErr.(*PartError); ok && strings.EqualFold(problem.Part, part) {
 				return nil, loadErr
 			}
 			return nil, &PartError{Part: part, Err: loadErr}
 		}
-		if !charged {
-			c.remaining -= int64(len(source.face.data))
+		if _, exists := c.data[key.part]; !exists {
 			c.data[key.part] = source.face.data
 		}
 		c.faces[key] = source
@@ -3364,17 +3310,8 @@ func (c *fontCache) load(glyphs *Glyphs) (*fontSource, error) {
 	if data, ok := c.data[key.part]; ok {
 		face, err = parseFontFace(data, key.index)
 	} else {
-		var size uint64
-		size, err = c.pkg.partSize(key.part)
-		if err != nil {
-			return nil, &PartError{Part: part, Err: err}
-		}
-		if c.remaining < 0 || size > uint64(c.remaining) {
-			return nil, &PartError{Part: part, Err: fmt.Errorf("%w: font byte budget", ErrLimit)}
-		}
-		face, err = c.pkg.readFontFaceLimit(part, key.index, c.remaining)
+		face, err = c.pkg.readFontFaceContext(c.ctx, part, key.index)
 		if err == nil {
-			c.remaining -= int64(len(face.data))
 			c.data[key.part] = face.data
 		}
 	}
@@ -3556,20 +3493,6 @@ func (run *glyphRun) placeGlyph(p *positionedGlyph, entry GlyphIndex, metrics *f
 	return nil
 }
 
-// charge 在每个读取、节点或字形选择步骤前检查累计工作上限和取消信号
-// 入参: count 本次工作量
-// 返回: error 工作预算或取消错误
-func (c *fontUsageCollector) charge(count int) error {
-	if err := checkContext(c.context); err != nil {
-		return err
-	}
-	if count > c.work {
-		return fmt.Errorf("%w: font usage work budget", ErrLimit)
-	}
-	c.work -= count
-	return nil
-}
-
 // element 校验Glyphs原始属性并汇总字形，不过滤兼容分支或不可见内容
 // 入参: part 标记所属部件, node 原始节点
 // 返回: error 未理解标记或字形选择错误
@@ -3610,8 +3533,7 @@ func (c *fontUsageCollector) element(part string, node *xmlElement) error {
 	glyphs.FontPart, glyphs.CollectionIndex, glyphs.HasCollectionIndex = fontPart, face, present
 	glyphs.FontRenderingEmSize, _ = xmlNumber(attrs["FontRenderingEmSize"])
 	glyphs.Indices, _ = ParseGlyphIndices(attrs["Indices"])
-	count, err := glyphRunCount(glyphs, c.work)
-	if err != nil {
+	if _, err := glyphRunCount(glyphs); err != nil {
 		return err
 	}
 	font, err := c.fonts.load(glyphs)
@@ -3624,7 +3546,7 @@ func (c *fontUsageCollector) element(part string, node *xmlElement) error {
 		indices = map[uint16]bool{0: true}
 		c.usage[key] = indices
 	}
-	if err := c.charge(count); err != nil {
+	if err := checkContext(c.context); err != nil {
 		return err
 	}
 	return walkGlyphRun(glyphs, func(entry GlyphIndex, character rune, start, end, cluster int) error {
@@ -3770,35 +3692,56 @@ func (m *fontUsageMCEChecker) visit(token xml.Token, node *xmlElement) (bool, er
 	return skip, nil
 }
 
-// resolveGlyphRun 结合字形顶部缓存与取消检查解算Glyphs排布，纯位图字体按位图度量回退，其余不支持轮廓yMax时回退零值
+// cachedGlyphYMax 通过fontSource级共享缓存查询字形设计单位顶部纵坐标，供竖排文本跨页复用
+// 入参: gid 字形编号
+// 返回: float64 纵轴向上的最大坐标, error 轮廓或位图度量错误
+func (s *fontSource) cachedGlyphYMax(gid uint16) (float64, error) {
+	s.yMaxMu.RLock()
+	v, ok := s.yMaxCache[gid]
+	s.yMaxMu.RUnlock()
+	if ok {
+		return v, nil
+	}
+	v, err := s.glyphYMax(gid)
+	if err != nil {
+		if errors.Is(err, ErrUnsupported) {
+			if s.face != nil && s.face.tables["EBLC"] != (fontTable{}) {
+				if bv, bErr := s.bitmapGlyphYMax(gid); bErr == nil {
+					v = bv
+				} else if !errors.Is(bErr, ErrUnsupported) {
+					return 0, bErr
+				} else {
+					v = 0
+				}
+			} else {
+				v = 0
+			}
+		} else {
+			return 0, err
+		}
+	}
+	s.yMaxMu.Lock()
+	if s.yMaxCache == nil {
+		s.yMaxCache = make(map[uint16]float64, 32)
+	}
+	s.yMaxCache[gid] = v
+	s.yMaxMu.Unlock()
+	return v, nil
+}
+
+// resolveGlyphRun 解算Glyphs排布，横排跳过yMax缓存分配，竖排共享fontSource级yMax缓存
 // 入参: ctx 取消Context, glyphs 字形元素
 // 返回: *glyphRun 已排布字形序列, error 解算或取消错误
 func (s *fontSource) resolveGlyphRun(ctx context.Context, glyphs *Glyphs) (*glyphRun, error) {
-	yMaxCache := make(map[uint16]float64)
-	yMax := func(gid uint16) (float64, error) {
-		if v, ok := yMaxCache[gid]; ok {
-			return v, nil
-		}
-		v, err := s.glyphYMax(gid)
-		if err != nil {
-			if errors.Is(err, ErrUnsupported) {
-				if s.face != nil && s.face.tables["EBLC"] != (fontTable{}) {
-					if bv, bErr := s.bitmapGlyphYMax(gid); bErr == nil {
-						yMaxCache[gid] = bv
-						return bv, nil
-					} else if !errors.Is(bErr, ErrUnsupported) {
-						return 0, bErr
-					}
-				}
-				yMaxCache[gid] = 0
-				return 0, nil
-			}
-			return 0, err
-		}
-		yMaxCache[gid] = v
-		return v, nil
+	var yMax func(uint16) (float64, error)
+	if glyphs != nil && glyphs.IsSideways && s.metrics != nil && s.metrics.needsGlyphYMax() {
+		yMax = s.cachedGlyphYMax
 	}
-	return resolveGlyphRunWithStep(glyphs, s.metrics, s.glyphIndex, yMax, fontGlyphClusterMax, func() error { return checkContext(ctx) })
+	var step func() error
+	if ctx != nil && ctx.Done() != nil {
+		step = func() error { return ctx.Err() }
+	}
+	return resolveGlyphRunWithStep(glyphs, s.metrics, s.glyphIndex, yMax, step)
 }
 
 // value 查找字典最后一次声明的指定操作符，不改变原始条目
@@ -3834,18 +3777,24 @@ func (e *cffType2Engine) spend(count int) error {
 	return nil
 }
 
-// push 将有限数及其源码位置元数据压入规范限定的48项参数栈
+// push 将有限数及其源码位置元数据压入动态参数栈，前48项零堆分配
 // 入参: value 数值, meta 操作数字面来源元数据
-// 返回: error 栈上限或非有限数值错误
+// 返回: error 非有限数值错误
 func (e *cffType2Engine) push(value float64, meta cffType2OperandMeta) error {
 	if !finite1(value) {
 		return fmt.Errorf("%w: non-finite Type2 arithmetic", ErrInvalid)
 	}
-	if e.n == len(e.stack) {
-		return fmt.Errorf("%w: Type2 operand stack", ErrLimit)
+	if e.stack == nil {
+		e.stack = e.stackBuf[:]
+		e.meta = e.metaBuf[:]
 	}
-	e.stack[e.n] = value
-	e.meta[e.n] = meta
+	if e.n < len(e.stack) {
+		e.stack[e.n] = value
+		e.meta[e.n] = meta
+	} else {
+		e.stack = append(e.stack, value)
+		e.meta = append(e.meta, meta)
+	}
 	e.n++
 	return nil
 }
@@ -3913,9 +3862,6 @@ func (e *cffType2Engine) hint(op byte, data []byte) (int, error) {
 	}
 	e.stems += e.n / 2
 	e.n = 0
-	if e.stems > 96 {
-		return 0, fmt.Errorf("%w: Type2 stem count", ErrLimit)
-	}
 	e.stage = max(e.stage, stage)
 	if !mask {
 		return 0, nil
@@ -4015,10 +3961,19 @@ func (e *cffType2Engine) escape(op byte) error {
 			if j < 0 {
 				j += n
 			}
-			var copyStack [48]float64
-			var copyMeta [48]cffType2OperandMeta
-			copy(copyStack[:], e.stack[e.n-n:e.n])
-			copy(copyMeta[:], e.meta[e.n-n:e.n])
+			var stackTmp [48]float64
+			var metaTmp [48]cffType2OperandMeta
+			copyStack := stackTmp[:0]
+			copyMeta := metaTmp[:0]
+			if n <= len(stackTmp) {
+				copyStack = stackTmp[:n]
+				copyMeta = metaTmp[:n]
+			} else {
+				copyStack = make([]float64, n)
+				copyMeta = make([]cffType2OperandMeta, n)
+			}
+			copy(copyStack, e.stack[e.n-n:e.n])
+			copy(copyMeta, e.meta[e.n-n:e.n])
 			for i := 0; i < n; i++ {
 				e.stack[e.n-n+(i+j)%n] = copyStack[i]
 				e.meta[e.n-n+(i+j)%n] = copyMeta[i]
@@ -4087,12 +4042,12 @@ func (e *cffType2Engine) escape(op byte) error {
 	return e.push(value, outMeta)
 }
 
-// execute 执行一段Type2 charstring或子程序，endchar终止整个字形而return仅返回当前调用
+// execute 执行一段Type2 charstring或子程序，endchar终止整个字形而return仅返回当前调用，检测子程序循环调用但不限制无环嵌套深度
 // 入参: data 当前字节码, progTag 当前程序标识供调用点元数据透传, depth 子程序嵌套层数
 // 返回: bool 是否已执行endchar, error 执行错误
 func (e *cffType2Engine) execute(data []byte, progTag uint64, depth int) (bool, error) {
-	if len(data) > 65535 || depth > 10 {
-		return false, fmt.Errorf("%w: Type2 charstring length or subroutine depth", ErrLimit)
+	if e.callStack == nil {
+		e.callStack = e.callStackBuf[:0]
 	}
 	for pc := 0; pc < len(data); {
 		if err := e.spend(1); err != nil {
@@ -4130,6 +4085,15 @@ func (e *cffType2Engine) execute(data []byte, progTag uint64, depth int) (bool, 
 				return false, fmt.Errorf("%w: Type2 subroutine index", ErrInvalid)
 			}
 			subrIndex := int(index)
+			callKey := uint64(subrIndex) << 1
+			if isGlobal {
+				callKey |= 1
+			}
+			for _, active := range e.callStack {
+				if active == callKey {
+					return false, fmt.Errorf("%w: recursive Type2 subroutine", ErrInvalid)
+				}
+			}
 			childTag := progTag
 			if e.callbacks.onCallSubr != nil {
 				var err error
@@ -4138,7 +4102,9 @@ func (e *cffType2Engine) execute(data []byte, progTag uint64, depth int) (bool, 
 					return false, err
 				}
 			}
+			e.callStack = append(e.callStack, callKey)
 			ended, err := e.execute(subr[subrIndex], childTag, depth+1)
+			e.callStack = e.callStack[:len(e.callStack)-1]
 			if err != nil {
 				return false, err
 			}
@@ -4198,24 +4164,11 @@ func (e *cffType2Engine) execute(data []byte, progTag uint64, depth int) (bool, 
 	return false, fmt.Errorf("%w: unterminated Type2 program", ErrInvalid)
 }
 
-// spend 在执行或读取掩码前扣减共享预算
+// spend 在执行或读取掩码前检查取消信号
 // 入参: count 执行单元数量
-// 返回: error 预算耗尽错误
+// 返回: error 取消错误
 func (p *type2Interpreter) spend(count int) error {
-	if err := checkContext(p.context.context); err != nil {
-		return err
-	}
-	if count > p.remaining {
-		return fmt.Errorf("%w: Type2 operation budget", ErrLimit)
-	}
-	if p.context.work != nil {
-		if count > *p.context.work {
-			return fmt.Errorf("%w: Type2 cumulative operation budget", ErrLimit)
-		}
-		*p.context.work -= count
-	}
-	p.remaining -= count
-	return nil
+	return checkContext(p.context.context)
 }
 
 // setWidth 记录首处提取到的字形宽度增量并检查有限性

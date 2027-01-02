@@ -271,12 +271,11 @@ type tiffStripSpec struct {
 	icc          []byte
 }
 
-// tiffBitWriter 按MSB优先顺序向有界缓冲写出变长位码流
+// tiffBitWriter 按MSB优先顺序向缓冲写出变长位码流
 type tiffBitWriter struct {
-	out   []byte
-	acc   uint64
-	bits  uint
-	limit int64
+	out  []byte
+	acc  uint64
+	bits uint
 }
 
 // pngRowEncoder 逐行接收原始扫描行并委托gfxgo流式写出合规PNG字节流，不缓冲整幅未压缩图像
@@ -526,12 +525,12 @@ func EncodeResourceDictionary(ctx context.Context, output io.Writer, dict *Resou
 	if output == nil || dict == nil {
 		return 0, fmt.Errorf("%w: missing resource dictionary or output", ErrInvalid)
 	}
-	buf, limits, _, err := encodeResourceDictionaryDirectBuffer(ctx, dict, options, false)
+	buf, _, err := encodeResourceDictionaryDirectBuffer(ctx, dict, options, false)
 	if err != nil {
 		return 0, err
 	}
 	defer releaseEncodeBuffer(buf)
-	counted := packageOutput{writer: output, context: ctx, limit: limits.MaxPartBytes}
+	counted := packageOutput{writer: output, context: ctx}
 	if _, err := counted.Write(buf.Bytes()); err != nil {
 		return counted.count, err
 	}
@@ -673,21 +672,27 @@ func cmyk16Model(c color.Color) color.Color {
 }
 
 // pageHasNamedElement 递归检查页面直接视觉元素树中是否存在指定Name，不进入VisualBrush与资源字典
-// 入参: elements 待检索绘制元素列表, target 目标Name, depth 当前嵌套深度
+// 入参: elements 待检索绘制元素列表, target 目标Name, visited 防循环访问集合
 // 返回: bool 是否存在同名元素
-func pageHasNamedElement(elements []Element, target string, depth int) bool {
-	if depth >= 256 {
-		return false
-	}
+func pageHasNamedElement(elements []Element, target string, visited map[Element]bool) bool {
 	for _, elem := range elements {
 		props := contentProperties(elem)
 		if props != nil && props.Name == target {
 			return true
 		}
 		if canvas, ok := elem.(*Canvas); ok && len(canvas.Elements) != 0 {
-			if pageHasNamedElement(canvas.Elements, target, depth+1) {
+			if visited[elem] {
+				continue
+			}
+			if visited == nil {
+				visited = make(map[Element]bool, 8)
+			}
+			visited[elem] = true
+			if pageHasNamedElement(canvas.Elements, target, visited) {
+				delete(visited, elem)
 				return true
 			}
+			delete(visited, elem)
 		}
 	}
 	return false
@@ -706,10 +711,10 @@ func quantizeUnitSRGB8(value float64) float64 {
 	return quantizeSRGB8(value)
 }
 
-// encodeGoImageWithLimits 将标准Go图像按指定格式、压缩方式、质量、分辨率、ICC配置与像素上限编码为XPS支持的图像字节
-// 入参: ctx 取消Context, img 源Go图像, options 编码选项，nil采用默认值, maxBytes 输出字节上限, maxPixels 像素总数上限，0采用默认上限
-// 返回: []byte 编码后图像字节, string 媒体类型, string 扩展名, error 编码、配置、预算或取消错误
-func encodeGoImageWithLimits(ctx context.Context, img image.Image, options *ImageEncodeOptions, maxBytes int64, maxPixels uint64) ([]byte, string, string, error) {
+// encodeGoImage 将标准Go图像按指定格式、压缩方式、质量、分辨率与ICC配置编码为XPS支持的图像字节
+// 入参: ctx 取消Context, img 源Go图像, options 编码选项，nil采用默认值
+// 返回: []byte 编码后图像字节, string 媒体类型, string 扩展名, error 编码、配置或取消错误
+func encodeGoImage(ctx context.Context, img image.Image, options *ImageEncodeOptions) ([]byte, string, string, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, "", "", err
 	}
@@ -720,13 +725,7 @@ func encodeGoImageWithLimits(ctx context.Context, img image.Image, options *Imag
 	if bounds.Empty() {
 		return nil, "", "", fmt.Errorf("%w: empty image bounds", ErrInvalid)
 	}
-	if maxPixels == 0 {
-		maxPixels = DefaultImageOptions().MaxPixels
-	}
 	w, h := bounds.Dx(), bounds.Dy()
-	if w > rasterMaxDimension || h > rasterMaxDimension || uint64(w) > maxPixels/uint64(h) {
-		return nil, "", "", fmt.Errorf("%w: image exceeds MaxImagePixels", ErrLimit)
-	}
 	if cmyk16, ok := img.(*ImageCMYK16); ok {
 		minStride := int64(w) * 8
 		if int64(cmyk16.Stride) < minStride || int64(len(cmyk16.Pix)) < int64(h-1)*int64(cmyk16.Stride)+minStride {
@@ -766,16 +765,16 @@ func encodeGoImageWithLimits(ctx context.Context, img image.Image, options *Imag
 	}
 	switch format {
 	case ImageFormatPNG:
-		data, err := encodeGoImagePNG(ctx, img, cfg.DPIX, cfg.DPIY, cfg.ICCProfile, maxBytes)
+		data, err := encodeGoImagePNG(ctx, img, cfg.DPIX, cfg.DPIY, cfg.ICCProfile)
 		return data, "image/png", "png", err
 	case ImageFormatJPEG:
-		data, err := encodeGoImageJPEG(ctx, img, cfg.Quality, cfg.DPIX, cfg.DPIY, cfg.ICCProfile, maxBytes)
+		data, err := encodeGoImageJPEG(ctx, img, cfg.Quality, cfg.DPIX, cfg.DPIY, cfg.ICCProfile)
 		return data, "image/jpeg", "jpg", err
 	case ImageFormatTIFF:
-		data, err := encodeGoImageTIFF(ctx, img, cfg.TIFFCompression, cfg.DPIX, cfg.DPIY, cfg.ICCProfile, maxBytes, maxPixels)
+		data, err := encodeGoImageTIFF(ctx, img, cfg.TIFFCompression, cfg.DPIX, cfg.DPIY, cfg.ICCProfile)
 		return data, "image/tiff", "tif", err
 	case ImageFormatJXR:
-		data, err := encodeGoImageJXR(ctx, img, cfg, maxBytes, maxPixels)
+		data, err := encodeGoImageJXR(ctx, img, cfg)
 		return data, "image/vnd.ms-photo", "jxr", err
 	default:
 		return nil, "", "", fmt.Errorf("%w: unsupported image encode format", ErrUnsupported)
@@ -892,16 +891,16 @@ func releaseZlibWriter(zw *zlib.Writer) {
 }
 
 // encodeGoImagePNG 编码标准PNG并在需要时注入pHYs分辨率块与iCCP色彩配置块
-// 入参: ctx 取消Context, img 源Go图像, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节, maxBytes 字节上限
-// 返回: []byte PNG字节, error 编码、预算或取消错误
-func encodeGoImagePNG(ctx context.Context, img image.Image, dpix, dpiy float64, icc []byte, maxBytes int64) ([]byte, error) {
-	return encodeGoImagePNGLevel(ctx, img, 0, dpix, dpiy, icc, maxBytes)
+// 入参: ctx 取消Context, img 源Go图像, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节
+// 返回: []byte PNG字节, error 编码或取消错误
+func encodeGoImagePNG(ctx context.Context, img image.Image, dpix, dpiy float64, icc []byte) ([]byte, error) {
+	return encodeGoImagePNGLevel(ctx, img, 0, dpix, dpiy, icc)
 }
 
 // encodeGoImagePNGLevel 按指定压缩级别通过gfxgo池化编码器单遍输出标准PNG，并原生写入pHYs与iCCP块
-// 入参: ctx 取消Context, img 源Go图像, level 压缩级别，0使用gfxgo默认级别5, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节, maxBytes 字节上限
-// 返回: []byte PNG字节, error 编码、预算或取消错误
-func encodeGoImagePNGLevel(ctx context.Context, img image.Image, level int, dpix, dpiy float64, icc []byte, maxBytes int64) ([]byte, error) {
+// 入参: ctx 取消Context, img 源Go图像, level 压缩级别，0使用gfxgo默认级别5, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节
+// 返回: []byte PNG字节, error 编码或取消错误
+func encodeGoImagePNGLevel(ctx context.Context, img image.Image, level int, dpix, dpiy float64, icc []byte) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -917,7 +916,7 @@ func encodeGoImagePNGLevel(ctx context.Context, img image.Image, level int, dpix
 	}
 	if dpix == 0 && dpiy == 0 && len(icc) == 0 {
 		var raw bytes.Buffer
-		counted := packageOutput{writer: &raw, context: ctx, limit: maxBytes}
+		counted := packageOutput{writer: &raw, context: ctx}
 		if err := gfxgo.EncodePNGContext(ctx, &counted, img, gfxgo.PNGEncodeOptions{
 			CompressionLevel: level,
 			Workers:          1,
@@ -928,7 +927,7 @@ func encodeGoImagePNGLevel(ctx context.Context, img image.Image, level int, dpix
 		return raw.Bytes(), nil
 	}
 	forceColor := len(icc) != 0 && !goImageIsGray(img)
-	return encodeGoImagePNGStream(ctx, img, level, px, py, icc, maxBytes, forceColor)
+	return encodeGoImagePNGStream(ctx, img, level, px, py, icc, forceColor)
 }
 
 // goImageIsGray 判断源Go图像是否为原生单通道灰度图像类型
@@ -973,9 +972,9 @@ func pngStreamColorType(colorType uint8) (gfxgo.PNGColorType, int, error) {
 }
 
 // encodeGoImagePNGStream 通过gfxgo.NewPNGStreamEncoder单遍写出带pHYs、iCCP或强制RGB/RGBA约束的PNG字节
-// 入参: ctx 取消Context, img 源Go图像, level 压缩级别，0使用gfxgo默认级别5, px 水平每米像素数, py 垂直每米像素数, icc 可选ICC配置字节, maxBytes 字节上限, forceColor 是否强制RGB/RGBA色彩类型
-// 返回: []byte PNG字节, error 编码、预算或取消错误
-func encodeGoImagePNGStream(ctx context.Context, img image.Image, level int, px, py uint32, icc []byte, maxBytes int64, forceColor bool) ([]byte, error) {
+// 入参: ctx 取消Context, img 源Go图像, level 压缩级别，0使用gfxgo默认级别5, px 水平每米像素数, py 垂直每米像素数, icc 可选ICC配置字节, forceColor 是否强制RGB/RGBA色彩类型
+// 返回: []byte PNG字节, error 编码或取消错误
+func encodeGoImagePNGStream(ctx context.Context, img image.Image, level int, px, py uint32, icc []byte, forceColor bool) ([]byte, error) {
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	var phys *gfxgo.PNGPhys
@@ -997,7 +996,7 @@ func encodeGoImagePNGStream(ctx context.Context, img image.Image, level int, px,
 		Encoder:          xpsgoPNGEncoder,
 	}
 	var out bytes.Buffer
-	counted := packageOutput{writer: &out, context: ctx, limit: maxBytes}
+	counted := packageOutput{writer: &out, context: ctx}
 	writeDirect := func(ct gfxgo.PNGColorType, bd int, pal []color.NRGBA, writeFn func(*gfxgo.PNGStreamEncoder) error) ([]byte, error) {
 		opts.ColorType = ct
 		opts.BitDepth = bd
@@ -1225,7 +1224,7 @@ func newPNGRowEncoderLevel(ctx context.Context, w io.Writer, width, height int, 
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	if w == nil || width < 1 || height < 1 || width > rasterMaxDimension || height > rasterMaxDimension {
+	if w == nil || width < 1 || height < 1 || int64(width) > 0x7fffffff || int64(height) > 0x7fffffff {
 		return nil, fmt.Errorf("%w: invalid streaming PNG dimensions or writer", ErrInvalid)
 	}
 	if bitDepth != 8 && bitDepth != 16 {
@@ -1237,7 +1236,7 @@ func newPNGRowEncoderLevel(ctx context.Context, w io.Writer, width, height int, 
 	}
 	rowBytes64 := int64(width) * int64(channels) * int64(bitDepth/8)
 	if rowBytes64 <= 0 || rowBytes64 > int64(^uint(0)>>1) {
-		return nil, fmt.Errorf("%w: streaming PNG row length overflow", ErrLimit)
+		return nil, fmt.Errorf("%w: streaming PNG row length overflow", ErrInvalid)
 	}
 	px, py, err := encodePNGPhysPixels(dpix, dpiy)
 	if err != nil {
@@ -1273,9 +1272,9 @@ func newPNGRowEncoderLevel(ctx context.Context, w io.Writer, width, height int, 
 }
 
 // encodeGoImageJPEG 编码标准JPEG并按需写入APP0 JFIF分辨率与APP2 ICC_PROFILE分段
-// 入参: ctx 取消Context, img 源Go图像, quality 质量参数，0采用90, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节, maxBytes 字节上限
-// 返回: []byte JPEG字节, error 编码、预算或取消错误
-func encodeGoImageJPEG(ctx context.Context, img image.Image, quality int, dpix, dpiy float64, icc []byte, maxBytes int64) ([]byte, error) {
+// 入参: ctx 取消Context, img 源Go图像, quality 质量参数，0采用90, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节
+// 返回: []byte JPEG字节, error 编码或取消错误
+func encodeGoImageJPEG(ctx context.Context, img image.Image, quality int, dpix, dpiy float64, icc []byte) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -1295,7 +1294,7 @@ func encodeGoImageJPEG(ctx context.Context, img image.Image, quality int, dpix, 
 		const maxChunk = 65519
 		count := (len(icc) + maxChunk - 1) / maxChunk
 		if count > 255 {
-			return nil, fmt.Errorf("%w: ICC profile exceeds JPEG APP2 segment limit", ErrLimit)
+			return nil, fmt.Errorf("%w: ICC profile exceeds JPEG APP2 segment count", ErrInvalid)
 		}
 		for idx := range count {
 			start := idx * maxChunk
@@ -1330,7 +1329,7 @@ func encodeGoImageJPEG(ctx context.Context, img image.Image, quality int, dpix, 
 		src = jpegForceRGBImage{src}
 	}
 	var out bytes.Buffer
-	counted := packageOutput{writer: &out, context: ctx, limit: maxBytes}
+	counted := packageOutput{writer: &out, context: ctx}
 	if err := gfxgo.EncodeJPEGContext(ctx, &counted, src, gfxgo.JPEGEncodeOptions{
 		Quality:       quality,
 		Workers:       1,
@@ -1356,17 +1355,16 @@ func encodeJPEGDPI(value float64) (uint16, error) {
 }
 
 // encodeGoImageTIFF 编码标准Little-Endian多Strip Baseline TIFF，支持无压缩、PackBits、Adobe Deflate、LZW与1位CCITT Group 4压缩及灰度、RGB、RGBA、16位、8/16位CMYK、DPI与ICC标签
-// 压缩模式下按目标Strip大小逐条带编码并约束中间像素缓冲，防止低maxBytes预算下的无界大内存分配
-// 入参: ctx 取消Context, img 源Go图像, compression 无损压缩方式, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节, maxBytes 字节上限, maxPixels 像素总数上限
-// 返回: []byte TIFF字节, error 编码、预算或取消错误
-func encodeGoImageTIFF(ctx context.Context, img image.Image, compression TIFFCompression, dpix, dpiy float64, icc []byte, maxBytes int64, maxPixels uint64) ([]byte, error) {
+// 入参: ctx 取消Context, img 源Go图像, compression 无损压缩方式, dpix 水平DPI, dpiy 垂直DPI, icc 可选ICC配置字节
+// 返回: []byte TIFF字节, error 编码或取消错误
+func encodeGoImageTIFF(ctx context.Context, img image.Image, compression TIFFCompression, dpix, dpiy float64, icc []byte) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
-	if w <= 0 || h <= 0 || w > rasterMaxDimension || h > rasterMaxDimension || maxPixels > 0 && uint64(w) > maxPixels/uint64(h) {
-		return nil, fmt.Errorf("%w: encoded TIFF exceeds pixel budget", ErrLimit)
+	if w <= 0 || h <= 0 || int64(w) > math.MaxUint32 || int64(h) > math.MaxUint32 {
+		return nil, fmt.Errorf("%w: invalid TIFF dimensions", ErrInvalid)
 	}
 	spec := tiffStripSpec{
 		width:       w,
@@ -1499,10 +1497,7 @@ func encodeGoImageTIFF(ctx context.Context, img image.Image, compression TIFFCom
 			}
 		}
 	}
-	if compression == TIFFCompressionNone && int64(h) > maxBytes/int64(rowBytes) {
-		return nil, fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
-	}
-	rowsPerStrip, err := tiffRowsPerStrip(rowBytes, h, maxBytes)
+	rowsPerStrip, err := tiffRowsPerStrip(rowBytes, h)
 	if err != nil {
 		return nil, err
 	}
@@ -1523,11 +1518,7 @@ func encodeGoImageTIFF(ctx context.Context, img image.Image, compression TIFFCom
 			}
 			fillRow(chunk[row*rowBytes:(row+1)*rowBytes], y+row)
 		}
-		remaining := maxBytes - usedBytes
-		if remaining <= 0 {
-			return nil, fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
-		}
-		encoded, err := encodeTIFFStripData(ctx, chunk, w, rows, rowBytes, compression, remaining)
+		encoded, err := encodeTIFFStripData(ctx, chunk, w, rows, rowBytes, compression)
 		if err != nil {
 			return nil, err
 		}
@@ -1535,26 +1526,25 @@ func encodeGoImageTIFF(ctx context.Context, img image.Image, compression TIFFCom
 			encoded = bytes.Clone(encoded)
 		}
 		usedBytes += int64(len(encoded))
-		if usedBytes > maxBytes || usedBytes > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
+		if usedBytes > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: encoded TIFF exceeds uint32 offset range", ErrInvalid)
 		}
 		strips = append(strips, encoded)
 	}
-	return encodeTIFFStrips(ctx, spec, strips, maxBytes)
+	return encodeTIFFStrips(ctx, spec, strips)
 }
 
-// tiffRowsPerStrip 按单条带64KiB目标大小及maxBytes预算计算多Strip TIFF每条带行数
-// 入参: rowBytes 单扫描行字节长度, height 图像总行数, maxBytes 输出与中间缓冲字节上限
-// 返回: int 每条带行数, error 参数或预算错误
-func tiffRowsPerStrip(rowBytes, height int, maxBytes int64) (int, error) {
-	if rowBytes <= 0 || height <= 0 || maxBytes <= 0 {
-		return 0, fmt.Errorf("%w: invalid TIFF strip dimensions or budget", ErrInvalid)
+// tiffRowsPerStrip 按单条带64KiB目标大小计算多Strip TIFF每条带行数
+// 入参: rowBytes 单扫描行字节长度, height 图像总行数
+// 返回: int 每条带行数, error 参数或偏移溢出错误
+func tiffRowsPerStrip(rowBytes, height int) (int, error) {
+	if rowBytes <= 0 || height <= 0 {
+		return 0, fmt.Errorf("%w: invalid TIFF strip dimensions", ErrInvalid)
 	}
-	if int64(rowBytes) > maxBytes || int64(rowBytes) > math.MaxUint32 {
-		return 0, fmt.Errorf("%w: encoded TIFF row exceeds byte budget", ErrLimit)
+	if int64(rowBytes) > math.MaxUint32 {
+		return 0, fmt.Errorf("%w: encoded TIFF row exceeds uint32 range", ErrInvalid)
 	}
-	budget := min(int64(tiffTargetStripBytes), maxBytes)
-	rows := int(budget / int64(rowBytes))
+	rows := tiffTargetStripBytes / rowBytes
 	if rows < 1 {
 		rows = 1
 	}
@@ -1565,9 +1555,9 @@ func tiffRowsPerStrip(rowBytes, height int, maxBytes int64) (int, error) {
 }
 
 // encodeTIFFStripData 将单个TIFF条带的原始未压缩像素按指定压缩算法编码
-// 入参: ctx 取消Context, raw 单条带未压缩像素字节, width 图像像素宽度, rows 条带行数, rowBytes 单行字节数, compression 无损压缩方式, maxBytes 输出字节上限
-// 返回: []byte 条带编码字节, error 压缩、预算或取消错误
-func encodeTIFFStripData(ctx context.Context, raw []byte, width, rows, rowBytes int, compression TIFFCompression, maxBytes int64) ([]byte, error) {
+// 入参: ctx 取消Context, raw 单条带未压缩像素字节, width 图像像素宽度, rows 条带行数, rowBytes 单行字节数, compression 无损压缩方式
+// 返回: []byte 条带编码字节, error 压缩或取消错误
+func encodeTIFFStripData(ctx context.Context, raw []byte, width, rows, rowBytes int, compression TIFFCompression) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -1576,27 +1566,27 @@ func encodeTIFFStripData(ctx context.Context, raw []byte, width, rows, rowBytes 
 	}
 	switch compression {
 	case TIFFCompressionNone:
-		if int64(len(raw)) > maxBytes || int64(len(raw)) > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: encoded TIFF strip exceeds byte budget", ErrLimit)
+		if int64(len(raw)) > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: encoded TIFF strip exceeds uint32 range", ErrInvalid)
 		}
 		return raw, nil
 	case TIFFCompressionPackBits:
-		return encodeTIFFPackBits(ctx, raw, rowBytes, maxBytes)
+		return encodeTIFFPackBits(ctx, raw, rowBytes)
 	case TIFFCompressionDeflate:
-		return encodeTIFFDeflate(ctx, raw, maxBytes)
+		return encodeTIFFDeflate(ctx, raw)
 	case TIFFCompressionLZW:
-		return encodeTIFFLZW(ctx, raw, maxBytes)
+		return encodeTIFFLZW(ctx, raw)
 	case TIFFCompressionCCITTGroup4:
-		return encodeTIFFCCITTGroup4(ctx, raw, width, rows, maxBytes)
+		return encodeTIFFCCITTGroup4(ctx, raw, width, rows)
 	default:
 		return nil, fmt.Errorf("%w: unsupported TIFF compression %d", ErrInvalid, compression)
 	}
 }
 
 // encodeTIFFStrips 将已压缩的一个或多个TIFF条带与IFD目录装配为完整Little-Endian Baseline TIFF字节
-// 入参: ctx 取消Context, spec 图像与条带规格, strips 已编码条带切片, maxBytes 总输出字节上限
-// 返回: []byte 完整TIFF字节, error 参数、偏移、预算或取消错误
-func encodeTIFFStrips(ctx context.Context, spec tiffStripSpec, strips [][]byte, maxBytes int64) ([]byte, error) {
+// 入参: ctx 取消Context, spec 图像与条带规格, strips 已编码条带切片
+// 返回: []byte 完整TIFF字节, error 参数、偏移或取消错误
+func encodeTIFFStrips(ctx context.Context, spec tiffStripSpec, strips [][]byte) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -1611,8 +1601,8 @@ func encodeTIFFStrips(ctx context.Context, spec tiffStripSpec, strips [][]byte, 
 	counts := make([]uint32, len(strips))
 	cursor := int64(8)
 	for i, strip := range strips {
-		if int64(len(strip)) > math.MaxUint32 || cursor+int64(len(strip)) > maxBytes || cursor+int64(len(strip)) > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
+		if int64(len(strip)) > math.MaxUint32 || cursor+int64(len(strip)) > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: encoded TIFF exceeds uint32 offset range", ErrInvalid)
 		}
 		offsets[i] = uint32(cursor)
 		counts[i] = uint32(len(strip))
@@ -1621,15 +1611,15 @@ func encodeTIFFStrips(ctx context.Context, spec tiffStripSpec, strips [][]byte, 
 	pad := cursor & 1
 	ifdOffset := cursor + pad
 	if ifdOffset > math.MaxUint32 || ifdOffset > int64(^uint(0)>>1) {
-		return nil, fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
+		return nil, fmt.Errorf("%w: encoded TIFF exceeds uint32 offset range", ErrInvalid)
 	}
 	ifdBytes, err := encodeTIFFIFD(spec, offsets, counts, uint32(ifdOffset))
 	if err != nil {
 		return nil, err
 	}
 	total := ifdOffset + int64(len(ifdBytes))
-	if total > maxBytes || total > math.MaxUint32 || total > int64(^uint(0)>>1) {
-		return nil, fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
+	if total > math.MaxUint32 || total > int64(^uint(0)>>1) {
+		return nil, fmt.Errorf("%w: encoded TIFF exceeds uint32 offset range", ErrInvalid)
 	}
 	out := make([]byte, int(total))
 	copy(out[0:2], "II")
@@ -1741,7 +1731,7 @@ func encodeTIFFIFD(spec tiffStripSpec, stripOffsets, stripCounts []uint32, ifdOf
 	}
 	if len(spec.icc) != 0 {
 		if int64(len(spec.icc)) > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
+			return nil, fmt.Errorf("%w: encoded TIFF ICC exceeds uint32 range", ErrInvalid)
 		}
 		entries = append(entries, tiffEntry{tag: 34675, kind: 7, count: uint32(len(spec.icc)), extra: spec.icc})
 	}
@@ -1754,7 +1744,7 @@ func encodeTIFFIFD(spec tiffStripSpec, stripOffsets, stripCounts []uint32, ifdOf
 		}
 	}
 	if int64(ifdOffset)+total > math.MaxUint32 || total > int64(^uint(0)>>1) {
-		return nil, fmt.Errorf("%w: encoded TIFF IFD exceeds offset limit", ErrLimit)
+		return nil, fmt.Errorf("%w: encoded TIFF IFD exceeds uint32 offset range", ErrInvalid)
 	}
 	out := make([]byte, int(total))
 	binary.LittleEndian.PutUint16(out[0:], uint16(len(entries)))
@@ -1778,11 +1768,10 @@ func encodeTIFFIFD(spec tiffStripSpec, stripOffsets, stripCounts []uint32, ifdOf
 }
 
 // encodeTIFFLZW 按TIFF 6.0规范以MSB优先变长码执行LZW无损压缩，与decodeTIFFLZW严格互逆
-// 入参: ctx 取消Context, data 条带原始字节, maxBytes 输出字节上限
-// 返回: []byte LZW压缩条带字节, error 预算或取消错误
-func encodeTIFFLZW(ctx context.Context, data []byte, maxBytes int64) ([]byte, error) {
-	limit := min(maxBytes, int64(math.MaxUint32))
-	bw := tiffBitWriter{out: make([]byte, 0, min(int64(len(data)), limit)), limit: limit}
+// 入参: ctx 取消Context, data 条带原始字节
+// 返回: []byte LZW压缩条带字节, error 取消错误
+func encodeTIFFLZW(ctx context.Context, data []byte) ([]byte, error) {
+	bw := tiffBitWriter{out: make([]byte, 0, len(data))}
 	const clearCode = 256
 	const eoiCode = 257
 	const tableSize = 8192
@@ -1793,16 +1782,10 @@ func encodeTIFFLZW(ctx context.Context, data []byte, maxBytes int64) ([]byte, er
 	gen := uint32(1)
 	width := uint(9)
 	next := uint16(258)
-	if err := bw.writeBits(clearCode, width); err != nil {
-		return nil, err
-	}
+	bw.writeBits(clearCode, width)
 	if len(data) == 0 {
-		if err := bw.writeBits(eoiCode, width); err != nil {
-			return nil, err
-		}
-		if err := bw.flush(); err != nil {
-			return nil, err
-		}
+		bw.writeBits(eoiCode, width)
+		bw.flush()
 		return bw.out, nil
 	}
 	w := uint16(data[0])
@@ -1827,17 +1810,13 @@ func encodeTIFFLZW(ctx context.Context, data []byte, maxBytes int64) ([]byte, er
 		if found {
 			continue
 		}
-		if err := bw.writeBits(uint32(w), width); err != nil {
-			return nil, err
-		}
+		bw.writeBits(uint32(w), width)
 		keys[slot] = key
 		vals[slot] = next
 		gens[slot] = gen
 		next++
 		if next == 4094 {
-			if err := bw.writeBits(clearCode, width); err != nil {
-				return nil, err
-			}
+			bw.writeBits(clearCode, width)
 			width = 9
 			next = 258
 			gen++
@@ -1850,18 +1829,12 @@ func encodeTIFFLZW(ctx context.Context, data []byte, maxBytes int64) ([]byte, er
 		}
 		w = uint16(k)
 	}
-	if err := bw.writeBits(uint32(w), width); err != nil {
-		return nil, err
-	}
+	bw.writeBits(uint32(w), width)
 	if width < 12 && next == uint16(1<<width)-1 {
 		width++
 	}
-	if err := bw.writeBits(eoiCode, width); err != nil {
-		return nil, err
-	}
-	if err := bw.flush(); err != nil {
-		return nil, err
-	}
+	bw.writeBits(eoiCode, width)
+	bw.flush()
 	return bw.out, checkContext(ctx)
 }
 
@@ -1882,28 +1855,23 @@ func buildTIFFFaxEncodeTable(codes []string) [104]uint32 {
 
 // writeTIFFFaxRun 按ITU-T T.4/T.6标准写出单色游程长度所需的零至多个补充码与唯一终止码
 // 入参: bw MSB位流写入器, length 游程像素数, black 是否为黑色游程
-// 返回: error 字节预算错误
-func writeTIFFFaxRun(bw *tiffBitWriter, length int, black bool) error {
+func writeTIFFFaxRun(bw *tiffBitWriter, length int, black bool) {
 	table := &tiffFaxWhiteEncode
 	if black {
 		table = &tiffFaxBlackEncode
 	}
 	for length >= 2560 {
 		entry := table[103]
-		if err := bw.writeBits(entry&0xffff, uint(entry>>16)); err != nil {
-			return err
-		}
+		bw.writeBits(entry&0xffff, uint(entry>>16))
 		length -= 2560
 	}
 	if length >= 64 {
 		entry := table[63+length/64]
-		if err := bw.writeBits(entry&0xffff, uint(entry>>16)); err != nil {
-			return err
-		}
+		bw.writeBits(entry&0xffff, uint(entry>>16))
 		length %= 64
 	}
 	entry := table[length]
-	return bw.writeBits(entry&0xffff, uint(entry>>16))
+	bw.writeBits(entry&0xffff, uint(entry>>16))
 }
 
 // extractTIFFFaxChanges 提取1位MSB打包二值扫描行中由白(0)到黑(1)及由黑到白的所有变色列位置
@@ -1932,15 +1900,14 @@ func extractTIFFFaxChanges(row []byte, width int, dst []int) []int {
 }
 
 // encodeTIFFCCITTGroup4 按ITU-T T.6二维传真标准压缩1位MSB二值条带（0白1黑），输出含EOFB的Group 4位流
-// 入参: ctx 取消Context, data 1位打包条带像素, width 像素宽度, rows 条带行数, maxBytes 输出字节上限
-// 返回: []byte CCITT Group 4压缩条带字节, error 参数、预算或取消错误
-func encodeTIFFCCITTGroup4(ctx context.Context, data []byte, width, rows int, maxBytes int64) ([]byte, error) {
+// 入参: ctx 取消Context, data 1位打包条带像素, width 像素宽度, rows 条带行数
+// 返回: []byte CCITT Group 4压缩条带字节, error 参数或取消错误
+func encodeTIFFCCITTGroup4(ctx context.Context, data []byte, width, rows int) ([]byte, error) {
 	rowBytes := (width + 7) / 8
 	if width <= 0 || rows <= 0 || len(data) != rows*rowBytes {
 		return nil, fmt.Errorf("%w: invalid TIFF CCITT Group 4 strip layout", ErrInvalid)
 	}
-	limit := min(maxBytes, int64(math.MaxUint32))
-	bw := tiffBitWriter{out: make([]byte, 0, min(int64(len(data)), limit)), limit: limit}
+	bw := tiffBitWriter{out: make([]byte, 0, len(data))}
 	reference := make([]int, 0, width+3)
 	reference = append(reference, width, width, width)
 	current := make([]int, 0, width+3)
@@ -1975,9 +1942,7 @@ func encodeTIFFCCITTGroup4(ctx context.Context, data []byte, width, rows int, ma
 				b2 = reference[refIdx+1]
 			}
 			if b2 < a1 {
-				if err := bw.writeBits(1, 4); err != nil {
-					return nil, err
-				}
+				bw.writeBits(1, 4)
 				position = b2
 				started = true
 				continue
@@ -2002,46 +1967,33 @@ func encodeTIFFCCITTGroup4(ctx context.Context, data []byte, width, rows int, ma
 				case -3:
 					code, length = 2, 7
 				}
-				if err := bw.writeBits(code, length); err != nil {
-					return nil, err
-				}
+				bw.writeBits(code, length)
 				position = a1
 				black = !black
 				started = true
 				continue
 			}
-			if err := bw.writeBits(1, 3); err != nil {
-				return nil, err
-			}
-			if err := writeTIFFFaxRun(&bw, a1-position, black); err != nil {
-				return nil, err
-			}
-			if err := writeTIFFFaxRun(&bw, a2-a1, !black); err != nil {
-				return nil, err
-			}
+			bw.writeBits(1, 3)
+			writeTIFFFaxRun(&bw, a1-position, black)
+			writeTIFFFaxRun(&bw, a2-a1, !black)
 			position = a2
 			started = true
 		}
 		reference, current = current, reference[:0]
 	}
-	if err := bw.writeBits(0x001001, 24); err != nil {
-		return nil, err
-	}
-	if err := bw.flush(); err != nil {
-		return nil, err
-	}
+	bw.writeBits(0x001001, 24)
+	bw.flush()
 	return bw.out, checkContext(ctx)
 }
 
 // encodeTIFFPackBits 按TIFF 6.0规范逐行执行PackBits无损字节游程编码，严格保证游程不跨越行边界
-// 入参: ctx 取消Context, pixels 原始交织像素字节, rowBytes 单扫描行字节长度, maxBytes 输出字节上限
-// 返回: []byte PackBits压缩条带字节, error 预算或取消错误
-func encodeTIFFPackBits(ctx context.Context, pixels []byte, rowBytes int, maxBytes int64) ([]byte, error) {
+// 入参: ctx 取消Context, pixels 原始交织像素字节, rowBytes 单扫描行字节长度
+// 返回: []byte PackBits压缩条带字节, error 参数或取消错误
+func encodeTIFFPackBits(ctx context.Context, pixels []byte, rowBytes int) ([]byte, error) {
 	if rowBytes <= 0 || len(pixels)%rowBytes != 0 {
 		return nil, fmt.Errorf("%w: invalid TIFF PackBits row length", ErrInvalid)
 	}
-	limit := min(maxBytes, int64(math.MaxUint32))
-	out := make([]byte, 0, min(int64(len(pixels)), limit))
+	out := make([]byte, 0, len(pixels))
 	for rowStart := 0; rowStart < len(pixels); rowStart += rowBytes {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -2053,9 +2005,6 @@ func encodeTIFFPackBits(ctx context.Context, pixels []byte, rowBytes int, maxByt
 				run++
 			}
 			if run >= 3 {
-				if int64(len(out))+2 > limit {
-					return nil, fmt.Errorf("%w: encoded TIFF PackBits exceeds byte budget", ErrLimit)
-				}
 				out = append(out, byte(int8(1-run)), row[pos])
 				pos += run
 				continue
@@ -2073,9 +2022,6 @@ func encodeTIFFPackBits(ctx context.Context, pixels []byte, rowBytes int, maxByt
 				pos++
 			}
 			litLen := pos - litStart
-			if int64(len(out))+1+int64(litLen) > limit {
-				return nil, fmt.Errorf("%w: encoded TIFF PackBits exceeds byte budget", ErrLimit)
-			}
 			out = append(out, byte(litLen-1))
 			out = append(out, row[litStart:pos]...)
 		}
@@ -2084,12 +2030,11 @@ func encodeTIFFPackBits(ctx context.Context, pixels []byte, rowBytes int, maxByt
 }
 
 // encodeTIFFDeflate 按Adobe TIFF Technical Note 3将条带像素编码为标准zlib无损压缩流
-// 入参: ctx 取消Context, pixels 原始交织像素字节, maxBytes 输出字节上限
-// 返回: []byte zlib压缩条带字节, error 压缩、预算或取消错误
-func encodeTIFFDeflate(ctx context.Context, pixels []byte, maxBytes int64) ([]byte, error) {
-	limit := min(maxBytes, int64(math.MaxUint32))
+// 入参: ctx 取消Context, pixels 原始交织像素字节
+// 返回: []byte zlib压缩条带字节, error 压缩或取消错误
+func encodeTIFFDeflate(ctx context.Context, pixels []byte) ([]byte, error) {
 	var buf bytes.Buffer
-	counted := packageOutput{writer: &buf, context: ctx, limit: limit}
+	counted := packageOutput{writer: &buf, context: ctx}
 	zw := acquireZlibWriter(&counted)
 	defer releaseZlibWriter(zw)
 	const chunkSize = 32 << 10
@@ -2110,28 +2055,18 @@ func encodeTIFFDeflate(ctx context.Context, pixels []byte, maxBytes int64) ([]by
 	return buf.Bytes(), nil
 }
 
-// encodeGoImageJXR 调用jxrgo编码标准JPEG XR图像并透传像素预算、字节预算、分辨率、质量与ICC配置参数
-// 入参: ctx 取消Context, img 源Go图像, cfg 编码配置, maxBytes 字节上限, maxPixels 像素总数上限
-// 返回: []byte JPEG XR字节, error 编码、预算或取消错误
-func encodeGoImageJXR(ctx context.Context, img image.Image, cfg ImageEncodeOptions, maxBytes int64, maxPixels uint64) ([]byte, error) {
+// encodeGoImageJXR 调用jxrgo编码标准JPEG XR图像并透传分辨率、质量与ICC配置参数
+// 入参: ctx 取消Context, img 源Go图像, cfg 编码配置
+// 返回: []byte JPEG XR字节, error 编码或取消错误
+func encodeGoImageJXR(ctx context.Context, img image.Image, cfg ImageEncodeOptions) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
-	}
-	if maxBytes <= 0 {
-		return nil, fmt.Errorf("%w: image byte budget", ErrLimit)
-	}
-	if maxPixels == 0 {
-		maxPixels = DefaultImageOptions().MaxPixels
 	}
 	bounds := img.Bounds()
 	if bounds.Empty() {
 		return nil, fmt.Errorf("%w: empty image bounds", ErrInvalid)
 	}
-	w, h := bounds.Dx(), bounds.Dy()
-	if w > rasterMaxDimension || h > rasterMaxDimension || uint64(w) > maxPixels/uint64(h) {
-		return nil, fmt.Errorf("%w: image exceeds MaxImagePixels", ErrLimit)
-	}
-	opts := &jxrgo.EncodeOptions{MaxOutputBytes: uint64(maxBytes), Limits: jxrgo.Limits{MaxPixels: maxPixels}}
+	opts := &jxrgo.EncodeOptions{}
 	if cfg.Quality > 0 && cfg.Quality < 100 {
 		opts.Lossy = true
 		opts.Quality = cfg.Quality
@@ -2143,7 +2078,7 @@ func encodeGoImageJXR(ctx context.Context, img image.Image, cfg ImageEncodeOptio
 		opts.ICCProfile = bytes.Clone(cfg.ICCProfile)
 	}
 	var out bytes.Buffer
-	counted := packageOutput{writer: &out, context: ctx, limit: maxBytes}
+	counted := packageOutput{writer: &out, context: ctx}
 	if err := jxrgo.EncodeContext(ctx, &counted, img, opts); err != nil {
 		return nil, jxrImageError(err)
 	}
@@ -2151,10 +2086,10 @@ func encodeGoImageJXR(ctx context.Context, img image.Image, cfg ImageEncodeOptio
 }
 
 // encodePNGFromRowsTo 通过逐行扫描回调流式编码标准PNG并写入目标输出流
-// 入参: ctx 已规范化取消Context, w 目标输出流, options 图像尺寸、位深、色彩模型、分辨率与ICC配置, maxPixels 像素总数上限, readRow 按零基行号填充原始扫描行的回调
-// 返回: error 参数、回调、编码、预算或取消错误
-func encodePNGFromRowsTo(ctx context.Context, w io.Writer, options StreamImageRowOptions, maxPixels uint64, readRow func(y int, dst []byte) error) error {
-	dpix, dpiy, bitDepth, colorType, rowBytes, err := validateStreamPNGRowOptions(ctx, options, maxPixels)
+// 入参: ctx 已规范化取消Context, w 目标输出流, options 图像尺寸、位深、色彩模型、分辨率与ICC配置, readRow 按零基行号填充原始扫描行的回调
+// 返回: error 参数、回调、编码或取消错误
+func encodePNGFromRowsTo(ctx context.Context, w io.Writer, options StreamImageRowOptions, readRow func(y int, dst []byte) error) error {
+	dpix, dpiy, bitDepth, colorType, rowBytes, err := validateStreamPNGRowOptions(ctx, options)
 	if err != nil {
 		return err
 	}
@@ -2163,7 +2098,7 @@ func encodePNGFromRowsTo(ctx context.Context, w io.Writer, options StreamImageRo
 
 // encodePNGFromValidatedRowsTo 使用已校验PNG规格与扫描行宽流式编码标准PNG并写入目标输出流
 // 入参: ctx 已规范化取消Context, w 目标输出流, options 图像尺寸与ICC配置, dpix 水平分辨率, dpiy 垂直分辨率, bitDepth 位深度, colorType PNG颜色类型, rowBytes 单行原始字节数, readRow 按零基行号填充原始扫描行的回调
-// 返回: error 回调、编码、预算或取消错误
+// 返回: error 回调、编码或取消错误
 func encodePNGFromValidatedRowsTo(ctx context.Context, w io.Writer, options StreamImageRowOptions, dpix, dpiy float64, bitDepth int, colorType byte, rowBytes int, readRow func(y int, dst []byte) error) error {
 	enc, err := newPNGRowEncoder(ctx, w, options.Width, options.Height, uint8(bitDepth), colorType, dpix, dpiy, options.ICCProfile)
 	if err != nil {
@@ -2186,21 +2121,21 @@ func encodePNGFromValidatedRowsTo(ctx context.Context, w io.Writer, options Stre
 
 // encodeTIFFFromRowsTo 通过逐行扫描回调按多Strip编码Little-Endian Baseline TIFF并直接写入目标输出流
 // 无压缩模式恒定单条带内存直接前向写出；压缩模式复用单条带原始缓冲逐条带压缩并暂存压缩条带，全部压缩后释放原始缓冲并在写出时逐条释放压缩条带以降低内存峰值
-// 入参: ctx 已规范化取消Context, w 目标输出流, options 图像尺寸、位深、色彩模型、压缩方式、分辨率与ICC配置, maxBytes 输出字节上限, maxPixels 像素总数上限, readRow 按零基行号填充原始像素的回调
-// 返回: error 参数、回调、编码、预算或取消错误
-func encodeTIFFFromRowsTo(ctx context.Context, w io.Writer, options StreamImageRowOptions, maxBytes int64, maxPixels uint64, readRow func(y int, dst []byte) error) error {
-	spec, rowBytes, err := validateStreamTIFFRowOptions(ctx, options, maxPixels)
+// 入参: ctx 已规范化取消Context, w 目标输出流, options 图像尺寸、位深、色彩模型、压缩方式、分辨率与ICC配置, readRow 按零基行号填充原始像素的回调
+// 返回: error 参数、回调、编码或取消错误
+func encodeTIFFFromRowsTo(ctx context.Context, w io.Writer, options StreamImageRowOptions, readRow func(y int, dst []byte) error) error {
+	spec, rowBytes, err := validateStreamTIFFRowOptions(ctx, options)
 	if err != nil {
 		return err
 	}
-	return encodeTIFFFromValidatedRowsTo(ctx, w, spec, rowBytes, maxBytes, readRow)
+	return encodeTIFFFromValidatedRowsTo(ctx, w, spec, rowBytes, readRow)
 }
 
 // encodeTIFFFromValidatedRowsTo 使用已校验TIFF规格与扫描行宽按多Strip编码Little-Endian Baseline TIFF并直接写入目标输出流
-// 入参: ctx 已规范化取消Context, w 目标输出流, spec 已校验TIFF写入规格, rowBytes 单行原始字节数, maxBytes 输出字节上限, readRow 按零基行号填充原始像素的回调
-// 返回: error 回调、编码、预算或取消错误
-func encodeTIFFFromValidatedRowsTo(ctx context.Context, w io.Writer, spec tiffStripSpec, rowBytes int, maxBytes int64, readRow func(y int, dst []byte) error) error {
-	rowsPerStrip, err := tiffRowsPerStrip(rowBytes, spec.height, maxBytes)
+// 入参: ctx 已规范化取消Context, w 目标输出流, spec 已校验TIFF写入规格, rowBytes 单行原始字节数, readRow 按零基行号填充原始像素的回调
+// 返回: error 回调、编码或取消错误
+func encodeTIFFFromValidatedRowsTo(ctx context.Context, w io.Writer, spec tiffStripSpec, rowBytes int, readRow func(y int, dst []byte) error) error {
+	rowsPerStrip, err := tiffRowsPerStrip(rowBytes, spec.height)
 	if err != nil {
 		return err
 	}
@@ -2224,17 +2159,14 @@ func encodeTIFFFromValidatedRowsTo(ctx context.Context, w io.Writer, spec tiffSt
 		return chunk, nil
 	}
 	if spec.compression == TIFFCompressionNone {
-		if int64(spec.height) > maxBytes/int64(rowBytes) {
-			return fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
-		}
 		offsets := make([]uint32, stripCount)
 		counts := make([]uint32, stripCount)
 		cursor := int64(8)
 		for i := range stripCount {
 			rows := min(rowsPerStrip, spec.height-i*rowsPerStrip)
-			n := int64(rows * rowBytes)
-			if cursor+n > maxBytes || cursor+n > math.MaxUint32 {
-				return fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
+			n := int64(rows) * int64(rowBytes)
+			if n > math.MaxUint32 || cursor+n > math.MaxUint32 {
+				return fmt.Errorf("%w: encoded TIFF exceeds uint32 offset range", ErrInvalid)
 			}
 			offsets[i] = uint32(cursor)
 			counts[i] = uint32(n)
@@ -2243,14 +2175,14 @@ func encodeTIFFFromValidatedRowsTo(ctx context.Context, w io.Writer, spec tiffSt
 		pad := cursor & 1
 		ifdOffset := cursor + pad
 		if ifdOffset > math.MaxUint32 {
-			return fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
+			return fmt.Errorf("%w: encoded TIFF exceeds uint32 offset range", ErrInvalid)
 		}
 		ifdBytes, err := encodeTIFFIFD(spec, offsets, counts, uint32(ifdOffset))
 		if err != nil {
 			return err
 		}
-		if ifdOffset+int64(len(ifdBytes)) > maxBytes || ifdOffset+int64(len(ifdBytes)) > math.MaxUint32 {
-			return fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
+		if ifdOffset+int64(len(ifdBytes)) > math.MaxUint32 {
+			return fmt.Errorf("%w: encoded TIFF exceeds uint32 offset range", ErrInvalid)
 		}
 		var header [8]byte
 		copy(header[0:2], "II")
@@ -2287,16 +2219,12 @@ func encodeTIFFFromValidatedRowsTo(ctx context.Context, w io.Writer, spec tiffSt
 		if err != nil {
 			return err
 		}
-		remaining := maxBytes - cursor
-		if remaining <= 0 {
-			return fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
-		}
-		encoded, err := encodeTIFFStripData(ctx, chunk, spec.width, rows, rowBytes, spec.compression, remaining)
+		encoded, err := encodeTIFFStripData(ctx, chunk, spec.width, rows, rowBytes, spec.compression)
 		if err != nil {
 			return err
 		}
-		if int64(len(encoded)) > math.MaxUint32 || cursor+int64(len(encoded)) > maxBytes || cursor+int64(len(encoded)) > math.MaxUint32 {
-			return fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
+		if int64(len(encoded)) > math.MaxUint32 || cursor+int64(len(encoded)) > math.MaxUint32 {
+			return fmt.Errorf("%w: encoded TIFF exceeds uint32 offset range", ErrInvalid)
 		}
 		offsets[i] = uint32(cursor)
 		counts[i] = uint32(len(encoded))
@@ -2307,14 +2235,14 @@ func encodeTIFFFromValidatedRowsTo(ctx context.Context, w io.Writer, spec tiffSt
 	pad := cursor & 1
 	ifdOffset := cursor + pad
 	if ifdOffset > math.MaxUint32 {
-		return fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
+		return fmt.Errorf("%w: encoded TIFF exceeds uint32 offset range", ErrInvalid)
 	}
 	ifdBytes, err := encodeTIFFIFD(spec, offsets, counts, uint32(ifdOffset))
 	if err != nil {
 		return err
 	}
-	if ifdOffset+int64(len(ifdBytes)) > maxBytes || ifdOffset+int64(len(ifdBytes)) > math.MaxUint32 {
-		return fmt.Errorf("%w: encoded TIFF exceeds byte budget", ErrLimit)
+	if ifdOffset+int64(len(ifdBytes)) > math.MaxUint32 {
+		return fmt.Errorf("%w: encoded TIFF exceeds uint32 offset range", ErrInvalid)
 	}
 	var header [8]byte
 	copy(header[0:2], "II")
@@ -2340,12 +2268,9 @@ func encodeTIFFFromValidatedRowsTo(ctx context.Context, w io.Writer, spec tiffSt
 }
 
 // cloneStoryContentStructure 递归校验并深拷贝故事内容语义节点，防止调用方修改共享切片
-// 入参: node 源语义节点, depth 当前递归深度
-// 返回: ContentStructure 独立语义节点副本, error 节点种类、空引用或深度超限错误
-func cloneStoryContentStructure(node ContentStructure, depth int) (ContentStructure, error) {
-	if depth > DefaultLimits().MaxXMLDepth {
-		return ContentStructure{}, fmt.Errorf("%w: StoryFragments content depth", ErrLimit)
-	}
+// 入参: node 源语义节点
+// 返回: ContentStructure 独立语义节点副本, error 节点种类或空引用错误
+func cloneStoryContentStructure(node ContentStructure) (ContentStructure, error) {
 	switch node.Kind {
 	case StructureNamedElement:
 		if strings.TrimSpace(node.NameReference) == "" {
@@ -2371,7 +2296,7 @@ func cloneStoryContentStructure(node ContentStructure, depth int) (ContentStruct
 	if len(node.Children) != 0 {
 		out.Children = make([]ContentStructure, len(node.Children))
 		for i, child := range node.Children {
-			cloned, err := cloneStoryContentStructure(child, depth+1)
+			cloned, err := cloneStoryContentStructure(child)
 			if err != nil {
 				return ContentStructure{}, err
 			}
@@ -2535,7 +2460,7 @@ func (b *OutlineBuilder) AddPage(page *Page, anchor, description string, level i
 				if _, taken := b.usedAnchors[candidate]; taken {
 					continue
 				}
-				if pageHasNamedElement(page.Elements, candidate, 0) {
+				if pageHasNamedElement(page.Elements, candidate, nil) {
 					continue
 				}
 				resolved = candidate
@@ -2548,7 +2473,7 @@ func (b *OutlineBuilder) AddPage(page *Page, anchor, description string, level i
 		b.err = fmt.Errorf("%w: invalid outline anchor name %q", ErrInvalid, resolved)
 		return b
 	}
-	if page.Name != resolved && !pageHasNamedElement(page.Elements, resolved, 0) {
+	if page.Name != resolved && !pageHasNamedElement(page.Elements, resolved, nil) {
 		if page.Name != "" {
 			b.err = fmt.Errorf("%w: outline anchor %q not found on page with existing Name %q", ErrInvalid, resolved, page.Name)
 			return b
@@ -2671,7 +2596,7 @@ func (b *OutlineBuilder) Build() (*DocumentStructure, error) {
 		Outline: &DocumentOutline{Language: b.language, Entries: entries},
 		Stories: stories,
 	}
-	if _, err := createdDocumentStructure(out, FormatOpenXPS, DefaultLimits(), nil); err != nil {
+	if _, err := createdDocumentStructure(out, FormatOpenXPS, nil); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -3192,7 +3117,7 @@ func (b *StoryFragmentsBuilder) AddContent(nodes ...ContentStructure) *StoryFrag
 		return b
 	}
 	for _, node := range nodes {
-		cloned, err := cloneStoryContentStructure(node, 0)
+		cloned, err := cloneStoryContentStructure(node)
 		if err != nil {
 			b.err = err
 			return b
@@ -3300,7 +3225,7 @@ func (b *StoryFragmentsBuilder) Build() (*StoryFragments, error) {
 		if len(frag.Content) != 0 {
 			copied.Content = make([]ContentStructure, len(frag.Content))
 			for j, node := range frag.Content {
-				cloned, err := cloneStoryContentStructure(node, 0)
+				cloned, err := cloneStoryContentStructure(node)
 				if err != nil {
 					return nil, err
 				}
@@ -3309,7 +3234,7 @@ func (b *StoryFragmentsBuilder) Build() (*StoryFragments, error) {
 		}
 		out.Fragments[i] = copied
 	}
-	if _, err := createdStoryFragments(out, FormatOpenXPS, DefaultLimits(), nil); err != nil {
+	if _, err := createdStoryFragments(out, FormatOpenXPS, nil); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -3472,33 +3397,23 @@ func (e *pngRowEncoder) close(ctx context.Context) error {
 	return nil
 }
 
-// writeBits 将无符号整数的低length位按MSB优先写入有界字节流
+// writeBits 将无符号整数的低length位按MSB优先写入字节流
 // 入参: code 待写入码字, length 位宽（1至24）
-// 返回: error 字节预算错误
-func (w *tiffBitWriter) writeBits(code uint32, length uint) error {
+func (w *tiffBitWriter) writeBits(code uint32, length uint) {
 	w.acc = w.acc<<length | uint64(code&((uint32(1)<<length)-1))
 	w.bits += length
 	for w.bits >= 8 {
 		w.bits -= 8
-		if int64(len(w.out))+1 > w.limit {
-			return fmt.Errorf("%w: encoded TIFF bitstream exceeds byte budget", ErrLimit)
-		}
 		w.out = append(w.out, byte(w.acc>>w.bits))
 	}
-	return nil
 }
 
 // flush 将未满一字节的尾部残余位低位补零并写入输出缓冲
-// 返回: error 字节预算错误
-func (w *tiffBitWriter) flush() error {
+func (w *tiffBitWriter) flush() {
 	if w.bits == 0 {
-		return nil
-	}
-	if int64(len(w.out))+1 > w.limit {
-		return fmt.Errorf("%w: encoded TIFF bitstream exceeds byte budget", ErrLimit)
+		return
 	}
 	w.out = append(w.out, byte(w.acc<<(8-w.bits)))
 	w.bits = 0
 	w.acc = 0
-	return nil
 }

@@ -284,7 +284,6 @@ type printDeriveState struct {
 	hasJobHolePunch bool
 	hasDocHolePunch bool
 	paramValues     map[xml.Name]*PrintValue
-	maxDigits       int
 }
 
 // BuildPrintDeviceCapabilities 按声明式能力规格构造合规的Windows V4 PSF2 PrintDeviceCapabilities文档
@@ -677,7 +676,7 @@ func BuildPrintTicket(spec PrintTicketSpec) (*PrintSettings, error) {
 	}
 	if spec.Watermark != nil {
 		wm := spec.Watermark
-		if wm.Text == "" || utf8.RuneCountInString(wm.Text) > printWatermarkTextLimit || !(finite4(wm.Origin.X, wm.Origin.Y, wm.FontSize, wm.Angle) && finite1(wm.Transparency)) || wm.FontSize <= 0 || wm.Angle < 0 || wm.Angle > 359 || wm.Transparency < 0 || wm.Transparency > 100 {
+		if wm.Text == "" || !(finite4(wm.Origin.X, wm.Origin.Y, wm.FontSize, wm.Angle) && finite1(wm.Transparency)) || wm.FontSize <= 0 || wm.Angle < 0 || wm.Angle > 359 || wm.Transparency < 0 || wm.Transparency > 100 {
 			return nil, fmt.Errorf("%w: invalid ticket watermark", ErrInvalid)
 		}
 		scaledPt := math.Round(wm.FontSize * 72 / 96.0)
@@ -827,9 +826,6 @@ func BuildPrintTicket(spec PrintTicketSpec) (*PrintSettings, error) {
 		})
 	}
 	if spec.PageRanges != "" {
-		if utf8.RuneCountInString(spec.PageRanges) > printWatermarkTextLimit {
-			return nil, fmt.Errorf("%w: ticket page ranges exceed limit", ErrInvalid)
-		}
 		if _, err := parsePrintPageRangeSpans(spec.PageRanges, configuration); err != nil {
 			return nil, err
 		}
@@ -957,7 +953,7 @@ func DerivePrintCapabilitiesWithOptions(ctx context.Context, pdc *PrintSettings,
 	if err != nil {
 		return nil, nil, err
 	}
-	effectiveTicket, _, err := normalizePrintSettingsInternal(baseTicket, nil, pdcModel, printDocumentDeviceCapabilities, configuration, nil, true, false)
+	effectiveTicket, _, err := normalizePrintSettingsInternal(baseTicket, nil, pdcModel, printDocumentDeviceCapabilities, configuration, nil, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -967,9 +963,6 @@ func DerivePrintCapabilitiesWithOptions(ctx context.Context, pdc *PrintSettings,
 		if err != nil {
 			return nil, nil, err
 		}
-	}
-	if err := validatePrintSettingsOutputBudget(effectiveTicket, configuration, printDocumentTicket); err != nil {
-		return nil, nil, err
 	}
 	state := printExtractDeriveState(effectiveTicket, pdcModel, configuration)
 	capsElements := make([]PrintSetting, 0, len(pdcModel.Elements)+1)
@@ -1014,9 +1007,6 @@ func DerivePrintCapabilitiesWithOptions(ctx context.Context, pdc *PrintSettings,
 			return nil, nil, err
 		}
 		derived = &PrintCapabilities{Version: 1, Elements: rechecked.Elements}
-	}
-	if err := validatePrintSettingsOutputBudget(&PrintSettings{Version: 1, Elements: derived.Elements}, configuration, printDocumentCapabilities); err != nil {
-		return nil, nil, err
 	}
 	return derived, effectiveTicket, nil
 }
@@ -1643,7 +1633,7 @@ func buildPrintCapabilitiesElements(spec PrintCapabilitiesSpec, isPDC bool) ([]P
 		addParam(printBuildIntParameterDef(xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTextAngle"}, "degrees", "Conditional", 0, 359, 1, 0))
 		addParam(printBuildStringParameterDef(xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTextColor"}, "sRGB", "Conditional", 9, 9, "#80808080"))
 		addParam(printBuildIntParameterDef(xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTextFontSize"}, "points", "Conditional", 1, 1000, 1, 48))
-		addParam(printBuildStringParameterDef(xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTextText"}, "characters", "Conditional", 1, printWatermarkTextLimit, "DRAFT"))
+		addParam(printBuildStringParameterDef(xml.Name{Space: printKeywordsNS, Local: "PageWatermarkTextText"}, "characters", "Conditional", 1, 65535, "DRAFT"))
 	}
 	for _, custom := range spec.CustomFeatures {
 		feat, err := printBuildCustomCapabilityFeature(custom, isPDC)
@@ -2320,7 +2310,6 @@ func printBuildPageImageableSizeProperty(width, height, originX, originY, extent
 func printExtractDeriveState(ticket, pdc *PrintSettings, options printSettingsConfig) printDeriveState {
 	var state printDeriveState
 	control := newPrintLayoutSettings(ticket, options)
-	state.maxDigits = options.MaxNumericDigits
 	state.paramValues = make(map[xml.Name]*PrintValue)
 	for _, el := range pdc.Elements {
 		if el.Kind != PrintSettingParameterDef {
@@ -2629,12 +2618,12 @@ func printApplyDeriveConstraints(feature *PrintSetting, state printDeriveState) 
 				constrained = true
 			}
 		case "JobNUpAllDocumentsContiguously":
-			pages := printOptionScoredInt(*opt, "PagesPerSheet", state.paramValues, state.maxDigits)
+			pages := printOptionScoredInt(*opt, "PagesPerSheet", state.paramValues)
 			if state.hasDocNUp || (pages > 1 && (state.activeBooklet || state.activePoster > 1)) {
 				constrained = true
 			}
 		case "DocumentNUp":
-			pages := printOptionScoredInt(*opt, "PagesPerSheet", state.paramValues, state.maxDigits)
+			pages := printOptionScoredInt(*opt, "PagesPerSheet", state.paramValues)
 			if state.hasJobNUp || (pages > 1 && (state.activeBooklet || state.activePoster > 1)) {
 				constrained = true
 			}
@@ -2667,7 +2656,7 @@ func printApplyDeriveConstraints(feature *PrintSetting, state printDeriveState) 
 				constrained = true
 			}
 		case "PagePoster":
-			sheets := printOptionScoredInt(*opt, "SheetsPerPage", state.paramValues, state.maxDigits)
+			sheets := printOptionScoredInt(*opt, "SheetsPerPage", state.paramValues)
 			if sheets > 1 && (state.activeNUp > 1 || state.activeBooklet) {
 				constrained = true
 			}

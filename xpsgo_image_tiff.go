@@ -46,6 +46,13 @@ const (
 	tiffFaxEnd
 )
 
+// tiffLZWPool 复用TIFF LZW解码字典状态，降低高频条带解码的堆分配与清零成本
+var tiffLZWPool = sync.Pool{
+	New: func() any {
+		return &tiffLZWState{}
+	},
+}
+
 // tiffBit1GrayTable 保存一位二值字节按黑白极性展开为八个灰度字节的查找表
 var tiffBit1GrayTable = func() [2][256][8]byte {
 	var table [2][256][8]byte
@@ -265,7 +272,7 @@ type tiffFaxNode struct {
 	value uint16
 }
 
-// tiffFaxReader 保存单个条带的六十四位缓冲、位位置、位顺序和工作预算，不跨条带保留参考行
+// tiffFaxReader 保存单个条带的六十四位缓冲、位位置与位顺序，不跨条带保留参考行
 type tiffFaxReader struct {
 	data         []byte
 	bytePos      int
@@ -273,7 +280,6 @@ type tiffFaxReader struct {
 	bitCount     uint
 	position     uint64
 	fillOrder    uint32
-	work         uint64
 	allowLiteral bool
 	literal      bool
 	literalWhite uint8
@@ -315,45 +321,21 @@ type tiffPooledZlibReader struct {
 	zr  io.ReadCloser
 }
 
-// tiffWorkBudget 根据输入字节数与已校验像素规模推导TIFF解码工作上限，受地址空间保护且不低于默认光栅工作预算
-// 入参: inputBytes 完整TIFF字节长度, pixels 图像总像素数, maxPixels 调用方像素上限
-// 返回: uint64 TIFF工作预算字节数
-func tiffWorkBudget(inputBytes, pixels, maxPixels uint64) uint64 {
-	const maxAddressable = uint64(^uint(0) >> 1)
-	budget := uint64(rasterMaxWork)
-	if inputBytes > maxAddressable/2 {
-		budget = maxAddressable
-	} else if inputBytes*2 > budget {
-		budget = inputBytes * 2
-	}
-	effectivePixels := pixels
-	if maxPixels > 0 && effectivePixels > maxPixels {
-		effectivePixels = maxPixels
-	}
-	if effectivePixels > maxAddressable/32 {
-		budget = maxAddressable
-	} else if effectivePixels*32 > budget {
-		budget = effectivePixels * 32
-	}
-	return budget
+// tiffLZWState 封装可池化复用的TIFF LZW字典与还原栈，消除每次解码16KB清零与分配
+type tiffLZWState struct {
+	prefix [4096]uint16
+	suffix [4096]byte
+	stack  [4096]byte
 }
 
-// tiffJPEGSampleBufferWithLimit 按像素上限为独立JPEG块分配有界原始样本，不提前解释颜色或透明度
-// 入参: region 块存储矩形, channels 包含附加样本的分量数, maxPixels 调用方像素上限，零采用64MiB默认块缓冲上限
-// 返回: *rasterImage 块内原始分量, error 布局或容量错误
-func tiffJPEGSampleBufferWithLimit(region image.Rectangle, channels int, maxPixels uint64) (*rasterImage, error) {
-	count := uint64(region.Dx()) * uint64(region.Dy())
+// tiffJPEGSampleBuffer 为独立JPEG块分配原始样本缓冲，不提前解释颜色或透明度
+// 入参: region 块存储矩形, channels 包含附加样本的分量数
+// 返回: *rasterImage 块内原始分量, error 布局或溢出错误
+func tiffJPEGSampleBuffer(region image.Rectangle, channels int) (*rasterImage, error) {
 	if region.Empty() || channels < 1 || channels > 5 {
 		return nil, fmt.Errorf("%w: TIFF JPEG sample buffer layout", ErrInvalid)
 	}
-	limitBytes := uint64(64 << 20)
-	if maxPixels > 0 {
-		limitBytes = max(limitBytes, tiffWorkBudget(0, count, maxPixels))
-	}
-	if count > limitBytes/uint64(2*channels) || (maxPixels > 0 && count > maxPixels) {
-		return nil, fmt.Errorf("%w: TIFF JPEG sample buffer budget", ErrLimit)
-	}
-	native, err := newImageComponents(image.Rect(0, 0, region.Dx(), region.Dy()), channels, false, count*2)
+	native, err := newImageComponents(image.Rect(0, 0, region.Dx(), region.Dy()), channels, false)
 	if err != nil {
 		return nil, err
 	}
@@ -413,18 +395,22 @@ func decodeTIFFPackBitsContext(ctx context.Context, dst, src []byte, rowBytes in
 	return nil
 }
 
-// decodeTIFFLZWContext 在取消检查下解码高位优先的TIFF变长码，按提前扩位规则维护有界字典
+// decodeTIFFLZWContext 在取消检查下使用池化字典与64位缓冲解码高位优先的TIFF变长码，按提前扩位规则维护字典
 // 入参: ctx 取消Context, dst 目标字节, src 条带字节
 // 返回: error 码字、字典、长度或取消错误
 func decodeTIFFLZWContext(ctx context.Context, dst, src []byte) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	var prefix [4096]uint16
-	var suffix [4096]byte
-	var stack [4096]byte
+	state := tiffLZWPool.Get().(*tiffLZWState)
+	defer tiffLZWPool.Put(state)
+	prefix := &state.prefix
+	suffix := &state.suffix
+	stack := &state.stack
 	width, next, previous := uint(9), uint16(258), uint16(4096)
-	var bit uint64
+	var bitBuf uint64
+	var bitCount uint
+	srcPos, srcLen := 0, len(src)
 	pos, steps, started := 0, 0, false
 	for {
 		if steps&4095 == 0 {
@@ -433,16 +419,28 @@ func decodeTIFFLZWContext(ctx context.Context, dst, src []byte) error {
 			}
 		}
 		steps++
-		if bit+uint64(width) > uint64(len(src))*8 {
-			return fmt.Errorf("%w: TIFF LZW end code", ErrInvalid)
+		if bitCount < width {
+			if srcPos+8 <= srcLen {
+				raw := binary.BigEndian.Uint64(src[srcPos:])
+				bitBuf |= raw >> bitCount
+				consume := (64 - bitCount) >> 3
+				srcPos += int(consume)
+				bitCount += consume << 3
+				bitBuf &= ^uint64(0) << (64 - bitCount)
+			} else {
+				for bitCount <= 56 && srcPos < srcLen {
+					bitBuf |= uint64(src[srcPos]) << (56 - bitCount)
+					srcPos++
+					bitCount += 8
+				}
+			}
+			if bitCount < width {
+				return fmt.Errorf("%w: TIFF LZW end code", ErrInvalid)
+			}
 		}
-		at, shift := int(bit/8), uint(bit%8)
-		window := uint32(src[at])<<16 | uint32(src[at+1])<<8
-		if shift+width > 16 {
-			window |= uint32(src[at+2])
-		}
-		code := uint16(window>>(24-shift-width)) & uint16(1<<width-1)
-		bit += uint64(width)
+		code := uint16(bitBuf >> (64 - width))
+		bitBuf <<= width
+		bitCount -= width
 		if !started && code != 256 {
 			return fmt.Errorf("%w: TIFF LZW initial clear code", ErrInvalid)
 		}
@@ -485,10 +483,11 @@ func decodeTIFFLZWContext(ctx context.Context, dst, src []byte) error {
 		if n > len(dst)-pos {
 			return fmt.Errorf("%w: excessive TIFF LZW output", ErrInvalid)
 		}
-		for i := n - 1; i >= 0; i-- {
-			dst[pos] = stack[i]
-			pos++
+		out := dst[pos : pos+n]
+		for i := range n {
+			out[i] = stack[n-1-i]
 		}
+		pos += n
 		if previous != 4096 && next < 4096 {
 			prefix[next], suffix[next] = previous, first
 			next++
@@ -556,15 +555,14 @@ func faxStripContext(ctx context.Context, dst, src []byte, width int, compressio
 		return err
 	}
 	rowBytes := (width + 7) / 8
-	if width <= 0 || width > rasterMaxDimension || len(dst)%rowBytes != 0 || fillOrder != 1 && fillOrder != 2 {
+	if width <= 0 || len(dst)%rowBytes != 0 || fillOrder != 1 && fillOrder != 2 {
 		return fmt.Errorf("%w: TIFF fax strip layout", ErrInvalid)
 	}
 	if compression < 2 || compression > 4 || compression == 2 && options != 0 || compression == 3 && options&^7 != 0 || compression == 4 && options&^2 != 0 {
 		return fmt.Errorf("%w: TIFF fax options", ErrInvalid)
 	}
 	clear(dst)
-	workLimit := uint64(len(src))*8 + uint64(len(dst))*16 + 1024
-	f := tiffFaxReader{data: src, fillOrder: fillOrder, work: workLimit, allowLiteral: options&2 != 0}
+	f := tiffFaxReader{data: src, fillOrder: fillOrder, allowLiteral: options&2 != 0}
 	reference, changes := make([]int, 2, width+3), make([]int, 0, width+3)
 	reference[0], reference[1] = width, width
 	for y := 0; y < len(dst)/rowBytes; y++ {
@@ -700,9 +698,6 @@ func readTIFFDirectory(data []byte) (*tiffDirectory, error) {
 		return nil, fmt.Errorf("%w: TIFF directory offset", ErrInvalid)
 	}
 	count := uint64(d.order.Uint16(data[offset:]))
-	if count > 4096 {
-		return nil, fmt.Errorf("%w: TIFF directory entries", ErrLimit)
-	}
 	if count == 0 || offset+2+count*12+4 > uint64(len(data)) {
 		return nil, fmt.Errorf("%w: TIFF directory size", ErrInvalid)
 	}
@@ -717,9 +712,9 @@ func readTIFFDirectory(data []byte) (*tiffDirectory, error) {
 	return d, nil
 }
 
-// tiffReadAtExact 按指定偏移从io.ReaderAt精确读取目标字节长度，保留取消与预算错误
+// tiffReadAtExact 按指定偏移从io.ReaderAt精确读取目标字节长度，保留取消错误
 // 入参: ctx 取消Context, ra 按需随机读取器, dst 目标缓冲, offset 起始偏移
-// 返回: error 取消、预算或读取截断错误
+// 返回: error 取消或读取截断错误
 func tiffReadAtExact(ctx context.Context, ra io.ReaderAt, dst []byte, offset int64) error {
 	if err := checkContext(ctx); err != nil {
 		return err
@@ -729,7 +724,7 @@ func tiffReadAtExact(ctx context.Context, ra io.ReaderAt, dst []byte, offset int
 	}
 	n, err := ra.ReadAt(dst, offset)
 	if err != nil && !(err == io.EOF && n == len(dst)) {
-		if errors.Is(err, ErrLimit) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return err
 		}
 		return fmt.Errorf("%w: TIFF read", ErrInvalid)
@@ -742,7 +737,7 @@ func tiffReadAtExact(ctx context.Context, ra io.ReaderAt, dst []byte, offset int
 
 // readTIFFDirectoryAt 通过io.ReaderAt按需读取经典TIFF头及首个IFD目录，不读取后续目录或像素数据
 // 入参: ctx 取消Context, ra 按需随机读取器, size 逻辑文件总字节数
-// 返回: *tiffDirectory 按需读取目录, error 取消、头结构或资源错误
+// 返回: *tiffDirectory 按需读取目录, error 取消或头结构错误
 func readTIFFDirectoryAt(ctx context.Context, ra io.ReaderAt, size int64) (*tiffDirectory, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
@@ -775,9 +770,6 @@ func readTIFFDirectoryAt(ctx context.Context, ra io.ReaderAt, size int64) (*tiff
 		return nil, err
 	}
 	count := uint64(d.order.Uint16(countBuf[:]))
-	if count > 4096 {
-		return nil, fmt.Errorf("%w: TIFF directory entries", ErrLimit)
-	}
 	if count == 0 || offset+2+count*12+4 > d.size {
 		return nil, fmt.Errorf("%w: TIFF directory size", ErrInvalid)
 	}
@@ -822,8 +814,8 @@ func parseTIFFHeaderFromDirectoryWithWarning(d *tiffDirectory, part string, warn
 	if width == 0 || height == 0 {
 		return nil, fmt.Errorf("%w: empty TIFF image", ErrInvalid)
 	}
-	if width > rasterMaxDimension || height > rasterMaxDimension {
-		return nil, fmt.Errorf("%w: TIFF image dimensions", ErrLimit)
+	if uint64(width) > uint64(^uint(0)>>1) || uint64(height) > uint64(^uint(0)>>1) {
+		return nil, fmt.Errorf("%w: TIFF image dimensions overflow", ErrInvalid)
 	}
 	compression, err := d.number(259, 1, false)
 	if err != nil {
@@ -1020,9 +1012,9 @@ func readTIFFImageInfoAtWithWarning(ctx context.Context, ra io.ReaderAt, size in
 
 // parseTIFFDecodeSpec 统一校验TIFF目录样本布局、ICC配置、预测器、传真、YCbCr与JPEG参数及全部块偏移，供整图与流式解码共用
 // 当allowJPEG为false且遇到JPEG压缩时返回nil规格与nil错误，提示流式路径平滑回退整图解码
-// 入参: ctx 取消Context, data 完整TIFF字节, maxPixels 像素容量上限, profileLimit ICC配置字节上限，零采用64MiB, allowJPEG 是否允许JPEG压缩, part 所属图像部件URI, warning 非标准恢复警告回调
-// 返回: *tiffDecodeSpec 已校验解码规格, error 结构、能力、资源或取消错误
-func parseTIFFDecodeSpec(ctx context.Context, data []byte, maxPixels, profileLimit uint64, allowJPEG bool, part string, warning func(Diagnostic)) (*tiffDecodeSpec, error) {
+// 入参: ctx 取消Context, data 完整TIFF字节, allowJPEG 是否允许JPEG压缩, part 所属图像部件URI, warning 非标准恢复警告回调
+// 返回: *tiffDecodeSpec 已校验解码规格, error 结构、能力或取消错误
+func parseTIFFDecodeSpec(ctx context.Context, data []byte, allowJPEG bool, part string, warning func(Diagnostic)) (*tiffDecodeSpec, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -1035,9 +1027,8 @@ func parseTIFFDecodeSpec(ctx context.Context, data []byte, maxPixels, profileLim
 	}
 	d := hdr.dir
 	width, height := hdr.width, hdr.height
-	pixels := uint64(width) * uint64(height)
-	if pixels > maxPixels || pixels > uint64(^uint(0)>>1)/8 {
-		return nil, fmt.Errorf("%w: decoded TIFF pixels", ErrLimit)
+	if uint64(width) > uint64(^uint(0)>>1)/8/uint64(height) {
+		return nil, fmt.Errorf("%w: TIFF image dimensions overflow", ErrInvalid)
 	}
 	compression, jpegCompression := hdr.compression, hdr.jpegCompression
 	photo, channels, base := hdr.photo, hdr.channels, hdr.base
@@ -1091,10 +1082,7 @@ func parseTIFFDecodeSpec(ctx context.Context, data []byte, maxPixels, profileLim
 	if planar != 1 && planar != 2 {
 		return nil, fmt.Errorf("%w: TIFF planar configuration", ErrInvalid)
 	}
-	if profileLimit == 0 {
-		profileLimit = 64 << 20
-	}
-	profile, err := d.byteField(34675, profileLimit)
+	profile, err := d.byteField(34675)
 	if err != nil {
 		return nil, err
 	}
@@ -1175,8 +1163,7 @@ func parseTIFFDecodeSpec(ctx context.Context, data []byte, maxPixels, profileLim
 			}
 		}
 	}
-	workBudget := tiffWorkBudget(uint64(len(data)), pixels, maxPixels)
-	layout, err := d.imageLayout(width, height, channels, bits, compression, planar, subX, subY, workBudget)
+	layout, err := d.imageLayout(width, height, channels, bits, compression, planar, subX, subY)
 	if err != nil {
 		return nil, err
 	}
@@ -1187,20 +1174,6 @@ func parseTIFFDecodeSpec(ctx context.Context, data []byte, maxPixels, profileLim
 			return nil, err
 		}
 	}
-	tableBytes := uint64(len(jpegTables.data)) + uint64(len(legacy.tables))
-	rawLimit := uint64(len(data))
-	if pixels <= (math.MaxUint64-rawLimit)/8 {
-		rawLimit += pixels * 8
-	} else {
-		rawLimit = math.MaxUint64
-	}
-	blockOverhead := uint64(layout.count) * 64
-	if rawLimit <= math.MaxUint64-blockOverhead {
-		rawLimit += blockOverhead
-	} else {
-		rawLimit = math.MaxUint64
-	}
-	var rawBytes, totalWork uint64
 	for i := range layout.count {
 		if i&1023 == 0 {
 			if err := checkContext(ctx); err != nil {
@@ -1210,18 +1183,6 @@ func parseTIFFDecodeSpec(ctx context.Context, data []byte, maxPixels, profileLim
 		offset, size := layout.block(d, i)
 		if offset > uint64(len(data)) || size > uint64(len(data))-offset {
 			return nil, fmt.Errorf("%w: TIFF block offset", ErrInvalid)
-		}
-		if rawBytes > math.MaxUint64-size {
-			return nil, fmt.Errorf("%w: TIFF block work", ErrLimit)
-		}
-		rawBytes += size
-		step := size + tableBytes + 64
-		if totalWork > math.MaxUint64-step {
-			return nil, fmt.Errorf("%w: TIFF block work", ErrLimit)
-		}
-		totalWork += step
-		if rawBytes > rawLimit || totalWork > workBudget {
-			return nil, fmt.Errorf("%w: TIFF block work", ErrLimit)
 		}
 	}
 	return &tiffDecodeSpec{
@@ -1240,14 +1201,14 @@ func parseTIFFDecodeSpec(ctx context.Context, data []byte, maxPixels, profileLim
 }
 
 // decodeTIFFImageWithWarning 按警告回调解码首个目录的条带或分块图像，保持16位颜色及独立透明度并响应Context取消
-// 入参: ctx 取消Context, data 图像字节, maxPixels 剩余像素预算, part 所属图像部件URI, warning 非标准恢复警告回调
-// 返回: *rasterImage 图像与分辨率, error 数据、能力、资源或取消错误
-func decodeTIFFImageWithWarning(ctx context.Context, data []byte, maxPixels uint64, part string, warning func(Diagnostic)) (*rasterImage, error) {
+// 入参: ctx 取消Context, data 图像字节, part 所属图像部件URI, warning 非标准恢复警告回调
+// 返回: *rasterImage 图像与分辨率, error 数据、能力或取消错误
+func decodeTIFFImageWithWarning(ctx context.Context, data []byte, part string, warning func(Diagnostic)) (*rasterImage, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
 	collect, flush := newWarningBuffer(warning)
-	spec, err := parseTIFFDecodeSpec(ctx, data, maxPixels, 64<<20, true, part, collect)
+	spec, err := parseTIFFDecodeSpec(ctx, data, true, part, collect)
 	if err != nil {
 		return nil, err
 	}
@@ -1269,16 +1230,28 @@ func decodeTIFFImageWithWarning(ctx context.Context, data []byte, maxPixels uint
 		floating:    sampleFormat == 3,
 		orientation: 1,
 	}
+	if compression == 1 {
+		for i := range layout.blocksPerPlane {
+			region := layout.region(i)
+			for plane := range layout.planes {
+				planeSize, _ := layout.planeBufferSize(plane, region.Dy())
+				_, size := layout.block(d, plane*layout.blocksPerPlane+i)
+				if size < uint64(planeSize) {
+					return nil, fmt.Errorf("%w: short uncompressed TIFF block", ErrInvalid)
+				}
+			}
+		}
+	}
 	bounds := image.Rect(0, 0, int(width), int(height))
 	var out64 *image.NRGBA64
 	if sampleFormat == 3 {
-		result.native, err = newTIFFFloatComponents(bounds, hdr.colorChannels, alpha != 0, maxPixels)
+		result.native, err = newTIFFFloatComponents(bounds, hdr.colorChannels, alpha != 0)
 		if err != nil {
 			return nil, err
 		}
 		result.linear = photo != 5
 	} else if photo == 5 {
-		result.native, err = newImageComponents(bounds, 4, alpha != 0, maxPixels)
+		result.native, err = newImageComponents(bounds, 4, alpha != 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1316,14 +1289,14 @@ func decodeTIFFImageWithWarning(ctx context.Context, data []byte, maxPixels uint
 					if !bytes.Equal(block, legacyExtra.entropy) {
 						return nil, fmt.Errorf("%w: TIFF multiscan interchange strip data", ErrInvalid)
 					}
-					if err := d.jpegBlock(ctx, result, legacyExtra.stream.data, tiffJPEGTable{}, &jpegFrame, region, layout.tiled, photo, bits, maxPixels); err != nil {
+					if err := d.jpegBlock(ctx, result, legacyExtra.stream.data, tiffJPEGTable{}, &jpegFrame, region, layout.tiled, photo, bits); err != nil {
 						return nil, err
 					}
 					continue
 				}
 				if legacy.lossless {
 					if channels != base {
-						raw, err := tiffJPEGSampleBufferWithLimit(region, int(channels), maxPixels)
+						raw, err := tiffJPEGSampleBuffer(region, int(channels))
 						if err != nil {
 							return nil, err
 						}
@@ -1346,7 +1319,7 @@ func decodeTIFFImageWithWarning(ctx context.Context, data []byte, maxPixels uint
 					return nil, err
 				}
 			}
-			if err := d.jpegBlock(ctx, result, block, jpegTables, &jpegFrame, region, layout.tiled, photo, bits, maxPixels); err != nil {
+			if err := d.jpegBlock(ctx, result, block, jpegTables, &jpegFrame, region, layout.tiled, photo, bits); err != nil {
 				return nil, err
 			}
 			continue
@@ -1439,14 +1412,14 @@ func decodeTIFFBlockPlanes(ctx context.Context, buffer, data []byte, d *tiffDire
 }
 
 // decodeTIFFImageRowsWithWarning 按警告回调增量流式解码非JPEG压缩TIFF并逐行色彩管理输出
-// 入参: ctx 已规范化取消Context, data 完整TIFF字节, maxPixels 像素容量上限, profileBudget 色彩配置字节上限, stripBudget 显式收紧的解压带内存上限，零表示跟随像素解码预算, cfg 已校验色彩转换选项, part 所属图像部件URI, warning 非标准恢复警告回调, fn 逐行消费回调
-// 返回: bool 是否已由流式路径处理, error 解码、色彩、预算、回调或取消错误
-func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, profileBudget, stripBudget uint64, cfg ImageConvertOptions, part string, warning func(Diagnostic), fn func(y int, nrgba []byte) error) (bool, error) {
+// 入参: ctx 已规范化取消Context, data 完整TIFF字节, cfg 已校验色彩转换选项, part 所属图像部件URI, warning 非标准恢复警告回调, fn 逐行消费回调
+// 返回: bool 是否已由流式路径处理, error 解码、色彩、回调或取消错误
+func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, cfg ImageConvertOptions, part string, warning func(Diagnostic), fn func(y int, nrgba []byte) error) (bool, error) {
 	if err := checkContext(ctx); err != nil {
 		return false, err
 	}
 	collect, flush := newWarningBuffer(warning)
-	spec, err := parseTIFFDecodeSpec(ctx, data, maxPixels, profileBudget, false, part, collect)
+	spec, err := parseTIFFDecodeSpec(ctx, data, false, part, collect)
 	if err != nil {
 		return false, err
 	}
@@ -1462,27 +1435,6 @@ func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, maxPixels,
 	if layout.tiled {
 		bandHeight = min(layout.blockHeight, int(height))
 	}
-	peakMem := uint64(layout.blockBufferSize())
-	if layout.tiled {
-		pixelBytes := uint64(tiffCompactPixelKind(&format, false))
-		if sampleFormat == 3 {
-			stride := uint64(hdr.colorChannels)
-			if alpha != 0 {
-				stride++
-			}
-			pixelBytes = stride * 8
-		} else if photo == 5 {
-			stride := uint64(4)
-			if alpha != 0 {
-				stride++
-			}
-			pixelBytes = stride * 2
-		}
-		peakMem += uint64(width) * uint64(bandHeight) * pixelBytes
-	}
-	if stripBudget > 0 && peakMem > stripBudget {
-		return false, fmt.Errorf("%w: TIFF strip buffer memory budget", ErrLimit)
-	}
 	bandBounds := image.Rect(0, 0, int(width), bandHeight)
 	bandRaster := &rasterImage{
 		dpi:         hdr.dpi,
@@ -1496,13 +1448,13 @@ func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, maxPixels,
 	}
 	var bandOut64 *image.NRGBA64
 	if sampleFormat == 3 {
-		bandRaster.native, err = newTIFFFloatComponents(bandBounds, hdr.colorChannels, alpha != 0, maxPixels)
+		bandRaster.native, err = newTIFFFloatComponents(bandBounds, hdr.colorChannels, alpha != 0)
 		if err != nil {
 			return false, err
 		}
 		bandRaster.linear = photo != 5
 	} else if photo == 5 {
-		bandRaster.native, err = newImageComponents(bandBounds, 4, alpha != 0, maxPixels)
+		bandRaster.native, err = newImageComponents(bandBounds, 4, alpha != 0)
 		if err != nil {
 			return false, err
 		}
@@ -1510,7 +1462,7 @@ func decodeTIFFImageRowsWithWarning(ctx context.Context, data []byte, maxPixels,
 		bandRaster.pixels, _ = allocateTIFFPixelImage(bandBounds, &format, false)
 		bandOut64, _ = bandRaster.pixels.(*image.NRGBA64)
 	}
-	sampler, err := prepareImageConvertSampler(ctx, &ImageResource{source: bandRaster}, cfg, profileBudget)
+	sampler, err := prepareImageConvertSampler(ctx, &ImageResource{source: bandRaster}, cfg)
 	if err != nil {
 		return false, err
 	}
@@ -1691,10 +1643,10 @@ func interleaveTIFFPlaneRows(dst, planes []byte, planeSize, rowBytes, y, width, 
 	}
 }
 
-// newTIFFFloatComponents 按浮点样本容量检查预算并分配连续扩展范围分量
-// 入参: bounds 图像范围, channels 颜色通道数, alpha 是否包含透明度, maxPixels 剩余RGBA64像素容量
-// 返回: *imageComponents 浮点原生分量图像, error 结构或资源错误
-func newTIFFFloatComponents(bounds image.Rectangle, channels int, alpha bool, maxPixels uint64) (*imageComponents, error) {
+// newTIFFFloatComponents 检查整型算术溢出并分配连续扩展范围浮点分量
+// 入参: bounds 图像范围, channels 颜色通道数, alpha 是否包含透明度
+// 返回: *imageComponents 浮点原生分量图像, error 结构或溢出错误
+func newTIFFFloatComponents(bounds image.Rectangle, channels int, alpha bool) (*imageComponents, error) {
 	if bounds.Empty() || bounds.Min.X != 0 || bounds.Min.Y != 0 || channels < 1 || channels > 8 {
 		return nil, fmt.Errorf("%w: image component layout", ErrInvalid)
 	}
@@ -1702,12 +1654,11 @@ func newTIFFFloatComponents(bounds image.Rectangle, channels int, alpha bool, ma
 	if alpha {
 		stride++
 	}
-	count := uint64(bounds.Dx()) * uint64(bounds.Dy())
-	units := uint64(stride)
-	if bounds.Dx() > rasterMaxDimension || bounds.Dy() > rasterMaxDimension || count > maxPixels/units || count > uint64(^uint(0)>>1)/uint64(8*stride) {
-		return nil, fmt.Errorf("%w: image component storage", ErrLimit)
+	w, h := uint64(bounds.Dx()), uint64(bounds.Dy())
+	if w > uint64(^uint(0)>>1)/uint64(8*stride)/h {
+		return nil, fmt.Errorf("%w: image component storage overflow", ErrInvalid)
 	}
-	return &imageComponents{bounds: bounds, channels: channels, alpha: alpha, floating: make([]float64, int(count)*stride)}, nil
+	return &imageComponents{bounds: bounds, channels: channels, alpha: alpha, floating: make([]float64, int(w*h)*stride)}, nil
 }
 
 // restoreTIFFPredictor 逐行恢复同一颜色通道的水平差分，16位样本遵循文件字节序
@@ -2128,12 +2079,7 @@ func decodeTIFFJPEGPlanes(ctx context.Context, out *imageComponents, stream tiff
 	if stream.precision != 8 {
 		return fmt.Errorf("%w: TIFF JPEG extra sample precision", ErrInvalid)
 	}
-	const planeWorkMax = uint64(1) << 30
 	blocks := uint64((out.bounds.Dx()+7)/8) * uint64((out.bounds.Dy()+7)/8)
-	planeBudget := min(planeWorkMax, max(uint64(rasterMaxWork), tiffWorkBudget(uint64(len(stream.data)), uint64(out.bounds.Dx())*uint64(out.bounds.Dy()), 0)))
-	if blocks*uint64(out.channels)*64 > planeBudget || uint64(len(stream.data))*uint64(out.channels) > planeBudget {
-		return fmt.Errorf("%w: TIFF JPEG component work", ErrLimit)
-	}
 	var identities [256]bool
 	for c := range stream.components {
 		id := stream.identities[c]
@@ -2233,28 +2179,38 @@ func decodeTIFFJPEGPlanes(ctx context.Context, out *imageComponents, stream tiff
 				data = append(data, planes[i]...)
 				data = append(data, 255, 217)
 				if stream.process == 0xc0 {
-					if surf, gerr := gfxgo.DecodeJPEGToSurfacePooledContext(ctx, data, gfxgo.JPEGDecodeOptions{}); gerr == nil {
-						if surf.Format == gfxgo.PixelGray8 && surf.Width == out.bounds.Dx() && surf.Height == out.bounds.Dy() {
-							w := out.bounds.Dx()
-							for y := range out.bounds.Dy() {
-								if y&63 == 0 {
-									if err := checkContext(ctx); err != nil {
-										surf.Release()
-										return err
-									}
-								}
-								srcRow := surf.Data[y*surf.Stride : y*surf.Stride+w]
-								dstBase := y * w * out.channels
-								for x := range w {
-									out.values[dstBase+x*out.channels+c] = uint16(srcRow[x]) * 257
+					handled, serr := func() (bool, error) {
+						surf, gerr := gfxgo.DecodeJPEGToSurfacePooledContext(ctx, data, gfxgo.JPEGDecodeOptions{})
+						if gerr != nil {
+							if ctxErr := checkContext(ctx); ctxErr != nil {
+								return false, ctxErr
+							}
+							return false, nil
+						}
+						defer surf.Release()
+						if surf.Format != gfxgo.PixelGray8 || surf.Width != out.bounds.Dx() || surf.Height != out.bounds.Dy() {
+							return false, nil
+						}
+						w := out.bounds.Dx()
+						for y := range out.bounds.Dy() {
+							if y&63 == 0 {
+								if err := checkContext(ctx); err != nil {
+									return false, err
 								}
 							}
-							surf.Release()
-							continue
+							srcRow := surf.Data[y*surf.Stride : y*surf.Stride+w]
+							dstBase := y * w * out.channels
+							for x := range w {
+								out.values[dstBase+x*out.channels+c] = uint16(srcRow[x]) * 257
+							}
 						}
-						surf.Release()
-					} else if ctxErr := checkContext(ctx); ctxErr != nil {
-						return ctxErr
+						return true, nil
+					}()
+					if serr != nil {
+						return serr
+					}
+					if handled {
+						continue
 					}
 				}
 				decoded, err := jpeg.Decode(bytes.NewReader(data))
@@ -2813,7 +2769,7 @@ func (d *tiffDirectory) field(tag uint16, count int, long bool) ([]byte, int, er
 	offset := uint64(d.order.Uint32(entry[8:]))
 	raw, err := d.slice(offset, size)
 	if err != nil {
-		if errors.Is(err, ErrLimit) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, 0, err
 		}
 		return nil, 0, fmt.Errorf("%w: TIFF tag %d offset", ErrInvalid, tag)
@@ -2822,9 +2778,9 @@ func (d *tiffDirectory) field(tag uint16, count int, long bool) ([]byte, int, er
 }
 
 // byteField 读取UNDEFINED字段，保留字节流自身的编码及字节序
-// 入参: tag 字段标识, limit 字节上限
-// 返回: []byte 字段视图，缺省时为nil, error 字段或资源错误
-func (d *tiffDirectory) byteField(tag uint16, limit uint64) ([]byte, error) {
+// 入参: tag 字段标识
+// 返回: []byte 字段视图，缺省时为nil, error 字段错误
+func (d *tiffDirectory) byteField(tag uint16) ([]byte, error) {
 	entry := d.entry[tag]
 	if entry == nil {
 		return nil, nil
@@ -2833,9 +2789,6 @@ func (d *tiffDirectory) byteField(tag uint16, limit uint64) ([]byte, error) {
 		return nil, fmt.Errorf("%w: TIFF byte tag %d type", ErrInvalid, tag)
 	}
 	size := uint64(d.order.Uint32(entry[4:]))
-	if size > limit {
-		return nil, fmt.Errorf("%w: TIFF byte tag %d budget", ErrLimit, tag)
-	}
 	if size <= 4 {
 		return entry[8 : 8+size], nil
 	}
@@ -2893,7 +2846,7 @@ func (d *tiffDirectory) resolution(part string, warning func(Diagnostic)) (Point
 		offset := uint64(d.order.Uint32(entry[8:]))
 		raw, err := d.slice(offset, 8)
 		if err != nil {
-			if errors.Is(err, ErrLimit) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return Point{}, err
 			}
 			return Point{}, fmt.Errorf("%w: TIFF resolution offset", ErrInvalid)
@@ -3088,10 +3041,10 @@ func (d *tiffDirectory) sampleRange(tag uint16, channels int) ([]float64, error)
 	return result, nil
 }
 
-// imageLayout 校验条带与图块组织，计入分离平面、子采样YCbCr及边界填充的解码工作量和临时内存
-// 入参: width 图像宽度, height 图像高度, channels 样本数, bits 样本位数, compression 压缩标识, planar 平面布局, subX 水平色度子采样因子, subY 垂直色度子采样因子, workBudget 解码工作预算
-// 返回: tiffLayout 存储布局, error 字段或资源错误
-func (d *tiffDirectory) imageLayout(width, height, channels, bits, compression, planar uint32, subX, subY int, workBudget uint64) (tiffLayout, error) {
+// imageLayout 校验条带与图块组织及分离平面和子采样YCbCr缓冲尺寸防溢出
+// 入参: width 图像宽度, height 图像高度, channels 样本数, bits 样本位数, compression 压缩标识, planar 平面布局, subX 水平色度子采样因子, subY 垂直色度子采样因子
+// 返回: tiffLayout 存储布局, error 字段或溢出错误
+func (d *tiffDirectory) imageLayout(width, height, channels, bits, compression, planar uint32, subX, subY int) (tiffLayout, error) {
 	l := tiffLayout{height: int(height), blockWidth: int(width), across: 1, ycbcrSubX: subX, ycbcrSubY: subY}
 	for _, tag := range []uint16{322, 323, 324, 325} {
 		l.tiled = l.tiled || d.entry[tag] != nil
@@ -3123,8 +3076,8 @@ func (d *tiffDirectory) imageLayout(width, height, channels, bits, compression, 
 		if w == 0 || h == 0 || w%multiple != 0 || h%multiple != 0 {
 			return l, fmt.Errorf("%w: TIFF tile dimensions", ErrInvalid)
 		}
-		if w > rasterMaxDimension || h > rasterMaxDimension {
-			return l, fmt.Errorf("%w: TIFF tile dimensions", ErrLimit)
+		if uint64(w) > uint64(^uint(0)>>1) || uint64(h) > uint64(^uint(0)>>1) {
+			return l, fmt.Errorf("%w: TIFF tile dimensions overflow", ErrInvalid)
 		}
 		l.blockWidth, l.blockHeight = int(w), int(h)
 		l.across = int((uint64(width) + uint64(w) - 1) / uint64(w))
@@ -3149,43 +3102,52 @@ func (d *tiffDirectory) imageLayout(width, height, channels, bits, compression, 
 	down := (uint64(height) + uint64(l.blockHeight) - 1) / uint64(l.blockHeight)
 	blocksPerPlane := uint64(l.across) * down
 	count := blocksPerPlane * planes
-	var rowBytes, chromaRowBytes, blockTotalBytes, decodedBytes uint64
+	maxInt := uint64(^uint(0) >> 1)
+	var rowBytes, chromaRowBytes, blockTotalBytes uint64
 	if subX > 1 || subY > 1 {
 		sampleBytes := uint64(bits / 8)
 		if planes == 1 {
 			unitsX := (uint64(l.blockWidth) + uint64(subX) - 1) / uint64(subX)
 			unitsY := (uint64(l.blockHeight) + uint64(subY) - 1) / uint64(subY)
-			rowBytes = unitsX * (uint64(subX)*uint64(subY) + 2) * sampleBytes
+			unitBytes := (uint64(subX)*uint64(subY) + 2) * sampleBytes
+			if unitsX > maxInt/unitBytes {
+				return l, fmt.Errorf("%w: TIFF block layout overflow", ErrInvalid)
+			}
+			rowBytes = unitsX * unitBytes
+			if unitsY > maxInt/rowBytes {
+				return l, fmt.Errorf("%w: TIFF block layout overflow", ErrInvalid)
+			}
 			blockTotalBytes = rowBytes * unitsY
-			if l.tiled {
-				decodedBytes = blockTotalBytes * blocksPerPlane
-			} else {
-				totalUnitsY := (uint64(height)+uint64(subY)-1)/uint64(subY) + down
-				decodedBytes = rowBytes * totalUnitsY
-			}
 		} else {
-			rowBytes = uint64(l.blockWidth) * sampleBytes
-			chromaRowBytes = ((uint64(l.blockWidth) + uint64(subX) - 1) / uint64(subX)) * sampleBytes
-			chromaBlockH := (uint64(l.blockHeight) + uint64(subY) - 1) / uint64(subY)
-			blockTotalBytes = rowBytes*uint64(l.blockHeight) + 2*chromaRowBytes*chromaBlockH
-			if l.tiled {
-				decodedBytes = blockTotalBytes * blocksPerPlane
-			} else {
-				totalChromaH := (uint64(height)+uint64(subY)-1)/uint64(subY) + down
-				decodedBytes = rowBytes*uint64(height) + 2*chromaRowBytes*totalChromaH
+			if uint64(l.blockWidth) > maxInt/sampleBytes {
+				return l, fmt.Errorf("%w: TIFF block layout overflow", ErrInvalid)
 			}
+			rowBytes = uint64(l.blockWidth) * sampleBytes
+			chromaUnitsX := (uint64(l.blockWidth) + uint64(subX) - 1) / uint64(subX)
+			if chromaUnitsX > maxInt/sampleBytes {
+				return l, fmt.Errorf("%w: TIFF block layout overflow", ErrInvalid)
+			}
+			chromaRowBytes = chromaUnitsX * sampleBytes
+			chromaBlockH := (uint64(l.blockHeight) + uint64(subY) - 1) / uint64(subY)
+			if uint64(l.blockHeight) > maxInt/rowBytes || chromaBlockH > maxInt/(2*chromaRowBytes) {
+				return l, fmt.Errorf("%w: TIFF block layout overflow", ErrInvalid)
+			}
+			lumaBytes := rowBytes * uint64(l.blockHeight)
+			chromaBytes := 2 * chromaRowBytes * chromaBlockH
+			if lumaBytes > maxInt-chromaBytes {
+				return l, fmt.Errorf("%w: TIFF block layout overflow", ErrInvalid)
+			}
+			blockTotalBytes = lumaBytes + chromaBytes
 		}
 	} else {
 		rowBytes = (uint64(l.blockWidth)*rowChannels*uint64(bits) + 7) / 8
-		blockTotalBytes = rowBytes * uint64(l.blockHeight) * planes
-		decodedBytes = rowBytes * uint64(height) * planes
-		if l.tiled {
-			decodedBytes = blockTotalBytes * blocksPerPlane
+		if rowBytes > maxInt/planes || uint64(l.blockHeight) > maxInt/(rowBytes*planes) {
+			return l, fmt.Errorf("%w: TIFF block layout overflow", ErrInvalid)
 		}
+		blockTotalBytes = rowBytes * uint64(l.blockHeight) * planes
 	}
-	maxBuf := min(workBudget, uint64(^uint(0)>>1))
-	if blocksPerPlane > workBudget/planes || blockTotalBytes > maxBuf || decodedBytes > workBudget || rowBytes > uint64(^uint(0)>>1)/planes || chromaRowBytes > uint64(^uint(0)>>1) {
-		return l, fmt.Errorf("%w: TIFF block decoding budget", ErrLimit)
+	if blocksPerPlane > maxInt/planes || blockTotalBytes > maxInt || rowBytes > maxInt/planes || chromaRowBytes > maxInt {
+		return l, fmt.Errorf("%w: TIFF block layout overflow", ErrInvalid)
 	}
 	l.blocksPerPlane, l.planes, l.count, l.rowBytes, l.rowChannels, l.chromaRowBytes = int(blocksPerPlane), int(planes), int(count), int(rowBytes), int(rowChannels), int(chromaRowBytes)
 	var err error
@@ -3421,9 +3383,6 @@ func (d *tiffDirectory) legacyInterchange() ([]byte, error) {
 	if length < 4 || uint64(offset) > uint64(len(d.data)) || uint64(length) > uint64(len(d.data))-uint64(offset) {
 		return nil, fmt.Errorf("%w: TIFF JPEG interchange range", ErrInvalid)
 	}
-	if uint64(length) > max(uint64(rasterMaxWork), uint64(len(d.data))) {
-		return nil, fmt.Errorf("%w: TIFF JPEG interchange budget", ErrLimit)
-	}
 	return d.data[uint64(offset) : uint64(offset)+uint64(length)], nil
 }
 
@@ -3471,13 +3430,13 @@ func (l *tiffLegacyJPEG) checkInterchange(data []byte) error {
 
 // stream 将独立熵编码块重建为完整JPEG码流，重启编号转换为块内的顺序
 // 入参: entropy TIFF熵编码字节, region 完整存储矩形
-// 返回: []byte JPEG码流, error 码流或资源错误
+// 返回: []byte JPEG码流, error 码流或溢出错误
 func (l *tiffLegacyJPEG) stream(entropy []byte, region image.Rectangle) ([]byte, error) {
 	if region.Dx() < 1 || region.Dy() < 1 || region.Dx() > 65535 || region.Dy() > 65535 {
-		return nil, fmt.Errorf("%w: TIFF JPEG frame dimensions", ErrLimit)
+		return nil, fmt.Errorf("%w: TIFF JPEG frame dimensions", ErrInvalid)
 	}
 	if uint64(len(entropy))+uint64(len(l.tables))+128 > uint64(^uint(0)>>1) {
-		return nil, fmt.Errorf("%w: TIFF JPEG block budget", ErrLimit)
+		return nil, fmt.Errorf("%w: TIFF JPEG block overflow", ErrInvalid)
 	}
 	data := make([]byte, 0, len(entropy)+len(l.tables)+128)
 	data = append(data, l.tables...)
@@ -4042,12 +4001,12 @@ func (f *tiffFaxReader) alignByte() {
 	f.bytePos = int(f.position >> 3)
 }
 
-// bits 读取高位或低位优先的位流，在输入不足或工作预算耗尽时停止
+// bits 读取高位或低位优先的位流
 // 入参: count 位数量
-// 返回: uint32 位值, error 输入或资源错误
+// 返回: uint32 位值, error 输入截断错误
 func (f *tiffFaxReader) bits(count uint) (uint32, error) {
-	if count > 32 || uint64(count) > f.work {
-		return 0, fmt.Errorf("%w: TIFF fax bit budget", ErrLimit)
+	if count > 32 {
+		return 0, fmt.Errorf("%w: TIFF fax bit count", ErrInvalid)
 	}
 	if count == 0 {
 		return 0, nil
@@ -4058,7 +4017,6 @@ func (f *tiffFaxReader) bits(count uint) (uint32, error) {
 			return 0, fmt.Errorf("%w: truncated TIFF fax bits", ErrInvalid)
 		}
 	}
-	f.work -= uint64(count)
 	value := uint32(f.bitBuf >> (64 - count))
 	f.bitBuf <<= count
 	f.bitCount -= count
@@ -4070,7 +4028,7 @@ func (f *tiffFaxReader) bits(count uint) (uint32, error) {
 // 入参: count 前视位数, value 待匹配位值
 // 返回: bool 是否匹配
 func (f *tiffFaxReader) peek(count uint, value uint32) bool {
-	if count == 0 || count > 32 || uint64(count) > f.work {
+	if count == 0 || count > 32 {
 		return false
 	}
 	if f.bitCount < count {
@@ -4166,19 +4124,11 @@ func (f *tiffFaxReader) run(black bool, limit int) (int, error) {
 		var value int
 		e := lut[f.bitBuf>>54]
 		if e.length != 0 && uint(e.length) <= f.bitCount {
-			if uint64(e.length) > f.work {
-				return 0, fmt.Errorf("%w: TIFF fax bit budget", ErrLimit)
-			}
-			f.work -= uint64(e.length)
 			f.bitBuf <<= e.length
 			f.bitCount -= uint(e.length)
 			f.position += uint64(e.length)
 			value = int(e.value) - 1
 		} else if e.length == 0 && e.value != 0 && f.bitCount >= 10 {
-			if f.work < 10 {
-				return 0, fmt.Errorf("%w: TIFF fax bit budget", ErrLimit)
-			}
-			f.work -= 10
 			f.bitBuf <<= 10
 			f.bitCount -= 10
 			f.position += 10
@@ -4230,7 +4180,7 @@ func (f *tiffFaxReader) run(black bool, limit int) (int, error) {
 	}
 }
 
-// eol 读取T.4行首标记及可变填充位，扫描受条带工作预算限制
+// eol 读取T.4行首标记及可变填充位
 // 返回: error 行首标记或输入错误
 func (f *tiffFaxReader) eol() error {
 	zeros := 0
@@ -4238,19 +4188,12 @@ func (f *tiffFaxReader) eol() error {
 		if f.bitCount == 0 {
 			f.refill()
 			if f.bitCount == 0 {
-				if f.work == 0 {
-					return fmt.Errorf("%w: TIFF fax bit budget", ErrLimit)
-				}
 				return fmt.Errorf("%w: truncated TIFF fax bits", ErrInvalid)
 			}
 		}
 		lz := uint(bits.LeadingZeros64(f.bitBuf))
 		if lz < f.bitCount {
 			consume := lz + 1
-			if uint64(consume) > f.work {
-				return fmt.Errorf("%w: TIFF fax bit budget", ErrLimit)
-			}
-			f.work -= uint64(consume)
 			f.bitBuf <<= consume
 			f.bitCount -= consume
 			f.position += uint64(consume)
@@ -4259,11 +4202,7 @@ func (f *tiffFaxReader) eol() error {
 			}
 			return nil
 		}
-		if uint64(f.bitCount) > f.work {
-			return fmt.Errorf("%w: TIFF fax bit budget", ErrLimit)
-		}
 		zeros += int(f.bitCount)
-		f.work -= uint64(f.bitCount)
 		f.position += uint64(f.bitCount)
 		f.bitBuf = 0
 		f.bitCount = 0
@@ -4278,10 +4217,6 @@ func (f *tiffFaxReader) mode() (int, int, error) {
 	}
 	e := tiffFaxModeLUT[f.bitBuf>>57]
 	if e.length != 0 && uint(e.length) <= f.bitCount {
-		if uint64(e.length) > f.work {
-			return 0, 0, fmt.Errorf("%w: TIFF fax bit budget", ErrLimit)
-		}
-		f.work -= uint64(e.length)
 		f.bitBuf <<= e.length
 		f.bitCount -= uint(e.length)
 		f.position += uint64(e.length)
@@ -4334,15 +4269,12 @@ func (f *tiffFaxReader) mode() (int, int, error) {
 	return 0, 0, fmt.Errorf("%w: TIFF fax two-dimensional mode", ErrInvalid)
 }
 
-// line1 读取一维游程并记录变色点，防止无进展码流放大中间状态
+// line1 读取一维游程并记录变色点
 // 入参: row 目标行, width 有效列数, changes 本行复用缓冲区
-// 返回: []int 有序变色点, error 游程或资源错误
+// 返回: []int 有序变色点, error 游程错误
 func (f *tiffFaxReader) line1(row []byte, width int, changes []int) ([]int, error) {
 	position, black := 0, false
-	for actions := 0; position < width; actions++ {
-		if actions > width*4+32 {
-			return nil, fmt.Errorf("%w: TIFF fax run count", ErrLimit)
-		}
+	for position < width {
 		if f.allowLiteral && f.peek(12, 15) {
 			if _, err := f.bits(12); err != nil {
 				return nil, err
@@ -4378,14 +4310,11 @@ func (f *tiffFaxReader) line1(row []byte, width int, changes []int) ([]int, erro
 
 // line2 依据上一行的变色点读取二维模式，参考游标只向右移动
 // 入参: row 目标行, width 有效列数, reference 上一行含哨兵的变色点, changes 本行复用缓冲区
-// 返回: []int 本行变色点, bool 是否遇到行首EOFB, error 模式、长度或资源错误
+// 返回: []int 本行变色点, bool 是否遇到行首EOFB, error 模式或长度错误
 func (f *tiffFaxReader) line2(row []byte, width int, reference, changes []int) ([]int, bool, error) {
 	position, cursor, black := 0, 0, false
-	started := false
-	for actions := 0; position < width; actions++ {
-		if actions > width*4+32 {
-			return nil, false, fmt.Errorf("%w: TIFF fax mode count", ErrLimit)
-		}
+	started, acted := false, false
+	for position < width {
 		if f.literal {
 			before := position
 			var err error
@@ -4397,6 +4326,7 @@ func (f *tiffFaxReader) line2(row []byte, width int, reference, changes []int) (
 				break
 			}
 			started = started || position != before || black
+			acted = true
 			continue
 		}
 		for cursor < len(reference) && (reference[cursor] < position || started && reference[cursor] == position) {
@@ -4460,11 +4390,12 @@ func (f *tiffFaxReader) line2(row []byte, width int, reference, changes []int) (
 			}
 			f.literal = true
 		case tiffFaxEnd:
-			if actions != 0 {
+			if acted {
 				return nil, false, fmt.Errorf("%w: TIFF fax EOFB inside row", ErrInvalid)
 			}
 			return changes, true, nil
 		}
+		acted = true
 	}
 	if len(changes) == 0 || changes[len(changes)-1] != width {
 		changes = append(changes, width)
@@ -4520,9 +4451,9 @@ func (d *tiffDirectory) rationalDefaults(tag uint16, expected [][2]uint32) error
 }
 
 // jpegBlock 在取消检查下解码独立JPEG压缩块，按TIFF颜色解释读取原始分量并裁去边界填充
-// 入参: ctx 取消Context, out 目标图像, data JPEG压缩块, tables 共享码表, previous 前一块的帧参数, region 存储矩形, tiled 是否采用图块组织, photo TIFF颜色标识, bits 样本位数, maxPixels 像素容量上限
+// 入参: ctx 取消Context, out 目标图像, data JPEG压缩块, tables 共享码表, previous 前一块的帧参数, region 存储矩形, tiled 是否采用图块组织, photo TIFF颜色标识, bits 样本位数
 // 返回: error 码流、布局、颜色能力或取消错误
-func (d *tiffDirectory) jpegBlock(ctx context.Context, out *rasterImage, data []byte, tables tiffJPEGTable, previous *tiffJPEGTable, region image.Rectangle, tiled bool, photo, bits uint32, maxPixels uint64) error {
+func (d *tiffDirectory) jpegBlock(ctx context.Context, out *rasterImage, data []byte, tables tiffJPEGTable, previous *tiffJPEGTable, region image.Rectangle, tiled bool, photo, bits uint32) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
@@ -4550,7 +4481,7 @@ func (d *tiffDirectory) jpegBlock(ctx context.Context, out *rasterImage, data []
 		stream.data = merged
 	}
 	if stream.components != out.channels {
-		return d.jpegExtraBlock(ctx, out, stream, region, tiled, photo, bits, maxPixels)
+		return d.jpegExtraBlock(ctx, out, stream, region, tiled, photo, bits)
 	}
 	if stream.process == 0xc3 {
 		return decodeTIFFLosslessJPEG(ctx, out, stream, region, photo)
@@ -4950,9 +4881,9 @@ func (d *tiffDirectory) jpegSubsampling(ratio image.YCbCrSubsampleRatio) error {
 }
 
 // jpegExtraBlock 在取消检查下解码附加样本，完成全部分量后统一应用TIFF透明度解释
-// 入参: ctx 取消Context, out 目标图像, stream 完整JPEG流, region 存储矩形, tiled 是否采用图块, photo TIFF颜色解释, bits 样本位数, maxPixels 像素容量上限
-// 返回: error 码流、布局、容量或取消错误
-func (d *tiffDirectory) jpegExtraBlock(ctx context.Context, out *rasterImage, stream tiffJPEGTable, region image.Rectangle, tiled bool, photo, bits uint32, maxPixels uint64) error {
+// 入参: ctx 取消Context, out 目标图像, stream 完整JPEG流, region 存储矩形, tiled 是否采用图块, photo TIFF颜色解释, bits 样本位数
+// 返回: error 码流、布局或取消错误
+func (d *tiffDirectory) jpegExtraBlock(ctx context.Context, out *rasterImage, stream tiffJPEGTable, region image.Rectangle, tiled bool, photo, bits uint32) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
@@ -4973,7 +4904,7 @@ func (d *tiffDirectory) jpegExtraBlock(ctx context.Context, out *rasterImage, st
 			return fmt.Errorf("%w: TIFF JPEG strip MCU alignment", ErrInvalid)
 		}
 	}
-	raw, err := tiffJPEGSampleBufferWithLimit(region, stream.components, maxPixels)
+	raw, err := tiffJPEGSampleBuffer(region, stream.components)
 	if err != nil {
 		return err
 	}
@@ -5153,9 +5084,6 @@ func (d *tiffDirectory) legacyExtraJPEG(width, height, channels, bits uint32) (t
 	if source == nil {
 		return result, fmt.Errorf("%w: TIFF multiscan JPEG requires interchange scan definitions", ErrUnsupported)
 	}
-	if uint64(len(source)) > max(uint64(rasterMaxWork), uint64(len(d.data)))/5 {
-		return result, fmt.Errorf("%w: TIFF multiscan interchange work", ErrLimit)
-	}
 	stream, err := normalizeTIFFJPEG(source, false, tiffJPEGTable{})
 	if err != nil {
 		return result, err
@@ -5235,7 +5163,7 @@ func (d *tiffDirectory) legacyExtraJPEG(width, height, channels, bits uint32) (t
 // jpegTables 读取可选共享码表，不将TIFF字段的字节序应用到JPEG数据
 // 返回: tiffJPEGTable 共享码表, error 字段或码流错误
 func (d *tiffDirectory) jpegTables() (tiffJPEGTable, error) {
-	data, err := d.byteField(347, max(uint64(rasterMaxWork), uint64(len(d.data))))
+	data, err := d.byteField(347)
 	if err != nil {
 		return tiffJPEGTable{}, err
 	}
@@ -5364,11 +5292,10 @@ func (l *tiffLegacyJPEG) losslessBlockDecode(ctx context.Context, out *rasterIma
 	}
 	width, height := region.Dx(), region.Dy()
 	if width < 1 || height < 1 || width > 65535 || height > 65535 {
-		return fmt.Errorf("%w: lossless JPEG dimensions", ErrLimit)
+		return fmt.Errorf("%w: lossless JPEG dimensions", ErrInvalid)
 	}
-	const losslessMaxSamples = uint64(1) << 30
-	if uint64(width)*uint64(height)*uint64(l.channels) > losslessMaxSamples || uint64(len(data)) > min(uint64(^uint(0)>>1), losslessMaxSamples) {
-		return fmt.Errorf("%w: lossless JPEG decoding budget", ErrLimit)
+	if uint64(width) > uint64(^uint(0)>>1)/uint64(l.channels*2) {
+		return fmt.Errorf("%w: lossless JPEG row overflow", ErrInvalid)
 	}
 	rows := make([]uint16, width*l.channels*2)
 	previous, current := rows[:width*l.channels], rows[width*l.channels:]

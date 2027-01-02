@@ -62,17 +62,15 @@ type resourceGraph struct {
 // resourceLoader 从包内加载已完成命名空间校验和MCE处理的远程字典
 type resourceLoader func(part string) (*xmlElement, error)
 
-// resourceParser 保存单页资源图的解析状态与累计限制
+// resourceParser 保存单页资源图的解析状态
 type resourceParser struct {
 	format     Format
 	ns         string
 	keyNS      string
-	limits     Limits
 	context    context.Context
 	load       resourceLoader
 	graph      *resourceGraph
 	remote     map[string]*resourceScope
-	nodes      int
 	skipRemote bool
 }
 
@@ -95,16 +93,14 @@ type resourceAttributeReference struct {
 type resourceReachability struct {
 	edges  map[string]map[string]bool
 	roots  map[string]bool
-	budget *resourceMergeBudget
+	opCtx  *resourceOpContext
 	models map[string]bool
 	parts  []string
 }
 
-// OptimizationOptions 设置资源优化的扫描字节、工作量上限、紧凑字形重映射与图像有损压缩参数，零值采用默认值
+// OptimizationOptions 设置资源优化的紧凑字形重映射与图像有损压缩参数，零值采用默认值
 // CompactGIDs仅作用于Package.SubsetFonts；Lossy、Quality与MaxDPI仅作用于Package.RecompressImages
 type OptimizationOptions struct {
-	MaxBytes    int64
-	MaxWork     int
 	CompactGIDs bool
 	Lossy       bool
 	Quality     int
@@ -143,11 +139,8 @@ type resourceMergeCandidate struct {
 	kind requiredResourceKind
 }
 
-// resourceMergeBudget 累计资源优化扫描及工作单元，同一部件重复读取不重复计入扫描字节
-type resourceMergeBudget struct {
-	bytes   int64
-	work    int
-	seen    map[string]bool
+// resourceOpContext 保存资源优化与图遍历期间的取消上下文
+type resourceOpContext struct {
 	context context.Context
 }
 
@@ -182,26 +175,25 @@ type ResourceRemoval struct {
 	Bytes int64
 }
 
-// DefaultOptimizationOptions 返回资源优化的默认扫描字节及工作量上限
+// DefaultOptimizationOptions 返回资源优化的默认选项
 // 返回: OptimizationOptions 资源优化选项
 func DefaultOptimizationOptions() OptimizationOptions {
-	limits := DefaultLimits()
-	return OptimizationOptions{MaxBytes: limits.MaxPackageBytes, MaxWork: limits.MaxXMLNodes}
+	return OptimizationOptions{}
 }
 
 // parseResourceGraphContext 共用资源图绑定，在每个节点及字典读取前检查取消
-// 入参: part 页面URI, root 预处理页面, format 格式, limits 单页资源图上限, load 字典读取器, ctx 取消Context
-// 返回: *resourceGraph 独立资源图, error 结构、引用、预算或取消错误
-func parseResourceGraphContext(part string, root *xmlElement, format Format, limits Limits, load resourceLoader, ctx context.Context) (*resourceGraph, error) {
-	return parseResourceGraphMode(part, root, format, limits, load, ctx, false)
+// 入参: part 页面URI, root 预处理页面, format 格式, load 字典读取器, ctx 取消Context
+// 返回: *resourceGraph 独立资源图, error 结构、引用或取消错误
+func parseResourceGraphContext(part string, root *xmlElement, format Format, load resourceLoader, ctx context.Context) (*resourceGraph, error) {
+	return parseResourceGraphMode(part, root, format, load, ctx, false)
 }
 
 // parseResourceGraphMode 按可选跳过远程字典模式建立单页资源图，skipRemote为真时仅校验远程字典Source与本地可解析绑定
-// 入参: part 页面URI, root 预处理页面, format 格式, limits 单页资源图上限, load 字典读取器, ctx 取消Context, skipRemote 是否跳过未加载的远程字典
-// 返回: *resourceGraph 独立资源图, error 结构、引用、预算或取消错误
-func parseResourceGraphMode(part string, root *xmlElement, format Format, limits Limits, load resourceLoader, ctx context.Context, skipRemote bool) (*resourceGraph, error) {
+// 入参: part 页面URI, root 预处理页面, format 格式, load 字典读取器, ctx 取消Context, skipRemote 是否跳过未加载的远程字典
+// 返回: *resourceGraph 独立资源图, error 结构、引用或取消错误
+func parseResourceGraphMode(part string, root *xmlElement, format Format, load resourceLoader, ctx context.Context, skipRemote bool) (*resourceGraph, error) {
 	ns := formatNamespace(format)
-	if ns == "" || limits.MaxXMLNodes < 1 || limits.MaxXMLDepth < 1 || limits.MaxPartCount < 1 {
+	if ns == "" {
 		return nil, fmt.Errorf("%w: invalid resource parser configuration", ErrInvalid)
 	}
 	canonical, err := opcPartName(part)
@@ -213,10 +205,10 @@ func parseResourceGraphMode(part string, root *xmlElement, format Format, limits
 	}
 	p := &resourceParser{
 		format: format, ns: ns, keyNS: ns + "/resourcedictionary-key",
-		limits: limits, load: load, context: ctx, skipRemote: skipRemote,
+		load: load, context: ctx, skipRemote: skipRemote,
 		graph: &resourceGraph{PagePart: canonical},
 	}
-	if err := p.walk(root, canonical, nil, false, false, 1); err != nil {
+	if err := p.walk(root, canonical, nil, false, false); err != nil {
 		return nil, err
 	}
 	return p.graph, nil
@@ -381,15 +373,15 @@ func resourceModelBrushAttributes(node *xmlElement) error {
 }
 
 // validateResourceModelTree 校验保留画刷的位置、字典键及属性元素，不将3D能力加入消费理解集
-// 入参: root 未过滤原树, format 包格式, budget 累计遍历预算
-// 返回: error 画刷位置、回退、字典键、变换或预算错误
-func validateResourceModelTree(root *xmlElement, format Format, budget *resourceMergeBudget) error {
+// 入参: root 未过滤原树, format 包格式, opCtx 取消上下文
+// 返回: error 画刷位置、回退、字典键、变换或取消错误
+func validateResourceModelTree(root *xmlElement, format Format, opCtx *resourceOpContext) error {
 	if format != FormatOpenXPS {
 		return fmt.Errorf("%w: model brush format", ErrUnsupported)
 	}
 	var walk func(*xmlElement, *xmlElement, resourceModelContext) error
 	walk = func(node, rawParent *xmlElement, context resourceModelContext) error {
-		if err := budget.charge(1 + len(node.Attr)); err != nil {
+		if err := opCtx.check(); err != nil {
 			return err
 		}
 		if node.Name == (xml.Name{Space: mcNamespace, Local: "Choice"}) {
@@ -430,7 +422,7 @@ func validateResourceModelTree(root *xmlElement, format Format, budget *resource
 					return fmt.Errorf("%w: model brush duplicates Path.Fill", ErrInvalid)
 				}
 			}
-			_, maximum, err := resourceModelChildBounds(node, "ImageBrush.Transform", budget)
+			_, maximum, err := resourceModelChildBounds(node, "ImageBrush.Transform", opCtx)
 			if err != nil {
 				return err
 			}
@@ -453,10 +445,10 @@ func validateResourceModelTree(root *xmlElement, format Format, budget *resource
 }
 
 // resourceModelChildBounds 核对各兼容分支的逻辑属性元素数量，不将备选分支的元素数相加
-// 入参: node 属性拥有节点, expected 允许的固定布局子元素, budget 累计遍历预算
-// 返回: int 最少数量, int 至多数量，超过一个时截为二, error 属性元素、矩阵、兼容结构或预算错误
-func resourceModelChildBounds(node *xmlElement, expected string, budget *resourceMergeBudget) (int, int, error) {
-	if err := budget.charge(1 + len(node.Children)); err != nil {
+// 入参: node 属性拥有节点, expected 允许的固定布局子元素, opCtx 取消上下文
+// 返回: int 最少数量, int 至多数量，超过一个时截为二, error 属性元素、矩阵、兼容结构或取消错误
+func resourceModelChildBounds(node *xmlElement, expected string, opCtx *resourceOpContext) (int, int, error) {
+	if err := opCtx.check(); err != nil {
 		return 0, 0, err
 	}
 	if !xmlWhitespace(node.Text) {
@@ -484,7 +476,7 @@ func resourceModelChildBounds(node *xmlElement, expected string, budget *resourc
 					}
 					guaranteed = guaranteed || known
 				}
-				a, b, err := resourceModelChildBounds(branch, expected, budget)
+				a, b, err := resourceModelChildBounds(branch, expected, opCtx)
 				if err != nil {
 					return 0, 0, err
 				}
@@ -512,7 +504,7 @@ func resourceModelChildBounds(node *xmlElement, expected string, budget *resourc
 			} else if err := geometryXMLNoAttributes(&value, openXPSNamespace, expected); err != nil {
 				return 0, 0, err
 			}
-			a, b, err := resourceModelChildBounds(child, next, budget)
+			a, b, err := resourceModelChildBounds(child, next, opCtx)
 			if err != nil || expected == "ImageBrush.Transform" && (a != 1 || b != 1) || expected == "MatrixTransform" && b != 0 {
 				if err == nil {
 					err = fmt.Errorf("%w: model brush transform cardinality", ErrInvalid)
@@ -630,12 +622,12 @@ func rewriteResourceAttribute(source string, node *xmlElement, attribute xml.Att
 }
 
 // resourceDictionaryIdentity 生成用于等价比较的字典规范副本，解析包内引用并保留未知属性与原部件身份
-// 入参: part 原部件, format 包格式, limits 包上限, budget 累计工作及取消预算, aliases 已确认的资源别名
-// 返回: []byte 比较数据, string 需保留的部件身份，空值可跨部件比较, error XML、引用或预算错误
-func resourceDictionaryIdentity(part packagePart, format Format, limits Limits, budget *resourceMergeBudget, aliases map[string]string) ([]byte, string, error) {
+// 入参: part 原部件, format 包格式, opCtx 取消上下文, aliases 已确认的资源别名
+// 返回: []byte 比较数据, string 需保留的部件身份，空值可跨部件比较, error XML、引用或取消错误
+func resourceDictionaryIdentity(part packagePart, format Format, opCtx *resourceOpContext, aliases map[string]string) ([]byte, string, error) {
 	scope := ""
-	tracker := newResourceMarkupScopeTracker(format, format == FormatOpenXPS, budget.context)
-	_, err := decodeXMLVisit(part.data, limits, func(token xml.Token, node *xmlElement) error {
+	tracker := newResourceMarkupScopeTracker(format, format == FormatOpenXPS, opCtx.context)
+	_, err := decodeXMLVisit(part.data, func(token xml.Token, node *xmlElement) error {
 		skip, mceScope, err := tracker.visit(token, node)
 		if err != nil {
 			return err
@@ -643,7 +635,7 @@ func resourceDictionaryIdentity(part packagePart, format Format, limits Limits, 
 		if _, start := token.(xml.StartElement); !start {
 			return nil
 		}
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return err
 		}
 		if skip {
@@ -664,12 +656,12 @@ func resourceDictionaryIdentity(part packagePart, format Format, limits Limits, 
 	if err != nil {
 		return nil, "", err
 	}
-	rewriteTracker := newResourceMarkupScopeTracker(format, format == FormatOpenXPS, budget.context)
-	data, _, err := rewriteXMLAttributes(part.data, limits, budget.context, nil, func(token xml.Token, node *xmlElement) (bool, error) {
+	rewriteTracker := newResourceMarkupScopeTracker(format, format == FormatOpenXPS, opCtx.context)
+	data, _, err := rewriteXMLAttributes(part.data, opCtx.context, nil, func(token xml.Token, node *xmlElement) (bool, error) {
 		skip, _, err := rewriteTracker.visit(token, node)
 		return skip, err
 	}, func(node *xmlElement, a xml.Attr) (string, bool, error) {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return "", false, err
 		}
 		refs, err := resourceAttributeReferences(node, a)
@@ -694,7 +686,7 @@ func resourceDictionaryIdentity(part packagePart, format Format, limits Limits, 
 				if !present {
 					break
 				}
-				if err := budget.charge(1); err != nil {
+				if err := opCtx.check(); err != nil {
 					return "", false, err
 				}
 				target = alias
@@ -710,11 +702,11 @@ func resourceDictionaryIdentity(part packagePart, format Format, limits Limits, 
 	if err != nil {
 		return nil, "", err
 	}
-	data, err = canonicalXML(data, canonicalXMLOptions{limits: limits, context: budget.context, maxBytes: min(limits.MaxPartBytes, limits.MaxPackageBytes), comments: true})
+	data, err = canonicalXML(data, canonicalXMLOptions{context: opCtx.context, comments: true})
 	if err != nil {
 		return nil, "", err
 	}
-	if err := budget.charge(1 + max(0, len(data)-1)/4096); err != nil {
+	if err := opCtx.check(); err != nil {
 		return nil, "", err
 	}
 	return data, scope, nil
@@ -782,22 +774,22 @@ func standardResourceMedia(media string) requiredResourceKind {
 }
 
 // resourceDictionaryHosts 沿字典引用链展开每个远程字典的宿主页面集合，使用迭代遍历防止环路
-// 入参: pages 已排序固定页面列表, dictEdges 部件到远程字典的引用边, budget 累计预算
-// 返回: map[string][]string 小写字典键对应的排序宿主页面列表, error 预算或取消错误
-func resourceDictionaryHosts(pages []string, dictEdges map[string]map[string]bool, budget *resourceMergeBudget) (map[string][]string, error) {
+// 入参: pages 已排序固定页面列表, dictEdges 部件到远程字典的引用边, opCtx 取消上下文
+// 返回: map[string][]string 小写字典键对应的排序宿主页面列表, error 取消错误
+func resourceDictionaryHosts(pages []string, dictEdges map[string]map[string]bool, opCtx *resourceOpContext) (map[string][]string, error) {
 	hosts := make(map[string][]string)
 	for _, page := range pages {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, err
 		}
 		seen := map[string]bool{strings.ToLower(page): true}
 		queue := []string{strings.ToLower(page)}
 		for index := 0; index < len(queue); index++ {
-			if err := budget.charge(1); err != nil {
+			if err := opCtx.check(); err != nil {
 				return nil, err
 			}
 			for _, target := range slices.Sorted(maps.Keys(dictEdges[queue[index]])) {
-				if err := budget.charge(1); err != nil {
+				if err := opCtx.check(); err != nil {
 					return nil, err
 				}
 				if !seen[target] {
@@ -812,11 +804,11 @@ func resourceDictionaryHosts(pages []string, dictEdges map[string]map[string]boo
 }
 
 // resolveDictionaryNavigations 按宿主页面集合解析远程字典内导航目标，绝对路径不依赖宿主页面
-// 入参: dictPart 远程字典部件名, values 导航URI列表, pageHosts 宿主页面列表, allowOrphan 是否跳过孤立字典的相对导航, budget 累计预算, emit 绑定回调
-// 返回: error 导航URI、缺少页面归属、预算或取消错误
-func resolveDictionaryNavigations(dictPart string, values, pageHosts []string, allowOrphan bool, budget *resourceMergeBudget, emit func(source, target string) error) error {
+// 入参: dictPart 远程字典部件名, values 导航URI列表, pageHosts 宿主页面列表, allowOrphan 是否跳过孤立字典的相对导航, opCtx 取消上下文, emit 绑定回调
+// 返回: error 导航URI、缺少页面归属或取消错误
+func resolveDictionaryNavigations(dictPart string, values, pageHosts []string, allowOrphan bool, opCtx *resourceOpContext, emit func(source, target string) error) error {
 	for _, value := range values {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return err
 		}
 		normalized := structureURI(value)
@@ -911,17 +903,17 @@ func resourceNavigationPart(source, value string) (string, error) {
 }
 
 // resourceDiscardIdentities 校验释放提示并保留目标与哨兵部件身份，放行合法可忽略扩展并拒绝未声明未知语义
-// 入参: root 原始提示标记, part 提示部件, format 当前格式, reserved 保留身份集合, budget 累计预算
-// 返回: error 标记、未理解扩展或预算错误
-func resourceDiscardIdentities(root *xmlElement, part string, format Format, reserved map[string]bool, budget *resourceMergeBudget) error {
-	if _, err := processDiscardControl(root, part, format, budget.context); err != nil {
+// 入参: root 原始提示标记, part 提示部件, format 当前格式, reserved 保留身份集合, opCtx 取消上下文
+// 返回: error 标记、未理解扩展或取消错误
+func resourceDiscardIdentities(root *xmlElement, part string, format Format, reserved map[string]bool, opCtx *resourceOpContext) error {
+	if _, err := processDiscardControl(root, part, format, opCtx.context); err != nil {
 		return err
 	}
 	namespace := formatNamespace(format) + "/discard-control"
-	processor := compatibilityProcessor{understood: map[string]bool{namespace: true, mcNamespace: true, xmlNamespace: true}, context: budget.context}
+	processor := compatibilityProcessor{understood: map[string]bool{namespace: true, mcNamespace: true, xmlNamespace: true}, context: opCtx.context}
 	var visit func(*xmlElement, compatibilityScope) error
 	visit = func(node *xmlElement, inherited compatibilityScope) error {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return err
 		}
 		scope := inherited
@@ -1131,19 +1123,19 @@ func resourceStructureElement(name string) bool {
 }
 
 // resourceRelationshipTargets 重定向关系中的资源别名，未修改时保留原字节，修改时移除忽略内容
-// 入参: source 关系来源, data 原关系标记, aliases 资源别名, limits 资源上限, budget 累计工作预算
-// 返回: []byte 关系标记, bool 是否修改, error 标记、预算或取消错误
-func resourceRelationshipTargets(source string, data []byte, aliases map[string]string, limits Limits, budget *resourceMergeBudget) ([]byte, bool, error) {
-	if err := budget.charge(1); err != nil {
+// 入参: source 关系来源, data 原关系标记, aliases 资源别名, opCtx 取消上下文
+// 返回: []byte 关系标记, bool 是否修改, error 标记或取消错误
+func resourceRelationshipTargets(source string, data []byte, aliases map[string]string, opCtx *resourceOpContext) ([]byte, bool, error) {
+	if err := opCtx.check(); err != nil {
 		return nil, false, err
 	}
-	relations, err := parseRelationshipMarkup(source, data, limits, budget.context)
+	relations, err := parseRelationshipMarkup(source, data, opCtx.context)
 	if err != nil {
 		return nil, false, err
 	}
 	changed := false
 	for index := range relations {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, false, err
 		}
 		relation := &relations[index]
@@ -1163,11 +1155,11 @@ func resourceRelationshipTargets(source string, data []byte, aliases map[string]
 		}
 	}
 	var uncovered error
-	if _, err := decodeXMLVisit(data, limits, func(token xml.Token, node *xmlElement) error {
+	if _, err := decodeXMLVisit(data, func(token xml.Token, node *xmlElement) error {
 		if _, start := token.(xml.StartElement); !start {
-			return budget.charge(1)
+			return opCtx.check()
 		}
-		if err := budget.charge(len(node.Attr) + 1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return err
 		}
 		if err := resourceRelationshipNode(node); err != nil && uncovered == nil {
@@ -1194,7 +1186,7 @@ func resourceRelationshipTargets(source string, data []byte, aliases map[string]
 		if uncovered != nil {
 			return nil, false, uncovered
 		}
-		return data, false, checkContext(budget.context)
+		return data, false, opCtx.check()
 	}
 	type requiredRelationKey struct {
 		kind   string
@@ -1220,27 +1212,26 @@ func resourceRelationshipTargets(source string, data []byte, aliases map[string]
 		deduped = append(deduped, relation)
 	}
 	relations = deduped
-	output, err := createdRelationshipMarkup(relations, limits, budget.context)
+	output, err := createdRelationshipMarkup(relations, opCtx.context)
 	if err != nil {
 		return nil, false, err
 	}
-	maximum := min(limits.MaxMetadataBytes, limits.MaxPartBytes, limits.MaxPackageBytes)
-	output, err = restoreXMLEncoding(data, output, maximum, budget.context)
+	output, err = restoreXMLEncoding(data, output, opCtx.context)
 	if err != nil {
 		return nil, false, err
 	}
-	return output, true, checkContext(budget.context)
+	return output, true, opCtx.check()
 }
 
 // resourceSignatureReferences 读取包签名清单中的部件引用，遇到未知自定义对象或证书检索语义时返回错误
-// 入参: data 原签名XML, limits 包上限, budget 遍历及取消预算
-// 返回: []string 签名清单中的部件名, error 声明、语义、预算或取消错误
-func resourceSignatureReferences(data []byte, limits Limits, budget *resourceMergeBudget) ([]string, error) {
-	if _, err := decodeXMLVisit(data, limits, func(token xml.Token, node *xmlElement) error {
+// 入参: data 原签名XML, opCtx 取消上下文
+// 返回: []string 签名清单中的部件名, error 声明、语义或取消错误
+func resourceSignatureReferences(data []byte, opCtx *resourceOpContext) ([]string, error) {
+	if _, err := decodeXMLVisit(data, func(token xml.Token, node *xmlElement) error {
 		if _, start := token.(xml.StartElement); !start {
 			return nil
 		}
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return err
 		}
 		if node.Name.Space != xmlSignatureNamespace && node.Name.Space != opcSignatureNamespace {
@@ -1267,13 +1258,13 @@ func resourceSignatureReferences(data []byte, limits Limits, budget *resourceMer
 	}); err != nil {
 		return nil, err
 	}
-	info, err := readSignatureXML(data, limits, budget.context)
+	info, err := readSignatureXML(data, opCtx.context)
 	if err != nil {
 		return nil, err
 	}
 	result := make([]string, 0, len(info.Parts))
 	for _, reference := range info.Parts {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, err
 		}
 		result = append(result, reference.Part)
@@ -1319,7 +1310,7 @@ func resourceRelationshipNode(node *xmlElement) error {
 // ResourceDictionary 独立读取并按ECMA-388校验指定包内远程资源字典部件，返回按声明顺序排列的类型化资源条目
 // 严格校验远程字典媒体类型、格式命名空间、MCE预处理、名称唯一性及字典内嵌套引用合法性，拒绝声明Source属性的远程字典
 // 入参: ctx 取消Context，nil采用Background, part 远程资源字典部件的包根URI
-// 返回: *ResourceDictionary 独立解析后的远程资源字典, error 状态、URI、媒体类型、结构、引用、预算或取消错误
+// 返回: *ResourceDictionary 独立解析后的远程资源字典, error 状态、URI、媒体类型、结构、引用或取消错误
 func (r *Reader) ResourceDictionary(ctx context.Context, part string) (*ResourceDictionary, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -1343,10 +1334,10 @@ func (r *Reader) ResourceDictionary(ctx context.Context, part string) (*Resource
 	ns := formatNamespace(r.format)
 	keyNS := ns + "/resourcedictionary-key"
 	parser := &resourceParser{
-		format: r.format, ns: ns, keyNS: keyNS, limits: r.limits, load: load, context: ctx,
+		format: r.format, ns: ns, keyNS: keyNS, load: load, context: ctx,
 		graph: &resourceGraph{PagePart: canonical},
 	}
-	if _, err := parser.dictionary(root, canonical, nil, true, 1); err != nil {
+	if _, err := parser.dictionary(root, canonical, nil, true); err != nil {
 		return nil, err
 	}
 	scene := newSceneParser(r.format, parser.graph)
@@ -1383,7 +1374,7 @@ func (r *Reader) readResourceDictionaryLoader(part string, load xmlPartLoader, c
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	if load == nil && r.dictCache != nil && r.fixedXML == nil && r.pkg != nil && r.pkg.beforeRead == nil && r.pkg.open == nil && r.pkg.cache == nil {
+	if load == nil && r.dictCache != nil && r.fixedXML == nil && r.pkg != nil && r.pkg.open == nil && r.pkg.cache == nil {
 		entry, err := r.dictCache.load(ctx, r, part)
 		if err != nil {
 			return nil, err
@@ -1421,10 +1412,10 @@ func (r *Reader) readResourceDictionaryLoader(part string, load xmlPartLoader, c
 }
 
 // resourceReachability 汇总原始标记、内部关系与签名引用，返回保留根可达的全部部件集合
-// 入参: budget 扫描及遍历预算
-// 返回: map[string]bool 可达部件键, error 标记、引用、预算或取消错误
-func (r *Reader) resourceReachability(budget *resourceMergeBudget) (map[string]bool, error) {
-	g, err := r.resourceReferenceGraph(budget)
+// 入参: opCtx 取消上下文
+// 返回: map[string]bool 可达部件键, error 标记、引用或取消错误
+func (r *Reader) resourceReachability(opCtx *resourceOpContext) (map[string]bool, error) {
+	g, err := r.resourceReferenceGraph(opCtx)
 	if err != nil {
 		return nil, err
 	}
@@ -1432,30 +1423,30 @@ func (r *Reader) resourceReachability(budget *resourceMergeBudget) (map[string]b
 }
 
 // resourceReferenceGraph 构造原始部件引用图，包含资源、关系及导航引用边
-// 入参: budget 扫描及遍历预算
-// 返回: *resourceReachability 已校验引用图, error 标记、引用或预算错误
-func (r *Reader) resourceReferenceGraph(budget *resourceMergeBudget) (*resourceReachability, error) {
-	return r.resourceReferenceGraphMode(budget, true, false)
+// 入参: opCtx 取消上下文
+// 返回: *resourceReachability 已校验引用图, error 标记、引用或取消错误
+func (r *Reader) resourceReferenceGraph(opCtx *resourceOpContext) (*resourceReachability, error) {
+	return r.resourceReferenceGraphMode(opCtx, true, false)
 }
 
 // resourceReferenceGraphMode 构造原始部件引用图，可按需排除超链接导航边并启用MCE分支选择供资源生存期校验使用
-// 入参: budget 扫描及遍历预算, includeNavigation 是否纳入FixedPage.NavigateUri及OutlineTarget导航边, selectAlternate 是否按标准MCE执行AlternateContent分支选择
-// 返回: *resourceReachability 已校验引用图, error 标记、引用或预算错误
-func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, includeNavigation, selectAlternate bool) (*resourceReachability, error) {
-	if err := budget.charge(len(r.pkg.parts)); err != nil {
+// 入参: opCtx 取消上下文, includeNavigation 是否纳入FixedPage.NavigateUri及OutlineTarget导航边, selectAlternate 是否按标准MCE执行AlternateContent分支选择
+// 返回: *resourceReachability 已校验引用图, error 标记、引用或取消错误
+func (r *Reader) resourceReferenceGraphMode(opCtx *resourceOpContext, includeNavigation, selectAlternate bool) (*resourceReachability, error) {
+	if err := opCtx.check(); err != nil {
 		return nil, err
 	}
 	keys := slices.Sorted(maps.Keys(r.pkg.parts))
-	sigDefs, err := r.signatureDefinitionParts(budget.context)
+	sigDefs, err := r.signatureDefinitionParts(opCtx.context)
 	if err != nil {
 		return nil, err
 	}
-	g := resourceReachability{edges: make(map[string]map[string]bool), roots: map[string]bool{"/": true}, budget: budget, parts: keys}
+	g := resourceReachability{edges: make(map[string]map[string]bool), roots: map[string]bool{"/": true}, opCtx: opCtx, parts: keys}
 	var pages []string
 	dictEdges := make(map[string]map[string]bool)
 	dictNavigations := make(map[string][]string)
 	for _, key := range keys {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, err
 		}
 		part := r.pkg.parts[key].name
@@ -1495,12 +1486,12 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 		if !markup && !discard && !signature && !opcRelationshipName(part) {
 			continue
 		}
-		data, err := budget.readPart(r.pkg, key)
+		data, err := opCtx.readPart(r.pkg, key)
 		if err != nil {
 			return nil, err
 		}
 		if signature {
-			references, err := resourceSignatureReferences(data, r.limits, budget)
+			references, err := resourceSignatureReferences(data, opCtx)
 			if err != nil {
 				return nil, &PartError{Part: part, Err: err}
 			}
@@ -1519,11 +1510,11 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 			if err := g.add(part, source); err != nil {
 				return nil, err
 			}
-			if _, err := decodeXMLVisit(data, r.limits, func(token xml.Token, node *xmlElement) error {
+			if _, err := decodeXMLVisit(data, func(token xml.Token, node *xmlElement) error {
 				if _, start := token.(xml.StartElement); !start {
 					return nil
 				}
-				if err := budget.charge(1); err != nil {
+				if err := opCtx.check(); err != nil {
 					return err
 				}
 				if err := resourceRelationshipNode(node); err != nil {
@@ -1556,13 +1547,13 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 		dictionary := strings.EqualFold(media, resourceDictionaryContentType)
 		modelMarkup := false
 		relaxStructure := r.warning != nil
-		tracker := newResourceMarkupScopeTrackerWithAlternate(r.format, true, selectAlternate, budget.context).withRelaxStructure(relaxStructure)
-		root, err := decodeXMLVisit(data, r.limits, func(token xml.Token, node *xmlElement) error {
+		tracker := newResourceMarkupScopeTrackerWithAlternate(r.format, true, selectAlternate, opCtx.context).withRelaxStructure(relaxStructure)
+		root, err := decodeXMLVisit(data, func(token xml.Token, node *xmlElement) error {
 			if discard {
 				if _, start := token.(xml.StartElement); !start {
 					return nil
 				}
-				return budget.charge(1)
+				return opCtx.check()
 			}
 			skip, _, err := tracker.visit(token, node)
 			if err != nil {
@@ -1571,7 +1562,7 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 			if _, start := token.(xml.StartElement); !start {
 				return nil
 			}
-			if err := budget.charge(1); err != nil {
+			if err := opCtx.check(); err != nil {
 				return err
 			}
 			if skip {
@@ -1579,7 +1570,7 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 			}
 			modelMarkup = modelMarkup || node.Name.Space == openXPS3DNamespace
 			for _, a := range node.Attr {
-				if err := budget.charge(1); err != nil {
+				if err := opCtx.check(); err != nil {
 					return err
 				}
 				references, err := resourceAttributeReferences(node, a)
@@ -1632,13 +1623,13 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 			return nil, &PartError{Part: part, Err: err}
 		}
 		if modelMarkup {
-			if err := validateResourceModelTree(root, r.format, budget); err != nil {
+			if err := validateResourceModelTree(root, r.format, opCtx); err != nil {
 				return nil, &PartError{Part: part, Err: err}
 			}
 		}
 		if discard {
 			targets := make(map[string]bool)
-			if err := resourceDiscardIdentities(root, part, r.format, targets, budget); err != nil {
+			if err := resourceDiscardIdentities(root, part, r.format, targets, opCtx); err != nil {
 				return nil, &PartError{Part: part, Err: err}
 			}
 			for _, target := range slices.Sorted(maps.Keys(targets)) {
@@ -1646,17 +1637,17 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 					return nil, err
 				}
 			}
-		} else if _, err := preprocessXMLContext(root, append([]string{formatNamespace(r.format), formatNamespace(r.format) + "/resourcedictionary-key"}, structureNamespaces(r.format, relaxStructure)...), budget.context); err != nil {
+		} else if _, err := preprocessXMLContext(root, append([]string{formatNamespace(r.format), formatNamespace(r.format) + "/resourcedictionary-key"}, structureNamespaces(r.format, relaxStructure)...), opCtx.context); err != nil {
 			return nil, &PartError{Part: part, Err: err}
 		}
 	}
 	if len(dictNavigations) != 0 {
-		hosts, err := resourceDictionaryHosts(pages, dictEdges, budget)
+		hosts, err := resourceDictionaryHosts(pages, dictEdges, opCtx)
 		if err != nil {
 			return nil, err
 		}
 		for _, dictKey := range slices.Sorted(maps.Keys(dictNavigations)) {
-			if err := resolveDictionaryNavigations(r.pkg.parts[dictKey].name, dictNavigations[dictKey], hosts[dictKey], true, budget, g.add); err != nil {
+			if err := resolveDictionaryNavigations(r.pkg.parts[dictKey].name, dictNavigations[dictKey], hosts[dictKey], true, opCtx, g.add); err != nil {
 				return nil, err
 			}
 		}
@@ -1665,10 +1656,10 @@ func (r *Reader) resourceReferenceGraphMode(budget *resourceMergeBudget, include
 }
 
 // resourceIdentityReferences 汇总导航、目录与释放提示中须保持原身份的资源部件集合
-// 入参: budget 累计扫描和遍历预算
-// 返回: map[string]bool 不应合并的部件键, error 标记、引用或预算错误
-func (r *Reader) resourceIdentityReferences(budget *resourceMergeBudget) (map[string]bool, error) {
-	sigDefs, err := r.signatureDefinitionParts(budget.context)
+// 入参: opCtx 取消上下文
+// 返回: map[string]bool 不应合并的部件键, error 标记、引用或取消错误
+func (r *Reader) resourceIdentityReferences(opCtx *resourceOpContext) (map[string]bool, error) {
+	sigDefs, err := r.signatureDefinitionParts(opCtx.context)
 	if err != nil {
 		return nil, err
 	}
@@ -1677,7 +1668,7 @@ func (r *Reader) resourceIdentityReferences(budget *resourceMergeBudget) (map[st
 	dictEdges := make(map[string]map[string]bool)
 	dictNavigations := make(map[string][]string)
 	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, err
 		}
 		part := r.pkg.parts[key].name
@@ -1700,22 +1691,22 @@ func (r *Reader) resourceIdentityReferences(budget *resourceMergeBudget) (map[st
 		if !markup && !discard && !signature {
 			continue
 		}
-		data, err := budget.readPart(r.pkg, key)
+		data, err := opCtx.readPart(r.pkg, key)
 		if err != nil {
 			return nil, err
 		}
 		if signature {
-			if _, err := resourceSignatureReferences(data, r.limits, budget); err != nil {
+			if _, err := resourceSignatureReferences(data, opCtx); err != nil {
 				return nil, &PartError{Part: part, Err: err}
 			}
 			continue
 		}
 		dictionary := strings.EqualFold(media, resourceDictionaryContentType)
-		root, err := decodeXMLVisit(data, r.limits, func(token xml.Token, node *xmlElement) error {
+		root, err := decodeXMLVisit(data, func(token xml.Token, node *xmlElement) error {
 			if _, start := token.(xml.StartElement); !start {
 				return nil
 			}
-			if err := budget.charge(1); err != nil {
+			if err := opCtx.check(); err != nil {
 				return err
 			}
 			if discard {
@@ -1763,18 +1754,18 @@ func (r *Reader) resourceIdentityReferences(budget *resourceMergeBudget) (map[st
 			return nil, &PartError{Part: part, Err: err}
 		}
 		if discard {
-			if err := resourceDiscardIdentities(root, part, r.format, result, budget); err != nil {
+			if err := resourceDiscardIdentities(root, part, r.format, result, opCtx); err != nil {
 				return nil, &PartError{Part: part, Err: err}
 			}
 		}
 	}
 	if len(dictNavigations) != 0 {
-		hosts, err := resourceDictionaryHosts(pages, dictEdges, budget)
+		hosts, err := resourceDictionaryHosts(pages, dictEdges, opCtx)
 		if err != nil {
 			return nil, err
 		}
 		for _, dictKey := range slices.Sorted(maps.Keys(dictNavigations)) {
-			if err := resolveDictionaryNavigations(r.pkg.parts[dictKey].name, dictNavigations[dictKey], hosts[dictKey], false, budget, func(_, target string) error {
+			if err := resolveDictionaryNavigations(r.pkg.parts[dictKey].name, dictNavigations[dictKey], hosts[dictKey], false, opCtx, func(_, target string) error {
 				result[strings.ToLower(target)] = true
 				return nil
 			}); err != nil {
@@ -1786,14 +1777,14 @@ func (r *Reader) resourceIdentityReferences(budget *resourceMergeBudget) (map[st
 }
 
 // hasResourceModels 检查包内是否存在未解析的3D模型部件，调用方须持有阅读器读锁或独占快照
-// 入参: budget 累计工作及取消预算
-// 返回: bool 是否存在模型部件, error 内容类型、工作或取消错误
-func (r *Reader) hasResourceModels(budget *resourceMergeBudget) (bool, error) {
-	if err := budget.charge(len(r.pkg.parts)); err != nil {
+// 入参: opCtx 取消上下文
+// 返回: bool 是否存在模型部件, error 内容类型或取消错误
+func (r *Reader) hasResourceModels(opCtx *resourceOpContext) (bool, error) {
+	if err := opCtx.check(); err != nil {
 		return false, err
 	}
 	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
-		if err := budget.charge(0); err != nil {
+		if err := opCtx.check(); err != nil {
 			return false, err
 		}
 		if key == strings.ToLower(opcTypesName) || opcRelationshipName(key) {
@@ -1817,18 +1808,15 @@ func (r *Reader) hasResourceModels(budget *resourceMergeBudget) (bool, error) {
 
 // DeduplicateResources 合并内容等价的标准字体、图像、ICC及远程字典并原子更新引用，失败不修改包
 // 混淆字体按解混淆内容比较，保留导航、释放提示、附属关系及含X3D模型包的原身份，不自动重签
-// 入参: ctx 取消Context，nil采用Background, options 扫描及工作参数，nil采用默认值
+// 入参: ctx 取消Context，nil采用Background
 // 返回: []ResourceMerge 按原部件名排列的合并记录，失败为nil, error 结构、资源或取消错误
-func (p *Package) DeduplicateResources(ctx context.Context, options *OptimizationOptions) ([]ResourceMerge, error) {
+func (p *Package) DeduplicateResources(ctx context.Context) ([]ResourceMerge, error) {
 	ctx = normalizeContext(ctx)
 	if err := p.lock(); err != nil {
 		return nil, err
 	}
 	defer p.mu.Unlock()
-	budget, err := p.resourceOptimizationBudget(ctx, options, "resource merge limits")
-	if err != nil {
-		return nil, err
-	}
+	opCtx := resourceOpContext{context: ctx}
 	collect, flush := newWarningBuffer(p.warning)
 	snap := p.snapshot()
 	snap.warning = collect
@@ -1837,12 +1825,12 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 		return nil, err
 	}
 	defer r.Close()
-	models, err := r.hasResourceModels(&budget)
+	models, err := r.hasResourceModels(&opCtx)
 	if err != nil {
 		return nil, err
 	}
 	if models {
-		if _, err := r.resourceReferenceGraph(&budget); err != nil {
+		if _, err := r.resourceReferenceGraph(&opCtx); err != nil {
 			return nil, err
 		}
 		if err := checkContext(ctx); err != nil {
@@ -1851,14 +1839,14 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 		flush()
 		return nil, nil
 	}
-	if _, err := r.FontUsage(ctx, nil); err != nil {
+	if _, err := r.FontUsage(ctx); err != nil {
 		return nil, err
 	}
-	reserved, err := r.resourceIdentityReferences(&budget)
+	reserved, err := r.resourceIdentityReferences(&opCtx)
 	if err != nil {
 		return nil, err
 	}
-	aliases, result, err := p.resourceAliases(r, &budget, reserved)
+	aliases, result, err := p.resourceAliases(r, &opCtx, reserved)
 	if err != nil {
 		return nil, err
 	}
@@ -1877,7 +1865,7 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 	q.warning = collect
 	q.layout = maps.Clone(p.layout)
 	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, err
 		}
 		if aliases[key] != "" || sigDefs[key] {
@@ -1901,21 +1889,21 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 		if !markup && !opcRelationshipName(name) {
 			continue
 		}
-		data, err := budget.readPart(r.pkg, key)
+		data, err := opCtx.readPart(r.pkg, key)
 		if err != nil {
 			return nil, err
 		}
 		var updated []byte
 		var changed bool
 		if opcRelationshipName(name) {
-			updated, changed, err = resourceRelationshipTargets(relationshipSource(name), data, aliases, p.limits, &budget)
+			updated, changed, err = resourceRelationshipTargets(relationshipSource(name), data, aliases, &opCtx)
 		} else {
 			rewriteTracker := newResourceMarkupScopeTracker(p.format, p.format == FormatOpenXPS, ctx).withRelaxStructure(p.warning != nil)
-			updated, changed, err = rewriteXMLAttributes(data, p.limits, ctx, nil, func(token xml.Token, node *xmlElement) (bool, error) {
+			updated, changed, err = rewriteXMLAttributes(data, ctx, nil, func(token xml.Token, node *xmlElement) (bool, error) {
 				skip, _, err := rewriteTracker.visit(token, node)
 				return skip, err
 			}, func(node *xmlElement, attribute xml.Attr) (string, bool, error) {
-				if err := budget.charge(1); err != nil {
+				if err := opCtx.check(); err != nil {
 					return "", false, err
 				}
 				return rewriteResourceAttribute(name, node, attribute, aliases)
@@ -1940,7 +1928,7 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 		}
 	}
 	for _, merge := range result {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, err
 		}
 		q.removePart(merge.Part)
@@ -1963,18 +1951,15 @@ func (p *Package) DeduplicateResources(ctx context.Context, options *Optimizatio
 
 // PruneResources 清理从保留根不可达的标准字体、图像、ICC与远程字典，失败不修改包
 // 保留全部非资源部件、兼容分支、导航、释放提示、签名清单及含X3D模型包的潜在依赖，不自动重签
-// 入参: ctx 取消Context，nil采用Background, options 累计扫描及遍历参数，nil采用包上限
-// 返回: []ResourceRemoval 按部件名排列的清理记录，失败为nil, error 标记、引用或资源错误
-func (p *Package) PruneResources(ctx context.Context, options *OptimizationOptions) ([]ResourceRemoval, error) {
+// 入参: ctx 取消Context，nil采用Background
+// 返回: []ResourceRemoval 按部件名排列的清理记录，失败为nil, error 标记、引用或取消错误
+func (p *Package) PruneResources(ctx context.Context) ([]ResourceRemoval, error) {
 	ctx = normalizeContext(ctx)
 	if err := p.lock(); err != nil {
 		return nil, err
 	}
 	defer p.mu.Unlock()
-	budget, err := p.resourceOptimizationBudget(ctx, options, "resource pruning limits")
-	if err != nil {
-		return nil, err
-	}
+	opCtx := resourceOpContext{context: ctx}
 	collect, flush := newWarningBuffer(p.warning)
 	snap := p.snapshot()
 	snap.warning = collect
@@ -1983,13 +1968,13 @@ func (p *Package) PruneResources(ctx context.Context, options *OptimizationOptio
 		return nil, err
 	}
 	defer r.Close()
-	reachable, err := r.resourceReachability(&budget)
+	reachable, err := r.resourceReachability(&opCtx)
 	if err != nil {
 		return nil, err
 	}
 	var result []ResourceRemoval
 	for _, key := range slices.Sorted(maps.Keys(p.parts)) {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, err
 		}
 		if reachable[key] {
@@ -1999,12 +1984,9 @@ func (p *Package) PruneResources(ctx context.Context, options *OptimizationOptio
 		if standardResourceMedia(part.media) == 0 {
 			continue
 		}
-		if err := budget.part(key, len(part.data)); err != nil {
-			return nil, err
-		}
 		size := int64(len(part.data))
 		if name := strings.ToLower(createdRelationshipPart(part.name)); r.pkg.parts[name].data != nil {
-			if _, err := budget.readPart(r.pkg, name); err != nil {
+			if _, err := opCtx.readPart(r.pkg, name); err != nil {
 				return nil, err
 			}
 			size += int64(len(r.pkg.parts[name].data))
@@ -2022,7 +2004,7 @@ func (p *Package) PruneResources(ctx context.Context, options *OptimizationOptio
 	q.warning = collect
 	q.layout = maps.Clone(p.layout)
 	for _, removal := range result {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, err
 		}
 		q.removePart(removal.Part)
@@ -2044,34 +2026,15 @@ func (p *Package) PruneResources(ctx context.Context, options *OptimizationOptio
 	return result, nil
 }
 
-// resourceOptimizationBudget 校验资源优化选项并构造累计扫描与遍历预算
-// 入参: ctx 取消Context, options 优化选项，nil采用包上限, label 错误标识
-// 返回: resourceMergeBudget 独立优化预算, error 上限参数错误
-func (p *Package) resourceOptimizationBudget(ctx context.Context, options *OptimizationOptions, label string) (resourceMergeBudget, error) {
-	configuration := OptimizationOptions{MaxBytes: p.limits.MaxPackageBytes, MaxWork: p.limits.MaxXMLNodes}
-	if options != nil {
-		if options.MaxBytes != 0 {
-			configuration.MaxBytes = options.MaxBytes
-		}
-		if options.MaxWork != 0 {
-			configuration.MaxWork = options.MaxWork
-		}
-	}
-	if configuration.MaxBytes < 1 || configuration.MaxWork < 1 {
-		return resourceMergeBudget{}, fmt.Errorf("%w: %s", ErrInvalid, label)
-	}
-	return resourceMergeBudget{bytes: configuration.MaxBytes, work: configuration.MaxWork, seen: make(map[string]bool), context: ctx}, nil
-}
-
 // resourceAliases 选择无附属关系的相同资源，按部件名确定稳定目标，不把摘要相等当作字节相等
-// 入参: r 已校验当前快照, budget 累计预算, reserved 需要保持原身份的资源
-// 返回: map[string]string 合并别名, []ResourceMerge 记录, error 数据或预算错误
-func (p *Package) resourceAliases(r *Reader, budget *resourceMergeBudget, reserved map[string]bool) (map[string]string, []ResourceMerge, error) {
+// 入参: r 已校验当前快照, opCtx 取消上下文, reserved 需要保持原身份的资源
+// 返回: map[string]string 合并别名, []ResourceMerge 记录, error 数据或取消错误
+func (p *Package) resourceAliases(r *Reader, opCtx *resourceOpContext, reserved map[string]bool) (map[string]string, []ResourceMerge, error) {
 	aliases := make(map[string]string)
 	var candidates []resourceMergeCandidate
 	var result []ResourceMerge
 	for _, key := range slices.Sorted(maps.Keys(p.parts)) {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, nil, err
 		}
 		part := p.parts[key]
@@ -2082,16 +2045,9 @@ func (p *Package) resourceAliases(r *Reader, budget *resourceMergeBudget, reserv
 		if _, attached := r.pkg.parts[strings.ToLower(createdRelationshipPart(part.name))]; attached {
 			continue
 		}
-		if err := budget.part(key, len(part.data)); err != nil {
-			return nil, nil, err
-		}
 		data := part.data
-		blocks := 1 + max(0, len(data)-1)/4096
-		if err := budget.charge(blocks); err != nil {
-			return nil, nil, err
-		}
 		if kind == requiredFont {
-			face, err := r.pkg.readFontFaceLimitContext(budget.context, part.name, 0, int64(len(data)))
+			face, err := r.pkg.readFontFaceContext(opCtx.context, part.name, 0)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -2106,7 +2062,7 @@ func (p *Package) resourceAliases(r *Reader, budget *resourceMergeBudget, reserv
 		groups := make(map[resourceMergeKey][]resourceMergeCandidate)
 		count := len(aliases)
 		for _, candidate := range candidates {
-			if err := budget.charge(1); err != nil {
+			if err := opCtx.check(); err != nil {
 				return nil, nil, err
 			}
 			part := candidate.part
@@ -2117,19 +2073,18 @@ func (p *Package) resourceAliases(r *Reader, budget *resourceMergeBudget, reserv
 			data, scope := candidate.data, ""
 			if candidate.kind == requiredDictionary {
 				var err error
-				data, scope, err = resourceDictionaryIdentity(part, p.format, p.limits, budget, aliases)
+				data, scope, err = resourceDictionaryIdentity(part, p.format, opCtx, aliases)
 				if err != nil {
 					return nil, nil, &PartError{Part: part.name, Err: fmt.Errorf("dictionary comparison: %w", err)}
 				}
 			}
-			blocks := 1 + max(0, len(data)-1)/4096
-			if err := budget.charge(blocks); err != nil {
+			if err := opCtx.check(); err != nil {
 				return nil, nil, err
 			}
 			identity := resourceMergeKey{media: strings.ToLower(part.media), scope: scope, length: len(data), digest: sha256.Sum256(data)}
 			found := false
 			for _, previous := range groups[identity] {
-				if err := budget.charge(blocks); err != nil {
+				if err := opCtx.check(); err != nil {
 					return nil, nil, err
 				}
 				if !bytes.Equal(data, previous.data) {
@@ -2157,7 +2112,7 @@ func (p *Package) resourceAliases(r *Reader, budget *resourceMergeBudget, reserv
 			if !present {
 				break
 			}
-			if err := budget.charge(1); err != nil {
+			if err := opCtx.check(); err != nil {
 				return nil, nil, err
 			}
 			target = alias
@@ -2236,19 +2191,15 @@ func (s *resourceScope) hasRemote() bool {
 	return false
 }
 
-// enter 校验节点的基础结构并累计页面和远程字典的处理量
-// 入参: node 当前元素, part 所属部件, depth 当前递归深度
-// 返回: error 基础结构或复杂度错误
-func (p *resourceParser) enter(node *xmlElement, part string, depth int) error {
+// enter 校验节点的基础结构并登记至资源图
+// 入参: node 当前元素, part 所属部件
+// 返回: error 基础结构或取消错误
+func (p *resourceParser) enter(node *xmlElement, part string) error {
 	if err := checkContext(p.context); err != nil {
 		return err
 	}
 	if node == nil {
 		return &PartError{Part: part, Err: fmt.Errorf("%w: nil resource element", ErrInvalid)}
-	}
-	p.nodes++
-	if depth > p.limits.MaxXMLDepth || p.nodes > p.limits.MaxXMLNodes {
-		return &PartError{Part: part, Element: node.Name.Local, Err: fmt.Errorf("%w: resource graph complexity", ErrLimit)}
 	}
 	if node.Name.Space != p.ns {
 		return &PartError{Part: part, Element: node.Name.Local, Err: fmt.Errorf("%w: resource namespace %q", ErrUnsupported, node.Name.Space)}
@@ -2267,10 +2218,10 @@ func (p *resourceParser) enter(node *xmlElement, part string, depth int) error {
 }
 
 // walk 遍历定义和页面内容并在声明位置绑定资源引用
-// 入参: node 当前元素, part 定义部件, scope 当前作用域, definition 是否为字典直接定义, remote 是否位于远程字典, depth 当前深度
+// 入参: node 当前元素, part 定义部件, scope 当前作用域, definition 是否为字典直接定义, remote 是否位于远程字典
 // 返回: error 资源声明或引用错误
-func (p *resourceParser) walk(node *xmlElement, part string, scope *resourceScope, definition, remote bool, depth int) error {
-	if err := p.enter(node, part, depth); err != nil {
+func (p *resourceParser) walk(node *xmlElement, part string, scope *resourceScope, definition, remote bool) error {
+	if err := p.enter(node, part); err != nil {
 		return err
 	}
 	key, keyed := node.attributeNS(p.keyNS, "Key")
@@ -2341,7 +2292,7 @@ func (p *resourceParser) walk(node *xmlElement, part string, scope *resourceScop
 			if (node.Name.Local != "FixedPage" && node.Name.Local != "Canvas") || owner != node.Name.Local || i != 0 {
 				return resourceError(part, child, "resource container must precede all other content on its owner")
 			}
-			if err := p.enter(child, part, depth+1); err != nil {
+			if err := p.enter(child, part); err != nil {
 				return err
 			}
 			if err := resourceContainerAttributes(child, false); err != nil {
@@ -2351,7 +2302,7 @@ func (p *resourceParser) walk(node *xmlElement, part string, scope *resourceScop
 				return resourceError(part, child, "resource container requires exactly one dictionary")
 			}
 			var err error
-			childScope, err = p.dictionary(child.Children[0], part, scope, remote, depth+2)
+			childScope, err = p.dictionary(child.Children[0], part, scope, remote)
 			if err != nil {
 				return err
 			}
@@ -2370,7 +2321,7 @@ func (p *resourceParser) walk(node *xmlElement, part string, scope *resourceScop
 				}
 			}
 		}
-		if err := p.walk(child, part, childScope, false, remote, depth+1); err != nil {
+		if err := p.walk(child, part, childScope, false, remote); err != nil {
 			return err
 		}
 	}
@@ -2378,10 +2329,10 @@ func (p *resourceParser) walk(node *xmlElement, part string, scope *resourceScop
 }
 
 // dictionary 顺序解析资源字典，定义的引用解析完成后才将其键加入作用域
-// 入参: node 字典元素, part 定义部件, parent 外层作用域, remote 是否为远程内容, depth 当前深度
+// 入参: node 字典元素, part 定义部件, parent 外层作用域, remote 是否为远程内容
 // 返回: *resourceScope 已完成的字典作用域, error 字典或引用错误
-func (p *resourceParser) dictionary(node *xmlElement, part string, parent *resourceScope, remote bool, depth int) (*resourceScope, error) {
-	if err := p.enter(node, part, depth); err != nil {
+func (p *resourceParser) dictionary(node *xmlElement, part string, parent *resourceScope, remote bool) (*resourceScope, error) {
+	if err := p.enter(node, part); err != nil {
 		return nil, err
 	}
 	if node.Name.Local != "ResourceDictionary" {
@@ -2401,9 +2352,6 @@ func (p *resourceParser) dictionary(node *xmlElement, part string, parent *resou
 		if p.skipRemote {
 			key := strings.ToLower(target)
 			if p.remote[key] == nil {
-				if len(p.graph.RemoteParts) >= p.limits.MaxPartCount || depth+1 > p.limits.MaxXMLDepth {
-					return nil, &PartError{Part: target, Err: fmt.Errorf("%w: remote dictionary count or depth", ErrLimit)}
-				}
 				p.graph.RemoteParts = append(p.graph.RemoteParts, target)
 				if p.remote == nil {
 					p.remote = make(map[string]*resourceScope)
@@ -2412,7 +2360,7 @@ func (p *resourceParser) dictionary(node *xmlElement, part string, parent *resou
 			}
 			return &resourceScope{Parent: parent, remote: true}, nil
 		}
-		loaded, err := p.loadRemote(target, depth+1)
+		loaded, err := p.loadRemote(target)
 		if err != nil {
 			return nil, err
 		}
@@ -2427,7 +2375,7 @@ func (p *resourceParser) dictionary(node *xmlElement, part string, parent *resou
 		if !present || !fixedNamePattern(key) || scope.Entries[key] != nil {
 			return nil, resourceError(part, child, "missing, invalid or duplicate resource Key")
 		}
-		if err := p.walk(child, part, scope, true, remote, depth+1); err != nil {
+		if err := p.walk(child, part, scope, true, remote); err != nil {
 			return nil, err
 		}
 		value := &resourceDefinition{Key: key, Kind: child.Name.Local, Part: part, Element: child}
@@ -2438,18 +2386,15 @@ func (p *resourceParser) dictionary(node *xmlElement, part string, parent *resou
 }
 
 // loadRemote 隔离页面作用域加载远程字典并按部件名缓存解析结果
-// 入参: part 规范化部件URI, depth 当前深度
-// 返回: *resourceScope 独立远程作用域, error 部件、加载或预算错误
-func (p *resourceParser) loadRemote(part string, depth int) (*resourceScope, error) {
+// 入参: part 规范化部件URI
+// 返回: *resourceScope 独立远程作用域, error 部件、加载或取消错误
+func (p *resourceParser) loadRemote(part string) (*resourceScope, error) {
 	if err := checkContext(p.context); err != nil {
 		return nil, err
 	}
 	key := strings.ToLower(part)
 	if cached := p.remote[key]; cached != nil {
 		return cached, nil
-	}
-	if len(p.graph.RemoteParts) >= p.limits.MaxPartCount || depth > p.limits.MaxXMLDepth {
-		return nil, &PartError{Part: part, Err: fmt.Errorf("%w: remote dictionary count or depth", ErrLimit)}
 	}
 	if p.load == nil {
 		return nil, &PartError{Part: part, Err: fmt.Errorf("%w: remote dictionary loader unavailable", ErrUnsupported)}
@@ -2459,7 +2404,7 @@ func (p *resourceParser) loadRemote(part string, depth int) (*resourceScope, err
 	if err != nil {
 		return nil, err
 	}
-	scope, err := p.dictionary(node, part, nil, true, depth)
+	scope, err := p.dictionary(node, part, nil, true)
 	if err != nil {
 		return nil, err
 	}
@@ -2470,11 +2415,11 @@ func (p *resourceParser) loadRemote(part string, depth int) (*resourceScope, err
 	return scope, nil
 }
 
-// add 添加规范化引用边，预算检查在分配引用集合之前执行
+// add 添加规范化引用边并在分配引用集合前检查取消状态
 // 入参: source 引用来源, target 引用目标
-// 返回: error 预算或取消错误
+// 返回: error 取消错误
 func (g *resourceReachability) add(source, target string) error {
-	if err := g.budget.charge(1); err != nil {
+	if err := g.opCtx.check(); err != nil {
 		return err
 	}
 	source, target = strings.ToLower(source), strings.ToLower(target)
@@ -2486,26 +2431,26 @@ func (g *resourceReachability) add(source, target string) error {
 }
 
 // reachable 使用迭代遍历处理环形引用，仅展开从保留根可达的引用边
-// 返回: map[string]bool 可达部件集合, error 预算或取消错误
+// 返回: map[string]bool 可达部件集合, error 取消错误
 func (g *resourceReachability) reachable() (map[string]bool, error) {
 	return g.reachableFrom(g.roots, true)
 }
 
 // reachableFrom 从指定根遍历引用，可选择纳入不透明模型的潜在依赖，不重复展开虚拟闭包
 // 入参: roots 本次保留根, potential 是否纳入模型的潜在依赖
-// 返回: map[string]bool 可达部件集合, error 预算或取消错误
+// 返回: map[string]bool 可达部件集合, error 取消错误
 func (g *resourceReachability) reachableFrom(roots map[string]bool, potential bool) (map[string]bool, error) {
 	seen := maps.Clone(roots)
 	queue := slices.Sorted(maps.Keys(seen))
 	expanded := false
 	for index := 0; index < len(queue); index++ {
-		if err := g.budget.charge(1); err != nil {
+		if err := g.opCtx.check(); err != nil {
 			return nil, err
 		}
 		if potential && !expanded && g.models[queue[index]] {
 			expanded = true
 			for _, target := range g.parts {
-				if err := g.budget.charge(1); err != nil {
+				if err := g.opCtx.check(); err != nil {
 					return nil, err
 				}
 				if !seen[target] {
@@ -2515,7 +2460,7 @@ func (g *resourceReachability) reachableFrom(roots map[string]bool, potential bo
 			}
 		}
 		for _, target := range slices.Sorted(maps.Keys(g.edges[queue[index]])) {
-			if err := g.budget.charge(1); err != nil {
+			if err := g.opCtx.check(); err != nil {
 				return nil, err
 			}
 			if !seen[target] {
@@ -2745,66 +2690,22 @@ func (t *resourceMarkupScopeTracker) visitAlternateChild(node *xmlElement, inher
 	return true, scope, nil
 }
 
-// charge 在计费前检查取消和剩余工作预算
-// 入参: count 工作单元数
-// 返回: error 预算或取消错误
-func (b *resourceMergeBudget) charge(count int) error {
-	if err := checkContext(b.context); err != nil {
-		return err
-	}
-	if count > b.work {
-		return fmt.Errorf("%w: resource merge work budget", ErrLimit)
-	}
-	b.work -= count
-	return nil
+// check 检查取消状态
+// 返回: error 取消错误
+func (c *resourceOpContext) check() error {
+	return checkContext(c.context)
 }
 
-// part 在首次扫描部件前检查累计字节，之后只计算访问工作
-// 入参: key 规范化部件键, size 部件字节数
-// 返回: error 扫描预算或取消错误
-func (b *resourceMergeBudget) part(key string, size int) error {
-	if err := b.charge(1); err != nil {
-		return err
-	}
-	if b.seen[key] {
-		return nil
-	}
-	if int64(size) > b.bytes {
-		return fmt.Errorf("%w: resource merge scan byte budget", ErrLimit)
-	}
-	b.bytes -= int64(size)
-	b.seen[key] = true
-	return nil
-}
-
-// readPart 在读取前应用剩余扫描限额，当前包快照的不可变数据直接用于内部校验及改写
+// readPart 读取包内部件数据视图，当前包快照的不可变数据直接用于内部校验及改写
 // 入参: pkg 当前只读快照, key 部件键
-// 返回: []byte 不可修改的数据视图, error 读取、预算或取消错误
-func (b *resourceMergeBudget) readPart(pkg *packageReader, key string) ([]byte, error) {
-	entry := pkg.parts[key]
-	limit := pkg.limits.MaxPartBytes
-	media, _ := pkg.contentType(entry.name)
-	if opcMetadataPart(entry.name, media) {
-		limit = min(limit, pkg.limits.MaxMetadataBytes)
-	}
-	if !b.seen[key] {
-		limit = min(limit, b.bytes)
-	}
-	var data []byte
-	if entry.hasData {
-		data = entry.data
-		if int64(len(data)) > limit {
-			return nil, fmt.Errorf("%w: resource merge markup byte budget", ErrLimit)
-		}
-	} else {
-		var err error
-		data, err = pkg.readItemsContext(b.context, key, limit)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := b.part(key, len(data)); err != nil {
+// 返回: []byte 不可修改的数据视图, error 读取或取消错误
+func (c *resourceOpContext) readPart(pkg *packageReader, key string) ([]byte, error) {
+	if err := c.check(); err != nil {
 		return nil, err
 	}
-	return data, nil
+	entry := pkg.parts[key]
+	if entry.hasData {
+		return entry.data, nil
+	}
+	return pkg.readItemsContext(c.context, key)
 }

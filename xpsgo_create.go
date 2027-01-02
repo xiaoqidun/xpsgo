@@ -53,14 +53,12 @@ const (
 // fontInfoCacheMaxEntries 定义单包或流式写出器中缓存已解析字体结构元数据的最大条目数
 const fontInfoCacheMaxEntries = 256
 
-// PackageOptions 设置可编辑包的资源上限、紧凑编码与非标准警告回调，零值字段采用默认值
-// MaxImagePixels按RGBA64等价存储容量计费，不只计算图像宽度与高度的乘积；Compact启用后对新增或替换页面及资源字典启用紧凑属性编码
+// PackageOptions 设置可编辑包的紧凑编码与非标准警告回调，零值字段采用默认值
+// Compact启用后对新增或替换页面及资源字典启用紧凑属性编码
 // Warning为nil时严格遵循标准；非nil时对可确定的非标准图像零密度、跨方言结构命名空间、非Macintosh平台cmap语言字段、孤立无ContentType条目与非标JPEG XR码流执行恢复并回调通知
 type PackageOptions struct {
-	Limits         Limits
-	MaxImagePixels uint64
-	Compact        bool
-	Warning        func(Diagnostic)
+	Compact bool
+	Warning func(Diagnostic)
 }
 
 // AddFontOptions 设置字体嵌入时的混淆策略、内容去重、TTC/OTC集合面索引与单面提取策略
@@ -77,7 +75,6 @@ type AddFontOptions struct {
 type Package struct {
 	mu             sync.RWMutex
 	format         Format
-	limits         Limits
 	warning        func(Diagnostic)
 	sequence       string
 	documents      []Document
@@ -86,7 +83,6 @@ type Package struct {
 	relations      map[string][]Relationship
 	relationSizes  map[string]int64
 	total          int64
-	maxImagePixels uint64
 	compact        bool
 	names          map[string]bool
 	layout         map[string]bool
@@ -149,28 +145,26 @@ type createdNavigation struct {
 	existingParts map[string]bool
 }
 
-// createdStoryGraph 保存单次关联校验的预算和私有索引，共享部件按各引用位置绑定
+// createdStoryGraph 保存单次关联校验的私有索引，共享部件按各引用位置绑定
 type createdStoryGraph struct {
 	context    context.Context
 	reader     *Reader
 	backend    *packageReader
-	remaining  int64
-	work       int
 	relations  map[string][]Relationship
 	structures map[string]*DocumentStructure
 	fragments  map[string]*StoryFragments
 	names      map[string]map[string]bool
 }
 
-// DefaultPackageOptions 返回可编辑包的默认资源上限配置
-// 返回: PackageOptions 包资源选项
+// DefaultPackageOptions 返回可编辑包的默认配置
+// 返回: PackageOptions 包选项
 func DefaultPackageOptions() PackageOptions {
-	return PackageOptions{Limits: DefaultLimits(), MaxImagePixels: DefaultImageOptions().MaxPixels}
+	return PackageOptions{}
 }
 
 // NewPackage 创建空的可编辑包，方言未指定时采用OpenXPS，写出前必须具有文档和页面
-// 入参: format 文档方言, options 资源选项，nil采用默认值
-// 返回: *Package 可编辑包, error 方言或资源上限错误
+// 入参: format 文档方言, options 包选项，nil采用默认值
+// 返回: *Package 可编辑包, error 方言错误
 func NewPackage(format Format, options *PackageOptions) (*Package, error) {
 	if format == FormatUnknown {
 		format = FormatOpenXPS
@@ -178,23 +172,13 @@ func NewPackage(format Format, options *PackageOptions) (*Package, error) {
 	if formatNamespace(format) == "" {
 		return nil, fmt.Errorf("%w: invalid package format", ErrInvalid)
 	}
-	defaults := DefaultPackageOptions()
-	limits := defaults.Limits
-	maxPixels := defaults.MaxImagePixels
 	compact := false
 	var warning func(Diagnostic)
 	if options != nil {
-		limits = mergeLimits(limits, options.Limits)
-		if options.MaxImagePixels != 0 {
-			maxPixels = options.MaxImagePixels
-		}
 		compact = options.Compact
 		warning = wrapWarning(options.Warning)
 	}
-	if err := validateLimits(limits); err != nil {
-		return nil, err
-	}
-	p := &Package{format: format, limits: limits, warning: warning, maxImagePixels: maxPixels, compact: compact, sequence: "/FixedDocSeq.fdseq", parts: make(map[string]packagePart), relations: make(map[string][]Relationship), relationSizes: make(map[string]int64), names: make(map[string]bool), layout: make(map[string]bool), parents: make(map[string]int), allocated: make(map[string]int), dirty: make(map[string]bool), dirtyRels: make(map[string]bool)}
+	p := &Package{format: format, warning: warning, compact: compact, sequence: "/FixedDocSeq.fdseq", parts: make(map[string]packagePart), relations: make(map[string][]Relationship), relationSizes: make(map[string]int64), names: make(map[string]bool), layout: make(map[string]bool), parents: make(map[string]int), allocated: make(map[string]int), dirty: make(map[string]bool), dirtyRels: make(map[string]bool)}
 	p.registerName(p.sequence)
 	p.layout[strings.ToLower(p.sequence)] = true
 	p.registerName("/_rels/.rels")
@@ -269,24 +253,21 @@ func validateParsedFontFace(face parsedFontFaceInfo) error {
 }
 
 // parseEmbeddedFontInfoWithFaces 按需单遍解析并复用缓存中的SFNT/TTC结构元数据，仅当未命中缓存时顺带返回本次解析出的fontFace切片供立即复用
-// 入参: ctx 取消Context, cache 可选元数据缓存指针, digest 字体SHA-256摘要, useCache 是否启用缓存, data 原始字体字节, maxBytes 字节上限, collectionIndex 目标字体面索引, targetOnly 集合字体是否仅解析校验目标面
-// 返回: *parsedFontInfo 字体结构元数据, []*fontFace 本次解析出的面列表（命中缓存或未解析面为nil）, error 格式、索引、预算或取消错误
-func parseEmbeddedFontInfoWithFaces(ctx context.Context, cache *map[[32]byte]*parsedFontInfo, digest [32]byte, useCache bool, data []byte, maxBytes int64, collectionIndex int, targetOnly bool) (*parsedFontInfo, []*fontFace, error) {
-	return parseEmbeddedFontInfoWithFacesPrefix(ctx, cache, digest, useCache, data, nil, maxBytes, collectionIndex, targetOnly)
+// 入参: ctx 取消Context, cache 可选元数据缓存指针, digest 字体SHA-256摘要, useCache 是否启用缓存, data 原始字体字节, collectionIndex 目标字体面索引, targetOnly 集合字体是否仅解析校验目标面
+// 返回: *parsedFontInfo 字体结构元数据, []*fontFace 本次解析出的面列表（命中缓存或未解析面为nil）, error 格式、索引或取消错误
+func parseEmbeddedFontInfoWithFaces(ctx context.Context, cache *map[[32]byte]*parsedFontInfo, digest [32]byte, useCache bool, data []byte, collectionIndex int, targetOnly bool) (*parsedFontInfo, []*fontFace, error) {
+	return parseEmbeddedFontInfoWithFacesPrefix(ctx, cache, digest, useCache, data, nil, collectionIndex, targetOnly)
 }
 
 // parseEmbeddedFontInfoWithFacesPrefix 按可选前32字节解混淆覆盖视图单遍解析并缓存SFNT/TTC结构元数据，避免校验ODTTF时整文件拷贝
-// 入参: ctx 取消Context, cache 可选元数据缓存指针, digest 解混淆后的字体SHA-256摘要, useCache 是否启用缓存, data 原始字体字节, prefix 可选前32字节解混淆覆盖指针, maxBytes 字节上限, collectionIndex 目标字体面索引, targetOnly 集合字体是否仅解析校验目标面
-// 返回: *parsedFontInfo 字体结构元数据, []*fontFace 本次解析出的面列表, error 格式、索引、预算或取消错误
-func parseEmbeddedFontInfoWithFacesPrefix(ctx context.Context, cache *map[[32]byte]*parsedFontInfo, digest [32]byte, useCache bool, data []byte, prefix *[32]byte, maxBytes int64, collectionIndex int, targetOnly bool) (*parsedFontInfo, []*fontFace, error) {
+// 入参: ctx 取消Context, cache 可选元数据缓存指针, digest 解混淆后的字体SHA-256摘要, useCache 是否启用缓存, data 原始字体字节, prefix 可选前32字节解混淆覆盖指针, collectionIndex 目标字体面索引, targetOnly 集合字体是否仅解析校验目标面
+// 返回: *parsedFontInfo 字体结构元数据, []*fontFace 本次解析出的面列表, error 格式、索引或取消错误
+func parseEmbeddedFontInfoWithFacesPrefix(ctx context.Context, cache *map[[32]byte]*parsedFontInfo, digest [32]byte, useCache bool, data []byte, prefix *[32]byte, collectionIndex int, targetOnly bool) (*parsedFontInfo, []*fontFace, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, nil, err
 	}
 	if len(data) == 0 {
 		return nil, nil, fmt.Errorf("%w: empty font data", ErrInvalid)
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, nil, fmt.Errorf("%w: font byte budget", ErrLimit)
 	}
 	if collectionIndex < 0 {
 		return nil, nil, fmt.Errorf("%w: negative font collection index", ErrInvalid)
@@ -443,9 +424,9 @@ func validateParsedFontInfo(info *parsedFontInfo, collectionIndex int, targetOnl
 }
 
 // extractCollectionFaceFromParsed 从已解析fontFace或TTC原始字节提取指定索引的独立单面SFNT并移除失效DSIG表
-// 入参: ctx 取消Context, face 可选已解析目标字体面, data 原始集合字体字节, collectionIndex 目标字体面索引, maxBytes 输出字节上限
-// 返回: []byte 独立单面SFNT字节, bool 是否为CFF轮廓, error 索引、封装、预算或取消错误
-func extractCollectionFaceFromParsed(ctx context.Context, face *fontFace, data []byte, collectionIndex uint32, maxBytes int64) ([]byte, bool, error) {
+// 入参: ctx 取消Context, face 可选已解析目标字体面, data 原始集合字体字节, collectionIndex 目标字体面索引
+// 返回: []byte 独立单面SFNT字节, bool 是否为CFF轮廓, error 索引、封装或取消错误
+func extractCollectionFaceFromParsed(ctx context.Context, face *fontFace, data []byte, collectionIndex uint32) ([]byte, bool, error) {
 	if face == nil {
 		var err error
 		face, err = parseFontFace(data, collectionIndex)
@@ -455,7 +436,7 @@ func extractCollectionFaceFromParsed(ctx context.Context, face *fontFace, data [
 	}
 	tags := slices.Sorted(maps.Keys(face.tables))
 	tags = slices.DeleteFunc(tags, func(tag string) bool { return tag == "DSIG" })
-	out, err := assembleSFNT(ctx, face, tags, nil, maxBytes, 54)
+	out, err := assembleSFNT(ctx, face, tags, nil, 54)
 	if err != nil {
 		return nil, false, err
 	}
@@ -494,7 +475,7 @@ func allocateObfuscatedFontPart(available func(string) error) (string, error) {
 			return part, nil
 		}
 	}
-	return "", fmt.Errorf("%w: unable to allocate unique font part", ErrLimit)
+	return "", fmt.Errorf("%w: unable to allocate unique font part", ErrInvalid)
 }
 
 // extractAllocatedPatternIndex 从已分配的部件路径中提取模板%d对应的正整数编号
@@ -535,23 +516,6 @@ func layoutPartScope(sequence string, documents []Document, source string) Print
 	return PrintScopeUnknown
 }
 
-// validateImageRowsInfoLimits 前置校验逐行流式编码图像头尺寸与像素预算上限
-// 入参: info JPEG XR图像头信息, maxPixels 像素总数上限
-// 返回: error 尺寸非法或像素超限错误
-func validateImageRowsInfoLimits(info jxrgo.Info, maxPixels uint64) error {
-	if info.Bounds.Empty() {
-		return fmt.Errorf("%w: empty image bounds", ErrInvalid)
-	}
-	if maxPixels == 0 {
-		maxPixels = DefaultImageOptions().MaxPixels
-	}
-	w, h := info.Bounds.Dx(), info.Bounds.Dy()
-	if w > rasterMaxDimension || h > rasterMaxDimension || uint64(w) > maxPixels/uint64(h) {
-		return fmt.Errorf("%w: image exceeds MaxImagePixels", ErrLimit)
-	}
-	return nil
-}
-
 // detectImageFormat 根据文件头魔数识别XPS支持的栅格图像媒体类型与扩展名
 // 入参: data 图像原始字节
 // 返回: string 媒体类型, string 扩展名, error 不支持的图像格式错误
@@ -578,7 +542,7 @@ func validPackageWriteOptions(options *WriteOptions) bool {
 	if options == nil {
 		return true
 	}
-	return options.Compression <= CompressionOptimize && options.MaxBytes >= 0 && options.InterleaveBytes >= 0 && options.InterleaveBytes <= compressionBufferLimit && (options.InterleaveBytes != 0 || len(options.PartOrder) == 0)
+	return options.Compression <= CompressionOptimize && options.InterleaveBytes >= 0 && options.InterleaveBytes <= int64(^uint(0)>>1) && (options.InterleaveBytes != 0 || len(options.PartOrder) == 0)
 }
 
 // validateExplicitLinkTargetsForPage 校验显式LinkTargets名称均存在于当前页内且在XPS 1.0下不与同文档其它页重名
@@ -827,7 +791,6 @@ func packageNameSlot(pattern string, ctx context.Context) (int, error) {
 func validateCreatedFontsCollect(cache *fontCache, graph *resourceGraph, format Format, ctx context.Context, onErr func(part, element, attr string, err error) error) error {
 	parser := newSceneParser(format, graph)
 	parser.shareSolid = true
-	remaining := cache.pkg.limits.MaxXMLNodes
 	checkedGlyphs := make(map[fontCacheKey]map[uint16]bool)
 	report := func(part, element, attr string, err error) (bool, error) {
 		if onErr == nil {
@@ -882,14 +845,13 @@ func validateCreatedFontsCollect(cache *fontCache, graph *resourceGraph, format 
 			}
 			continue
 		}
-		run, err := resolveGlyphRunWithStep(glyphs, source.metrics, source.glyphIndex, source.glyphYMax, remaining, func() error { return checkContext(ctx) })
+		run, err := resolveGlyphRunWithStep(glyphs, source.metrics, source.glyphIndex, source.glyphYMax, func() error { return checkContext(ctx) })
 		if err != nil {
 			if stop, retErr := report(nodePart, "Glyphs", "Indices", &PartError{Part: nodePart, Element: "Glyphs", Err: err}); stop {
 				return retErr
 			}
 			continue
 		}
-		remaining -= len(run.glyphs)
 		_, outlines := source.face.tables["glyf"]
 		if outlines || source.face.cff {
 			if checkedGlyphs[key] == nil {
@@ -1066,18 +1028,18 @@ func createdNode(namespace, name string) *xmlElement {
 }
 
 // createdMarkup 输出由标准结构生成的独立XML，保留元素上的MCE保留扩展及必要命名空间声明
-// 入参: root 标准根节点, limits 资源上限, ctx 取消Context
-// 返回: []byte XML数据, error 取消、字符、结构或预算错误
-func createdMarkup(root *xmlElement, limits Limits, ctx context.Context) ([]byte, error) {
-	return createdMarkupContent(root, nil, limits, ctx)
+// 入参: root 标准根节点, ctx 取消Context
+// 返回: []byte XML数据, error 取消、字符或结构错误
+func createdMarkup(root *xmlElement, ctx context.Context) ([]byte, error) {
+	return createdMarkupContent(root, nil, ctx)
 }
 
 // createdMarkupContent 输出由标准结构及可选有序内容生成的独立XML，保留原始MCE保留元素、保留属性及相对顺序
-// 入参: root 标准根节点, ordered 可选有序内容索引, limits 资源上限, ctx 取消Context
-// 返回: []byte XML数据, error 取消、字符、结构或预算错误
-func createdMarkupContent(root *xmlElement, ordered map[*xmlElement][]xmlContent, limits Limits, ctx context.Context) ([]byte, error) {
+// 入参: root 标准根节点, ordered 可选有序内容索引, ctx 取消Context
+// 返回: []byte XML数据, error 取消、字符或结构错误
+func createdMarkupContent(root *xmlElement, ordered map[*xmlElement][]xmlContent, ctx context.Context) ([]byte, error) {
 	if hasPreservedMarkup(root, root.Name.Space) {
-		return createdPreservedMarkup(root, ordered, limits, ctx)
+		return createdPreservedMarkup(root, ordered, ctx)
 	}
 	node := *root
 	hasDefaultNS := false
@@ -1091,15 +1053,10 @@ func createdMarkupContent(root *xmlElement, ordered map[*xmlElement][]xmlContent
 		node.Attr = append([]xml.Attr{{Name: xml.Name{Local: "xmlns"}, Value: root.Name.Space}}, root.Attr...)
 	}
 	root = &node
-	count := 0
-	var validate func(*xmlElement, int) error
-	validate = func(node *xmlElement, depth int) error {
+	var validate func(*xmlElement) error
+	validate = func(node *xmlElement) error {
 		if err := checkContext(ctx); err != nil {
 			return err
-		}
-		count++
-		if count > limits.MaxXMLNodes || depth > limits.MaxXMLDepth {
-			return fmt.Errorf("%w: generated XML complexity", ErrLimit)
 		}
 		if !xmlTextValid(node.Text) || len(node.Children) != 0 && !xmlWhitespace(node.Text) {
 			return fmt.Errorf("%w: invalid or ambiguous generated XML text", ErrInvalid)
@@ -1110,22 +1067,18 @@ func createdMarkupContent(root *xmlElement, ordered map[*xmlElement][]xmlContent
 			}
 		}
 		for _, child := range node.Children {
-			if err := validate(child, depth+1); err != nil {
+			if err := validate(child); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	if err := validate(root, 1); err != nil {
+	if err := validate(root); err != nil {
 		return nil, err
-	}
-	limit := min(limits.MaxPartBytes, limits.MaxPackageBytes)
-	if root.Name.Space == opcTypesNS || root.Name.Space == opcRelsNS {
-		limit = min(limit, limits.MaxMetadataBytes)
 	}
 	buf := acquireEncodeBuffer()
 	defer releaseEncodeBuffer(buf)
-	if err := writeXMLNodeToBuffer(ctx, buf, root, limit); err != nil {
+	if err := writeXMLNodeToBuffer(ctx, buf, root); err != nil {
 		return nil, err
 	}
 	return bytes.Clone(buf.Bytes()), nil
@@ -1156,9 +1109,9 @@ func hasPreservedMarkup(node *xmlElement, defaultNS string) bool {
 }
 
 // createdPreservedMarkup 构造带MCE保留元素、保留属性与命名空间声明的独立XML输出，不修改输入树
-// 入参: root 根节点, ordered 可选有序内容索引, limits 资源上限, ctx 取消Context
-// 返回: []byte 独立UTF-8 XML, error 字符、命名空间、预算或取消错误
-func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlContent, limits Limits, ctx context.Context) ([]byte, error) {
+// 入参: root 根节点, ordered 可选有序内容索引, ctx 取消Context
+// 返回: []byte 独立UTF-8 XML, error 字符、命名空间或取消错误
+func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlContent, ctx context.Context) ([]byte, error) {
 	defaultNS := root.Name.Space
 	prefixes := make(map[string]string)
 	used := map[string]bool{"xml": true, "xmlns": true}
@@ -1212,15 +1165,10 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 		}
 		return fallback[prefix]
 	}
-	count := 0
-	var scanPreserved func(*xmlElement, map[string]string, map[string]bool, int) error
-	scanPreserved = func(node *xmlElement, fallbackNS map[string]string, localIgnorable map[string]bool, depth int) error {
+	var scanPreserved func(*xmlElement, map[string]string, map[string]bool) error
+	scanPreserved = func(node *xmlElement, fallbackNS map[string]string, localIgnorable map[string]bool) error {
 		if err := checkContext(ctx); err != nil {
 			return err
-		}
-		count++
-		if count > limits.MaxXMLNodes || depth > limits.MaxXMLDepth {
-			return fmt.Errorf("%w: generated XML complexity", ErrLimit)
 		}
 		if !xmlTextValid(node.Text) {
 			return fmt.Errorf("%w: invalid generated XML text", ErrInvalid)
@@ -1306,25 +1254,21 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 			}
 		}
 		for _, child := range node.Children {
-			if err := scanPreserved(child, hints, curIgnorable, depth+1); err != nil {
+			if err := scanPreserved(child, hints, curIgnorable); err != nil {
 				return err
 			}
 		}
 		for _, item := range node.PreservedElements {
-			if err := scanPreserved(item, hints, curIgnorable, depth+1); err != nil {
+			if err := scanPreserved(item, hints, curIgnorable); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	var scanConsumed func(*xmlElement, int) error
-	scanConsumed = func(node *xmlElement, depth int) error {
+	var scanConsumed func(*xmlElement) error
+	scanConsumed = func(node *xmlElement) error {
 		if err := checkContext(ctx); err != nil {
 			return err
-		}
-		count++
-		if count > limits.MaxXMLNodes || depth > limits.MaxXMLDepth {
-			return fmt.Errorf("%w: generated XML complexity", ErrLimit)
 		}
 		if !xmlTextValid(node.Text) || len(node.Children) != 0 && !xmlWhitespace(node.Text) {
 			return fmt.Errorf("%w: invalid or ambiguous generated XML text", ErrInvalid)
@@ -1371,18 +1315,18 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 				ignorable[prefix] = true
 				preserveElems[prefix+":"+item.Name.Local] = true
 			}
-			if err := scanPreserved(item, node.Namespaces, nil, depth+1); err != nil {
+			if err := scanPreserved(item, node.Namespaces, nil); err != nil {
 				return err
 			}
 		}
 		for _, child := range node.Children {
-			if err := scanConsumed(child, depth+1); err != nil {
+			if err := scanConsumed(child); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	if err := scanConsumed(root, 1); err != nil {
+	if err := scanConsumed(root); err != nil {
 		return nil, err
 	}
 	mcPrefix := ""
@@ -1393,25 +1337,14 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 			return nil, err
 		}
 	}
-	limit := min(limits.MaxPartBytes, limits.MaxPackageBytes)
-	if root.Name.Space == opcTypesNS || root.Name.Space == opcRelsNS {
-		limit = min(limit, limits.MaxMetadataBytes)
-	}
 	buf := acquireEncodeBuffer()
 	defer releaseEncodeBuffer(buf)
-	checkLimit := func() error {
-		if int64(buf.Len()) > limit {
-			return fmt.Errorf("%w: package output byte budget", ErrLimit)
-		}
-		return nil
-	}
-	writeAttr := func(name, value string) error {
+	writeAttr := func(name, value string) {
 		buf.WriteByte(' ')
 		buf.WriteString(name)
 		buf.WriteString(`="`)
 		writeXMLEscapedString(buf, value, true)
 		buf.WriteByte('"')
-		return checkLimit()
 	}
 	writeToken := func(tok xml.Token) error {
 		switch v := tok.(type) {
@@ -1442,7 +1375,7 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 		default:
 			return fmt.Errorf("%w: unsupported XML token", ErrInvalid)
 		}
-		return checkLimit()
+		return nil
 	}
 	rewritePrefix := func(uri string) string {
 		if uri == xmlNamespace {
@@ -1475,17 +1408,12 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 		}
 		buf.WriteByte('<')
 		buf.WriteString(localName)
-		if err := checkLimit(); err != nil {
-			return err
-		}
 		if isRoot {
 			if defaultNS != "" {
 				if err := xmlNamespaceOutput("", defaultNS); err != nil {
 					return err
 				}
-				if err := writeAttr("xmlns", defaultNS); err != nil {
-					return err
-				}
+				writeAttr("xmlns", defaultNS)
 			}
 			type nsEntry struct {
 				prefix string
@@ -1500,35 +1428,23 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 				if err := xmlNamespaceOutput(entry.prefix, entry.uri); err != nil {
 					return err
 				}
-				if err := writeAttr("xmlns:"+entry.prefix, entry.uri); err != nil {
-					return err
-				}
+				writeAttr("xmlns:"+entry.prefix, entry.uri)
 			}
 			if len(ignorable) != 0 {
-				if err := writeAttr(mcPrefix+":Ignorable", strings.Join(slices.Sorted(maps.Keys(ignorable)), " ")); err != nil {
-					return err
-				}
+				writeAttr(mcPrefix+":Ignorable", strings.Join(slices.Sorted(maps.Keys(ignorable)), " "))
 				if len(preserveElems) != 0 {
-					if err := writeAttr(mcPrefix+":PreserveElements", strings.Join(slices.Sorted(maps.Keys(preserveElems)), " ")); err != nil {
-						return err
-					}
+					writeAttr(mcPrefix+":PreserveElements", strings.Join(slices.Sorted(maps.Keys(preserveElems)), " "))
 				}
 				if len(preserveAttrs) != 0 {
-					if err := writeAttr(mcPrefix+":PreserveAttributes", strings.Join(slices.Sorted(maps.Keys(preserveAttrs)), " ")); err != nil {
-						return err
-					}
+					writeAttr(mcPrefix+":PreserveAttributes", strings.Join(slices.Sorted(maps.Keys(preserveAttrs)), " "))
 				}
 			}
 		} else if needEmptyDefault {
-			if err := writeAttr("xmlns", ""); err != nil {
-				return err
-			}
+			writeAttr("xmlns", "")
 		} else if needRestoreDefault {
-			if err := writeAttr("xmlns", defaultNS); err != nil {
-				return err
-			}
+			writeAttr("xmlns", defaultNS)
 		}
-		writeNodeAttr := func(attr xml.Attr) error {
+		writeNodeAttr := func(attr xml.Attr) {
 			if isPreserved {
 				if isMCEPrefixList(node, attr) {
 					words := compatibilityWords(attr.Value)
@@ -1554,10 +1470,10 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 			attrName := attr.Name.Local
 			switch attr.Name.Space {
 			case xmlnsNamespace:
-				return nil
+				return
 			case "":
 				if attr.Name.Local == "xmlns" {
-					return nil
+					return
 				}
 			case xmlNamespace:
 				attrName = "xml:" + attr.Name.Local
@@ -1566,22 +1482,15 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 					attrName = prefix + ":" + attr.Name.Local
 				}
 			}
-			return writeAttr(attrName, attr.Value)
+			writeAttr(attrName, attr.Value)
 		}
 		for _, attr := range node.Attr {
-			if err := writeNodeAttr(attr); err != nil {
-				return err
-			}
+			writeNodeAttr(attr)
 		}
 		for _, attr := range node.PreservedAttributes {
-			if err := writeNodeAttr(attr); err != nil {
-				return err
-			}
+			writeNodeAttr(attr)
 		}
 		buf.WriteByte('>')
-		if err := checkLimit(); err != nil {
-			return err
-		}
 		childEmptyDefault := emptyDefault
 		if needEmptyDefault {
 			childEmptyDefault = true
@@ -1640,14 +1549,11 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 				buf.WriteString("</")
 				buf.WriteString(localName)
 				buf.WriteByte('>')
-				return checkLimit()
+				return nil
 			}
 		}
 		if node.Text != "" {
 			writeXMLEscapedString(buf, node.Text, false)
-			if err := checkLimit(); err != nil {
-				return err
-			}
 		}
 		for _, child := range node.Children {
 			if err := encodeNode(child, hints, false, isPreserved, childEmptyDefault); err != nil {
@@ -1662,7 +1568,7 @@ func createdPreservedMarkup(root *xmlElement, ordered map[*xmlElement][]xmlConte
 		buf.WriteString("</")
 		buf.WriteString(localName)
 		buf.WriteByte('>')
-		return checkLimit()
+		return nil
 	}
 	if err := encodeNode(root, root.Namespaces, true, false, false); err != nil {
 		return nil, err
@@ -1681,10 +1587,10 @@ func createdPut(pkg *packageReader, part, media string, data []byte) {
 }
 
 // createdPutRelations 根据明确关系生成标准XML，忽略内容不会从其他标记中复制进来
-// 入参: pkg 内存索引, source 源部件或包根, relations 关系列表, limits 上限, ctx 取消Context
-// 返回: []Relationship 已校验的消费分支关系, error 关系、字符或预算错误
-func createdPutRelations(pkg *packageReader, source string, relations []Relationship, limits Limits, ctx context.Context) ([]Relationship, error) {
-	data, err := createdRelationshipMarkup(relations, limits, ctx)
+// 入参: pkg 内存索引, source 源部件或包根, relations 关系列表, ctx 取消Context
+// 返回: []Relationship 已校验的消费分支关系, error 关系、字符或取消错误
+func createdPutRelations(pkg *packageReader, source string, relations []Relationship, ctx context.Context) ([]Relationship, error) {
+	data, err := createdRelationshipMarkup(relations, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1694,12 +1600,9 @@ func createdPutRelations(pkg *packageReader, source string, relations []Relation
 }
 
 // createdRelationshipMarkup 仅序列化当前关系列表，不复制原标记中的忽略内容
-// 入参: relations 关系列表, limits 资源上限, ctx 取消Context
-// 返回: []byte 标准关系XML, error 字符、资源或取消错误
-func createdRelationshipMarkup(relations []Relationship, limits Limits, ctx context.Context) ([]byte, error) {
-	if len(relations) >= limits.MaxXMLNodes {
-		return nil, fmt.Errorf("%w: relationship XML complexity", ErrLimit)
-	}
+// 入参: relations 关系列表, ctx 取消Context
+// 返回: []byte 标准关系XML, error 字符或取消错误
+func createdRelationshipMarkup(relations []Relationship, ctx context.Context) ([]byte, error) {
 	root := createdNode(opcRelsNS, "Relationships")
 	for _, relation := range relations {
 		child := createdNode(opcRelsNS, "Relationship")
@@ -1709,7 +1612,7 @@ func createdRelationshipMarkup(relations []Relationship, limits Limits, ctx cont
 		}
 		root.Children = append(root.Children, child)
 	}
-	return createdMarkup(root, limits, ctx)
+	return createdMarkup(root, ctx)
 }
 
 // createdRelationshipPart 返回源部件的关系部件名，包级关系使用根目录保留名称
@@ -1901,7 +1804,7 @@ func (p *Package) AddFontWithOptions(ctx context.Context, data []byte, options *
 		extractFace = options.ExtractCollectionFace
 	}
 	digest := sha256.Sum256(data)
-	info, faces, err := parseEmbeddedFontInfoWithFaces(ctx, &p.fontInfoCache, digest, true, data, p.limits.MaxPartBytes, collectionIndex, extractFace)
+	info, faces, err := parseEmbeddedFontInfoWithFaces(ctx, &p.fontInfoCache, digest, true, data, collectionIndex, extractFace)
 	if err != nil {
 		return "", err
 	}
@@ -1916,7 +1819,7 @@ func (p *Package) AddFontWithOptions(ctx context.Context, data []byte, options *
 		if collectionIndex < len(faces) {
 			targetFace = faces[collectionIndex]
 		}
-		extracted, faceCFF, extractErr := extractCollectionFaceFromParsed(ctx, targetFace, data, uint32(collectionIndex), p.limits.MaxPartBytes)
+		extracted, faceCFF, extractErr := extractCollectionFaceFromParsed(ctx, targetFace, data, uint32(collectionIndex))
 		if extractErr != nil {
 			return "", extractErr
 		}
@@ -2008,7 +1911,7 @@ func (p *Package) AddGoImage(ctx context.Context, img image.Image, options *Imag
 		return "", err
 	}
 	defer p.mu.Unlock()
-	data, media, ext, err := encodeGoImageWithLimits(ctx, img, options, p.limits.MaxPartBytes, p.maxImagePixels)
+	data, media, ext, err := encodeGoImage(ctx, img, options)
 	if err != nil {
 		return "", err
 	}
@@ -2017,7 +1920,7 @@ func (p *Package) AddGoImage(ctx context.Context, img image.Image, options *Imag
 
 // AddImageFromRows 通过逐行流式回调对接jxrgo.EncodeRows编码为JPEG XR图像并嵌入包中
 // 入参: ctx 取消Context，nil采用Background, info JPEG XR图像头信息, read 按行读取回调, options JPEG XR编码选项，nil采用默认值
-// 返回: string 图像部件的包根URI, error 编码、预算或取消错误
+// 返回: string 图像部件的包根URI, error 编码或取消错误
 func (p *Package) AddImageFromRows(ctx context.Context, info jxrgo.Info, read jxrgo.RasterRowReader, options *jxrgo.EncodeOptions) (string, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -2030,21 +1933,15 @@ func (p *Package) AddImageFromRows(ctx context.Context, info jxrgo.Info, read jx
 		return "", err
 	}
 	defer p.mu.Unlock()
-	if err := validateImageRowsInfoLimits(info, p.maxImagePixels); err != nil {
-		return "", err
+	if info.Bounds.Empty() {
+		return "", fmt.Errorf("%w: empty image bounds", ErrInvalid)
 	}
 	var cfg jxrgo.EncodeOptions
 	if options != nil {
 		cfg = *options
 	}
-	if cfg.MaxOutputBytes == 0 || cfg.MaxOutputBytes > uint64(p.limits.MaxPartBytes) {
-		cfg.MaxOutputBytes = uint64(p.limits.MaxPartBytes)
-	}
-	if cfg.Limits.MaxPixels == 0 || cfg.Limits.MaxPixels > p.maxImagePixels {
-		cfg.Limits.MaxPixels = p.maxImagePixels
-	}
 	var buf bytes.Buffer
-	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
+	counted := packageOutput{writer: &buf, context: ctx}
 	if err := jxrgo.EncodeRows(ctx, &counted, info, read, &cfg); err != nil {
 		return "", jxrImageError(err)
 	}
@@ -2053,7 +1950,7 @@ func (p *Package) AddImageFromRows(ctx context.Context, info jxrgo.Info, read jx
 
 // AddPNGFromRows 通过逐行扫描回调流式编码标准PNG图像并嵌入包中
 // 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、分辨率与ICC配置, readRow 按零基行号填充原始扫描行的回调
-// 返回: string 图像部件的包根URI, error 参数、回调、编码、预算或取消错误
+// 返回: string 图像部件的包根URI, error 参数、回调、编码或取消错误
 func (p *Package) AddPNGFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -2067,8 +1964,8 @@ func (p *Package) AddPNGFromRows(ctx context.Context, options StreamImageRowOpti
 	}
 	defer p.mu.Unlock()
 	var buf bytes.Buffer
-	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
-	if err := encodePNGFromRowsTo(ctx, &counted, options, p.maxImagePixels, readRow); err != nil {
+	counted := packageOutput{writer: &buf, context: ctx}
+	if err := encodePNGFromRowsTo(ctx, &counted, options, readRow); err != nil {
 		return "", err
 	}
 	return p.storeAllocatedResourceLocked(ctx, "/Resources/Images/%d.png", "image/png", buf.Bytes())
@@ -2076,7 +1973,7 @@ func (p *Package) AddPNGFromRows(ctx context.Context, options StreamImageRowOpti
 
 // AddTIFFFromRows 通过逐行扫描回调按多Strip编码Little-Endian Baseline TIFF并嵌入包中
 // 入参: ctx 取消Context，nil采用Background, options 图像尺寸、位深、色彩模型、压缩方式、分辨率与ICC配置, readRow 按零基行号填充原始像素的回调，16位样本按大端字节序
-// 返回: string 图像部件的包根URI, error 参数、回调、编码、预算或取消错误
+// 返回: string 图像部件的包根URI, error 参数、回调、编码或取消错误
 func (p *Package) AddTIFFFromRows(ctx context.Context, options StreamImageRowOptions, readRow func(y int, dst []byte) error) (string, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -2090,8 +1987,8 @@ func (p *Package) AddTIFFFromRows(ctx context.Context, options StreamImageRowOpt
 	}
 	defer p.mu.Unlock()
 	var buf bytes.Buffer
-	counted := packageOutput{writer: &buf, context: ctx, limit: p.limits.MaxPartBytes}
-	if err := encodeTIFFFromRowsTo(ctx, &counted, options, p.limits.MaxPartBytes, p.maxImagePixels, readRow); err != nil {
+	counted := packageOutput{writer: &buf, context: ctx}
+	if err := encodeTIFFFromRowsTo(ctx, &counted, options, readRow); err != nil {
 		return "", err
 	}
 	return p.storeAllocatedResourceLocked(ctx, "/Resources/Images/%d.tif", "image/tiff", buf.Bytes())
@@ -2099,14 +1996,14 @@ func (p *Package) AddTIFFFromRows(ctx context.Context, options StreamImageRowOpt
 
 // AddColorProfile 校验ICC颜色配置文件并分配唯一路径存入包中
 // 入参: data 原始ICC颜色配置文件字节
-// 返回: string 配置文件部件的包根URI, error 格式、预算或名称冲突错误
+// 返回: string 配置文件部件的包根URI, error 格式或名称冲突错误
 func (p *Package) AddColorProfile(data []byte) (string, error) {
 	return p.AddColorProfileWithOptions(context.Background(), data, false)
 }
 
 // AddColorProfileWithOptions 校验ICC颜色配置文件并支持按内容去重后存入包中
 // 入参: ctx 取消Context，nil采用Background, data 原始ICC颜色配置文件字节, deduplicate 是否按内容去重复用已有部件
-// 返回: string 配置文件部件的包根URI, error 格式、预算、取消或名称冲突错误
+// 返回: string 配置文件部件的包根URI, error 格式、取消或名称冲突错误
 func (p *Package) AddColorProfileWithOptions(ctx context.Context, data []byte, deduplicate bool) (string, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -2119,9 +2016,6 @@ func (p *Package) AddColorProfileWithOptions(ctx context.Context, data []byte, d
 	if len(data) == 0 {
 		return "", fmt.Errorf("%w: empty color profile data", ErrInvalid)
 	}
-	if int64(len(data)) > p.limits.MaxPartBytes {
-		return "", fmt.Errorf("%w: color profile byte budget", ErrLimit)
-	}
 	if _, err := validateCreatedICCProfile(data, ctx); err != nil {
 		return "", err
 	}
@@ -2130,7 +2024,7 @@ func (p *Package) AddColorProfileWithOptions(ctx context.Context, data []byte, d
 
 // AddResourceDictionary 编码共享远程资源字典并分配唯一部件路径存入包中
 // 入参: ctx 取消Context，nil采用Background, dict 资源字典模型，Source必须为空
-// 返回: string 资源字典部件的包根URI, error 模型、编码、预算或取消错误
+// 返回: string 资源字典部件的包根URI, error 模型、编码或取消错误
 func (p *Package) AddResourceDictionary(ctx context.Context, dict *ResourceDictionary) (string, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -2148,7 +2042,7 @@ func (p *Package) AddResourceDictionary(ctx context.Context, dict *ResourceDicti
 	if err != nil {
 		return "", err
 	}
-	buf, _, _, err := encodeResourceDictionaryDirectBuffer(ctx, dict, &EncodeOptions{Format: p.format, Limits: p.limits, Part: part, Compact: p.compact}, false)
+	buf, _, err := encodeResourceDictionaryDirectBuffer(ctx, dict, &EncodeOptions{Format: p.format, Part: part, Compact: p.compact}, false)
 	if err != nil {
 		return "", err
 	}
@@ -2361,9 +2255,6 @@ func (p *Package) addDocumentLocked(part string) (int, error) {
 	if err := p.available(canonical); err != nil {
 		return 0, err
 	}
-	if len(p.names) >= p.limits.MaxPartCount-1 {
-		return 0, fmt.Errorf("%w: package part count", ErrLimit)
-	}
 	p.documents = append(p.documents, Document{Part: canonical})
 	p.registerName(canonical)
 	p.layout[strings.ToLower(canonical)] = true
@@ -2374,16 +2265,13 @@ func (p *Package) addDocumentLocked(part string) (int, error) {
 
 // addPageLocked 在调用方持有包写锁时编码并将页面加入指定文档
 // 入参: ctx 取消Context, docIndex 文档序号, page 页面模型
-// 返回: int 新页面在文档内的序号, error 模型、名称、编码、取消或资源错误
+// 返回: int 新页面在文档内的序号, error 模型、名称、编码或取消错误
 func (p *Package) addPageLocked(ctx context.Context, docIndex int, page *Page) (int, error) {
 	if err := checkContext(ctx); err != nil {
 		return 0, err
 	}
 	if docIndex < 0 || docIndex >= len(p.documents) || page == nil {
 		return 0, fmt.Errorf("%w: document index or page", ErrInvalid)
-	}
-	if p.pageCount >= p.limits.MaxPageCount {
-		return 0, fmt.Errorf("%w: page count", ErrLimit)
 	}
 	value := *page
 	pattern := ""
@@ -2573,7 +2461,7 @@ func (p *Package) writeReader(ctx context.Context, options *WriteOptions) (*Read
 	p.mu.Unlock()
 	collect, flush := newWarningBuffer(clone.warning)
 	clone.warning = collect
-	cfg := FontSubsetOptions{MaxBytes: clone.limits.MaxPartBytes, MaxWork: 1 << 20, CompactGIDs: options.CompactFontGIDs}
+	cfg := FontSubsetOptions{CompactGIDs: options.CompactFontGIDs}
 	_, view, err := clone.subsetFontsWithReader(ctx, nil, cfg, true)
 	if err != nil {
 		return nil, nil, err
@@ -2598,7 +2486,7 @@ func (p *Package) lock() error {
 // snapshot 在调用方持有包锁时构造独立的浅拷贝快照，共享不可变部件字节
 // 返回: *Package 独立快照
 func (p *Package) snapshot() *Package {
-	snapshot := &Package{format: p.format, limits: p.limits, warning: p.warning, sequence: p.sequence, maxImagePixels: p.maxImagePixels, compact: p.compact, parts: maps.Clone(p.parts), relations: maps.Clone(p.relations), documents: slices.Clone(p.documents), original: p.original, originalRels: p.originalRels, comment: p.comment, dirty: maps.Clone(p.dirty), dirtyRels: maps.Clone(p.dirtyRels), deleted: maps.Clone(p.deleted)}
+	snapshot := &Package{format: p.format, warning: p.warning, sequence: p.sequence, compact: p.compact, parts: maps.Clone(p.parts), relations: maps.Clone(p.relations), documents: slices.Clone(p.documents), original: p.original, originalRels: p.originalRels, comment: p.comment, dirty: maps.Clone(p.dirty), dirtyRels: maps.Clone(p.dirtyRels), deleted: maps.Clone(p.deleted)}
 	for index := range snapshot.documents {
 		snapshot.documents[index].Pages = slices.Clone(snapshot.documents[index].Pages)
 	}
@@ -2662,7 +2550,7 @@ func (p *Package) recordDocLinkTargets(docIndex int, oldTargets, newTargets []st
 // 入参: page 带有目标部件名的模型, docIndex 所属文档序号, replacePageIndex 替换页面序号，新增页传-1, ctx 取消Context
 // 返回: []string 经校验的显式页面链接目标, error 编码、链接目标或预算错误
 func (p *Package) storePage(page *Page, docIndex, replacePageIndex int, ctx context.Context) ([]string, error) {
-	root, data, err := encodePageTree(ctx, page, &EncodeOptions{Format: p.format, Limits: p.limits, Compact: p.compact})
+	root, data, err := encodePageTree(ctx, page, &EncodeOptions{Format: p.format, Compact: p.compact})
 	if err != nil {
 		return nil, err
 	}
@@ -2716,32 +2604,21 @@ func (p *Package) storePart(part, media string, data []byte, checkName bool) err
 	return p.storePartBytes(part, media, data, checkName, true)
 }
 
-// storePartBytes 校验媒体类型与预算后提交部件字节，clone为false时直接接管已独立分配的切片避免二次拷贝
+// storePartBytes 校验媒体类型后提交部件字节，clone为false时直接接管已独立分配的切片避免二次拷贝
 // 入参: part 已规范化部件名, media 内容类型, data 部件内容, checkName 是否检查新部件名称冲突, clone 是否克隆切片
-// 返回: error 类型、冲突或预算错误
+// 返回: error 类型或冲突错误
 func (p *Package) storePartBytes(part, media string, data []byte, checkName, clone bool) error {
 	if err := validatePackageMediaForFormat(p.format, media); err != nil {
 		return err
 	}
-	if int64(len(data)) > p.limits.MaxPartBytes {
-		return fmt.Errorf("%w: part byte budget", ErrLimit)
-	}
 	key := strings.ToLower(part)
 	old, exists := p.parts[key]
-	if !exists {
-		if checkName {
-			if err := p.availableName(part); err != nil {
-				return err
-			}
-		}
-		if len(p.names)+1 >= p.limits.MaxPartCount {
-			return fmt.Errorf("%w: package part count", ErrLimit)
+	if !exists && checkName {
+		if err := p.availableName(part); err != nil {
+			return err
 		}
 	}
 	size := p.total - int64(len(old.data))
-	if int64(len(data)) > p.limits.MaxPackageBytes-size {
-		return fmt.Errorf("%w: package byte budget", ErrLimit)
-	}
 	storedData := data
 	if clone {
 		storedData = bytes.Clone(data)
@@ -2772,13 +2649,12 @@ func (p *Package) registerName(part string) {
 
 // validateRequiredResourceLinks 校验待写包全部关系分支的必要资源来源、内部目标及存在性，不解码额外资源
 // 入参: ctx 取消Context，nil不取消
-// 返回: error 关系位置、模式、缺失目标、预算或取消错误
+// 返回: error 关系位置、模式、缺失目标或取消错误
 func (r *Reader) validateRequiredResourceLinks(ctx context.Context) error {
 	if err := r.readLock(); err != nil {
 		return err
 	}
 	defer r.mu.RUnlock()
-	remaining, work := r.limits.MaxPackageBytes, r.limits.MaxXMLNodes
 	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
 		if err := checkContext(ctx); err != nil {
 			return err
@@ -2788,19 +2664,14 @@ func (r *Reader) validateRequiredResourceLinks(ctx context.Context) error {
 		}
 		name := r.pkg.parts[key].name
 		source := relationshipSource(name)
-		data, err := r.pkg.readItems(key, min(r.limits.MaxPartBytes, r.limits.MaxMetadataBytes, remaining))
+		data, err := r.pkg.readItems(key)
 		if err != nil {
 			return &PartError{Part: name, Err: err}
 		}
-		remaining -= int64(len(data))
-		_, err = decodeXMLVisit(data, r.limits, func(token xml.Token, node *xmlElement) error {
+		_, err = decodeXMLVisit(data, func(token xml.Token, node *xmlElement) error {
 			if err := checkContext(ctx); err != nil {
 				return err
 			}
-			if work == 0 {
-				return fmt.Errorf("%w: required resource relationship work budget", ErrLimit)
-			}
-			work--
 			if _, start := token.(xml.StartElement); !start || node.Name != (xml.Name{Space: opcRelsNS, Local: "Relationship"}) {
 				return nil
 			}
@@ -2954,16 +2825,12 @@ func (n *createdNavigation) outlineTarget(source, value string) error {
 	return nil
 }
 
-// newName 有限查找模板内可用的部件URI，累计限制候选及祖先名称的检查字节，不修改编号或名称索引
+// newName 查找模板内可用的部件URI，不修改编号或名称索引
 // 入参: pattern 含唯一%d占位的URI模板，百分号转义保持原义, ctx 取消Context
-// 返回: string 已规范化的可用名称, error 模板、冲突、预算、编号耗尽或取消错误
+// 返回: string 已规范化的可用名称, error 模板、冲突、编号耗尽或取消错误
 func (p *Package) newName(pattern string, ctx context.Context) (string, error) {
 	if err := checkContext(ctx); err != nil {
 		return "", err
-	}
-	work := p.limits.MaxMetadataBytes
-	if int64(len(pattern))-1 > min(work, p.limits.MaxPartBytes) || p.limits.MaxPartCount <= 1 || len(p.names) >= p.limits.MaxPartCount-1 {
-		return "", fmt.Errorf("%w: part name allocation budget", ErrLimit)
 	}
 	prefix, suffix, err := packageNamePattern(pattern, ctx)
 	if err != nil {
@@ -2974,32 +2841,23 @@ func (p *Package) newName(pattern string, ctx context.Context) (string, error) {
 		if err := checkContext(ctx); err != nil {
 			return "", err
 		}
-		if int64(slash) > work {
-			return "", fmt.Errorf("%w: part name ancestor byte budget", ErrLimit)
-		}
-		work -= int64(slash)
 		if p.names[key[:slash]] {
 			return "", fmt.Errorf("%w: occupied part name directory", ErrInvalid)
 		}
 	}
 	index := p.allocated[pattern]
 	if index < 0 || index == math.MaxInt {
-		return "", fmt.Errorf("%w: part name index exhausted", ErrLimit)
+		return "", fmt.Errorf("%w: part name index exhausted", ErrInvalid)
 	}
-	for remaining := min(p.limits.MaxPartCount, len(p.names)); remaining >= 0; remaining-- {
+	for {
 		if err := checkContext(ctx); err != nil {
 			return "", err
 		}
 		if index == math.MaxInt {
-			break
+			return "", fmt.Errorf("%w: part name search exhausted", ErrInvalid)
 		}
 		index++
-		number := strconv.Itoa(index)
-		if int64(len(number)) > min(work, p.limits.MaxPartBytes)-int64(len(prefix))-int64(len(suffix)) {
-			return "", fmt.Errorf("%w: part name search byte budget", ErrLimit)
-		}
-		part := prefix + number + suffix
-		work -= int64(len(part))
+		part := prefix + strconv.Itoa(index) + suffix
 		key := strings.ToLower(part)
 		if p.names[key] || p.parents[key] != 0 || p.managed(part) {
 			continue
@@ -3009,10 +2867,6 @@ func (p *Package) newName(pattern string, ctx context.Context) (string, error) {
 			if err := checkContext(ctx); err != nil {
 				return "", err
 			}
-			if int64(slash) > work {
-				return "", fmt.Errorf("%w: part name ancestor byte budget", ErrLimit)
-			}
-			work -= int64(slash)
 			if p.names[key[:slash]] {
 				blocked = true
 				break
@@ -3026,7 +2880,6 @@ func (p *Package) newName(pattern string, ctx context.Context) (string, error) {
 		}
 		return part, nil
 	}
-	return "", fmt.Errorf("%w: part name search exhausted", ErrLimit)
 }
 
 // commitName 提交成功操作所用编号，空模板表示调用方指定名称
@@ -3106,11 +2959,11 @@ func (p *Package) validateCreatedResourcesCollect(pkg *packageReader, graph *res
 			channels[partKey] = uint32(profile.inputChannels())
 		} else {
 			collect, flush := newWarningBuffer(pkg.warning)
-			img, err := decodeRasterImageWithWarning(ctx, data, media, p.maxImagePixels, 0, resource.Part, collect)
+			img, err := decodeRasterImageWithWarning(ctx, data, media, resource.Part, collect)
 			if err == nil && len(img.profile) != 0 {
 				profile := img.profile
 				if img.profileCompressed {
-					profile, err = inflatePNGProfile(profile, p.limits.MaxMetadataBytes)
+					profile, err = inflatePNGProfile(profile)
 				}
 				if err == nil {
 					var parsed *iccProfile
@@ -3134,7 +2987,7 @@ func (p *Package) validateCreatedResourcesCollect(pkg *packageReader, graph *res
 
 // validateStoryLinks 校验实际关联的故事结构，不解析字体、几何或拼装文本，不改动源数据
 // 入参: ctx 取消Context，nil不取消
-// 返回: error 关闭、关联、模式、预算或取消错误
+// 返回: error 关闭、关联、模式或取消错误
 func (r *Reader) validateStoryLinks(ctx context.Context) error {
 	if err := r.readLock(); err != nil {
 		return err
@@ -3143,27 +2996,12 @@ func (r *Reader) validateStoryLinks(ctx context.Context) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	g := createdStoryGraph{context: ctx, remaining: r.limits.MaxPackageBytes, work: r.limits.MaxXMLNodes, relations: make(map[string][]Relationship), structures: make(map[string]*DocumentStructure), fragments: make(map[string]*StoryFragments), names: make(map[string]map[string]bool)}
+	g := createdStoryGraph{context: ctx, relations: make(map[string][]Relationship), structures: make(map[string]*DocumentStructure), fragments: make(map[string]*StoryFragments), names: make(map[string]map[string]bool)}
 	backend := *r.pkg
-	previous := backend.beforeRead
-	backend.beforeRead = func(key string, size uint64, limit int64) (int64, error) {
-		if err := g.step(0); err != nil {
-			return 0, err
-		}
-		if size > uint64(g.remaining) {
-			return 0, fmt.Errorf("%w: story part %s exceeds byte budget", ErrLimit, key)
-		}
-		g.remaining -= int64(size)
-		limit = min(limit, int64(size))
-		if previous != nil {
-			return previous(key, size, limit)
-		}
-		return limit, nil
-	}
 	g.backend = &backend
 	pkg := backend
 	pkg.relation = g.relationships
-	g.reader = &Reader{pkg: &pkg, format: r.format, limits: r.limits, warning: r.warning, sequence: r.sequence, documents: r.documents, pages: r.pages}
+	g.reader = &Reader{pkg: &pkg, format: r.format, warning: r.warning, sequence: r.sequence, documents: r.documents, pages: r.pages}
 	navigation, err := newCreatedNavigation(g.reader, ctx)
 	if err != nil {
 		return err
@@ -3229,7 +3067,7 @@ func (r *Reader) validateStoryLinks(ctx context.Context) error {
 						fragmentNames[identity] = true
 					}
 				}
-				if err := g.content(first+local, fragment.Content, 0); err != nil {
+				if err := g.content(first+local, fragment.Content); err != nil {
 					return &PartError{Part: fragments.Part, Element: "StoryFragment", Err: err}
 				}
 			}
@@ -3255,18 +3093,11 @@ func (r *Reader) validateStoryLinks(ctx context.Context) error {
 	return g.step(0)
 }
 
-// step 检查取消并限制整次校验的关联和索引工作量
-// 入参: count 本次处理数量
-// 返回: error 取消或预算错误
-func (g *createdStoryGraph) step(count int) error {
-	if err := checkContext(g.context); err != nil {
-		return err
-	}
-	if count > g.work {
-		return fmt.Errorf("%w: story link work budget", ErrLimit)
-	}
-	g.work -= count
-	return nil
+// step 检查关联和索引校验的取消信号
+// 入参: count 保留计数位（忽略）
+// 返回: error 取消错误
+func (g *createdStoryGraph) step(int) error {
+	return checkContext(g.context)
 }
 
 // relationships 缓存源部件关系，避免结构解析器重复读取同一关系部件
@@ -3368,12 +3199,9 @@ func (g *createdStoryGraph) pageFragments(index int) (*StoryFragments, error) {
 }
 
 // content 绑定命名元素与列表标记，不要求LinkTarget声明或限制重复内容引用
-// 入参: index 全局页号, content 语义节点, depth 当前深度
-// 返回: error 名称、深度、预算或取消错误
-func (g *createdStoryGraph) content(index int, content []ContentStructure, depth int) error {
-	if depth >= g.reader.limits.MaxXMLDepth {
-		return fmt.Errorf("%w: story link depth", ErrLimit)
-	}
+// 入参: index 全局页号, content 语义节点
+// 返回: error 名称或取消错误
+func (g *createdStoryGraph) content(index int, content []ContentStructure) error {
 	for _, node := range content {
 		if err := g.step(1); err != nil {
 			return err
@@ -3392,7 +3220,7 @@ func (g *createdStoryGraph) content(index int, content []ContentStructure, depth
 			}
 		}
 		if len(node.Children) != 0 {
-			if err := g.content(index, node.Children, depth+1); err != nil {
+			if err := g.content(index, node.Children); err != nil {
 				return err
 			}
 		}
@@ -3658,7 +3486,7 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 			}
 			continue
 		}
-		data, err := createdMarkup(root, p.limits, ctx)
+		data, err := createdMarkup(root, ctx)
 		if err != nil {
 			if retErr := report(document.Part, "FixedDocument", "", err); retErr != nil {
 				return nil, nil, retErr
@@ -3674,7 +3502,7 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 				return nil, nil, retErr
 			}
 		} else {
-			data, err := createdMarkup(sequence, p.limits, ctx)
+			data, err := createdMarkup(sequence, ctx)
 			if err != nil {
 				if retErr := report(p.sequence, "FixedDocumentSequence", "", err); retErr != nil {
 					return nil, nil, retErr
@@ -3708,7 +3536,7 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 	if err := report(createdRelationshipPart("/"), "Relationships", "", p.composeRelationships(pkg, "/", rootRelations, ctx)); err != nil {
 		return nil, nil, err
 	}
-	r := &Reader{pkg: pkg, format: p.format, limits: p.limits, warning: warnCollect}
+	r := &Reader{pkg: pkg, format: p.format, warning: warnCollect}
 	if err := r.readSequence(); err != nil {
 		if retErr := report(p.sequence, "FixedDocumentSequence", "", err); retErr != nil {
 			return nil, nil, retErr
@@ -3724,7 +3552,7 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 	if err != nil {
 		return nil, nil, err
 	}
-	fonts := fontCache{pkg: pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: p.limits.MaxPackageBytes, maxFaces: p.limits.MaxPartCount}
+	fonts := fontCache{pkg: pkg, data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource)}
 	checkedResources := make(map[string]bool)
 	profileChannels := make(map[string]uint32)
 	var failedProfiles map[string]bool
@@ -3763,7 +3591,7 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 					}
 				}
 			}
-			graph, err := parseResourceGraphContext(page.Part, root, r.format, r.limits, loadDict, ctx)
+			graph, err := parseResourceGraphContext(page.Part, root, r.format, loadDict, ctx)
 			if err != nil {
 				if retErr := report(page.Part, "FixedPage", "", err); retErr != nil {
 					return nil, nil, retErr
@@ -3827,7 +3655,7 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 	data := p.originalTypes(pkg)
 	if data == nil {
 		var err error
-		data, err = createdMarkup(types, p.limits, ctx)
+		data, err = createdMarkup(types, ctx)
 		if err != nil {
 			if retErr := report(opcTypesName, "Types", "", err); retErr != nil {
 				return nil, nil, retErr
@@ -3853,38 +3681,6 @@ func (p *Package) assembleAndValidate(ctx context.Context, collect bool) (*Reade
 			diagnostics = append(diagnostics, Diagnostic{Part: name, Message: err.Error()})
 		}
 		registry.register(name)
-	}
-	if registry.count() > p.limits.MaxPartCount {
-		if !collect {
-			return nil, nil, fmt.Errorf("%w: generated package part count", ErrLimit)
-		}
-		diagnostics = append(diagnostics, Diagnostic{Part: "/", Message: "package exceeds MaxPartCount"})
-	}
-	var total int64
-	packageLimitReported := false
-	for _, key := range slices.Sorted(maps.Keys(pkg.parts)) {
-		entry := pkg.parts[key]
-		if !entry.hasData {
-			continue
-		}
-		raw := entry.data
-		if int64(len(raw)) > p.limits.MaxPartBytes {
-			if !collect {
-				return nil, nil, fmt.Errorf("%w: generated package byte budget", ErrLimit)
-			}
-			diagnostics = append(diagnostics, Diagnostic{Part: entry.name, Message: "part exceeds MaxPartBytes"})
-		}
-		if int64(len(raw)) > p.limits.MaxPackageBytes-total {
-			if !collect {
-				return nil, nil, fmt.Errorf("%w: generated package byte budget", ErrLimit)
-			}
-			if !packageLimitReported {
-				diagnostics = append(diagnostics, Diagnostic{Part: "/", Message: "package exceeds MaxPackageBytes"})
-				packageLimitReported = true
-			}
-		} else {
-			total += int64(len(raw))
-		}
 	}
 	if err := checkContext(ctx); err != nil {
 		return nil, nil, err

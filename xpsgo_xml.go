@@ -752,17 +752,17 @@ type flatXMLNSBinding struct {
 	nsID     uint16
 }
 
-// flatXMLStackFrame 为纯整数无指针XML解析栈帧，记录当前节点、末孩子与分段文本位置
+// flatXMLStackFrame 为纯整数无指针XML解析栈帧，记录当前节点、末孩子、默认命名空间与分段文本位置
 type flatXMLStackFrame struct {
-	nodeIdx    int32
-	lastChild  int32
-	rawSpaceID uint16
-	rawLocalID uint16
-	scopeSize  uint16
-	_          uint16
-	textStart  uint32
-	textLen    uint32
-	flags      uint32
+	nodeIdx     int32
+	lastChild   int32
+	rawSpaceID  uint16
+	rawLocalID  uint16
+	defaultNSID uint16
+	_           uint16
+	textStart   uint32
+	textLen     uint32
+	flags       uint32
 }
 
 // flatXMLDoc 保存单份只读XML文档的全部无指针扁平表、解码缓冲与元数据标志，池化Reset仅[:0]零clear
@@ -812,7 +812,6 @@ type fastXMLSource struct {
 	end      int
 	baseOff  int64
 	consumed int64
-	limit    int64
 	eof      bool
 	readErr  error
 	ctx      context.Context
@@ -846,8 +845,6 @@ type xmlContent struct {
 // xmlContentReader 按需保存XML元素内容顺序，不增加普通XML模型的字段
 type xmlContentReader struct {
 	context context.Context
-	limit   int
-	count   int
 	nodes   map[*xmlElement][]xmlContent
 	stack   []*xmlElement
 }
@@ -868,10 +865,9 @@ type xmlValueReplacement struct {
 // xmlAttributeRewrite 为指定节点属性提供新语义值，changed为false时保留原始字节
 type xmlAttributeRewrite func(*xmlElement, xml.Attr) (value string, changed bool, err error)
 
-// xmlRewriteBuffer 限制属性转义缓冲区容量，并在写入时响应取消
+// xmlRewriteBuffer 提供可响应取消的属性转义缓冲区
 type xmlRewriteBuffer struct {
 	bytes.Buffer
-	maximum int64
 	context context.Context
 }
 
@@ -891,7 +887,6 @@ type xmlUTF8Stream struct {
 	pending  [4]byte
 	position int
 	count    int
-	limit    int64
 	consumed int64
 }
 
@@ -932,8 +927,6 @@ type compatibilitySelection struct {
 
 // canonicalXMLOptions 指定C14N1.0、Exclusive C14N1.0或C14N1.1处理方式，selectElement仅选择一个完整子树
 type canonicalXMLOptions struct {
-	limits        Limits
-	maxBytes      int64
 	comments      bool
 	exclusive     bool
 	version11     bool
@@ -959,38 +952,37 @@ type canonicalWriter struct {
 	selected      bool
 	selectedDepth int
 	rootPassed    bool
-	nodes         int
 }
 
-// decodeXML 解析UTF编码的XML并限制深度与节点数量
-// 入参: data XML数据, limits 资源上限
+// decodeXML 解析UTF编码的XML树
+// 入参: data XML数据
 // 返回: *xmlElement 根元素, error 错误信息
-func decodeXML(data []byte, limits Limits) (*xmlElement, error) {
-	return decodeXMLVisit(data, limits, nil)
+func decodeXML(data []byte) (*xmlElement, error) {
+	return decodeXMLVisit(data, nil)
 }
 
 // decodeXMLVisit 共用XML校验及命名空间处理，按文档顺序访问词元及解析中的元素
-// 入参: data XML数据, limits 资源上限, visit 可选词元访问函数
+// 入参: data XML数据, visit 可选词元访问函数
 // 返回: *xmlElement 根元素, error 解析、校验或访问错误
-func decodeXMLVisit(data []byte, limits Limits, visit xmlTokenVisitor) (*xmlElement, error) {
+func decodeXMLVisit(data []byte, visit xmlTokenVisitor) (*xmlElement, error) {
 	if visit == nil {
-		return decodeXMLVisitSpan(data, limits, nil)
+		return decodeXMLVisitSpan(data, nil)
 	}
-	return decodeXMLVisitSpan(data, limits, func(token xml.Token, node *xmlElement, _, _ int64) error { return visit(token, node) })
+	return decodeXMLVisitSpan(data, func(token xml.Token, node *xmlElement, _, _ int64) error { return visit(token, node) })
 }
 
 // decodeXMLContext 在取消检查下解码内存XML字节，优先使用单遍UTF-8校验与零反射快速扫描
-// 入参: data 原始XML字节, limits 资源上限, ctx 取消Context
-// 返回: *xmlElement 根元素, error 编码、XML、预算或取消错误
-func decodeXMLContext(data []byte, limits Limits, ctx context.Context) (*xmlElement, error) {
+// 入参: data 原始XML字节, ctx 取消Context
+// 返回: *xmlElement 根元素, error 编码、XML或取消错误
+func decodeXMLContext(data []byte, ctx context.Context) (*xmlElement, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	decoded, encoding, validated, err := xmlSplitEncodingAndBOM(data, limits.MaxPartBytes)
+	decoded, encoding, validated, err := xmlSplitEncodingAndBOM(data)
 	if err != nil {
 		return nil, err
 	}
-	if root, ok, ferr := parseFastUTF8XML(decoded, encoding, limits, ctx); ok || ferr != nil {
+	if root, ok, ferr := parseFastUTF8XML(decoded, encoding, ctx); ok || ferr != nil {
 		if ferr != nil {
 			return nil, ferr
 		}
@@ -1010,18 +1002,18 @@ func decodeXMLContext(data []byte, limits Limits, ctx context.Context) (*xmlElem
 			return checkContext(ctx)
 		}
 	}
-	return parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(decoded), data: decoded}, encoding, limits, visit, true)
+	return parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(decoded), data: decoded}, encoding, visit, true)
 }
 
 // decodeXMLVisitSpan 沿用XML校验及命名空间处理，同时提供词元在解码后原始UTF-8中的范围
-// 入参: data XML数据, limits 资源上限, visit 可选范围访问函数
-// 返回: *xmlElement 根元素, error XML、资源或访问错误
-func decodeXMLVisitSpan(data []byte, limits Limits, visit xmlTokenSpanVisitor) (*xmlElement, error) {
-	decoded, encoding, validated, err := xmlSplitEncodingAndBOM(data, limits.MaxPartBytes)
+// 入参: data XML数据, visit 可选范围访问函数
+// 返回: *xmlElement 根元素, error XML或访问错误
+func decodeXMLVisitSpan(data []byte, visit xmlTokenSpanVisitor) (*xmlElement, error) {
+	decoded, encoding, validated, err := xmlSplitEncodingAndBOM(data)
 	if err != nil {
 		return nil, err
 	}
-	if root, ok, ferr := parseFastUTF8XMLWithOptions(decoded, encoding, limits, nil, visit, true); ok || ferr != nil {
+	if root, ok, ferr := parseFastUTF8XMLWithOptions(decoded, encoding, nil, visit, true); ok || ferr != nil {
 		return root, ferr
 	}
 	if !validated {
@@ -1029,7 +1021,7 @@ func decodeXMLVisitSpan(data []byte, limits Limits, visit xmlTokenSpanVisitor) (
 			return nil, err
 		}
 	}
-	return parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(decoded), data: decoded}, encoding, limits, visit, true)
+	return parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(decoded), data: decoded}, encoding, visit, true)
 }
 
 // isASCIINCNameStart 判断ASCII字节是否为XML NCName合法起始字符
@@ -2052,39 +2044,31 @@ func appendFastXMLFrameText(frame *xmlStackFrame, decodedBytes []byte, local *[1
 	frame.textBuf = append(frame.textBuf, decodedBytes...)
 }
 
-// parseFastUTF8XML 使用单遍SWAR UTF-8校验、零反射扫描、字符串驻留与节点/属性块Arena快速解析内存UTF-8 XML
-// 入参: decoded 已去除BOM的UTF-8字节, encoding 原始编码名, limits 深度/节点/命名空间上限, ctx 可选取消Context
 // parseFastUTF8XML 针对完整UTF-8内存切片执行单遍零反射快速XML树构建
-// 入参: decoded 已去BOM的UTF-8字节, encoding 原编码名, limits XML复杂度上限, ctx 可选取消Context
-// 返回: *xmlElement 完整XML树, bool 是否由快速路径处理完成, error XML或资源预算错误
-func parseFastUTF8XML(decoded []byte, encoding string, limits Limits, ctx context.Context) (*xmlElement, bool, error) {
-	return parseFastUTF8XMLWithOptions(decoded, encoding, limits, ctx, nil, true)
+// 入参: decoded 已去BOM的UTF-8字节, encoding 原编码名, ctx 可选取消Context
+// 返回: *xmlElement 完整XML树, bool 是否由快速路径处理完成, error XML或取消错误
+func parseFastUTF8XML(decoded []byte, encoding string, ctx context.Context) (*xmlElement, bool, error) {
+	return parseFastUTF8XMLWithOptions(decoded, encoding, ctx, nil, true)
 }
 
 // parseFastUTF8XMLWithOptions 针对完整UTF-8内存切片执行零反射单遍解析，支持词元范围回调及流式不建树模式
-// 入参: decoded 已去BOM的UTF-8字节, encoding 原编码名, limits XML复杂度上限, ctx 可选取消Context, visit 可选词元范围回调, tree 是否构建完整子树
-// 返回: *xmlElement 根元素, bool 是否由快速路径处理完成, error XML、预算或回调错误
-func parseFastUTF8XMLWithOptions(decoded []byte, encoding string, limits Limits, ctx context.Context, visit xmlTokenSpanVisitor, tree bool) (*xmlElement, bool, error) {
+// 入参: decoded 已去BOM的UTF-8字节, encoding 原编码名, ctx 可选取消Context, visit 可选词元范围回调, tree 是否构建完整子树
+// 返回: *xmlElement 根元素, bool 是否由快速路径处理完成, error XML、回调或取消错误
+func parseFastUTF8XMLWithOptions(decoded []byte, encoding string, ctx context.Context, visit xmlTokenSpanVisitor, tree bool) (*xmlElement, bool, error) {
 	scratch := acquireFastXMLScratch()
 	defer releaseFastXMLScratch(scratch)
 	src := fastXMLSource{buf: decoded, end: len(decoded), eof: true, ctx: ctx}
-	root, err := parseFastUTF8XMLSource(&src, scratch, encoding, limits, ctx, len(decoded), visit, tree)
+	root, err := parseFastUTF8XMLSource(&src, scratch, encoding, ctx, len(decoded), visit, tree)
 	return root, true, err
 }
 
 // parseFastUTF8XMLStream 使用64KiB可滑动流式缓冲与单遍SWAR UTF-8校验直接解析任意规模UTF-8 XML流，支持词元推送与不建树扫描模式
-// 入参: reader 已探测编码并去除BOM的缓冲流, bom 已消耗BOM字节数, maximum 原始流字节上限, encoding 原编码名, limits XML复杂度上限, ctx 取消Context, visit 可选词元范围回调, tree 是否保留完整树
-// 返回: *xmlElement 根元素, error 编码、XML、预算、IO、回调或取消错误
-func parseFastUTF8XMLStream(reader *bufio.Reader, bom int, maximum int64, encoding string, limits Limits, ctx context.Context, visit xmlTokenSpanVisitor, tree bool) (*xmlElement, error) {
-	if int64(bom) > maximum {
-		return nil, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-	}
+// 入参: reader 已探测编码并去除BOM的缓冲流, bom 已消耗BOM字节数, encoding 原编码名, ctx 取消Context, visit 可选词元范围回调, tree 是否保留完整树
+// 返回: *xmlElement 根元素, error 编码、XML、IO、回调或取消错误
+func parseFastUTF8XMLStream(reader *bufio.Reader, bom int, encoding string, ctx context.Context, visit xmlTokenSpanVisitor, tree bool) (*xmlElement, error) {
 	scratch := acquireFastXMLScratch()
 	defer releaseFastXMLScratch(scratch)
 	buffered := reader.Buffered()
-	if int64(bom)+int64(buffered) > maximum {
-		return nil, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-	}
 	bufSize := max(fastXMLStreamBufSize, buffered)
 	if cap(scratch.streamBuf) >= bufSize {
 		scratch.streamBuf = scratch.streamBuf[:bufSize]
@@ -2101,10 +2085,9 @@ func parseFastUTF8XMLStream(reader *bufio.Reader, bom int, maximum int64, encodi
 		buf:      scratch.streamBuf,
 		end:      buffered,
 		consumed: int64(bom) + int64(buffered),
-		limit:    maximum,
 		ctx:      ctx,
 	}
-	root, err := parseFastUTF8XMLSource(&src, scratch, encoding, limits, ctx, buffered, visit, tree)
+	root, err := parseFastUTF8XMLSource(&src, scratch, encoding, ctx, buffered, visit, tree)
 	if cap(src.buf) <= 128<<10 {
 		scratch.streamBuf = src.buf
 	}
@@ -2133,19 +2116,11 @@ func normalizeFastXMLWhitespaceCR(raw, buf []byte) ([]byte, []byte) {
 }
 
 // parseFastUTF8XMLSource 共用内存切片与滑动流式缓冲执行单遍UTF-8校验、CDATA/Unicode支持与零反射XML树或词元流解析
-// 入参: src 统一字节源, scratch 池化工作缓冲, encoding 原始编码名, limits 深度/节点/命名空间上限, ctx 可选取消Context, hintBytes 初始节点Arena估算字节数, visit 可选词元范围回调, tree 是否构建完整树
-// 返回: *xmlElement 根元素, error 编码、XML、预算、IO、回调或取消错误
-func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encoding string, limits Limits, ctx context.Context, hintBytes int, visit xmlTokenSpanVisitor, tree bool) (*xmlElement, error) {
-	namespaceLimit := limits.MaxXMLBindings
-	if namespaceLimit == 0 {
-		namespaceLimit = DefaultLimits().MaxXMLBindings
-	}
-	if namespaceLimit < 1 {
-		return nil, fmt.Errorf("%w: XML namespace binding limit", ErrInvalid)
-	}
+// 入参: src 统一字节源, scratch 池化工作缓冲, encoding 原始编码名, ctx 可选取消Context, hintBytes 初始节点Arena估算字节数, visit 可选词元范围回调, tree 是否构建完整树
+// 返回: *xmlElement 根元素, error 编码、XML、IO、回调或取消错误
+func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encoding string, ctx context.Context, hintBytes int, visit xmlTokenSpanVisitor, tree bool) (*xmlElement, error) {
 	hasVisit := visit != nil
 	hasCancel := ctx != nil && ctx.Done() != nil
-	namespaceWork := 0
 	var root *xmlElement
 	var decodedNS []string
 	decodedHasMCE := false
@@ -2804,9 +2779,6 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 		}
 		tokEnd := src.offset()
 		count++
-		if count > limits.MaxXMLNodes || len(scratch.stack) >= limits.MaxXMLDepth {
-			return nil, fmt.Errorf("%w: XML complexity", ErrLimit)
-		}
 		node := allocNode(len(scratch.stack))
 		var rawAttrs []xml.Attr
 		if len(scratch.attrScratch) > 0 {
@@ -2854,7 +2826,6 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 		} else {
 			node.Namespaces = map[string]string{"xml": xmlNamespace}
 			node.namespaceOwner = node
-			namespaceWork++
 			root = node
 		}
 		useMap := len(node.Attr) > 12
@@ -2866,6 +2837,7 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 			}
 		}
 		declarations := false
+		prefixedCount := 0
 		for i, attr := range node.Attr {
 			if useMap {
 				if scratch.seen[attr.Name] {
@@ -2882,10 +2854,6 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 			if attr.Name.Space == "xmlns" || attr.Name.Space == "" && attr.Name.Local == "xmlns" {
 				if !declarations && len(scratch.stack) > 0 {
 					parent := node.Namespaces
-					if len(parent) > namespaceLimit-namespaceWork {
-						return nil, fmt.Errorf("%w: XML namespace copy budget", ErrLimit)
-					}
-					namespaceWork += len(parent)
 					node.Namespaces = make(map[string]string, len(parent)+1)
 					node.namespaceOwner = node
 					maps.Copy(node.Namespaces, parent)
@@ -2895,18 +2863,14 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 				if attr.Name.Space == "" {
 					prefix = ""
 				}
-				if _, exists := node.Namespaces[prefix]; !exists {
-					if namespaceWork == namespaceLimit {
-						return nil, fmt.Errorf("%w: XML namespace binding budget", ErrLimit)
-					}
-					namespaceWork++
-				}
 				if err := xmlBindNamespace(node.Namespaces, prefix, attr.Value); err != nil {
 					return nil, err
 				}
 				if attr.Value != "" {
 					recordNS(attr.Value)
 				}
+			} else if attr.Name.Space != "" {
+				prefixedCount++
 			}
 		}
 		node.Name, err = xmlExpandedName(node.Namespaces, rawName, true)
@@ -2914,40 +2878,46 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 			return nil, err
 		}
 		recordNS(node.Name.Space)
-		if useMap {
-			clear(scratch.seen)
-		}
-		for i, attr := range node.Attr {
-			if attr.Name.Space == "xmlns" {
-				node.Attr[i].Name.Space = xmlnsNamespace
-				continue
+		if declarations || prefixedCount > 0 {
+			checkDup := prefixedCount > 1
+			useDupMap := checkDup && prefixedCount > 12
+			if useDupMap {
+				clear(scratch.seen)
 			}
-			if attr.Name.Space == "" && attr.Name.Local == "xmlns" {
-				continue
-			}
-			expanded, err := xmlExpandedName(node.Namespaces, attr.Name, false)
-			if err != nil {
-				return nil, err
-			}
-			if useMap {
-				if scratch.seen[expanded] {
-					return nil, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, expanded.Local)
+			for i, attr := range node.Attr {
+				if attr.Name.Space == "xmlns" {
+					node.Attr[i].Name.Space = xmlnsNamespace
+					continue
 				}
-				scratch.seen[expanded] = true
-			} else {
-				for j := range i {
-					prev := node.Attr[j].Name
-					if prev.Space == xmlnsNamespace || prev.Space == "" && prev.Local == "xmlns" {
-						continue
-					}
-					if prev == expanded {
-						return nil, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, expanded.Local)
+				if attr.Name.Space == "" {
+					continue
+				}
+				expanded, err := xmlExpandedName(node.Namespaces, attr.Name, false)
+				if err != nil {
+					return nil, err
+				}
+				if checkDup {
+					if useDupMap {
+						if scratch.seen[expanded] {
+							return nil, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, expanded.Local)
+						}
+						scratch.seen[expanded] = true
+					} else {
+						for j := range i {
+							prev := node.Attr[j].Name
+							if prev.Space == "" || prev.Space == xmlnsNamespace {
+								continue
+							}
+							if prev == expanded {
+								return nil, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, expanded.Local)
+							}
+						}
 					}
 				}
-			}
-			node.Attr[i].Name = expanded
-			if expanded.Space != "" {
-				recordNS(expanded.Space)
+				node.Attr[i].Name = expanded
+				if expanded.Space != "" {
+					recordNS(expanded.Space)
+				}
 			}
 		}
 		if hasVisit {
@@ -3011,18 +2981,14 @@ func parseFastUTF8XMLSource(src *fastXMLSource, scratch *fastXMLScratch, encodin
 }
 
 // xmlSplitEncodingAndBOM 识别编码并去除BOM；UTF-8推迟字符合法性校验至词法单遍扫描，UTF-16单遍转码校验
-// 入参: data 原始XML数据, maxBytes 转换后UTF-8字节上限，零表示不限制
-// 返回: []byte UTF-8数据, string 编码名称, bool 是否已完成全量UTF-8合法性校验, error 编码、非法字符或资源上限错误
-func xmlSplitEncodingAndBOM(data []byte, maxBytes int64) ([]byte, string, bool, error) {
+// 入参: data 原始XML数据
+// 返回: []byte UTF-8数据, string 编码名称, bool 是否已完成全量UTF-8合法性校验, error 编码或非法字符错误
+func xmlSplitEncodingAndBOM(data []byte) ([]byte, string, bool, error) {
 	encoding, bom := xmlInputEncoding(data)
 	if encoding == "utf-8" {
-		decoded := data[bom:]
-		if maxBytes > 0 && int64(len(decoded)) > maxBytes {
-			return nil, "", false, fmt.Errorf("%w: decoded XML exceeds MaxPartBytes", ErrLimit)
-		}
-		return decoded, encoding, false, nil
+		return data[bom:], encoding, false, nil
 	}
-	decoded, enc, err := xmlDecodedUTF8WithLimit(data, maxBytes)
+	decoded, enc, err := xmlDecodedUTF8(data)
 	if err != nil {
 		return nil, "", false, err
 	}
@@ -3033,19 +2999,9 @@ func xmlSplitEncodingAndBOM(data []byte, maxBytes int64) ([]byte, string, bool, 
 // 入参: data 原始XML数据
 // 返回: []byte UTF-8数据, string 编码名称, error 编码或非法字符错误
 func xmlDecodedUTF8(data []byte) ([]byte, string, error) {
-	return xmlDecodedUTF8WithLimit(data, 0)
-}
-
-// xmlDecodedUTF8WithLimit 在可选字节上限约束下校验输入编码并单遍转换为合法XML字符的UTF-8字节
-// 入参: data 原始XML数据, maxBytes 转换后UTF-8字节上限，零表示不限制
-// 返回: []byte UTF-8数据, string 编码名称, error 编码、非法字符或资源上限错误
-func xmlDecodedUTF8WithLimit(data []byte, maxBytes int64) ([]byte, string, error) {
 	encoding, bom := xmlInputEncoding(data)
 	if encoding == "utf-8" {
 		decoded := data[bom:]
-		if maxBytes > 0 && int64(len(decoded)) > maxBytes {
-			return nil, "", fmt.Errorf("%w: decoded XML exceeds MaxPartBytes", ErrLimit)
-		}
 		if err := validateUTF8XMLBytes(decoded); err != nil {
 			return nil, "", err
 		}
@@ -3081,9 +3037,6 @@ func xmlDecodedUTF8WithLimit(data []byte, maxBytes int64) ([]byte, string, error
 			return nil, "", fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, value)
 		}
 		output = utf8.AppendRune(output, value)
-		if maxBytes > 0 && int64(len(output)) > maxBytes {
-			return nil, "", fmt.Errorf("%w: decoded XML exceeds MaxPartBytes", ErrLimit)
-		}
 	}
 	if high != 0 {
 		return nil, "", fmt.Errorf("%w: incomplete UTF-16 surrogate", ErrInvalid)
@@ -3091,18 +3044,10 @@ func xmlDecodedUTF8WithLimit(data []byte, maxBytes int64) ([]byte, string, error
 	return output, encoding, nil
 }
 
-// parseXMLTokens 共用完整及前向输入的词元、命名空间、属性规范化和复杂度校验
-// 入参: input 已转换UTF-8的输入, encoding 原编码, limits 资源上限, visit 可选范围访问函数, tree 是否保留完整树
-// 返回: *xmlElement 根元素，词元模式不保留子元素及文本，失败为nil, error XML、资源、输入或访问错误
-func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit xmlTokenSpanVisitor, tree bool) (*xmlElement, error) {
-	namespaceLimit := limits.MaxXMLBindings
-	if namespaceLimit == 0 {
-		namespaceLimit = DefaultLimits().MaxXMLBindings
-	}
-	if namespaceLimit < 1 {
-		return nil, fmt.Errorf("%w: XML namespace binding limit", ErrInvalid)
-	}
-	namespaceWork := 0
+// parseXMLTokens 共用完整及前向输入的词元、命名空间与属性规范化校验
+// 入参: input 已转换UTF-8的输入, encoding 原编码, visit 可选范围访问函数, tree 是否保留完整树
+// 返回: *xmlElement 根元素，词元模式不保留子元素及文本，失败为nil, error XML、输入或访问错误
+func parseXMLTokens(input *xmlTokenInput, encoding string, visit xmlTokenSpanVisitor, tree bool) (*xmlElement, error) {
 	d := xml.NewDecoder(input)
 	d.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
 		if encoding != "utf-8" && strings.EqualFold(charset, "utf-16") {
@@ -3135,7 +3080,6 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 		}
 		decodedNS = append(decodedNS, space)
 	}
-	count := 0
 	started := false
 	for {
 		start := d.InputOffset()
@@ -3144,7 +3088,7 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 			break
 		}
 		if err != nil {
-			if errors.Is(err, ErrLimit) || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrInvalid) || errors.Is(err, ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, ErrUnsupported) || errors.Is(err, ErrInvalid) || errors.Is(err, ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
 			return nil, fmt.Errorf("%w: %w", ErrInvalid, err)
@@ -3164,10 +3108,6 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 				}
 				token = reparsed.(xml.StartElement)
 			}
-			count++
-			if count > limits.MaxXMLNodes || len(stack) >= limits.MaxXMLDepth {
-				return nil, fmt.Errorf("%w: XML complexity", ErrLimit)
-			}
 			if visit != nil {
 				event = xml.CopyToken(token)
 			}
@@ -3185,7 +3125,6 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 			} else {
 				node.Namespaces = map[string]string{"xml": xmlNamespace}
 				node.namespaceOwner = node
-				namespaceWork++
 				root = node
 			}
 			var seen map[xml.Name]bool
@@ -3210,10 +3149,6 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 				if attr.Name.Space == "xmlns" || attr.Name.Space == "" && attr.Name.Local == "xmlns" {
 					if !declarations && len(stack) > 0 {
 						parent := node.Namespaces
-						if len(parent) > namespaceLimit-namespaceWork {
-							return nil, fmt.Errorf("%w: XML namespace copy budget", ErrLimit)
-						}
-						namespaceWork += len(parent)
 						node.Namespaces = make(map[string]string, len(parent)+1)
 						node.namespaceOwner = node
 						maps.Copy(node.Namespaces, parent)
@@ -3222,12 +3157,6 @@ func parseXMLTokens(input *xmlTokenInput, encoding string, limits Limits, visit 
 					prefix := attr.Name.Local
 					if attr.Name.Space == "" {
 						prefix = ""
-					}
-					if _, exists := node.Namespaces[prefix]; !exists {
-						if namespaceWork == namespaceLimit {
-							return nil, fmt.Errorf("%w: XML namespace binding budget", ErrLimit)
-						}
-						namespaceWork++
 					}
 					if err := xmlBindNamespace(node.Namespaces, prefix, attr.Value); err != nil {
 						return nil, err
@@ -3621,13 +3550,6 @@ func normalizeXMLStart(data []byte) ([]byte, error) {
 // 入参: data XML数据
 // 返回: []byte UTF-8数据, error 错误信息
 func xmlUTF8(data []byte) ([]byte, error) {
-	return xmlUTF8WithLimit(data, 0)
-}
-
-// xmlUTF8WithLimit 在可选字节上限约束下将XML的UTF-16编码转换为UTF-8并检查字符序列
-// 入参: data XML数据, maxBytes 转换后UTF-8字节上限，零表示不限制
-// 返回: []byte UTF-8数据, error 编码或资源上限错误
-func xmlUTF8WithLimit(data []byte, maxBytes int64) ([]byte, error) {
 	little, wide, start := false, false, 0
 	if len(data) >= 2 {
 		switch {
@@ -3643,9 +3565,6 @@ func xmlUTF8WithLimit(data []byte, maxBytes int64) ([]byte, error) {
 	}
 	if !wide {
 		data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
-		if maxBytes > 0 && int64(len(data)) > maxBytes {
-			return nil, fmt.Errorf("%w: decoded XML exceeds MaxPartBytes", ErrLimit)
-		}
 		if !utf8.Valid(data) {
 			return nil, fmt.Errorf("%w: invalid UTF-8", ErrInvalid)
 		}
@@ -3674,9 +3593,6 @@ func xmlUTF8WithLimit(data []byte, maxBytes int64) ([]byte, error) {
 			return nil, fmt.Errorf("%w: invalid UTF-16 surrogate", ErrInvalid)
 		}
 		output = utf8.AppendRune(output, value)
-		if maxBytes > 0 && int64(len(output)) > maxBytes {
-			return nil, fmt.Errorf("%w: decoded XML exceeds MaxPartBytes", ErrLimit)
-		}
 	}
 	if high != 0 {
 		return nil, fmt.Errorf("%w: incomplete UTF-16 surrogate", ErrInvalid)
@@ -4293,17 +4209,14 @@ func xmlDatePair(value string) int {
 }
 
 // restoreXMLEncoding 按已校验原XML的编码输出UTF-8修改结果，保留编码声明及字节序标记
-// 入参: original 原XML, data UTF-8结果, maximum 字节上限, ctx 取消Context
-// 返回: []byte 原编码结果, error 预算或取消错误
-func restoreXMLEncoding(original, data []byte, maximum int64, ctx context.Context) ([]byte, error) {
+// 入参: original 原XML, data UTF-8结果, ctx 取消Context
+// 返回: []byte 原编码结果, error 取消错误
+func restoreXMLEncoding(original, data []byte, ctx context.Context) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
 	encoding, bom := xmlInputEncoding(original)
 	if encoding == "utf-8" {
-		if int64(len(data))+int64(bom) > maximum {
-			return nil, fmt.Errorf("%w: encoded XML byte budget", ErrLimit)
-		}
 		if bom == 0 {
 			return data, nil
 		}
@@ -4324,9 +4237,6 @@ func restoreXMLEncoding(original, data []byte, maximum int64, ctx context.Contex
 			units[0], units[1] = utf16.EncodeRune(character)
 			count = 2
 		}
-		if int64(len(output))+int64(count*2) > maximum {
-			return nil, fmt.Errorf("%w: encoded XML byte budget", ErrLimit)
-		}
 		for _, value := range units[:count] {
 			if encoding == "utf-16le" {
 				output = append(output, byte(value), byte(value>>8))
@@ -4342,14 +4252,14 @@ func restoreXMLEncoding(original, data []byte, maximum int64, ctx context.Contex
 }
 
 // decodeXMLContent 共用XML校验并保存内容顺序，失败不返回树或部分词元
-// 入参: data 原始XML字节, limits 输入及复杂度上限, ctx 取消Context
-// 返回: *xmlElement 根元素, *xmlContentReader 内容索引, error 解析、预算或取消错误
-func decodeXMLContent(data []byte, limits Limits, ctx context.Context) (*xmlElement, *xmlContentReader, error) {
+// 入参: data 原始XML字节, ctx 取消Context
+// 返回: *xmlElement 根元素, *xmlContentReader 内容索引, error 解析或取消错误
+func decodeXMLContent(data []byte, ctx context.Context) (*xmlElement, *xmlContentReader, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, nil, err
 	}
-	r := &xmlContentReader{context: ctx, limit: limits.MaxXMLNodes, nodes: make(map[*xmlElement][]xmlContent)}
-	root, err := decodeXMLVisit(data, limits, r.visit)
+	r := &xmlContentReader{context: ctx, nodes: make(map[*xmlElement][]xmlContent)}
+	root, err := decodeXMLVisit(data, r.visit)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -4357,22 +4267,14 @@ func decodeXMLContent(data []byte, limits Limits, ctx context.Context) (*xmlElem
 }
 
 // rewriteXMLAttributes 在可选命名空间白名单与词元作用域过滤下定点改写XML属性，跳过被忽略或保留扩展子树并保留原编码
-// 入参: original 原始XML, limits 资源上限, ctx 取消Context, namespaces 允许的原URI到目标URI映射, filter 可选词元级跳过回调, rewrite 属性改写回调
-// 返回: []byte 原编码XML, bool 是否实际修改, error XML、绑定、作用域、资源或取消错误
-func rewriteXMLAttributes(original []byte, limits Limits, ctx context.Context, namespaces map[string]string, filter func(xml.Token, *xmlElement) (bool, error), rewrite xmlAttributeRewrite) ([]byte, bool, error) {
+// 入参: original 原始XML, ctx 取消Context, namespaces 允许的原URI到目标URI映射, filter 可选词元级跳过回调, rewrite 属性改写回调
+// 返回: []byte 原编码XML, bool 是否实际修改, error XML、绑定、作用域或取消错误
+func rewriteXMLAttributes(original []byte, ctx context.Context, namespaces map[string]string, filter func(xml.Token, *xmlElement) (bool, error), rewrite xmlAttributeRewrite) ([]byte, bool, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, false, err
 	}
 	if rewrite == nil {
 		return nil, false, fmt.Errorf("%w: missing XML attribute rewriter", ErrInvalid)
-	}
-	maximum := min(limits.MaxPartBytes, limits.MaxPackageBytes)
-	if maximum < 1 {
-		return nil, false, fmt.Errorf("%w: XML attribute rewrite byte limit", ErrInvalid)
-	}
-	maximum = min(maximum, int64(int(^uint(0)>>1)))
-	if int64(len(original)) > maximum {
-		return nil, false, fmt.Errorf("%w: XML attribute rewrite input budget", ErrLimit)
 	}
 	input, encoding, err := xmlDecodedUTF8(original)
 	if err != nil {
@@ -4380,12 +4282,7 @@ func rewriteXMLAttributes(original []byte, limits Limits, ctx context.Context, n
 	}
 	var changes []xmlValueReplacement
 	outputSize := int64(len(input))
-	intermediateLimit := maximum
-	if encoding != "utf-8" {
-		intermediateLimit += min(maximum/2, int64(math.MaxInt)-maximum)
-	}
-	var replacementBytes int64
-	_, err = parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(input), data: input}, encoding, limits, func(token xml.Token, node *xmlElement, start, end int64) error {
+	_, err = parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(input), data: input}, encoding, func(token xml.Token, node *xmlElement, start, end int64) error {
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
@@ -4421,19 +4318,15 @@ func rewriteXMLAttributes(original []byte, limits Limits, ctx context.Context, n
 					return fmt.Errorf("%w: XML namespace rewrite is not permitted", ErrInvalid)
 				}
 			}
-			if int64(len(value)) > intermediateLimit-replacementBytes {
-				return fmt.Errorf("%w: XML attribute replacement byte budget", ErrLimit)
-			}
 			if !xmlTextValid(value) {
 				return fmt.Errorf("%w: XML attribute replacement text", ErrInvalid)
 			}
-			escaped := xmlRewriteBuffer{maximum: intermediateLimit - replacementBytes, context: ctx}
+			escaped := xmlRewriteBuffer{context: ctx}
 			if err := xml.EscapeText(&escaped, []byte(value)); err != nil {
 				return err
 			}
 			span := ranges[index]
 			outputSize += int64(escaped.Len() - (span.end - span.start))
-			replacementBytes += int64(escaped.Len())
 			changes = append(changes, xmlValueReplacement{start: int(start) + span.start, end: int(start) + span.end, data: escaped.Bytes()})
 		}
 		return nil
@@ -4448,10 +4341,7 @@ func rewriteXMLAttributes(original []byte, limits Limits, ctx context.Context, n
 		}
 		return output, false, nil
 	}
-	if outputSize > intermediateLimit {
-		return nil, false, fmt.Errorf("%w: XML attribute rewrite output budget", ErrLimit)
-	}
-	output := make([]byte, 0, int(outputSize))
+	output := make([]byte, 0, int(max(outputSize, 0)))
 	position := 0
 	for _, change := range changes {
 		if err := checkContext(ctx); err != nil {
@@ -4462,11 +4352,11 @@ func rewriteXMLAttributes(original []byte, limits Limits, ctx context.Context, n
 		position = change.end
 	}
 	output = append(output, input[position:]...)
-	output, err = restoreXMLEncoding(original, output, maximum, ctx)
+	output, err = restoreXMLEncoding(original, output, ctx)
 	if err != nil {
 		return nil, false, err
 	}
-	if _, err := decodeXMLVisit(output, limits, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) }); err != nil {
+	if _, err := decodeXMLVisit(output, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) }); err != nil {
 		return nil, false, err
 	}
 	if err := checkContext(ctx); err != nil {
@@ -4543,17 +4433,17 @@ func xmlStartAttributeRanges(tag []byte) ([]xmlAttributeRange, error) {
 }
 
 // decodeXMLReader 从前向流解码并校验XML树，按需向回调流式交付已校验词元范围
-// 入参: input 原始XML输入, limits 资源上限, ctx 取消Context, visit 可选范围访问函数
-// 返回: *xmlElement 完整根元素，失败为nil, error 编码、XML、输入、预算、访问或取消错误
-func decodeXMLReader(input io.Reader, limits Limits, ctx context.Context, visit xmlTokenSpanVisitor) (*xmlElement, error) {
-	return decodeXMLInput(input, limits, ctx, visit, true)
+// 入参: input 原始XML输入, ctx 取消Context, visit 可选范围访问函数
+// 返回: *xmlElement 完整根元素，失败为nil, error 编码、XML、输入、访问或取消错误
+func decodeXMLReader(input io.Reader, ctx context.Context, visit xmlTokenSpanVisitor) (*xmlElement, error) {
+	return decodeXMLInput(input, ctx, visit, true)
 }
 
 // scanXMLReader 校验前向XML并交付词元，不保留已处理的子元素和文本
-// 入参: input 原始XML输入, limits 资源上限, ctx 取消Context, visit 可选范围访问函数
-// 返回: error 编码、XML、输入、预算、访问或取消错误
-func scanXMLReader(input io.Reader, limits Limits, ctx context.Context, visit xmlTokenSpanVisitor) error {
-	_, err := decodeXMLInput(input, limits, ctx, visit, false)
+// 入参: input 原始XML输入, ctx 取消Context, visit 可选范围访问函数
+// 返回: error 编码、XML、输入、访问或取消错误
+func scanXMLReader(input io.Reader, ctx context.Context, visit xmlTokenSpanVisitor) error {
+	_, err := decodeXMLInput(input, ctx, visit, false)
 	return err
 }
 
@@ -4577,21 +4467,16 @@ func releaseXMLBufioReader(r *bufio.Reader) {
 }
 
 // decodeXMLInput 共用前向编码转换及XML校验，按用途选择完整树或仅词元处理
-// 入参: input 原始XML输入, limits 资源上限, ctx 取消Context, visit 可选范围访问函数, tree 是否保留完整树
-// 返回: *xmlElement 根元素，词元模式不保留子元素及文本，失败为nil, error 编码、XML、输入、预算、访问或取消错误
-func decodeXMLInput(input io.Reader, limits Limits, ctx context.Context, visit xmlTokenSpanVisitor, tree bool) (*xmlElement, error) {
-	if input == nil || limits.MaxPartBytes < 1 || limits.MaxPackageBytes < 1 || limits.MaxXMLDepth < 1 || limits.MaxXMLNodes < 1 {
+// 入参: input 原始XML输入, ctx 取消Context, visit 可选范围访问函数, tree 是否保留完整树
+// 返回: *xmlElement 根元素，词元模式不保留子元素及文本，失败为nil, error 编码、XML、输入、访问或取消错误
+func decodeXMLInput(input io.Reader, ctx context.Context, visit xmlTokenSpanVisitor, tree bool) (*xmlElement, error) {
+	if input == nil {
 		return nil, fmt.Errorf("%w: forward XML parameters", ErrInvalid)
 	}
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	maximum := min(limits.MaxPartBytes, limits.MaxPackageBytes)
-	probe := int64(math.MaxInt64)
-	if maximum <= math.MaxInt64-4 {
-		probe = maximum + 4
-	}
-	reader := acquireXMLBufioReader(io.LimitReader(input, probe))
+	reader := acquireXMLBufioReader(input)
 	defer releaseXMLBufioReader(reader)
 	prefix, err := reader.Peek(4)
 	if err != nil && err != io.EOF {
@@ -4607,7 +4492,7 @@ func decodeXMLInput(input io.Reader, limits Limits, ctx context.Context, visit x
 		}
 	}
 	if encoding == "utf-8" {
-		root, err := parseFastUTF8XMLStream(reader, bom, maximum, encoding, limits, ctx, visit, tree)
+		root, err := parseFastUTF8XMLStream(reader, bom, encoding, ctx, visit, tree)
 		if err != nil {
 			return nil, err
 		}
@@ -4616,10 +4501,7 @@ func decodeXMLInput(input io.Reader, limits Limits, ctx context.Context, visit x
 		}
 		return root, nil
 	}
-	stream := &xmlUTF8Stream{reader: reader, context: ctx, encoding: encoding, limit: maximum, consumed: int64(bom)}
-	if stream.consumed > maximum {
-		return nil, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-	}
+	stream := &xmlUTF8Stream{reader: reader, context: ctx, encoding: encoding, consumed: int64(bom)}
 	var visitor xmlTokenSpanVisitor
 	if visit != nil {
 		visitor = func(token xml.Token, node *xmlElement, start, end int64) error {
@@ -4629,7 +4511,7 @@ func decodeXMLInput(input io.Reader, limits Limits, ctx context.Context, visit x
 			return visit(token, node, start, end)
 		}
 	}
-	root, err := parseXMLTokens(&xmlTokenInput{reader: stream}, encoding, limits, visitor, tree)
+	root, err := parseXMLTokens(&xmlTokenInput{reader: stream}, encoding, visitor, tree)
 	if err != nil {
 		return nil, err
 	}
@@ -4725,10 +4607,10 @@ func preprocessXMLContext(root *xmlElement, understood []string, ctx context.Con
 }
 
 // preprocessXMLContentContext 在兼容性处理步骤保留元素与保留扩展的文档相对顺序，供XML重写透传使用
-// 入参: data 原始XML字节, understood 明确理解的命名空间, limits 资源上限, ctx 取消Context
+// 入参: data 原始XML字节, understood 明确理解的命名空间, ctx 取消Context
 // 返回: *xmlElement 唯一过滤根元素, map[*xmlElement][]xmlContent 含保留扩展的有序内容索引, error 解码、兼容性或取消错误
-func preprocessXMLContentContext(data []byte, understood []string, limits Limits, ctx context.Context) (*xmlElement, map[*xmlElement][]xmlContent, error) {
-	root, content, err := decodeXMLContent(data, limits, ctx)
+func preprocessXMLContentContext(data []byte, understood []string, ctx context.Context) (*xmlElement, map[*xmlElement][]xmlContent, error) {
+	root, content, err := decodeXMLContent(data, ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -4835,30 +4717,16 @@ func compatibilityNoXMLContext(node *xmlElement) error {
 	return nil
 }
 
-// canonicalXML 按C14N1.0、Exclusive C14N1.0或C14N1.1生成文档或单个子树的UTF-8字节，遵循OPC输入限制并拒绝DTD与相对命名空间
-// 入参: data XML原始字节, options 输入、算法、输出及取消选项
-// 返回: []byte 独立规范化数据, error 解析、选择、命名空间或预算错误，失败无部分结果
+// canonicalXML 按C14N1.0、Exclusive C14N1.0或C14N1.1生成文档或单个子树的UTF-8字节，拒绝DTD与相对命名空间
+// 入参: data XML原始字节, options 算法与取消选项
+// 返回: []byte 独立规范化数据, error 解析、选择、命名空间或取消错误，失败无部分结果
 func canonicalXML(data []byte, options canonicalXMLOptions) ([]byte, error) {
-	options.limits = mergeLimits(DefaultLimits(), options.limits)
-	if err := validateLimits(options.limits); err != nil {
-		return nil, err
-	}
-	limit := min(options.limits.MaxPartBytes, options.limits.MaxPackageBytes)
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("%w: canonical XML input bytes", ErrLimit)
-	}
-	if options.maxBytes == 0 {
-		options.maxBytes = limit
-	}
-	if options.maxBytes < 0 {
-		return nil, fmt.Errorf("%w: canonical XML output limit", ErrInvalid)
-	}
 	if err := checkContext(options.context); err != nil {
 		return nil, err
 	}
 	var output bytes.Buffer
-	w := canonicalWriter{options: options, output: packageOutput{writer: &output, context: options.context, limit: min(limit, options.maxBytes)}}
-	if _, err := decodeXMLVisit(data, options.limits, w.token); err != nil {
+	w := canonicalWriter{options: options, output: packageOutput{writer: &output, context: options.context}}
+	if _, err := decodeXMLVisit(data, w.token); err != nil {
 		return nil, err
 	}
 	if options.selectElement != nil && !w.selected {
@@ -4871,20 +4739,9 @@ func canonicalXML(data []byte, options canonicalXMLOptions) ([]byte, error) {
 }
 
 // canonicalXMLElement 基于已构建的元素树与祖先链直接执行C14N1.0、Exclusive C14N1.0或C14N1.1规范化，避免中间序列化与重解
-// 入参: ancestors 目标元素之前的祖先链, target 待规范化的子树根元素, options 算法、预算及取消选项
-// 返回: []byte 独立规范化数据, error 结构、命名空间、预算或取消错误，失败无部分结果
+// 入参: ancestors 目标元素之前的祖先链, target 待规范化的子树根元素, options 算法及取消选项
+// 返回: []byte 独立规范化数据, error 结构、命名空间或取消错误，失败无部分结果
 func canonicalXMLElement(ancestors []*xmlElement, target *xmlElement, options canonicalXMLOptions) ([]byte, error) {
-	options.limits = mergeLimits(DefaultLimits(), options.limits)
-	if err := validateLimits(options.limits); err != nil {
-		return nil, err
-	}
-	limit := min(options.limits.MaxPartBytes, options.limits.MaxPackageBytes)
-	if options.maxBytes == 0 {
-		options.maxBytes = limit
-	}
-	if options.maxBytes < 0 {
-		return nil, fmt.Errorf("%w: canonical XML output limit", ErrInvalid)
-	}
 	if target == nil {
 		return nil, fmt.Errorf("%w: canonical element not found", ErrInvalid)
 	}
@@ -4892,19 +4749,14 @@ func canonicalXMLElement(ancestors []*xmlElement, target *xmlElement, options ca
 		return nil, err
 	}
 	var output bytes.Buffer
-	w := canonicalWriter{options: options, output: packageOutput{writer: &output, context: options.context, limit: min(limit, options.maxBytes)}}
+	w := canonicalWriter{options: options, output: packageOutput{writer: &output, context: options.context}}
 	inherited := map[string]string{"xml": xmlNamespace}
-	depth := 0
 	for _, ancestor := range ancestors {
 		if err := checkContext(options.context); err != nil {
 			return nil, err
 		}
 		if ancestor == nil {
 			return nil, fmt.Errorf("%w: nil canonical ancestor", ErrInvalid)
-		}
-		depth++
-		if depth > options.limits.MaxXMLDepth {
-			return nil, fmt.Errorf("%w: canonical XML depth", ErrLimit)
 		}
 		ns, _, err := canonicalElementScope(inherited, ancestor.Attr)
 		if err != nil {
@@ -4913,20 +4765,13 @@ func canonicalXMLElement(ancestors []*xmlElement, target *xmlElement, options ca
 		w.ancestors = append(w.ancestors, &xmlElement{Name: ancestor.Name, Attr: ancestor.Attr, Namespaces: ns})
 		inherited = ns
 	}
-	var walk func(*xmlElement, map[string]string, int, bool) error
-	walk = func(node *xmlElement, parentNS map[string]string, level int, selected bool) error {
+	var walk func(*xmlElement, map[string]string, bool) error
+	walk = func(node *xmlElement, parentNS map[string]string, selected bool) error {
 		if err := checkContext(options.context); err != nil {
 			return err
 		}
 		if node == nil {
 			return fmt.Errorf("%w: nil canonical element", ErrInvalid)
-		}
-		if level > options.limits.MaxXMLDepth {
-			return fmt.Errorf("%w: canonical XML depth", ErrLimit)
-		}
-		w.nodes++
-		if w.nodes > options.limits.MaxXMLNodes {
-			return fmt.Errorf("%w: canonical XML token count", ErrLimit)
 		}
 		ns, rawAttrs, err := canonicalElementScope(parentNS, node.Attr)
 		if err != nil {
@@ -4949,16 +4794,12 @@ func canonicalXMLElement(ancestors []*xmlElement, target *xmlElement, options ca
 		}
 		w.ancestors = append(w.ancestors, elem)
 		if node.Text != "" {
-			w.nodes++
-			if w.nodes > options.limits.MaxXMLNodes {
-				return fmt.Errorf("%w: canonical XML token count", ErrLimit)
-			}
 			if err := w.escaped(node.Text, false); err != nil {
 				return err
 			}
 		}
 		for _, child := range node.Children {
-			if err := walk(child, ns, level+1, false); err != nil {
+			if err := walk(child, ns, false); err != nil {
 				return err
 			}
 		}
@@ -4969,7 +4810,7 @@ func canonicalXMLElement(ancestors []*xmlElement, target *xmlElement, options ca
 		w.ancestors = w.ancestors[:len(w.ancestors)-1]
 		return nil
 	}
-	if err := walk(target, inherited, depth+1, true); err != nil {
+	if err := walk(target, inherited, true); err != nil {
 		return nil, err
 	}
 	if err := checkContext(options.context); err != nil {
@@ -5517,18 +5358,18 @@ func releaseFlatXMLDoc(doc *flatXMLDoc) {
 }
 
 // decodeXMLFlatContext 使用单遍融合SWAR UTF-8校验与全标量无指针扁平表解码只读内存XML，遇非ASCII名称或CDATA时返回ok=false供回退
-// 入参: data 原始XML字节, limits 资源上限, ctx 取消Context
-// 返回: *flatXMLDoc 池化扁平XML文档, bool 是否命中快速扁平路径, error 编码、XML、预算或取消错误
-func decodeXMLFlatContext(data []byte, limits Limits, ctx context.Context) (*flatXMLDoc, bool, error) {
+// 入参: data 原始XML字节, ctx 取消Context
+// 返回: *flatXMLDoc 池化扁平XML文档, bool 是否命中快速扁平路径, error 编码、XML或取消错误
+func decodeXMLFlatContext(data []byte, ctx context.Context) (*flatXMLDoc, bool, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, true, err
 	}
-	decoded, encoding, _, err := xmlSplitEncodingAndBOM(data, limits.MaxPartBytes)
+	decoded, encoding, _, err := xmlSplitEncodingAndBOM(data)
 	if err != nil {
 		return nil, true, err
 	}
 	doc := acquireFlatXMLDoc()
-	ok, ferr := parseFlatUTF8XML(decoded, encoding, limits, ctx, doc)
+	ok, ferr := parseFlatUTF8XML(decoded, encoding, ctx, doc)
 	if !ok {
 		releaseFlatXMLDoc(doc)
 		return nil, false, nil
@@ -5544,26 +5385,17 @@ func decodeXMLFlatContext(data []byte, limits Limits, ctx context.Context) (*fla
 	return doc, true, nil
 }
 
-// parseFlatUTF8XML 将已去BOM的UTF-8 XML单遍解析至全标量无指针flatXMLDoc，严格执行XML 1.0命名空间、属性唯一性、实体解码与空白规范化
-// 入参: decoded 已去BOM的UTF-8字节, encoding 原编码名, limits 深度/节点/命名空间上限, ctx 可选取消Context, doc 目标扁平文档
-// 返回: bool 是否由扁平解析器处理完成（false表示须回退通用解码器）, error XML或资源预算错误
-func parseFlatUTF8XML(decoded []byte, encoding string, limits Limits, ctx context.Context, doc *flatXMLDoc) (bool, error) {
+// parseFlatUTF8XML 将已去BOM的UTF-8 XML单遍解析至全标量无指针flatXMLDoc，缓存帧默认命名空间并跳过无前缀属性二次查重
+// 入参: decoded 已去BOM的UTF-8字节, encoding 原编码名, ctx 可选取消Context, doc 目标扁平文档
+// 返回: bool 是否由扁平解析器处理完成（false表示须回退通用解码器）, error XML或取消错误
+func parseFlatUTF8XML(decoded []byte, encoding string, ctx context.Context, doc *flatXMLDoc) (bool, error) {
 	if len(decoded) > math.MaxInt32 {
 		return false, nil
-	}
-	namespaceLimit := limits.MaxXMLBindings
-	if namespaceLimit == 0 {
-		namespaceLimit = DefaultLimits().MaxXMLBindings
-	}
-	if namespaceLimit < 1 {
-		return true, fmt.Errorf("%w: XML namespace binding limit", ErrInvalid)
 	}
 	doc.src = decoded
 	doc.root = -1
 	n := len(decoded)
 	pos := 0
-	namespaceWork := 0
-	count := 0
 	started := false
 	nextCheck := 0
 	for pos < n {
@@ -5918,24 +5750,18 @@ func parseFlatUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 				valLen:  valLen,
 			})
 		}
-		count++
-		if count > limits.MaxXMLNodes || len(doc.stack) >= limits.MaxXMLDepth {
-			return true, fmt.Errorf("%w: XML complexity", ErrLimit)
-		}
 		attrCount := uint32(len(doc.attrs)) - firstAttr
 		var curScope int32
-		var scopeSize int
+		var defaultNSID uint16
 		if len(doc.stack) > 0 {
 			parentFrame := &doc.stack[len(doc.stack)-1]
 			curScope = doc.nodes[parentFrame.nodeIdx].nsScope
-			scopeSize = int(parentFrame.scopeSize)
+			defaultNSID = parentFrame.defaultNSID
 		} else if doc.root >= 0 {
 			return true, fmt.Errorf("%w: multiple XML roots", ErrInvalid)
 		} else {
 			doc.nsBindings = append(doc.nsBindings, flatXMLNSBinding{prev: -1, prefixID: flatNameXML, nsID: flatNSXML})
 			curScope = int32(len(doc.nsBindings) - 1)
-			scopeSize = 1
-			namespaceWork++
 		}
 		nodeAttrs := doc.attrs[firstAttr : firstAttr+attrCount]
 		useSortSeen := attrCount > 12
@@ -5953,6 +5779,7 @@ func parseFlatUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 			}
 		}
 		declarations := false
+		prefixedCount := 0
 		for i := range nodeAttrs {
 			a := nodeAttrs[i]
 			if !useSortSeen {
@@ -5963,12 +5790,6 @@ func parseFlatUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 				}
 			}
 			if a.spaceID == flatNameXMLNS || a.spaceID == flatNameEmpty && a.localID == flatNameXMLNS {
-				if !declarations && len(doc.stack) > 0 {
-					if scopeSize > namespaceLimit-namespaceWork {
-						return true, fmt.Errorf("%w: XML namespace copy budget", ErrLimit)
-					}
-					namespaceWork += scopeSize
-				}
 				declarations = true
 				prefixID := a.localID
 				if a.spaceID == flatNameEmpty {
@@ -5982,18 +5803,16 @@ func parseFlatUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 				if prefixID == flatNameXMLNS || nsID == flatNSXMLNS || prefixID == flatNameXML && nsID != flatNSXML || prefixID != flatNameXML && nsID == flatNSXML || prefixID != flatNameEmpty && nsID == flatNSEmpty {
 					return true, fmt.Errorf("%w: illegal namespace binding %q", ErrInvalid, doc.nameString(prefixID))
 				}
-				if _, exists := doc.lookupNS(curScope, prefixID); !exists {
-					if namespaceWork == namespaceLimit {
-						return true, fmt.Errorf("%w: XML namespace binding budget", ErrLimit)
-					}
-					namespaceWork++
-					scopeSize++
-				}
 				doc.nsBindings = append(doc.nsBindings, flatXMLNSBinding{prev: curScope, prefixID: prefixID, nsID: nsID})
 				curScope = int32(len(doc.nsBindings) - 1)
+				if prefixID == flatNameEmpty {
+					defaultNSID = nsID
+				}
 				if nsID != flatNSEmpty {
 					doc.recordNS(nsID)
 				}
+			} else if a.spaceID != flatNameEmpty {
+				prefixedCount++
 			}
 		}
 		var elemSpaceID uint16
@@ -6004,55 +5823,57 @@ func parseFlatUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 			}
 			elemSpaceID = nsID
 		} else {
-			elemSpaceID, _ = doc.lookupNS(curScope, flatNameEmpty)
+			elemSpaceID = defaultNSID
 		}
 		doc.recordNS(elemSpaceID)
-		if useSortSeen {
-			doc.attrSeen = doc.attrSeen[:0]
-		}
-		for i := range nodeAttrs {
-			a := &nodeAttrs[i]
-			if a.spaceID == flatNameXMLNS {
-				a.spaceID = flatNSXMLNS
-				a.flags |= flatAttrIsXMLNS
-				continue
+		if declarations || prefixedCount > 0 {
+			checkDup := prefixedCount > 1
+			useDupSort := checkDup && prefixedCount > 12
+			if useDupSort {
+				doc.attrSeen = doc.attrSeen[:0]
 			}
-			if a.spaceID == flatNameEmpty && a.localID == flatNameXMLNS {
-				a.flags |= flatAttrIsXMLNS | flatAttrDefaultXMLNS
-				continue
-			}
-			var expSpaceID uint16
-			if a.spaceID != flatNameEmpty {
+			for i := range nodeAttrs {
+				a := &nodeAttrs[i]
+				if a.spaceID == flatNameXMLNS {
+					a.spaceID = flatNSXMLNS
+					a.flags |= flatAttrIsXMLNS
+					continue
+				}
+				if a.spaceID == flatNameEmpty {
+					if a.localID == flatNameXMLNS {
+						a.flags |= flatAttrIsXMLNS | flatAttrDefaultXMLNS
+					}
+					continue
+				}
 				nsID, found := doc.lookupNS(curScope, a.spaceID)
 				if !found || a.spaceID == flatNameXMLNS {
 					return true, fmt.Errorf("%w: undeclared namespace prefix %q", ErrInvalid, doc.nameString(a.spaceID))
 				}
-				expSpaceID = nsID
-			}
-			a.spaceID = expSpaceID
-			if useSortSeen {
-				doc.attrSeen = append(doc.attrSeen, uint32(expSpaceID)<<16|uint32(a.localID))
-			} else {
-				for j := range i {
-					prev := nodeAttrs[j]
-					if prev.flags&flatAttrIsXMLNS != 0 {
-						continue
-					}
-					if prev.spaceID == expSpaceID && prev.localID == a.localID {
-						return true, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, doc.nameString(a.localID))
+				a.spaceID = nsID
+				if checkDup {
+					if useDupSort {
+						doc.attrSeen = append(doc.attrSeen, uint32(nsID)<<16|uint32(a.localID))
+					} else {
+						for j := range i {
+							prev := nodeAttrs[j]
+							if prev.flags&flatAttrIsXMLNS != 0 || prev.spaceID == flatNSEmpty {
+								continue
+							}
+							if prev.spaceID == nsID && prev.localID == a.localID {
+								return true, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, doc.nameString(a.localID))
+							}
+						}
 					}
 				}
+				doc.recordNS(nsID)
 			}
-			if expSpaceID != flatNSEmpty {
-				doc.recordNS(expSpaceID)
-			}
-		}
-		if useSortSeen && len(doc.attrSeen) > 1 {
-			slices.Sort(doc.attrSeen)
-			for i := 1; i < len(doc.attrSeen); i++ {
-				if doc.attrSeen[i] == doc.attrSeen[i-1] {
-					dupLoc := uint16(doc.attrSeen[i])
-					return true, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, doc.nameString(dupLoc))
+			if useDupSort && len(doc.attrSeen) > 1 {
+				slices.Sort(doc.attrSeen)
+				for i := 1; i < len(doc.attrSeen); i++ {
+					if doc.attrSeen[i] == doc.attrSeen[i-1] {
+						dupLoc := uint16(doc.attrSeen[i])
+						return true, fmt.Errorf("%w: duplicate expanded attribute %s", ErrInvalid, doc.nameString(dupLoc))
+					}
 				}
 			}
 		}
@@ -6080,15 +5901,12 @@ func parseFlatUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 			doc.root = nodeIdx
 		}
 		if !selfClosing {
-			if scopeSize > math.MaxUint16 {
-				return false, nil
-			}
 			doc.stack = append(doc.stack, flatXMLStackFrame{
-				nodeIdx:    nodeIdx,
-				lastChild:  -1,
-				rawSpaceID: rawSpID,
-				rawLocalID: rawLocID,
-				scopeSize:  uint16(scopeSize),
+				nodeIdx:     nodeIdx,
+				lastChild:   -1,
+				rawSpaceID:  rawSpID,
+				rawLocalID:  rawLocID,
+				defaultNSID: defaultNSID,
 			})
 		}
 		started = true
@@ -6102,24 +5920,12 @@ func parseFlatUTF8XML(decoded []byte, encoding string, limits Limits, ctx contex
 	return true, nil
 }
 
-// Write 在扩展属性转义缓冲区前检查剩余字节与取消状态
+// Write 在写入属性转义缓冲区前检查取消状态
 // 入参: data 转义片段
-// 返回: int 已写入字节数, error 资源或取消错误
+// 返回: int 已写入字节数, error 取消错误
 func (b *xmlRewriteBuffer) Write(data []byte) (int, error) {
 	if err := checkContext(b.context); err != nil {
 		return 0, err
-	}
-	if int64(len(data)) > b.maximum-int64(b.Len()) {
-		return 0, fmt.Errorf("%w: XML attribute escape byte budget", ErrLimit)
-	}
-	if len(data) > b.Available() {
-		capacity := int(b.maximum)
-		if int64(b.Cap()) <= b.maximum/2 {
-			capacity = max(b.Len()+len(data), b.Cap()*2)
-		}
-		buffer := make([]byte, b.Len(), capacity)
-		copy(buffer, b.Bytes())
-		b.Buffer = *bytes.NewBuffer(buffer)
 	}
 	return b.Buffer.Write(data)
 }
@@ -6188,15 +5994,6 @@ func (s *xmlUTF8Stream) Read(output []byte) (int, error) {
 		}
 		if avail > 0 {
 			take := min(rem, avail)
-			if int64(take) > s.limit-s.consumed {
-				take = int(s.limit - s.consumed)
-				if take <= 0 {
-					if written > 0 {
-						return written, nil
-					}
-					return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-				}
-			}
 			peeked, _ := s.reader.Peek(take)
 			validLen := 0
 			for validLen+8 <= len(peeked) {
@@ -6353,9 +6150,6 @@ func (s *xmlUTF8Stream) ReadByte() (byte, error) {
 				return 0, err
 			}
 			s.consumed++
-			if s.consumed > s.limit {
-				return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-			}
 			if value < utf8.RuneSelf {
 				if value < 0x20 && value != '\t' && value != '\r' && value != '\n' {
 					return 0, fmt.Errorf("%w: forbidden XML character U+%04X", ErrInvalid, value)
@@ -6402,16 +6196,10 @@ func (e *xmlElement) attributeNS(namespace, name string) (string, bool) {
 
 // visit 记录子元素与文本、注释、处理指令的原始顺序，不保存XML声明或输入缓冲的共享视图
 // 入参: token 已校验词元, node 当前词元所属元素
-// 返回: error 复杂度或取消错误
+// 返回: error 取消错误
 func (r *xmlContentReader) visit(token xml.Token, node *xmlElement) error {
 	if err := checkContext(r.context); err != nil {
 		return err
-	}
-	if _, end := token.(xml.EndElement); !end {
-		r.count++
-		if r.count > r.limit {
-			return fmt.Errorf("%w: ordered XML token count", ErrLimit)
-		}
 	}
 	switch token := token.(type) {
 	case xml.StartElement:
@@ -6470,14 +6258,11 @@ func (s *xmlTokenInput) discard(end int64) {
 }
 
 // readRune 读取原编码中的完整字符，不把分片结束处的半个字符当作替代字符
-// 返回: rune Unicode字符, error 输入、代理对、编码、预算或结束信息
+// 返回: rune Unicode字符, error 输入、代理对、编码或结束信息
 func (s *xmlUTF8Stream) readRune() (rune, error) {
 	if s.encoding == "utf-8" {
 		character, count, err := s.reader.ReadRune()
 		s.consumed += int64(count)
-		if s.consumed > s.limit {
-			return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-		}
 		if err != nil {
 			return 0, err
 		}
@@ -6498,7 +6283,7 @@ func (s *xmlUTF8Stream) readRune() (rune, error) {
 	}
 	second, err := s.readUnit()
 	if err != nil {
-		if errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, ErrClosed) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return 0, err
 		}
 		return 0, fmt.Errorf("%w: UTF-16 surrogate pair: %w", ErrInvalid, err)
@@ -6509,17 +6294,14 @@ func (s *xmlUTF8Stream) readRune() (rune, error) {
 	return utf16.DecodeRune(rune(first), rune(second)), nil
 }
 
-// readUnit 读取一个原始UTF-16编码单元并检查实际输入预算
-// 返回: uint16 编码单元, error 输入、截断、预算或结束信息
+// readUnit 读取一个原始UTF-16编码单元
+// 返回: uint16 编码单元, error 输入、截断或结束信息
 func (s *xmlUTF8Stream) readUnit() (uint16, error) {
 	b0, err := s.reader.ReadByte()
 	if err != nil {
 		return 0, err
 	}
 	s.consumed++
-	if s.consumed > s.limit {
-		return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-	}
 	b1, err := s.reader.ReadByte()
 	if err != nil {
 		if err == io.EOF {
@@ -6528,9 +6310,6 @@ func (s *xmlUTF8Stream) readUnit() (uint16, error) {
 		return 0, err
 	}
 	s.consumed++
-	if s.consumed > s.limit {
-		return 0, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-	}
 	if s.encoding == "utf-16le" {
 		return uint16(b0) | uint16(b1)<<8, nil
 	}
@@ -7227,12 +7006,6 @@ func (w *canonicalWriter) token(token xml.Token, node *xmlElement) error {
 	if err := checkContext(w.options.context); err != nil {
 		return err
 	}
-	if _, end := token.(xml.EndElement); !end {
-		w.nodes++
-		if w.nodes > w.options.limits.MaxXMLNodes {
-			return fmt.Errorf("%w: canonical XML token count", ErrLimit)
-		}
-	}
 	switch token := token.(type) {
 	case xml.StartElement:
 		for _, attr := range token.Attr {
@@ -7443,7 +7216,7 @@ func (w *canonicalWriter) attribute(name xml.Name, value string) error {
 	return w.write("\"")
 }
 
-// escaped 按C14N规则逐段转义，输出超限前不分配完整扩张字符串
+// escaped 按C14N规则逐段转义写出，避免分配完整扩张字符串
 // 入参: value XML解析后的内容, attribute 是否为属性值
 // 返回: error 输出或取消错误
 func (w *canonicalWriter) escaped(value string, attribute bool) error {
@@ -7851,12 +7624,6 @@ func (s *fastXMLSource) fillFrom(keepFrom, minAvail int) (int, error) {
 			keepFrom = 0
 		}
 		newCap := max(len(s.buf)*2, minAvail)
-		if s.limit > 0 {
-			maxCap := int(min(s.limit+16, int64(math.MaxInt)))
-			if newCap > maxCap {
-				newCap = max(maxCap, minAvail)
-			}
-		}
 		grown := make([]byte, newCap)
 		copy(grown, s.buf[:s.end])
 		s.buf = grown
@@ -7867,22 +7634,10 @@ func (s *fastXMLSource) fillFrom(keepFrom, minAvail int) (int, error) {
 			return shift, err
 		}
 		avail := len(s.buf) - s.end
-		if s.limit > 0 {
-			remBudget := s.limit - s.consumed + 1
-			if remBudget <= 0 {
-				return shift, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-			}
-			if int64(avail) > remBudget {
-				avail = int(remBudget)
-			}
-		}
 		n, err := s.reader.Read(s.buf[s.end : s.end+avail])
 		if n > 0 {
 			s.consumed += int64(n)
 			s.end += n
-			if s.limit > 0 && s.consumed > s.limit {
-				return shift, fmt.Errorf("%w: forward XML byte budget", ErrLimit)
-			}
 		}
 		if err != nil {
 			s.eof = true

@@ -262,7 +262,7 @@ func executeCompositionPlan(plan *compositionPlan, names *compositionNames, root
 	if err != nil {
 		return nil, err
 	}
-	x.output, err = NewPackage(plan.format, &PackageOptions{Limits: plan.budget.limits, MaxImagePixels: plan.maxImagePixels, Warning: plan.warning})
+	x.output, err = NewPackage(plan.format, &PackageOptions{Warning: plan.warning})
 	if err != nil {
 		return nil, err
 	}
@@ -286,7 +286,7 @@ func executeCompositionPlan(plan *compositionPlan, names *compositionNames, root
 			instance := plan.pages[i]
 			src := plan.sources[instance.source]
 			pagePart := src.parts[strings.ToLower(src.pages[instance.index].Part)]
-			origW, origH, err := readCompositionPageDimensions(pagePart, src, src.format, plan.budget.limits, plan.budget.context)
+			origW, origH, err := readCompositionPageDimensions(pagePart, src, src.format, plan.budget.context)
 			if err != nil {
 				return nil, &PartError{Part: pagePart.name, Err: err}
 			}
@@ -433,15 +433,12 @@ func compositionDeduplicableMedia(media string) bool {
 // 入参: value 原包根关系, format 包格式, budget 共享预算
 // 返回: []Relationship 过滤后的有效关系, bool 是否触发过滤编辑, error XML、关系、预算或取消错误
 func filterCompositionRootRelationshipsRecords(value packagePart, format Format, budget *compositionBudget) ([]Relationship, bool, error) {
-	if int64(len(value.data)) > min(budget.limits.MaxMetadataBytes, budget.limits.MaxPartBytes, budget.limits.MaxPackageBytes) {
-		return nil, false, fmt.Errorf("%w: composition relationship capacity", ErrLimit)
-	}
 	if err := budget.scan(int64(len(value.data))); err != nil {
 		return nil, false, err
 	}
 	discardType := formatNamespace(format) + "/discard-control"
 	edited := false
-	root, err := decodeXMLVisit(value.data, budget.limits, func(token xml.Token, node *xmlElement) error {
+	root, err := decodeXMLVisit(value.data, func(token xml.Token, node *xmlElement) error {
 		if node == nil {
 			return budget.step(1)
 		}
@@ -499,17 +496,6 @@ func rewriteCompositionScopeURI(destination, value, target string, budget *compo
 		return value, false, nil
 	}
 	fragment := uri.EscapedFragment()
-	maximum := min(budget.limits.MaxPartBytes, budget.limits.MaxPackageBytes)
-	size := int64(len(target))
-	if fragment != "" {
-		if int64(len(fragment))+1 > maximum-size {
-			return "", false, fmt.Errorf("%w: composition document-scope URI bytes", ErrLimit)
-		}
-		size += int64(len(fragment)) + 1
-	}
-	if size > maximum {
-		return "", false, fmt.Errorf("%w: composition document-scope URI bytes", ErrLimit)
-	}
 	if err := budget.step(0); err != nil {
 		return "", false, err
 	}
@@ -719,13 +705,10 @@ func printSettingEqual(a, b PrintSetting, budget *compositionBudget) (bool, erro
 // 入参: source 关系源部件, value 原始关系XML, budget 共享预算
 // 返回: []Relationship 有效关系, error XML、关系、预算或取消错误
 func compositionRelationshipRecords(source string, value packagePart, budget *compositionBudget) ([]Relationship, error) {
-	if int64(len(value.data)) > min(budget.limits.MaxMetadataBytes, budget.limits.MaxPartBytes, budget.limits.MaxPackageBytes) {
-		return nil, fmt.Errorf("%w: composition relationship capacity", ErrLimit)
-	}
 	if err := budget.scan(int64(len(value.data))); err != nil {
 		return nil, err
 	}
-	root, err := decodeXMLVisit(value.data, budget.limits, func(_ xml.Token, node *xmlElement) error {
+	root, err := decodeXMLVisit(value.data, func(_ xml.Token, node *xmlElement) error {
 		if node == nil {
 			return budget.step(1)
 		}
@@ -738,8 +721,8 @@ func compositionRelationshipRecords(source string, value packagePart, budget *co
 }
 
 // compositionRelationshipMarkup 编辑关系时仅输出有效记录，未修改时保留原文，编码沿用原部件
-// 入参: value 原始关系XML，无原件时为空, records 输出关系, edited 是否修改关系或解析基址, budget 共享预算
-// 返回: []byte 关系XML，未修改时借用原字节, error 容量、结构或取消错误
+// 入参: value 原始关系XML，无原件时为空, records 输出关系, edited 是否修改关系或解析基址, budget 组合上下文
+// 返回: []byte 关系XML，未修改时借用原字节, error 结构或取消错误
 func compositionRelationshipMarkup(value packagePart, records []Relationship, edited bool, budget *compositionBudget) ([]byte, error) {
 	if err := budget.step(len(records) + 1); err != nil {
 		return nil, err
@@ -747,7 +730,7 @@ func compositionRelationshipMarkup(value packagePart, records []Relationship, ed
 	if !edited && value.data != nil {
 		return value.data, nil
 	}
-	data, err := createdRelationshipMarkup(records, budget.limits, budget.context)
+	data, err := createdRelationshipMarkup(records, budget.context)
 	if err != nil {
 		return nil, err
 	}
@@ -757,27 +740,20 @@ func compositionRelationshipMarkup(value packagePart, records []Relationship, ed
 	if value.data == nil {
 		return data, nil
 	}
-	maximum := min(budget.limits.MaxMetadataBytes, budget.limits.MaxPartBytes, budget.limits.MaxPackageBytes)
-	return restoreXMLEncoding(value.data, data, maximum, budget.context)
+	return restoreXMLEncoding(value.data, data, budget.context)
 }
 
 // validateCompositionFonts 预检组合涉及字体面的容器闭包与格式合法性
-// 入参: source 独立源快照, budget 多源共享的扫描、工作和取消预算
-// 返回: error 闭包、格式、能力或预算错误
+// 入参: source 独立源快照, budget 组合上下文
+// 返回: error 闭包、格式、能力或取消错误
 func validateCompositionFonts(source *compositionSource, budget *compositionBudget) error {
 	if source == nil || budget == nil || formatNamespace(source.format) == "" {
 		return fmt.Errorf("%w: composition font input", ErrInvalid)
 	}
-	if len(source.parts) > budget.limits.MaxPartCount {
-		return fmt.Errorf("%w: composition font snapshot part count", ErrLimit)
-	}
-	if len(source.pages) > budget.limits.MaxPageCount || len(source.documents) > budget.limits.MaxPageCount {
-		return fmt.Errorf("%w: composition font source index", ErrLimit)
-	}
 	if err := budget.step(len(source.parts)); err != nil {
 		return err
 	}
-	c := &compositionFontCheck{source: source, budget: budget, pkg: &packageReader{parts: make(map[string]packagePartEntry), memory: true, defaults: make(map[string]string), overrides: make(map[string]string), limits: budget.limits, warning: source.warning}, markup: make(map[string]*compositionFontMarkup), data: make(map[string][]byte), faces: make(map[fontCacheKey]bool)}
+	c := &compositionFontCheck{source: source, budget: budget, pkg: &packageReader{parts: make(map[string]packagePartEntry), memory: true, defaults: make(map[string]string), overrides: make(map[string]string), warning: source.warning}, markup: make(map[string]*compositionFontMarkup), data: make(map[string][]byte), faces: make(map[fontCacheKey]bool)}
 	selected := make(map[string]bool)
 	pending := make(map[compositionFontPage]bool)
 	for index, active := range source.selected {
@@ -975,10 +951,6 @@ func rewriteCompositionMarkup(value packagePart, options compositionMarkupOption
 	if err := budget.step(1); err != nil {
 		return nil, err
 	}
-	maximum := min(budget.limits.MaxPartBytes, budget.limits.MaxPackageBytes, int64(math.MaxInt))
-	if int64(len(value.data)) > maximum {
-		return nil, fmt.Errorf("%w: composition markup input size", ErrLimit)
-	}
 	for _, uri := range []string{value.name, options.destination, options.owner} {
 		if err := budget.scan(int64(len(uri))); err != nil {
 			return nil, err
@@ -1021,7 +993,7 @@ func rewriteCompositionMarkup(value packagePart, options compositionMarkupOption
 		if index != nil && !index.matches(value, options.format) {
 			return nil, fmt.Errorf("%w: composition index source mismatch", ErrInvalid)
 		}
-		if index == nil || budget.limits.MaxXMLNodes < index.limits.MaxXMLNodes || budget.limits.MaxXMLDepth < index.limits.MaxXMLDepth || budget.limits.MaxXMLBindings < index.limits.MaxXMLBindings {
+		if index == nil {
 			index, err = newCompositionIndex(value, options.format, budget)
 			if err != nil {
 				return nil, err
@@ -1074,11 +1046,11 @@ func rewriteCompositionMarkup(value packagePart, options compositionMarkupOption
 			return nil
 		}
 		var root *xmlElement
-		if cached := options.source.cachedXML(value, budget.limits); cached != nil {
+		if cached := options.source.cachedXML(value); cached != nil {
 			root = cached
 			err = visitXMLElementTree(cached, visit)
 		} else {
-			root, err = decodeXMLVisit(value.data, budget.limits, visit)
+			root, err = decodeXMLVisit(value.data, visit)
 		}
 		if err != nil {
 			return nil, err
@@ -1116,9 +1088,6 @@ func rewriteCompositionMarkup(value packagePart, options compositionMarkupOption
 		}
 		if err := budget.scan(int64(len(target))); err != nil {
 			return "", err
-		}
-		if int64(len(target)) > maximum {
-			return "", fmt.Errorf("%w: composition resource mapping size", ErrLimit)
 		}
 		target, err = opcPartName(target)
 		if err != nil {
@@ -1223,9 +1192,6 @@ func rewriteCompositionMarkup(value packagePart, options compositionMarkupOption
 			if err != nil {
 				return "", false, false, err
 			}
-			if int64(len(target)) > maximum {
-				return "", false, false, fmt.Errorf("%w: composition layout reference size", ErrLimit)
-			}
 			if err := budget.scan(int64(len(target))); err != nil {
 				return "", false, false, err
 			}
@@ -1247,12 +1213,12 @@ func rewriteCompositionMarkup(value packagePart, options compositionMarkupOption
 		return target, changed, false, err
 	}
 	if options.navigationOptional == nil {
-		return rewriteExtractMarkup(value.data, budget.limits, budget.context, filter, func(node *xmlElement, attr xml.Attr) (string, bool, error) {
+		return rewriteExtractMarkup(value.data, budget.context, filter, func(node *xmlElement, attr xml.Attr) (string, bool, error) {
 			target, changed, _, err := rewriteAttr(node, attr)
 			return target, changed, err
 		})
 	}
-	return rewriteCompositionMarkupWithStrip(value.data, maximum, budget, filter, rewriteAttr)
+	return rewriteCompositionMarkupWithStrip(value.data, budget, filter, rewriteAttr)
 }
 
 // compositionMarkupAttribute 识别布局结构和资源属性，不把未知属性中的潜在引用当作普通文字
@@ -1286,12 +1252,6 @@ func newCompositionNames(plan *compositionPlan) (*compositionNames, error) {
 		return nil, fmt.Errorf("%w: incomplete composition name plan", ErrInvalid)
 	}
 	b := plan.budget
-	if err := b.step(0); err != nil {
-		return nil, err
-	}
-	if len(plan.pages) > b.limits.MaxPageCount {
-		return nil, fmt.Errorf("%w: composition name page count", ErrLimit)
-	}
 	if err := b.step(len(plan.pages)); err != nil {
 		return nil, err
 	}
@@ -1531,26 +1491,11 @@ func newCompositionNavigation(plan *compositionPlan, names []map[string]string, 
 	return c, nil
 }
 
-// compositionNavigationFragment 在转义合法名称前检查精确字节数，避免URI扩展超过输出预算
-// 入参: name 已校验的固定布局名称, budget 累计预算
-// 返回: string 已转义片段, error 字节预算或取消错误
+// compositionNavigationFragment 转义已校验的固定布局名称并检查取消状态
+// 入参: name 已校验的固定布局名称, budget 组合上下文
+// 返回: string 已转义片段, error 取消错误
 func compositionNavigationFragment(name string, budget *compositionBudget) (string, error) {
 	if err := budget.scan(int64(len(name))); err != nil {
-		return "", err
-	}
-	maximum := min(budget.limits.MaxPartBytes, budget.limits.MaxPackageBytes, int64(math.MaxInt))
-	var size int64
-	for i := range len(name) {
-		count := int64(1)
-		if !opcUnreserved(name[i]) {
-			count = 3
-		}
-		if count > maximum-size {
-			return "", fmt.Errorf("%w: composition navigation fragment size", ErrLimit)
-		}
-		size += count
-	}
-	if err := budget.scan(size); err != nil {
 		return "", err
 	}
 	result := url.PathEscape(name)
@@ -1561,8 +1506,8 @@ func compositionNavigationFragment(name string, budget *compositionBudget) (stri
 }
 
 // rewriteCompositionPrintResources 按原模型路径改写标准票据与能力文档的包内资源URI，保留其余原文与原编码
-// 入参: part 原部件, mapping 原小写规范部件名到目标规范包根URI的映射, budget 共享累计预算
-// 返回: []byte 独立结果，失败为nil, bool 是否修改, error 格式、映射、资源或取消错误
+// 入参: part 原部件, mapping 原小写规范部件名到目标规范包根URI的映射, budget 组合上下文
+// 返回: []byte 独立结果，失败为nil, bool 是否修改, error 格式、映射或取消错误
 func rewriteCompositionPrintResources(part packagePart, mapping map[string]string, budget *compositionBudget) ([]byte, bool, error) {
 	if budget == nil {
 		return nil, false, fmt.Errorf("%w: missing composition budget", ErrInvalid)
@@ -1574,16 +1519,12 @@ func rewriteCompositionPrintResources(part packagePart, mapping map[string]strin
 	if !known {
 		return nil, false, fmt.Errorf("%w: opaque print document media", ErrUnsupported)
 	}
-	maximum := min(budget.limits.MaxMetadataBytes, budget.limits.MaxPartBytes, budget.limits.MaxPackageBytes, int64(math.MaxInt))
-	if int64(len(part.data)) > maximum {
-		return nil, false, fmt.Errorf("%w: print resource rewrite input", ErrLimit)
-	}
 	if err := budget.scan(int64(len(part.data))); err != nil {
 		return nil, false, err
 	}
 	text := make(map[*xmlElement][]compositionPrintText)
 	var version uint32
-	root, err := decodeXMLVisitSpan(part.data, budget.limits, func(token xml.Token, node *xmlElement, start, end int64) error {
+	root, err := decodeXMLVisitSpan(part.data, func(token xml.Token, node *xmlElement, start, end int64) error {
 		if err := budget.step(1); err != nil {
 			return err
 		}
@@ -1607,7 +1548,7 @@ func rewriteCompositionPrintResources(part packagePart, mapping map[string]strin
 	if err != nil {
 		return nil, false, err
 	}
-	options, err := printSettingsOptions(budget.context, &PrintSettingsOptions{Limits: budget.limits})
+	options, err := printSettingsOptions(budget.context, nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1621,11 +1562,6 @@ func rewriteCompositionPrintResources(part packagePart, mapping map[string]strin
 	}
 	targets := make(map[*xmlElement]string)
 	var changes []xmlValueReplacement
-	intermediate := maximum
-	if encoding, _ := xmlInputEncoding(part.data); encoding != "utf-8" {
-		intermediate += min(maximum/2, int64(math.MaxInt)-maximum)
-	}
-	var replacementBytes int64
 	for _, reference := range references {
 		if err := budget.step(1 + len(reference.path)); err != nil {
 			return nil, false, err
@@ -1636,9 +1572,6 @@ func rewriteCompositionPrintResources(part packagePart, mapping map[string]strin
 		target, exists := mapping[strings.ToLower(reference.uri)]
 		if !exists {
 			return nil, false, fmt.Errorf("%w: missing print resource mapping for %s", ErrUnsupported, reference.uri)
-		}
-		if int64(len(target)) > maximum {
-			return nil, false, fmt.Errorf("%w: print resource target length", ErrLimit)
 		}
 		if err := budget.scan(int64(len(target))); err != nil {
 			return nil, false, err
@@ -1672,11 +1605,10 @@ func rewriteCompositionPrintResources(part packagePart, mapping map[string]strin
 		if len(spans) == 0 {
 			return nil, false, fmt.Errorf("%w: print resource text range", ErrUnsupported)
 		}
-		escaped := xmlRewriteBuffer{maximum: intermediate - replacementBytes, context: budget.context}
+		escaped := xmlRewriteBuffer{context: budget.context}
 		if err := xml.EscapeText(&escaped, []byte(target)); err != nil {
 			return nil, false, err
 		}
-		replacementBytes += int64(escaped.Len())
 		for i, span := range spans {
 			if err := budget.step(1); err != nil {
 				return nil, false, err
@@ -1698,7 +1630,7 @@ func rewriteCompositionPrintResources(part packagePart, mapping map[string]strin
 		}
 		return output, false, nil
 	}
-	return compositionPrintReplace(part.data, changes, maximum, intermediate, budget)
+	return compositionPrintReplace(part.data, changes, budget)
 }
 
 // compositionPrintValueNode 判断XML节点是否为标准v1显式Value或v2可承载内联文本值的属性与参数节点
@@ -1824,9 +1756,9 @@ func compositionPrintRepresentable(node *xmlElement, version uint32, capabilitie
 }
 
 // compositionPrintReplace 按互不重叠的字符范围替换数据并恢复原编码
-// 入参: original 原数据, changes UTF-8范围及替换值, maximum 原编码上限, intermediate UTF-8上限, budget 共享预算
-// 返回: []byte 独立结果，失败为nil, bool 是否修改, error 范围、编码、资源或取消错误
-func compositionPrintReplace(original []byte, changes []xmlValueReplacement, maximum, intermediate int64, budget *compositionBudget) ([]byte, bool, error) {
+// 入参: original 原数据, changes UTF-8范围及替换值, budget 组合上下文
+// 返回: []byte 独立结果，失败为nil, bool 是否修改, error 范围、编码或取消错误
+func compositionPrintReplace(original []byte, changes []xmlValueReplacement, budget *compositionBudget) ([]byte, bool, error) {
 	if err := budget.scan(int64(len(original))); err != nil {
 		return nil, false, err
 	}
@@ -1834,7 +1766,7 @@ func compositionPrintReplace(original []byte, changes []xmlValueReplacement, max
 	if err != nil {
 		return nil, false, err
 	}
-	output, err := applyCompositionXMLSpans(original, input, changes, maximum, intermediate, true, budget)
+	output, err := applyCompositionXMLSpans(original, input, changes, true, budget)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1842,15 +1774,11 @@ func compositionPrintReplace(original []byte, changes []xmlValueReplacement, max
 }
 
 // compositionResourceAttribute 将资源引用绑定到输出位置，格式转换时统一采用部件相对路径
-// 入参: source 原定义部件, destination 输出定义部件, node 所属元素, attribute 原属性, aliases 资源映射，转换时nil表示原身份, budget 累计预算, convert 是否转换引用形式
-// 返回: string 输出属性值, bool 是否改变, error 引用、映射、预算或取消错误
+// 入参: source 原定义部件, destination 输出定义部件, node 所属元素, attribute 原属性, aliases 资源映射，转换时nil表示原身份, budget 组合上下文, convert 是否转换引用形式
+// 返回: string 输出属性值, bool 是否改变, error 引用、映射或取消错误
 func compositionResourceAttribute(source, destination string, node *xmlElement, attribute xml.Attr, aliases map[string]string, budget *compositionBudget, convert bool) (string, bool, error) {
 	if err := budget.step(1); err != nil {
 		return "", false, err
-	}
-	maximum := min(budget.limits.MaxPartBytes, budget.limits.MaxPackageBytes, int64(math.MaxInt))
-	if int64(len(attribute.Value)) > maximum {
-		return "", false, fmt.Errorf("%w: composition resource attribute size", ErrLimit)
 	}
 	for _, value := range []string{source, destination, attribute.Value} {
 		if err := budget.scan(int64(len(value))); err != nil {
@@ -1906,9 +1834,6 @@ func compositionResourceAttribute(source, destination string, node *xmlElement, 
 		if target == reference.uri {
 			continue
 		}
-		if int64(len(target)) > maximum-replacements {
-			return "", false, fmt.Errorf("%w: composition resource replacement size", ErrLimit)
-		}
 		if err := budget.scan(int64(len(target))); err != nil {
 			return "", false, err
 		}
@@ -1916,11 +1841,7 @@ func compositionResourceAttribute(source, destination string, node *xmlElement, 
 		replacements += int64(len(target))
 		targets[i], changed = target, true
 	}
-	size := int64(len(attribute.Value)) - removed
-	if replacements > maximum-size {
-		return "", false, fmt.Errorf("%w: composition resource replacement size", ErrLimit)
-	}
-	size += replacements
+	size := int64(len(attribute.Value)) - removed + replacements
 	if err := budget.step(0); err != nil {
 		return "", false, err
 	}
@@ -1928,7 +1849,9 @@ func compositionResourceAttribute(source, destination string, node *xmlElement, 
 		return attribute.Value, false, nil
 	}
 	var output strings.Builder
-	output.Grow(int(size))
+	if size > 0 && size <= int64(math.MaxInt) {
+		output.Grow(int(size))
+	}
 	position := 0
 	for i, target := range targets {
 		if target == "" {
@@ -2238,10 +2161,10 @@ func collectCompositionMCEIdentifiers(node *xmlElement, cfg compositionMCEIdenti
 	return nil
 }
 
-// applyCompositionXMLSpans 将互不重叠的UTF-8区间替换应用到原始XML并恢复原编码，同时执行容量与扫描预算校验
-// 入参: original 原始编码XML, input 已解码UTF-8字节, changes 替换区间列表, maximum 原编码上限, intermediate UTF-8中间上限, sortChanges 是否按起点排序, budget 共享预算
-// 返回: []byte 恢复原编码后的独立结果, error 范围重叠、容量、编码、预算或取消错误
-func applyCompositionXMLSpans(original, input []byte, changes []xmlValueReplacement, maximum, intermediate int64, sortChanges bool, budget *compositionBudget) ([]byte, error) {
+// applyCompositionXMLSpans 将互不重叠的UTF-8区间替换应用到原始XML并恢复原编码
+// 入参: original 原始编码XML, input 已解码UTF-8字节, changes 替换区间列表, sortChanges 是否按起点排序, budget 组合上下文
+// 返回: []byte 恢复原编码后的独立结果, error 范围重叠、编码或取消错误
+func applyCompositionXMLSpans(original, input []byte, changes []xmlValueReplacement, sortChanges bool, budget *compositionBudget) ([]byte, error) {
 	if sortChanges {
 		slices.SortFunc(changes, func(a, b xmlValueReplacement) int {
 			if order := cmp.Compare(a.start, b.start); order != 0 {
@@ -2262,8 +2185,8 @@ func applyCompositionXMLSpans(original, input []byte, changes []xmlValueReplacem
 		outputSize += int64(len(change.data)) - int64(change.end-change.start)
 		position = change.end
 	}
-	if outputSize < 0 || outputSize > intermediate {
-		return nil, fmt.Errorf("%w: composition XML rewrite output bytes", ErrLimit)
+	if outputSize < 0 || outputSize > int64(math.MaxInt) {
+		return nil, fmt.Errorf("%w: composition XML rewrite output bytes", ErrInvalid)
 	}
 	if err := budget.scan(outputSize); err != nil {
 		return nil, err
@@ -2279,7 +2202,7 @@ func applyCompositionXMLSpans(original, input []byte, changes []xmlValueReplacem
 		position = change.end
 	}
 	output = append(output, input[position:]...)
-	output, err := restoreXMLEncoding(original, output, maximum, budget.context)
+	output, err := restoreXMLEncoding(original, output, budget.context)
 	if err != nil {
 		return nil, err
 	}
@@ -2290,20 +2213,15 @@ func applyCompositionXMLSpans(original, input []byte, changes []xmlValueReplacem
 }
 
 // rewriteCompositionMarkupWithStrip 按词元作用域定点改写或完整剥离属性，保持原编码与未修改词法
-// 入参: original 原XML字节, maximum 原编码上限, budget 共享预算, filter 词元跳过回调, rewrite 返回新值、是否修改与是否剥离的回调
-// 返回: []byte 原编码结果, error XML、容量、预算或取消错误
-func rewriteCompositionMarkupWithStrip(original []byte, maximum int64, budget *compositionBudget, filter func(xml.Token, *xmlElement) (bool, error), rewrite func(*xmlElement, xml.Attr) (string, bool, bool, error)) ([]byte, error) {
+// 入参: original 原XML字节, budget 组合上下文, filter 词元跳过回调, rewrite 返回新值、是否修改与是否剥离的回调
+// 返回: []byte 原编码结果, error XML或取消错误
+func rewriteCompositionMarkupWithStrip(original []byte, budget *compositionBudget, filter func(xml.Token, *xmlElement) (bool, error), rewrite func(*xmlElement, xml.Attr) (string, bool, bool, error)) ([]byte, error) {
 	input, encoding, err := xmlDecodedUTF8(original)
 	if err != nil {
 		return nil, err
 	}
-	intermediate := maximum
-	if encoding != "utf-8" {
-		intermediate += min(maximum/2, int64(math.MaxInt)-maximum)
-	}
 	var changes []xmlValueReplacement
-	var replacementBytes int64
-	_, err = parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(input), data: input}, encoding, budget.limits, func(token xml.Token, node *xmlElement, start, end int64) error {
+	_, err = parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(input), data: input}, encoding, func(token xml.Token, node *xmlElement, start, end int64) error {
 		if err := checkContext(budget.context); err != nil {
 			return err
 		}
@@ -2342,18 +2260,14 @@ func rewriteCompositionMarkupWithStrip(original []byte, maximum int64, budget *c
 			if value == attribute.Value {
 				continue
 			}
-			if int64(len(value)) > intermediate-replacementBytes {
-				return fmt.Errorf("%w: XML attribute replacement byte budget", ErrLimit)
-			}
 			if !xmlTextValid(value) {
 				return fmt.Errorf("%w: XML attribute replacement text", ErrInvalid)
 			}
-			escaped := xmlRewriteBuffer{maximum: intermediate - replacementBytes, context: budget.context}
+			escaped := xmlRewriteBuffer{context: budget.context}
 			if err := xml.EscapeText(&escaped, []byte(value)); err != nil {
 				return err
 			}
 			span := values[index]
-			replacementBytes += int64(escaped.Len())
 			changes = append(changes, xmlValueReplacement{start: int(start) + span.start, end: int(start) + span.end, data: escaped.Bytes()})
 		}
 		return nil
@@ -2364,7 +2278,7 @@ func rewriteCompositionMarkupWithStrip(original []byte, maximum int64, budget *c
 	if len(changes) == 0 {
 		return bytes.Clone(original), checkContext(budget.context)
 	}
-	output, err := applyCompositionXMLSpans(original, input, changes, maximum, intermediate, true, budget)
+	output, err := applyCompositionXMLSpans(original, input, changes, true, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -2459,13 +2373,13 @@ func transformCompositionBox(box Rect, geom compositionPageGeometry, bleed bool)
 }
 
 // readCompositionPageDimensions 从只读缓存或原始XML读取FixedPage的Width与Height属性
-// 入参: part 原FixedPage部件, source 所属源快照, format 文档方言, limits 资源上限, ctx 取消Context
+// 入参: part 原FixedPage部件, source 所属源快照, format 文档方言, ctx 取消Context
 // 返回: float64 原宽度, float64 原高度, error 解析或属性错误
-func readCompositionPageDimensions(part packagePart, source *compositionSource, format Format, limits Limits, ctx context.Context) (float64, float64, error) {
-	root := source.cachedXML(part, limits)
+func readCompositionPageDimensions(part packagePart, source *compositionSource, format Format, ctx context.Context) (float64, float64, error) {
+	root := source.cachedXML(part)
 	if root == nil {
 		var err error
-		root, err = decodeXMLVisit(part.data, limits, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
+		root, err = decodeXMLVisit(part.data, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
 		if err != nil {
 			return 0, 0, err
 		}
@@ -2494,16 +2408,12 @@ func readCompositionPageDimensions(part packagePart, source *compositionSource, 
 }
 
 // transformCompositionPageMarkup 对FixedPage执行单页裁剪、旋转与缩放变换，更新页面属性并外包带Clip和RenderTransform的Canvas，保留FixedPage.Resources与原编码
-// 入参: original 原FixedPage字节, format 文档方言, transform 单页几何配置, maximum 原编码上限, budget 共享预算
-// 返回: []byte 变换后的原编码FixedPage, error 几何、XML、容量或取消错误
-func transformCompositionPageMarkup(original []byte, format Format, transform compositionPageTransform, maximum int64, budget *compositionBudget) ([]byte, error) {
+// 入参: original 原FixedPage字节, format 文档方言, transform 单页几何配置, budget 组合上下文
+// 返回: []byte 变换后的原编码FixedPage, error 几何、XML或取消错误
+func transformCompositionPageMarkup(original []byte, format Format, transform compositionPageTransform, budget *compositionBudget) ([]byte, error) {
 	input, encoding, err := xmlDecodedUTF8(original)
 	if err != nil {
 		return nil, err
-	}
-	intermediate := maximum
-	if encoding != "utf-8" {
-		intermediate += min(maximum/2, int64(math.MaxInt)-maximum)
 	}
 	namespace := formatNamespace(format)
 	type pageSpan struct {
@@ -2525,7 +2435,7 @@ func transformCompositionPageMarkup(original []byte, format Format, transform co
 	wrapSawRes := false
 	wrapSawOther := false
 	tracker := newResourceMarkupIgnoreTracker(format, format == FormatOpenXPS, budget.context).withRelaxStructure(true)
-	_, err = parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(input), data: input}, encoding, budget.limits, func(token xml.Token, node *xmlElement, start, end int64) error {
+	_, err = parseXMLTokens(&xmlTokenInput{reader: bytes.NewReader(input), data: input}, encoding, func(token xml.Token, node *xmlElement, start, end int64) error {
 		if err := budget.step(1); err != nil {
 			return err
 		}
@@ -2685,7 +2595,7 @@ func transformCompositionPageMarkup(original []byte, format Format, transform co
 	if len(changes) == 0 {
 		return bytes.Clone(original), nil
 	}
-	output, err := applyCompositionXMLSpans(original, input, changes, maximum, intermediate, true, budget)
+	output, err := applyCompositionXMLSpans(original, input, changes, true, budget)
 	if err != nil {
 		return nil, err
 	}
@@ -2893,9 +2803,6 @@ func (x *compositionExecution) put(original packagePart, target string, data []b
 		}
 		return nil
 	}
-	if int64(len(data)) > p.limits.MaxPartBytes || int64(len(data)) > p.limits.MaxPackageBytes-p.total || len(p.names) >= p.limits.MaxPartCount-1 && !p.names[key] {
-		return fmt.Errorf("%w: composition output capacity", ErrLimit)
-	}
 	value := original
 	value.name, value.data = target, data
 	if !bytes.Equal(original.data, data) {
@@ -3009,8 +2916,7 @@ func (x *compositionExecution) part(item compositionExecutionPart) error {
 					return err
 				}
 				if key.page >= 0 && x.pageTransformed[key.page] && strings.EqualFold(value.media, fixedContentType("fixedpage")) {
-					maximum := min(x.plan.budget.limits.MaxPartBytes, x.plan.budget.limits.MaxPackageBytes, int64(math.MaxInt))
-					data, err = transformCompositionPageMarkup(data, source.format, x.plan.transforms[key.page], maximum, x.plan.budget)
+					data, err = transformCompositionPageMarkup(data, source.format, x.plan.transforms[key.page], x.plan.budget)
 					if err != nil {
 						return err
 					}
@@ -3469,10 +3375,10 @@ func (x *compositionExecution) prepareMarkup(item compositionExecutionPart, valu
 		}
 		return nil
 	}
-	if cached := source.cachedXML(value, b.limits); cached != nil {
+	if cached := source.cachedXML(value); cached != nil {
 		return visitXMLElementTree(cached, visit)
 	}
-	_, err := decodeXMLVisit(value.data, b.limits, visit)
+	_, err := decodeXMLVisit(value.data, visit)
 	return err
 }
 
@@ -4113,7 +4019,7 @@ func (x *compositionExecution) mergeScopeTickets(scope string, tickets []string,
 			}
 		}
 	}
-	options := &PrintSettingsOptions{Limits: x.plan.budget.limits, Scope: level}
+	options := &PrintSettingsOptions{Scope: level}
 	var merged *PrintSettings
 	seen := make(map[string]bool, len(tickets))
 	var replaced []string
@@ -4136,7 +4042,7 @@ func (x *compositionExecution) mergeScopeTickets(scope string, tickets []string,
 		replaced = append(replaced, key)
 		parsed, err := ParsePrintSettings(x.plan.budget.context, part.data, options)
 		if err != nil {
-			if errors.Is(err, ErrLimit) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
 			return nil, fmt.Errorf("%w: conflicting composition print-ticket scopes", ErrUnsupported)
@@ -4154,7 +4060,7 @@ func (x *compositionExecution) mergeScopeTickets(scope string, tickets []string,
 		}
 		merged, err = MergePrintSettings(x.plan.budget.context, merged, parsed, options)
 		if err != nil {
-			if errors.Is(err, ErrLimit) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return nil, err
 			}
 			return nil, fmt.Errorf("%w: conflicting composition print-ticket scopes", ErrUnsupported)
@@ -4198,7 +4104,7 @@ func (x *compositionExecution) mergeScopeTickets(scope string, tickets []string,
 		nextID := createdRelationshipIDs(relations)
 		relations = append(relations, Relationship{ID: nextID(), Type: kind, Target: partName, TargetMode: TargetModeInternal})
 	}
-	relData, err := createdRelationshipMarkup(relations, x.plan.budget.limits, x.plan.budget.context)
+	relData, err := createdRelationshipMarkup(relations, x.plan.budget.context)
 	if err != nil {
 		return nil, err
 	}
@@ -4348,7 +4254,7 @@ func (x *compositionExecution) relationshipTargets(origin compositionOrigin, own
 		return false, err
 	}
 	changed := false
-	_, err := decodeXMLVisit(value.data, b.limits, func(token xml.Token, node *xmlElement) error {
+	_, err := decodeXMLVisit(value.data, func(token xml.Token, node *xmlElement) error {
 		if err := b.step(1); err != nil {
 			return err
 		}
@@ -4466,7 +4372,7 @@ func (x *compositionExecution) projectStories() error {
 			if err := x.plan.budget.scan(int64(len(original.data))); err != nil {
 				return err
 			}
-			if _, err := decodeXMLVisit(original.data, x.plan.budget.limits, func(token xml.Token, node *xmlElement) error {
+			if _, err := decodeXMLVisit(original.data, func(token xml.Token, node *xmlElement) error {
 				if err := x.plan.budget.step(1); err != nil {
 					return err
 				}
@@ -4509,7 +4415,7 @@ func (x *compositionExecution) projectStories() error {
 		if x.stories.keepFragments[index] {
 			data = x.plan.sources[key.source].parts[key.part].data
 		} else {
-			data, err = createdStoryFragments(value, x.plan.format, x.plan.budget.limits, x.plan.budget.context)
+			data, err = createdStoryFragments(value, x.plan.format, x.plan.budget.context)
 			if err != nil {
 				return err
 			}
@@ -4558,7 +4464,7 @@ func (x *compositionExecution) finishStories() error {
 			original := x.plan.sources[key.source].parts[key.part]
 			relaxStructure := x.plan.warning != nil || x.plan.sources[key.source].warning != nil
 			rewriteTracker := newResourceMarkupScopeTracker(x.plan.format, x.plan.format == FormatOpenXPS, x.plan.budget.context).withRelaxStructure(relaxStructure)
-			data, err = rewriteExtractMarkup(original.data, x.plan.budget.limits, x.plan.budget.context, func(token xml.Token, node *xmlElement) (bool, error) {
+			data, err = rewriteExtractMarkup(original.data, x.plan.budget.context, func(token xml.Token, node *xmlElement) (bool, error) {
 				skip, _, err := rewriteTracker.visit(token, node)
 				return skip, err
 			}, func(node *xmlElement, attr xml.Attr) (string, bool, error) {
@@ -4571,7 +4477,7 @@ func (x *compositionExecution) finishStories() error {
 				return err
 			}
 		} else {
-			data, err = createdDocumentStructure(value, x.plan.format, x.plan.budget.limits, x.plan.budget.context)
+			data, err = createdDocumentStructure(value, x.plan.format, x.plan.budget.context)
 			if err != nil {
 				return err
 			}
@@ -4601,9 +4507,6 @@ func (c *compositionFontCheck) part(name, media string) (packagePart, error) {
 	}
 	if media != "" && !strings.EqualFold(part.media, media) {
 		return packagePart{}, &PartError{Part: name, Err: fmt.Errorf("%w: composition font dependency type", ErrInvalid)}
-	}
-	if int64(len(part.data)) > c.budget.limits.MaxPartBytes {
-		return packagePart{}, fmt.Errorf("%w: composition font part bytes", ErrLimit)
 	}
 	return part, nil
 }
@@ -4636,9 +4539,6 @@ func (c *compositionFontCheck) parse(part packagePart, whole bool) (*composition
 		if retain {
 			indexRoot = index.raw
 		}
-	}
-	if int64(len(part.data)) > c.budget.limits.MaxPartBytes {
-		return nil, fmt.Errorf("%w: composition font markup bytes", ErrLimit)
 	}
 	if index == nil {
 		if err := c.budget.scan(int64(len(part.data))); err != nil {
@@ -4739,11 +4639,11 @@ func (c *compositionFontCheck) parse(part packagePart, whole bool) (*composition
 	if index != nil {
 		err = index.visit(indexRoot, visit)
 		root = index.active
-	} else if cached := c.source.cachedXML(part, c.budget.limits); cached != nil {
+	} else if cached := c.source.cachedXML(part); cached != nil {
 		root = cached
 		err = visitXMLElementTree(cached, visit)
 	} else {
-		root, err = decodeXMLVisit(part.data, c.budget.limits, visit)
+		root, err = decodeXMLVisit(part.data, visit)
 	}
 	if err != nil {
 		return nil, &PartError{Part: part.name, Err: err}
@@ -4811,9 +4711,6 @@ func (c *compositionFontCheck) font(glyphs Glyphs) error {
 	if c.faces[key] {
 		return c.budget.step(0)
 	}
-	if len(c.faces) >= c.budget.limits.MaxPartCount {
-		return fmt.Errorf("%w: composition font face count", ErrLimit)
-	}
 	part, err := c.part(glyphs.FontPart, "")
 	if err != nil {
 		return err
@@ -4829,7 +4726,7 @@ func (c *compositionFontCheck) font(glyphs Glyphs) error {
 			return err
 		}
 		createdPut(c.pkg, part.name, part.media, part.data)
-		face, err = c.pkg.readFontFaceLimitContext(c.budget.context, part.name, key.index, c.budget.limits.MaxPartBytes)
+		face, err = c.pkg.readFontFaceContext(c.budget.context, part.name, key.index)
 		if err == nil {
 			c.data[key.part] = face.data
 		}
@@ -5077,13 +4974,10 @@ func (n *compositionNames) document(format Format, document int, order []int, pa
 						return err
 					}
 					if counter == math.MaxInt {
-						return fmt.Errorf("%w: composition name counter", ErrLimit)
+						return fmt.Errorf("%w: composition name counter", ErrInvalid)
 					}
 					counter++
 					suffix := "_" + strconv.Itoa(counter)
-					if int64(len(prefix)) > n.budget.limits.MaxPartBytes-int64(len(suffix)) {
-						return fmt.Errorf("%w: composition name length", ErrLimit)
-					}
 					if err := n.budget.scan(int64(len(prefix)) + int64(len(suffix))); err != nil {
 						return err
 					}
@@ -5123,9 +5017,6 @@ func (c *compositionNameCollector) root(part packagePart, local string) (*xmlEle
 		}
 		return index.active, nil
 	}
-	if int64(len(part.data)) > c.budget.limits.MaxPartBytes {
-		return nil, fmt.Errorf("%w: composition name XML size", ErrLimit)
-	}
 	if err := c.budget.scan(int64(len(part.data))); err != nil {
 		return nil, err
 	}
@@ -5149,11 +5040,11 @@ func (c *compositionNameCollector) root(part packagePart, local string) (*xmlEle
 	}
 	var root *xmlElement
 	var err error
-	if cached := c.source.cachedXML(part, c.budget.limits); cached != nil {
+	if cached := c.source.cachedXML(part); cached != nil {
 		root = cached
 		err = visitXMLElementTree(cached, visit)
 	} else {
-		root, err = decodeXMLVisit(part.data, c.budget.limits, visit)
+		root, err = decodeXMLVisit(part.data, visit)
 	}
 	if err != nil {
 		return nil, err
@@ -5379,33 +5270,16 @@ func (c *compositionNavigation) rewrite(source int, original, destination, value
 		}
 		fragment = uri.EscapedFragment()
 	}
-	maximum := min(b.limits.MaxPartBytes, b.limits.MaxPackageBytes, int64(math.MaxInt))
-	size := int64(len(target))
-	if fragment != "" {
-		if int64(len(fragment))+1 > maximum-size {
-			return "", false, fmt.Errorf("%w: composition navigation URI size", ErrLimit)
-		}
-		size += int64(len(fragment)) + 1
-	}
-	if size > maximum {
-		return "", false, fmt.Errorf("%w: composition navigation URI size", ErrLimit)
-	}
 	for _, part := range []string{destination, target} {
 		key := strings.ToLower(part)
 		if _, exists := c.output.source.parts[key]; !exists {
 			if err := b.step(1); err != nil {
 				return "", false, err
 			}
-			if len(c.output.source.parts) >= b.limits.MaxPartCount {
-				return "", false, fmt.Errorf("%w: composition navigation part count", ErrLimit)
-			}
 			c.output.source.parts[key] = packagePart{name: part}
 		}
 	}
 	actual, err := c.output.resolve(destination, value)
-	if err != nil && errors.Is(err, ErrLimit) {
-		return "", false, err
-	}
 	if late := b.step(0); late != nil {
 		return "", false, late
 	}
@@ -5439,7 +5313,7 @@ func (s *compositionCapture) printResources(part packagePart) error {
 		if err := s.budget.scan(int64(len(part.data))); err != nil {
 			return err
 		}
-		options := &PrintSettingsOptions{Limits: s.budget.limits}
+		options := &PrintSettingsOptions{}
 		var model *PrintSettings
 		var err error
 		if capabilities {
@@ -5563,18 +5437,15 @@ func (s *compositionCapture) auxiliaryResource(part, required string) error {
 	return s.add(part, "")
 }
 
-// cachedXML 按不可变切片底层地址与上限兼容性查询部件的已解码只读XML树，绝不修改源快照
-// 入参: part 目标原始部件, limits 当前调用方资源上限
-// 返回: *xmlElement 只读XML根，未命中或上限更严格时返回nil
-func (s *compositionSource) cachedXML(part packagePart, limits Limits) *xmlElement {
+// cachedXML 按不可变切片底层地址查询部件的已解码只读XML树，绝不修改源快照
+// 入参: part 目标原始部件
+// 返回: *xmlElement 只读XML根，未命中返回nil
+func (s *compositionSource) cachedXML(part packagePart) *xmlElement {
 	if s == nil || len(s.parsedXML) == 0 || len(part.data) == 0 {
 		return nil
 	}
 	entry := s.parsedXML[strings.ToLower(part.name)]
 	if entry == nil || entry.raw == nil || len(entry.data) != len(part.data) || &entry.data[0] != &part.data[0] {
-		return nil
-	}
-	if limits.MaxXMLNodes < entry.limits.MaxXMLNodes || limits.MaxXMLDepth < entry.limits.MaxXMLDepth || limits.MaxXMLBindings < entry.limits.MaxXMLBindings {
 		return nil
 	}
 	return entry.raw

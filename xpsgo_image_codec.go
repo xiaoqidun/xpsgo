@@ -64,7 +64,6 @@ type jxrImage struct {
 	direct        image.Image
 	info          jxrgo.Info
 	components    [iccMaxChannels + 1]jxrgo.Component
-	limits        jxrgo.Limits
 	channels      int
 	alpha         bool
 	premultiplied bool
@@ -131,40 +130,15 @@ func withJXRDecodeWorkers(ctx context.Context, workers int) context.Context {
 	return context.WithValue(ctx, jxrDecodeWorkersKey{}, workers)
 }
 
-// jxrDecodeWorkers 根据Context并发上限、像素规模与内存预算计算JPEG XR有效解码工作数
-// 入参: ctx 解码Context, maxPixels 剩余像素预算, memoryLimit 可用解码内存上限
-// 返回: int 合法的解码并发工作数
-func jxrDecodeWorkers(ctx context.Context, maxPixels, memoryLimit uint64) int {
+// jxrDecodeWorkers 根据Context返回JPEG XR解码并发工作数，零值由jxrgo自动选择
+// 入参: ctx 解码Context
+// 返回: int 解码并发工作数
+func jxrDecodeWorkers(ctx context.Context) int {
 	requested, _ := ctx.Value(jxrDecodeWorkersKey{}).(int)
-	if requested == 1 || maxPixels < 16384 || memoryLimit < 4<<20 {
-		return 1
+	if requested > 0 {
+		return requested
 	}
-	tasks := int(min(maxPixels/4096, 64))
-	return budgetXPSWorkers(resolveXPSWorkers(requested, tasks), memoryLimit, 2<<20)
-}
-
-// jxrDecodeMemoryLimit 依据字节与像素预算推导JPEG XR解码工作内存上限，执行饱和防溢出保护
-// 入参: inputBytes 输入文件字节数, maxPixels 剩余RGBA64等价容量, maxBytes 调用方声明的图像字节上限
-// 返回: uint64 受地址空间保护的工作内存上限
-func jxrDecodeMemoryLimit(inputBytes, maxPixels, maxBytes uint64) uint64 {
-	const maxAddressable = uint64(^uint(0) >> 1)
-	limit := uint64(rasterMaxWork)
-	if maxBytes > limit {
-		limit = min(maxBytes, maxAddressable)
-	}
-	if inputBytes > limit {
-		limit = min(inputBytes, maxAddressable)
-	}
-	var pixelBytes uint64
-	if maxPixels > maxAddressable/16 {
-		pixelBytes = maxAddressable
-	} else {
-		pixelBytes = maxPixels * 16
-	}
-	if pixelBytes > limit {
-		limit = pixelBytes
-	}
-	return limit
+	return 0
 }
 
 // selectJXRPrimaryImage 在JPEG XR多图容器中跳过Preview目录并选出首个主图索引及信息
@@ -301,10 +275,10 @@ func jxrIntentFromRender(intent RenderingIntent) jxrgo.RenderingIntent {
 }
 
 // jxrDecodeOptions 构造JXRGo解码参数，并在配置警告回调时将JPEG XR恢复诊断附带部件名与字节偏移转发
-// 入参: workers 并发Goroutine上限, limits JXRGo资源上限, part 所属图像部件URI, warning 非标准恢复警告回调
+// 入参: workers 并发Goroutine上限, part 所属图像部件URI, warning 非标准恢复警告回调
 // 返回: *jxrgo.DecodeOptions JXRGo解码选项
-func jxrDecodeOptions(workers int, limits jxrgo.Limits, part string, warning func(Diagnostic)) *jxrgo.DecodeOptions {
-	opts := &jxrgo.DecodeOptions{Workers: workers, Limits: limits}
+func jxrDecodeOptions(workers int, part string, warning func(Diagnostic)) *jxrgo.DecodeOptions {
+	opts := &jxrgo.DecodeOptions{Workers: workers}
 	if warning != nil {
 		opts.Warning = func(diag jxrgo.Diagnostic) {
 			message := diag.Message
@@ -358,37 +332,29 @@ func jxrCanDirect8(info jxrgo.Info, imageIndex int) bool {
 }
 
 // decodeJXRImageWithWarning 按警告回调使用JXRGo重建主图，对八位无符号灰度/RGB/非预乘RGBA直出紧凑标准图像，其余保留原生栅格与ICC/CICP元数据
-// 入参: ctx 已规范化取消Context, data JPEG XR文件, maxPixels 剩余RGBA64等价容量, maxBytes 调用方图像字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
-// 返回: *rasterImage 独立原生图像, error 数据、能力、资源或取消错误
-func decodeJXRImageWithWarning(ctx context.Context, data []byte, maxPixels, maxBytes uint64, part string, warning func(Diagnostic)) (*rasterImage, error) {
-	return decodeJXRImageCore(ctx, data, maxPixels, maxBytes, part, warning, true)
+// 入参: ctx 已规范化取消Context, data JPEG XR文件, part 所属图像部件URI, warning 非标准恢复警告回调
+// 返回: *rasterImage 独立原生图像, error 数据、能力或取消错误
+func decodeJXRImageWithWarning(ctx context.Context, data []byte, part string, warning func(Diagnostic)) (*rasterImage, error) {
+	return decodeJXRImageCore(ctx, data, part, warning, true)
 }
 
 // decodeJXRRasterWithWarning 强制重建原生*jxrgo.Raster供无损重编码使用，完整保留原始多通道与编码提示元数据
-// 入参: ctx 已规范化取消Context, data JPEG XR文件, maxPixels 剩余RGBA64等价容量, maxBytes 调用方图像字节上限, part 所属图像部件URI, warning 非标准恢复警告回调
-// 返回: *rasterImage 携带原生jxrgo.Raster的图像, error 数据、能力、资源或取消错误
-func decodeJXRRasterWithWarning(ctx context.Context, data []byte, maxPixels, maxBytes uint64, part string, warning func(Diagnostic)) (*rasterImage, error) {
-	return decodeJXRImageCore(ctx, data, maxPixels, maxBytes, part, warning, false)
+// 入参: ctx 已规范化取消Context, data JPEG XR文件, part 所属图像部件URI, warning 非标准恢复警告回调
+// 返回: *rasterImage 携带原生jxrgo.Raster的图像, error 数据、能力或取消错误
+func decodeJXRRasterWithWarning(ctx context.Context, data []byte, part string, warning func(Diagnostic)) (*rasterImage, error) {
+	return decodeJXRImageCore(ctx, data, part, warning, false)
 }
 
-// decodeJXRImageCore 统一执行JPEG XR容器校验、预算检查、八位直出优化及原生栅格回退解码
-// 入参: ctx 已规范化取消Context, data JPEG XR文件, maxPixels 剩余RGBA64等价容量, maxBytes 调用方图像字节上限, part 所属图像部件URI, warning 非标准恢复警告回调, allowDirect8 是否启用八位直出路径
-// 返回: *rasterImage 独立解码图像, error 数据、能力、资源或取消错误
-func decodeJXRImageCore(ctx context.Context, data []byte, maxPixels, maxBytes uint64, part string, warning func(Diagnostic), allowDirect8 bool) (*rasterImage, error) {
+// decodeJXRImageCore 统一执行JPEG XR容器校验、八位直出优化及原生栅格回退解码
+// 入参: ctx 已规范化取消Context, data JPEG XR文件, part 所属图像部件URI, warning 非标准恢复警告回调, allowDirect8 是否启用八位直出路径
+// 返回: *rasterImage 独立解码图像, error 数据、能力或取消错误
+func decodeJXRImageCore(ctx context.Context, data []byte, part string, warning func(Diagnostic), allowDirect8 bool) (*rasterImage, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	if maxPixels == 0 {
-		return nil, fmt.Errorf("%w: JPEG XR document pixel capacity", ErrLimit)
-	}
-	if maxBytes > 0 && uint64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("%w: JPEG XR input byte budget", ErrLimit)
-	}
-	memoryLimit := jxrDecodeMemoryLimit(uint64(len(data)), maxPixels, maxBytes)
-	workers := jxrDecodeWorkers(ctx, maxPixels, memoryLimit)
-	limits := jxrgo.Limits{MaxInputBytes: uint64(max(1, len(data))), MaxPixels: maxPixels, MaxMemoryBytes: memoryLimit}
+	workers := jxrDecodeWorkers(ctx)
 	collect, flush := newWarningBuffer(warning)
-	decoder, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(workers, limits, part, collect))
+	decoder, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(workers, part, collect))
 	if err != nil {
 		return nil, jxrImageError(err)
 	}
@@ -430,9 +396,8 @@ func decodeJXRImageCore(ctx context.Context, data []byte, maxPixels, maxBytes ui
 		storage += width
 	}
 	units := uint64((storage + 7) / 8)
-	count := uint64(info.Bounds.Dx()) * uint64(info.Bounds.Dy())
-	if info.Bounds.Min != (image.Point{}) || info.Bounds.Empty() || info.Bounds.Dx() > rasterMaxDimension || info.Bounds.Dy() > rasterMaxDimension || count > maxPixels/units {
-		return nil, fmt.Errorf("%w: JPEG XR document pixel capacity", ErrLimit)
+	if info.Bounds.Min != (image.Point{}) || info.Bounds.Empty() {
+		return nil, fmt.Errorf("%w: JPEG XR document bounds", ErrInvalid)
 	}
 	if allowDirect8 && jxrCanDirect8(info, imageIndex) {
 		directImg, derr := decoder.DecodeDisplay(ctx)
@@ -449,7 +414,6 @@ func decodeJXRImageCore(ctx context.Context, data []byte, maxPixels, maxBytes ui
 				bounds:   info.Bounds,
 				direct:   directImg,
 				info:     info,
-				limits:   limits,
 				channels: info.Channels,
 				alpha:    info.Alpha,
 				units:    units,
@@ -467,7 +431,7 @@ func decodeJXRImageCore(ctx context.Context, data []byte, maxPixels, maxBytes ui
 				orientation: jxrEXIFOrientation(info.Orientation),
 			}, nil
 		}
-		return decodeJXRImageCore(ctx, data, maxPixels, maxBytes, part, warning, false)
+		return decodeJXRImageCore(ctx, data, part, warning, false)
 	}
 	var raster *jxrgo.Raster
 	if imageIndex == 0 {
@@ -484,7 +448,6 @@ func decodeJXRImageCore(ctx context.Context, data []byte, maxPixels, maxBytes ui
 		bounds:        info.Bounds,
 		raster:        raster,
 		info:          info,
-		limits:        limits,
 		channels:      info.Channels,
 		alpha:         info.Alpha,
 		premultiplied: premultiplied,
@@ -694,7 +657,7 @@ func jxrImageError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) || errors.Is(err, ErrNotFound) {
+	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrClosed) || errors.Is(err, ErrNotFound) {
 		return err
 	}
 	var category error
@@ -703,8 +666,6 @@ func jxrImageError(err error) error {
 		category = ErrInvalid
 	case errors.Is(err, jxrgo.ErrUnsupported):
 		category = ErrUnsupported
-	case errors.Is(err, jxrgo.ErrLimit):
-		category = ErrLimit
 	case errors.Is(err, jxrgo.ErrClosed):
 		category = ErrClosed
 	default:
@@ -723,7 +684,7 @@ func gfxImageError(err error) error {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
-	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) || errors.Is(err, ErrNotFound) {
+	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrUnsupported) || errors.Is(err, ErrClosed) || errors.Is(err, ErrNotFound) {
 		return err
 	}
 	var category error
@@ -732,8 +693,6 @@ func gfxImageError(err error) error {
 		category = ErrInvalid
 	case errors.Is(err, gfxgo.ErrUnsupported):
 		category = ErrUnsupported
-	case errors.Is(err, gfxgo.ErrLimit):
-		category = ErrLimit
 	default:
 		return err
 	}
@@ -741,15 +700,14 @@ func gfxImageError(err error) error {
 }
 
 // readJXRImageInfoWithWarning 按警告回调零拷贝解析JPEG XR字节切片主图文件头元数据
-// 入参: ctx 已规范化取消Context, data JPEG XR字节数据, part 部件包根URI, media 内容类型, maxBytes 字节上限, warning 非标准恢复警告回调
-// 返回: *ImageInfo 主图视觉头元数据, error 容器、目录、预算或取消错误
-func readJXRImageInfoWithWarning(ctx context.Context, data []byte, part, media string, maxBytes uint64, warning func(Diagnostic)) (*ImageInfo, error) {
+// 入参: ctx 已规范化取消Context, data JPEG XR字节数据, part 部件包根URI, media 内容类型, warning 非标准恢复警告回调
+// 返回: *ImageInfo 主图视觉头元数据, error 容器、目录或取消错误
+func readJXRImageInfoWithWarning(ctx context.Context, data []byte, part, media string, warning func(Diagnostic)) (*ImageInfo, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	limits := jxrgo.Limits{MaxInputBytes: uint64(max(1, len(data))), MaxPixels: uint64(rasterMaxDimension) * uint64(rasterMaxDimension), MaxMemoryBytes: jxrDecodeMemoryLimit(uint64(len(data)), 1<<24, maxBytes)}
 	collect, flush := newWarningBuffer(warning)
-	decoder, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(1, limits, part, collect))
+	decoder, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(1, part, collect))
 	if err != nil {
 		return nil, jxrImageError(err)
 	}
@@ -758,15 +716,14 @@ func readJXRImageInfoWithWarning(ctx context.Context, data []byte, part, media s
 }
 
 // readJXRImageInfoAtWithWarning 按警告回调基于io.ReaderAt解析JPEG XR容器主图文件头元数据
-// 入参: ctx 已规范化取消Context, ra 图像按需随机读取器, size 图像逻辑总字节数, part 部件包根URI, media 内容类型, maxBytes 字节上限, warning 非标准恢复警告回调
-// 返回: *ImageInfo 主图视觉头元数据, error 容器、目录、预算或取消错误
-func readJXRImageInfoAtWithWarning(ctx context.Context, ra io.ReaderAt, size int64, part, media string, maxBytes uint64, warning func(Diagnostic)) (*ImageInfo, error) {
+// 入参: ctx 已规范化取消Context, ra 图像按需随机读取器, size 图像逻辑总字节数, part 部件包根URI, media 内容类型, warning 非标准恢复警告回调
+// 返回: *ImageInfo 主图视觉头元数据, error 容器、目录或取消错误
+func readJXRImageInfoAtWithWarning(ctx context.Context, ra io.ReaderAt, size int64, part, media string, warning func(Diagnostic)) (*ImageInfo, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	limits := jxrgo.Limits{MaxInputBytes: uint64(max(1, size)), MaxPixels: uint64(rasterMaxDimension) * uint64(rasterMaxDimension), MaxMemoryBytes: jxrDecodeMemoryLimit(uint64(size), 1<<24, maxBytes)}
 	collect, flush := newWarningBuffer(warning)
-	decoder, err := jxrgo.NewDecoderAt(ctx, ra, size, jxrDecodeOptions(1, limits, part, collect))
+	decoder, err := jxrgo.NewDecoderAt(ctx, ra, size, jxrDecodeOptions(1, part, collect))
 	if err != nil {
 		return nil, jxrImageError(err)
 	}
@@ -776,7 +733,7 @@ func readJXRImageInfoAtWithWarning(ctx context.Context, ra io.ReaderAt, size int
 
 // readJXRImageInfoFromDecoder 从已初始化的JPEG XR解码器提取主图文件头视觉元数据
 // 入参: ctx 已规范化取消Context, decoder 已打开的JXRGo解码器, part 部件包根URI, media 内容类型, flush 警告刷新回调
-// 返回: *ImageInfo 主图视觉头元数据, error 容器、目录、预算或取消错误
+// 返回: *ImageInfo 主图视觉头元数据, error 容器、目录或取消错误
 func readJXRImageInfoFromDecoder(ctx context.Context, decoder *jxrgo.Decoder, part, media string, flush func()) (*ImageInfo, error) {
 	if decoder.Info().Format != jxrgo.FormatJXR {
 		return nil, fmt.Errorf("%w: JPEG XR requires a file container", ErrInvalid)
@@ -785,8 +742,8 @@ func readJXRImageInfoFromDecoder(ctx context.Context, decoder *jxrgo.Decoder, pa
 	if err != nil {
 		return nil, err
 	}
-	if info.Bounds.Min != (image.Point{}) || info.Bounds.Empty() || info.Bounds.Dx() > rasterMaxDimension || info.Bounds.Dy() > rasterMaxDimension {
-		return nil, fmt.Errorf("%w: JPEG XR document pixel capacity", ErrLimit)
+	if info.Bounds.Min != (image.Point{}) || info.Bounds.Empty() {
+		return nil, fmt.Errorf("%w: JPEG XR document bounds", ErrInvalid)
 	}
 	colorSpace := jxrImageColorSpace(info.ColorSpace)
 	if colorSpace == ImageColorUnknown {
@@ -832,9 +789,9 @@ func jxrExtraToneMapPeak(info jxrgo.Info, cfg ImageConvertOptions) float64 {
 }
 
 // jxrDisplayConverter 按转换选项构造可复用的JXRGo ColorConverter，外挂ICC、命名色表或不支持格式返回false以回退
-// 入参: ctx 已规范化取消Context, info JPEG XR图像元数据, cfg 已校验转换选项, limits JXRGo资源限制
+// 入参: ctx 已规范化取消Context, info JPEG XR图像元数据, cfg 已校验转换选项
 // 返回: *jxrgo.ColorConverter 色彩转换器, bool 是否适用JXRGo原生转换管线, error ICC解析或参数错误
-func jxrDisplayConverter(ctx context.Context, info jxrgo.Info, cfg ImageConvertOptions, limits jxrgo.Limits) (*jxrgo.ColorConverter, bool, error) {
+func jxrDisplayConverter(ctx context.Context, info jxrgo.Info, cfg ImageConvertOptions) (*jxrgo.ColorConverter, bool, error) {
 	if len(cfg.Profile) > 0 {
 		return nil, false, nil
 	}
@@ -859,7 +816,6 @@ func jxrDisplayConverter(ctx context.Context, info jxrgo.Info, cfg ImageConvertO
 		ApplyICC:    hasEmbeddedICC,
 		Intent:      intent,
 		HDRPeakNits: cfg.HDRPeakNits,
-		Limits:      limits,
 	}
 	conv, err := jxrgo.NewColorConverter(ctx, info, dispOpts)
 	if err != nil {
@@ -927,9 +883,9 @@ func jxrStripAxisBorder(info jxrgo.Info, horizontal bool) (int, int, int, bool) 
 }
 
 // jxrCopyStripSubRaster 将源条带内的局部子矩形样本复制到可复用的精简边界Raster，消除整带深拷贝与元数据重复分配
-// 入参: ctx 取消Context, src 源条带, dst 可复用目标Raster指针, sub 源条带内局部子矩形, rowBits 可复用行位缓冲, limits JXR资源限制
+// 入参: ctx 取消Context, src 源条带, dst 可复用目标Raster指针, sub 源条带内局部子矩形, rowBits 可复用行位缓冲
 // 返回: error 分配、读取、写入或取消错误
-func jxrCopyStripSubRaster(ctx context.Context, src *jxrgo.Raster, dst **jxrgo.Raster, sub image.Rectangle, rowBits *[]uint32, limits jxrgo.Limits) error {
+func jxrCopyStripSubRaster(ctx context.Context, src *jxrgo.Raster, dst **jxrgo.Raster, sub image.Rectangle, rowBits *[]uint32) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
@@ -950,7 +906,7 @@ func jxrCopyStripSubRaster(ctx context.Context, src *jxrgo.Raster, dst **jxrgo.R
 			c.Bounds = image.Rect(0, 0, w/int(c.XStep), h/int(c.YStep))
 			subInfo.Components[i] = c
 		}
-		created, err := jxrgo.NewRaster(subInfo, limits)
+		created, err := jxrgo.NewRaster(subInfo)
 		if err != nil {
 			return jxrImageError(err)
 		}
@@ -994,26 +950,18 @@ func jxrCopyStripSubRaster(ctx context.Context, src *jxrgo.Raster, dst **jxrgo.R
 }
 
 // decodeJXRImageRowsWithWarning 按警告回调逐条带流式导出JPEG XR八位NRGBA行，仅保留跨带双线性所需的最小边界行切片
-// 入参: ctx 已规范化取消Context, data JPEG XR字节数据, maxPixels 像素容量上限, maxBytes 字节上限, cfg 色彩转换选项, part 所属图像部件URI, warning 非标准恢复警告回调, fn 逐行回调
-// 返回: bool 是否已由流式条带管线处理完成, error 解码、色彩、预算、回调或取消错误
-func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, maxBytes uint64, cfg ImageConvertOptions, part string, warning func(Diagnostic), fn func(y int, nrgba []byte) error) (bool, error) {
+// 入参: ctx 已规范化取消Context, data JPEG XR字节数据, cfg 色彩转换选项, part 所属图像部件URI, warning 非标准恢复警告回调, fn 逐行回调
+// 返回: bool 是否已由流式条带管线处理完成, error 解码、色彩、回调或取消错误
+func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, cfg ImageConvertOptions, part string, warning func(Diagnostic), fn func(y int, nrgba []byte) error) (bool, error) {
 	if len(cfg.Profile) > 0 {
 		return false, nil
 	}
 	if err := checkContext(ctx); err != nil {
 		return false, err
 	}
-	if maxPixels == 0 {
-		return false, fmt.Errorf("%w: JPEG XR document pixel capacity", ErrLimit)
-	}
-	if maxBytes > 0 && uint64(len(data)) > maxBytes {
-		return false, fmt.Errorf("%w: JPEG XR input byte budget", ErrLimit)
-	}
-	memoryLimit := jxrDecodeMemoryLimit(uint64(len(data)), maxPixels, maxBytes)
-	workers := jxrDecodeWorkers(ctx, maxPixels, memoryLimit)
-	limits := jxrgo.Limits{MaxInputBytes: uint64(max(1, len(data))), MaxPixels: maxPixels, MaxMemoryBytes: memoryLimit}
+	workers := jxrDecodeWorkers(ctx)
 	collect, flush := newWarningBuffer(warning)
-	decoder, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(workers, limits, part, collect))
+	decoder, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(workers, part, collect))
 	if err != nil {
 		return false, jxrImageError(err)
 	}
@@ -1026,16 +974,16 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 		return false, err
 	}
 	fullW, fullH := info.Bounds.Dx(), info.Bounds.Dy()
-	if info.Bounds.Min != (image.Point{}) || info.Bounds.Empty() || fullW > rasterMaxDimension || fullH > rasterMaxDimension || uint64(fullW)*uint64(fullH) > maxPixels {
-		return false, fmt.Errorf("%w: JPEG XR document pixel capacity", ErrLimit)
+	if info.Bounds.Min != (image.Point{}) || info.Bounds.Empty() {
+		return false, fmt.Errorf("%w: JPEG XR document bounds", ErrInvalid)
 	}
-	conv, usable, err := jxrDisplayConverter(ctx, info, cfg, limits)
+	conv, usable, err := jxrDisplayConverter(ctx, info, cfg)
 	if err != nil || !usable {
 		return false, err
 	}
 	imgDec := decoder
 	if imageIndex != 0 {
-		sub, subErr := decoder.ImageDecoderWithOptions(ctx, imageIndex, jxrDecodeOptions(workers, limits, part, collect))
+		sub, subErr := decoder.ImageDecoderWithOptions(ctx, imageIndex, jxrDecodeOptions(workers, part, collect))
 		if subErr != nil {
 			if errors.Is(subErr, jxrgo.ErrUnsupported) {
 				return false, nil
@@ -1059,11 +1007,10 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 	needNeighbors := stepLCM > 1
 	var frameBuf []byte
 	if !directStream {
-		need := uint64(fullW) * uint64(fullH) * 4
-		if need > memoryLimit || need > uint64(^uint(0)>>1) {
-			return false, fmt.Errorf("%w: image row buffer memory budget", ErrLimit)
+		if uint64(fullW) > uint64(^uint(0)>>1)/4/uint64(fullH) {
+			return false, fmt.Errorf("%w: image row buffer overflow", ErrInvalid)
 		}
-		frameBuf = make([]byte, int(need))
+		frameBuf = make([]byte, fullW*fullH*4)
 	}
 	var rowBytes []byte
 	var rowLinear []float64
@@ -1113,11 +1060,10 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 				}
 			} else {
 				if frameBuf == nil {
-					need := uint64(fullW) * uint64(fullH) * 4
-					if need > memoryLimit || need > uint64(^uint(0)>>1) {
-						return fmt.Errorf("%w: image row buffer memory budget", ErrLimit)
+					if uint64(fullW) > uint64(^uint(0)>>1)/4/uint64(fullH) {
+						return fmt.Errorf("%w: image row buffer overflow", ErrInvalid)
 					}
-					frameBuf = make([]byte, int(need))
+					frameBuf = make([]byte, fullW*fullH*4)
 					directStream = false
 				}
 				dstOff := (gy*fullW + curr.Region.Min.X) * 4
@@ -1164,7 +1110,7 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 				}
 				if sh >= keepSpan {
 					sub := image.Rect(0, sh-keepSpan, fullW, sh)
-					if err := jxrCopyStripSubRaster(cbCtx, source, &tailBuf, sub, &copyBits, limits); err != nil {
+					if err := jxrCopyStripSubRaster(cbCtx, source, &tailBuf, sub, &copyBits); err != nil {
 						return err
 					}
 					tail = jxrgo.StripRegion{Region: image.Rect(0, region.Max.Y-keepSpan, fullW, region.Max.Y), Raster: tailBuf}
@@ -1174,14 +1120,14 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 				}
 				if tail.Raster != nil {
 					prevSub := image.Rect(0, tail.Region.Dy()-stepLCM, fullW, tail.Region.Dy())
-					if err := jxrCopyStripSubRaster(cbCtx, tail.Raster, &tailPrevBuf, prevSub, &copyBits, limits); err != nil {
+					if err := jxrCopyStripSubRaster(cbCtx, tail.Raster, &tailPrevBuf, prevSub, &copyBits); err != nil {
 						return err
 					}
 					tailPrev = jxrgo.StripRegion{Region: image.Rect(0, tail.Region.Max.Y-stepLCM, fullW, tail.Region.Max.Y), Raster: tailPrevBuf}
 				} else {
 					tailPrev = jxrgo.StripRegion{}
 				}
-				if err := jxrCopyStripSubRaster(cbCtx, source, &tailBuf, image.Rect(0, 0, fullW, sh), &copyBits, limits); err != nil {
+				if err := jxrCopyStripSubRaster(cbCtx, source, &tailBuf, image.Rect(0, 0, fullW, sh), &copyBits); err != nil {
 					return err
 				}
 				tail = jxrgo.StripRegion{Region: region, Raster: tailBuf}
@@ -1210,7 +1156,7 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 			}
 			if sh >= keepSpan {
 				sub := image.Rect(0, 0, fullW, keepSpan)
-				if err := jxrCopyStripSubRaster(cbCtx, source, &tailBuf, sub, &copyBits, limits); err != nil {
+				if err := jxrCopyStripSubRaster(cbCtx, source, &tailBuf, sub, &copyBits); err != nil {
 					return err
 				}
 				tail = jxrgo.StripRegion{Region: image.Rect(0, region.Min.Y, fullW, region.Min.Y+keepSpan), Raster: tailBuf}
@@ -1220,14 +1166,14 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 			}
 			if tail.Raster != nil {
 				prevSub := image.Rect(0, 0, fullW, stepLCM)
-				if err := jxrCopyStripSubRaster(cbCtx, tail.Raster, &tailPrevBuf, prevSub, &copyBits, limits); err != nil {
+				if err := jxrCopyStripSubRaster(cbCtx, tail.Raster, &tailPrevBuf, prevSub, &copyBits); err != nil {
 					return err
 				}
 				tailPrev = jxrgo.StripRegion{Region: image.Rect(0, tail.Region.Min.Y, fullW, tail.Region.Min.Y+stepLCM), Raster: tailPrevBuf}
 			} else {
 				tailPrev = jxrgo.StripRegion{}
 			}
-			if err := jxrCopyStripSubRaster(cbCtx, source, &tailBuf, image.Rect(0, 0, fullW, sh), &copyBits, limits); err != nil {
+			if err := jxrCopyStripSubRaster(cbCtx, source, &tailBuf, image.Rect(0, 0, fullW, sh), &copyBits); err != nil {
 				return err
 			}
 			tail = jxrgo.StripRegion{Region: region, Raster: tailBuf}
@@ -1241,18 +1187,18 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 			if !hasRGBE && verticalStrips && vCurr.Region.Dy() == fullH && vCurr.Region.Dx() >= stepLCM {
 				if region.Min.X == vCurr.Region.Max.X {
 					sub := image.Rect(vCurr.Region.Dx()-stepLCM, 0, vCurr.Region.Dx(), fullH)
-					if err := jxrCopyStripSubRaster(cbCtx, vCurr.Raster, &vPrevBuf, sub, &copyBits, limits); err != nil {
+					if err := jxrCopyStripSubRaster(cbCtx, vCurr.Raster, &vPrevBuf, sub, &copyBits); err != nil {
 						return err
 					}
 					vPrev = jxrgo.StripRegion{Region: image.Rect(vCurr.Region.Max.X-stepLCM, 0, vCurr.Region.Max.X, fullH), Raster: vPrevBuf}
 				} else if region.Max.X == vCurr.Region.Min.X {
 					sub := image.Rect(0, 0, stepLCM, fullH)
-					if err := jxrCopyStripSubRaster(cbCtx, vCurr.Raster, &vPrevBuf, sub, &copyBits, limits); err != nil {
+					if err := jxrCopyStripSubRaster(cbCtx, vCurr.Raster, &vPrevBuf, sub, &copyBits); err != nil {
 						return err
 					}
 					vPrev = jxrgo.StripRegion{Region: image.Rect(vCurr.Region.Min.X, 0, vCurr.Region.Min.X+stepLCM, fullH), Raster: vPrevBuf}
 				} else {
-					clonedPrev, cloneErr := vCurr.Raster.Clone(cbCtx, limits)
+					clonedPrev, cloneErr := vCurr.Raster.Clone(cbCtx)
 					if cloneErr != nil {
 						return jxrImageError(cloneErr)
 					}
@@ -1263,13 +1209,13 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 			}
 		}
 		if !hasRGBE {
-			if err := jxrCopyStripSubRaster(cbCtx, source, &vCurrBuf, image.Rect(0, 0, region.Dx(), region.Dy()), &copyBits, limits); err != nil {
+			if err := jxrCopyStripSubRaster(cbCtx, source, &vCurrBuf, image.Rect(0, 0, region.Dx(), region.Dy()), &copyBits); err != nil {
 				return err
 			}
 			vCurr = jxrgo.StripRegion{Region: region, Raster: vCurrBuf}
 			return nil
 		}
-		cloned, cloneErr := source.Clone(cbCtx, limits)
+		cloned, cloneErr := source.Clone(cbCtx)
 		if cloneErr != nil {
 			return jxrImageError(cloneErr)
 		}
@@ -1316,9 +1262,9 @@ func decodeJXRImageRowsWithWarning(ctx context.Context, data []byte, maxPixels, 
 }
 
 // collectImageDisplayRequirements 扫描全包固定页面与远程资源字典计算每张图像的最大物理显示倍率
-// 入参: ctx 取消Context, r 包读取快照, p 可编辑包, budget 扫描与工作预算
-// 返回: map[string]*imageDisplayRequirement 按小写部件名索引的显示要求, error 解析、预算或取消错误
-func collectImageDisplayRequirements(ctx context.Context, r *Reader, p *Package, budget *resourceMergeBudget) (map[string]*imageDisplayRequirement, error) {
+// 入参: ctx 取消Context, r 包读取快照, p 可编辑包, opCtx 取消控制上下文
+// 返回: map[string]*imageDisplayRequirement 按小写部件名索引的显示要求, error 解析或取消错误
+func collectImageDisplayRequirements(ctx context.Context, r *Reader, p *Package, opCtx *resourceOpContext) (map[string]*imageDisplayRequirement, error) {
 	reqs := make(map[string]*imageDisplayRequirement)
 	getReq := func(part string) *imageDisplayRequirement {
 		key := strings.ToLower(part)
@@ -1329,13 +1275,15 @@ func collectImageDisplayRequirements(ctx context.Context, r *Reader, p *Package,
 		}
 		return req
 	}
-	var walkElements func(elements []Element, transform Matrix, depth int) error
-	var walkBrush func(brush *Brush, part string, transform Matrix, depth int) error
-	walkBrush = func(brush *Brush, part string, transform Matrix, depth int) error {
-		if brush == nil {
+	activeBrush := make(map[*Brush]bool)
+	activeElem := make(map[any]bool)
+	var walkElements func(elements []Element, transform Matrix) error
+	var walkBrush func(brush *Brush, part string, transform Matrix) error
+	walkBrush = func(brush *Brush, part string, transform Matrix) error {
+		if brush == nil || activeBrush[brush] {
 			return nil
 		}
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return err
 		}
 		m := transform
@@ -1381,7 +1329,7 @@ func collectImageDisplayRequirements(ctx context.Context, r *Reader, p *Package,
 			}
 			req.uncertain = true
 		case BrushVisual:
-			if depth >= 32 || brush.Visual == nil {
+			if brush.Visual == nil {
 				return nil
 			}
 			vbW, vbH := brush.Viewbox.Width, brush.Viewbox.Height
@@ -1393,49 +1341,73 @@ func collectImageDisplayRequirements(ctx context.Context, r *Reader, p *Package,
 			if !geometryFillMatrixFinite(vm) {
 				return nil
 			}
-			return walkElements([]Element{brush.Visual}, vm, depth+1)
+			activeBrush[brush] = true
+			err := walkElements([]Element{brush.Visual}, vm)
+			delete(activeBrush, brush)
+			return err
 		}
 		return nil
 	}
-	walkElements = func(elements []Element, transform Matrix, depth int) error {
-		if depth >= 64 {
-			return nil
-		}
+	walkElements = func(elements []Element, transform Matrix) error {
 		for _, element := range elements {
-			if err := budget.charge(1); err != nil {
+			if err := opCtx.check(); err != nil {
 				return err
 			}
 			switch value := element.(type) {
 			case *Canvas:
+				if value == nil || activeElem[value] {
+					continue
+				}
+				activeElem[value] = true
 				m := transform
 				if value.RenderTransform != nil && geometryFillMatrixFinite(*value.RenderTransform) {
 					m = m.Mul(*value.RenderTransform)
 				}
-				if err := walkBrush(value.OpacityMask, value.Part, m, depth+1); err != nil {
-					return err
+				err := walkBrush(value.OpacityMask, value.Part, m)
+				if err == nil {
+					err = walkElements(value.Elements, m)
 				}
-				if err := walkElements(value.Elements, m, depth+1); err != nil {
+				delete(activeElem, value)
+				if err != nil {
 					return err
 				}
 			case *Path:
+				if value == nil || activeElem[value] {
+					continue
+				}
+				activeElem[value] = true
 				m := transform
 				if value.RenderTransform != nil && geometryFillMatrixFinite(*value.RenderTransform) {
 					m = m.Mul(*value.RenderTransform)
 				}
+				var err error
 				for _, b := range []*Brush{value.Fill, value.Stroke, value.OpacityMask} {
-					if err := walkBrush(b, value.Part, m, depth+1); err != nil {
-						return err
+					if err = walkBrush(b, value.Part, m); err != nil {
+						break
 					}
+				}
+				delete(activeElem, value)
+				if err != nil {
+					return err
 				}
 			case *Glyphs:
+				if value == nil || activeElem[value] {
+					continue
+				}
+				activeElem[value] = true
 				m := transform
 				if value.RenderTransform != nil && geometryFillMatrixFinite(*value.RenderTransform) {
 					m = m.Mul(*value.RenderTransform)
 				}
+				var err error
 				for _, b := range []*Brush{value.Fill, value.OpacityMask} {
-					if err := walkBrush(b, value.Part, m, depth+1); err != nil {
-						return err
+					if err = walkBrush(b, value.Part, m); err != nil {
+						break
 					}
+				}
+				delete(activeElem, value)
+				if err != nil {
+					return err
 				}
 			}
 		}
@@ -1449,28 +1421,28 @@ func collectImageDisplayRequirements(ctx context.Context, r *Reader, p *Package,
 		if err != nil {
 			return nil, err
 		}
-		if err := walkElements(page.Elements, IdentityMatrix(), 0); err != nil {
+		if err := walkElements(page.Elements, IdentityMatrix()); err != nil {
 			return nil, err
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(p.parts)) {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, err
 		}
 		part := p.parts[key]
 		if !strings.EqualFold(part.media, resourceDictionaryContentType) {
 			continue
 		}
-		node, err := decodeXML(part.data, p.limits)
+		node, err := decodeXML(part.data)
 		if err != nil {
 			continue
 		}
-		var scanDict func(el *xmlElement, depth int) error
-		scanDict = func(el *xmlElement, depth int) error {
-			if el == nil || depth >= 64 {
+		var scanDict func(el *xmlElement) error
+		scanDict = func(el *xmlElement) error {
+			if el == nil {
 				return nil
 			}
-			if err := budget.charge(1); err != nil {
+			if err := opCtx.check(); err != nil {
 				return err
 			}
 			if el.Name.Local == "ImageBrush" {
@@ -1492,13 +1464,13 @@ func collectImageDisplayRequirements(ctx context.Context, r *Reader, p *Package,
 				}
 			}
 			for _, child := range el.Children {
-				if err := scanDict(child, depth+1); err != nil {
+				if err := scanDict(child); err != nil {
 					return err
 				}
 			}
 			return nil
 		}
-		if err := scanDict(node, 0); err != nil {
+		if err := scanDict(node); err != nil {
 			return nil, err
 		}
 	}
@@ -1525,14 +1497,14 @@ func collectImageDisplayRequirements(ctx context.Context, r *Reader, p *Package,
 }
 
 // recompressJPEGLossless 在不重新量化DCT系数的前提下剥离JPEG冗余元数据分段，保留物理分辨率、ICC与Adobe标记
-// 入参: data 原JPEG字节, part 所属图像部件URI, warning 非标准恢复警告回调, budget 扫描预算
-// 返回: []byte 更小的无损候选，无收益时为nil, error 校验、预算或取消错误
-func recompressJPEGLossless(data []byte, part string, warning func(Diagnostic), budget *resourceMergeBudget) ([]byte, error) {
-	if err := budget.charge(1 + max(0, len(data)-1)/4096); err != nil {
+// 入参: data 原JPEG字节, part 所属图像部件URI, warning 非标准恢复警告回调, opCtx 取消控制上下文
+// 返回: []byte 更小的无损候选，无收益时为nil, error 校验或取消错误
+func recompressJPEGLossless(data []byte, part string, warning func(Diagnostic), opCtx *resourceOpContext) ([]byte, error) {
+	if err := opCtx.check(); err != nil {
 		return nil, err
 	}
 	collect, flush := newWarningBuffer(warning)
-	meta, err := jpegImageMetadataWithWarning(data, max(1, budget.bytes), part, collect)
+	meta, err := jpegImageMetadataWithWarning(data, part, collect)
 	if err != nil {
 		return nil, err
 	}
@@ -1550,7 +1522,7 @@ func recompressJPEGLossless(data []byte, part string, warning func(Diagnostic), 
 		}
 	}
 	for pos := 2; pos < len(data); {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, err
 		}
 		if data[pos] != 0xff {
@@ -1800,14 +1772,14 @@ func rasterImageToLosslessGoImage(source *rasterImage) (image.Image, bool, error
 }
 
 // recompressTIFFLossless 在保留位深、色彩空间、DPI与内嵌ICC的前提下尝试最优无损TIFF压缩编码
-// 入参: ctx 取消Context, data 原TIFF字节, maxPixels 图像像素上限, part 所属图像部件URI, warning 非标准恢复警告回调, budget 扫描预算
-// 返回: []byte 更小的无损候选，无收益时为nil, error 解码、编码、预算或取消错误
-func recompressTIFFLossless(ctx context.Context, data []byte, maxPixels uint64, part string, warning func(Diagnostic), budget *resourceMergeBudget) ([]byte, error) {
-	if err := budget.charge(1 + max(0, len(data)-1)/4096); err != nil {
+// 入参: ctx 取消Context, data 原TIFF字节, part 所属图像部件URI, warning 非标准恢复警告回调, opCtx 取消控制上下文
+// 返回: []byte 更小的无损候选，无收益时为nil, error 解码、编码或取消错误
+func recompressTIFFLossless(ctx context.Context, data []byte, part string, warning func(Diagnostic), opCtx *resourceOpContext) ([]byte, error) {
+	if err := opCtx.check(); err != nil {
 		return nil, err
 	}
 	collect, flush := newWarningBuffer(warning)
-	decoded, err := decodeRasterImageWithWarning(ctx, data, "image/tiff", maxPixels, uint64(max(1, budget.bytes)), part, collect)
+	decoded, err := decodeRasterImageWithWarning(ctx, data, "image/tiff", part, collect)
 	if err != nil {
 		return nil, err
 	}
@@ -1815,7 +1787,7 @@ func recompressTIFFLossless(ctx context.Context, data []byte, maxPixels uint64, 
 	if err != nil {
 		return nil, err
 	}
-	icc, err := imageEmbeddedProfileBytes(decoded, uint64(max(1, budget.bytes)))
+	icc, err := imageEmbeddedProfileBytes(decoded)
 	if err != nil {
 		return nil, err
 	}
@@ -1832,12 +1804,12 @@ func recompressTIFFLossless(ctx context.Context, data []byte, maxPixels uint64, 
 	var best []byte
 	bestLen := len(data)
 	for _, method := range methods {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, err
 		}
-		cand, err := encodeGoImageTIFF(ctx, goImg, method, decoded.dpi.X, decoded.dpi.Y, icc, int64(bestLen-1), maxPixels)
+		cand, err := encodeGoImageTIFF(ctx, goImg, method, decoded.dpi.X, decoded.dpi.Y, icc)
 		if err != nil {
-			if errors.Is(err, ErrLimit) || errors.Is(err, ErrUnsupported) {
+			if errors.Is(err, ErrUnsupported) {
 				continue
 			}
 			return nil, err
@@ -1851,14 +1823,14 @@ func recompressTIFFLossless(ctx context.Context, data []byte, maxPixels uint64, 
 }
 
 // recompressJXRLossless 使用jxrgo无损重编码JPEG XR原生栅格并保留分辨率、ICC与颜色提示元数据
-// 入参: ctx 取消Context, data 原JXR字节, maxPixels 图像像素上限, part 所属图像部件URI, warning 非标准恢复警告回调, budget 扫描预算
-// 返回: []byte 更小的无损候选，无收益时为nil, error 解码、编码、预算或取消错误
-func recompressJXRLossless(ctx context.Context, data []byte, maxPixels uint64, part string, warning func(Diagnostic), budget *resourceMergeBudget) ([]byte, error) {
-	if err := budget.charge(1 + max(0, len(data)-1)/4096); err != nil {
+// 入参: ctx 取消Context, data 原JXR字节, part 所属图像部件URI, warning 非标准恢复警告回调, opCtx 取消控制上下文
+// 返回: []byte 更小的无损候选，无收益时为nil, error 解码、编码或取消错误
+func recompressJXRLossless(ctx context.Context, data []byte, part string, warning func(Diagnostic), opCtx *resourceOpContext) ([]byte, error) {
+	if err := opCtx.check(); err != nil {
 		return nil, err
 	}
 	collect, flush := newWarningBuffer(warning)
-	decoded, err := decodeJXRRasterWithWarning(ctx, data, maxPixels, uint64(max(1, budget.bytes)), part, collect)
+	decoded, err := decodeJXRRasterWithWarning(ctx, data, part, collect)
 	if err != nil {
 		return nil, err
 	}
@@ -1866,10 +1838,7 @@ func recompressJXRLossless(ctx context.Context, data []byte, maxPixels uint64, p
 	if info.ImageType != 0 {
 		return nil, fmt.Errorf("%w: multi-frame or preview JPEG XR image", ErrUnsupported)
 	}
-	opts := &jxrgo.EncodeOptions{
-		MaxOutputBytes: uint64(len(data)),
-		Limits:         jxrgo.Limits{MaxPixels: maxPixels},
-	}
+	opts := &jxrgo.EncodeOptions{}
 	if decoded.dpi.X > 0 && decoded.dpi.Y > 0 {
 		opts.Resolution = &jxrgo.Resolution{X: decoded.dpi.X, Y: decoded.dpi.Y}
 	}
@@ -1878,12 +1847,8 @@ func recompressJXRLossless(ctx context.Context, data []byte, maxPixels uint64, p
 		opts.ColorHint = &hint
 	}
 	var out bytes.Buffer
-	counted := packageOutput{writer: &out, context: ctx, limit: int64(len(data) - 1)}
+	counted := packageOutput{writer: &out, context: ctx}
 	if err := jxrgo.EncodeRaster(ctx, &counted, decoded.jxr.raster, opts); err != nil {
-		if errors.Is(err, ErrLimit) || errors.Is(err, jxrgo.ErrLimit) {
-			flush()
-			return nil, nil
-		}
 		return nil, jxrImageError(err)
 	}
 	flush()
@@ -1894,16 +1859,16 @@ func recompressJXRLossless(ctx context.Context, data []byte, maxPixels uint64, p
 }
 
 // encodeCompactPNG 使用池化gfxgo最高压缩级别编码标准PNG并写入合法pHYs物理分辨率
-// 入参: ctx 取消Context, img 源Go图像, dpix 水平DPI, dpiy 垂直DPI, maxBytes 字节上限
-// 返回: []byte 紧凑PNG字节, error 编码、预算或取消错误
-func encodeCompactPNG(ctx context.Context, img image.Image, dpix, dpiy float64, maxBytes int64) ([]byte, error) {
-	return encodeGoImagePNGLevel(ctx, img, 9, dpix, dpiy, nil, maxBytes)
+// 入参: ctx 取消Context, img 源Go图像, dpix 水平DPI, dpiy 垂直DPI
+// 返回: []byte 紧凑PNG字节, error 编码或取消错误
+func encodeCompactPNG(ctx context.Context, img image.Image, dpix, dpiy float64) ([]byte, error) {
+	return encodeGoImagePNGLevel(ctx, img, 9, dpix, dpiy, nil)
 }
 
 // areaDownsampleNRGBA 在预乘Alpha空间降采样NRGBA图像，不透明图直走gfxgo高精度盒滤波，含透明图走两遍可分离盒滤波
-// 入参: ctx 取消Context, src 源八位非预乘图像, dstW 目标宽度, dstH 目标高度, opaque 是否全不透明, budget 工作预算
-// 返回: *image.NRGBA 降采样后独立图像, error 预算或取消错误
-func areaDownsampleNRGBA(ctx context.Context, src *image.NRGBA, dstW, dstH int, opaque bool, budget *resourceMergeBudget) (*image.NRGBA, error) {
+// 入参: ctx 取消Context, src 源八位非预乘图像, dstW 目标宽度, dstH 目标高度, opaque 是否全不透明, opCtx 取消控制上下文
+// 返回: *image.NRGBA 降采样后独立图像, error 取消或参数错误
+func areaDownsampleNRGBA(ctx context.Context, src *image.NRGBA, dstW, dstH int, opaque bool, opCtx *resourceOpContext) (*image.NRGBA, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -1916,7 +1881,7 @@ func areaDownsampleNRGBA(ctx context.Context, src *image.NRGBA, dstW, dstH int, 
 		return nil, fmt.Errorf("%w: invalid NRGBA image buffer", ErrInvalid)
 	}
 	if opaque {
-		if err := budget.charge(1 + (dstH-1)/16); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, err
 		}
 		resized, err := gfxgo.ResizeImageContext(ctx, src, dstW, dstH, gfxgo.FilterAuto)
@@ -1949,7 +1914,7 @@ func areaDownsampleNRGBA(ctx context.Context, src *image.NRGBA, dstW, dstH int, 
 			if err := checkContext(ctx); err != nil {
 				return nil, err
 			}
-			if err := budget.charge(1); err != nil {
+			if err := opCtx.check(); err != nil {
 				return nil, err
 			}
 		}
@@ -2117,18 +2082,18 @@ func rasterRawRGBToNRGBA(ctx context.Context, source *rasterImage) (*image.NRGBA
 }
 
 // recompressImageLossy 按目标品质与最大物理显示DPI执行图像降采样及JPEG或紧凑PNG有损重压缩，仅在体积更小时返回候选
-// 入参: ctx 取消Context, media 原媒体类型, data 原图像字节, maxPixels 图像像素上限, part 所属图像部件URI, warning 非标准恢复警告回调, req 全包最大显示倍率与外挂配置状态, quality 有损品质(1至100), maxDPI 最大物理显示DPI(0表示不降采样), budget 扫描预算
-// 返回: []byte 更小的候选字节，无收益为nil, string 候选媒体类型, error 解码、编码、预算或取消错误
-func recompressImageLossy(ctx context.Context, media string, data []byte, maxPixels uint64, part string, warning func(Diagnostic), req *imageDisplayRequirement, quality int, maxDPI float64, budget *resourceMergeBudget) ([]byte, string, error) {
-	if err := budget.charge(1 + max(0, len(data)-1)/4096); err != nil {
+// 入参: ctx 取消Context, media 原媒体类型, data 原图像字节, part 所属图像部件URI, warning 非标准恢复警告回调, req 全包最大显示倍率与外挂配置状态, quality 有损品质(1至100), maxDPI 最大物理显示DPI(0表示不降采样), opCtx 取消控制上下文
+// 返回: []byte 更小的候选字节，无收益为nil, string 候选媒体类型, error 解码、编码或取消错误
+func recompressImageLossy(ctx context.Context, media string, data []byte, part string, warning func(Diagnostic), req *imageDisplayRequirement, quality int, maxDPI float64, opCtx *resourceOpContext) ([]byte, string, error) {
+	if err := opCtx.check(); err != nil {
 		return nil, "", err
 	}
 	collect, flush := newWarningBuffer(warning)
-	decoded, err := decodeRasterImageWithWarning(ctx, data, media, maxPixels, uint64(max(1, budget.bytes)), part, collect)
+	decoded, err := decodeRasterImageWithWarning(ctx, data, media, part, collect)
 	if err != nil {
 		return nil, "", err
 	}
-	res := &ImageResource{source: decoded, maxBytes: uint64(max(int64(64<<20), budget.bytes))}
+	res := &ImageResource{source: decoded}
 	srcSpace := res.ColorSpace()
 	if req != nil && req.externalProfile && req.directColor && len(decoded.profile) != 0 {
 		return nil, "", fmt.Errorf("%w: mixed external ColorConvertedBitmap and embedded ICC usage", ErrUnsupported)
@@ -2180,7 +2145,7 @@ func recompressImageLossy(ctx context.Context, media string, data []byte, maxPix
 	}
 	workImg := nrgba
 	if dstW < srcW || dstH < srcH {
-		workImg, err = areaDownsampleNRGBA(ctx, nrgba, dstW, dstH, !hasAlpha, budget)
+		workImg, err = areaDownsampleNRGBA(ctx, nrgba, dstW, dstH, !hasAlpha, opCtx)
 		if err != nil {
 			return nil, "", err
 		}
@@ -2205,11 +2170,11 @@ func recompressImageLossy(ctx context.Context, media string, data []byte, maxPix
 	keepGray := req != nil && req.externalProfile && srcSpace == ImageColorGray
 	if !hasAlpha && !keepGray && newDPIX <= 65535 && newDPIY <= 65535 {
 		targetMedia = "image/jpeg"
-		encoded, err = encodeGoImageJPEG(ctx, encImg, quality, newDPIX, newDPIY, nil, int64(len(data)-1))
-		if err != nil && !errors.Is(err, ErrLimit) {
+		encoded, err = encodeGoImageJPEG(ctx, encImg, quality, newDPIX, newDPIY, nil)
+		if err != nil {
 			return nil, "", err
 		}
-		if errors.Is(err, ErrLimit) {
+		if len(encoded) >= len(data) {
 			encoded = nil
 		}
 		if strings.EqualFold(media, "image/jpeg") && dstW == srcW && dstH == srcH {
@@ -2217,24 +2182,21 @@ func recompressImageLossy(ctx context.Context, media string, data []byte, maxPix
 			if warning != nil {
 				stripWarn = func(Diagnostic) {}
 			}
-			stripped, stripErr := recompressJPEGLossless(data, part, stripWarn, budget)
+			stripped, stripErr := recompressJPEGLossless(data, part, stripWarn, opCtx)
 			if stripErr != nil {
-				if cerr := budget.context.Err(); cerr != nil {
+				if cerr := opCtx.check(); cerr != nil {
 					return nil, "", cerr
-				}
-				if errors.Is(stripErr, ErrLimit) {
-					return nil, "", stripErr
 				}
 			} else if len(stripped) != 0 && (len(encoded) == 0 || len(stripped) < len(encoded)) {
 				encoded = stripped
 			}
 		}
 	} else {
-		encoded, err = encodeCompactPNG(ctx, encImg, newDPIX, newDPIY, int64(len(data)-1))
-		if err != nil && !errors.Is(err, ErrLimit) {
+		encoded, err = encodeCompactPNG(ctx, encImg, newDPIX, newDPIY)
+		if err != nil {
 			return nil, "", err
 		}
-		if errors.Is(err, ErrLimit) {
+		if len(encoded) >= len(data) {
 			encoded = nil
 		}
 	}
@@ -2271,7 +2233,6 @@ func (source *jxrImage) getLinearReader(ctx context.Context, key jxrLinearKey) (
 		Intent:        key.intent,
 		HDRPeakNits:   key.hdrPeakNits,
 		Unpremultiply: true,
-		Limits:        source.limits,
 	}
 	reader, err := source.raster.NewLinearReader(ctx, &opts)
 	if err != nil {
@@ -2307,7 +2268,6 @@ func (source *jxrImage) getRGBReader(ctx context.Context) (*jxrgo.RGBReader, err
 		Filter:          jxrgo.ResampleBilinear,
 		ApplyCICPMatrix: source.info.ColorEncoding != nil,
 		Unpremultiply:   true,
-		Limits:          source.limits,
 	}
 	reader, err := source.raster.NewRGBReader(ctx, &opts)
 	if err != nil {
@@ -2690,11 +2650,7 @@ func (cache *jxrRowCache) sample(ctx context.Context, source *jxrImage, x, y int
 		ctx = cache.ctx
 	}
 	needBytes := jxrRowCacheBytes(source, mode)
-	limit := uint64(jxrRowCacheMaxBytes)
-	if source.limits.MaxMemoryBytes > 0 && source.limits.MaxMemoryBytes < limit {
-		limit = source.limits.MaxMemoryBytes
-	}
-	if cache == nil || needBytes == 0 || needBytes > limit || x < source.bounds.Min.X || x >= source.bounds.Max.X || y < source.bounds.Min.Y || y >= source.bounds.Max.Y {
+	if cache == nil || needBytes == 0 || needBytes > jxrRowCacheMaxBytes || x < source.bounds.Min.X || x >= source.bounds.Max.X || y < source.bounds.Min.Y || y >= source.bounds.Max.Y {
 		switch mode {
 		case jxrSampleLinear:
 			return source.sampleLinear(ctx, x, y, components, key)

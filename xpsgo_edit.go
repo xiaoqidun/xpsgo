@@ -35,16 +35,13 @@ type PartChange struct {
 	Deleted bool
 }
 
-// createdStoryEncoder 在分配节点前累计结构规模和输出字节，不接触页面资源
+// createdStoryEncoder 维护文档结构与故事片段XML编码状态，不接触页面资源
 type createdStoryEncoder struct {
 	namespace string
-	limits    Limits
 	context   context.Context
-	nodes     int
-	bytes     int64
 }
 
-// documentExtraction 保存单次文档提取的资源闭包和累计预算，不改变源阅读器
+// documentExtraction 保存单次文档提取的资源闭包，不改变源阅读器
 type documentExtraction struct {
 	reader  *Reader
 	output  *Package
@@ -57,7 +54,6 @@ type documentExtraction struct {
 	targets map[string]map[string]int
 	sigDefs map[string]bool
 	queue   []extractionPart
-	work    int
 }
 
 // extractionPart 区分共享字典的所属页面，普通资源不重复展开
@@ -72,21 +68,18 @@ type extractionLinkScope struct {
 	count int
 }
 
-// validateThumbnailPayloadWithWarning 按警告回调校验原始缩略图图像的字节预算与像素解码
-// 入参: ctx 已规范化取消Context, data 原始缩略图图像字节, media 已识别的图像媒体类型, maxPartBytes 单部件字节上限, maxImagePixels 最大解码像素预算, part 所属缩略图部件URI, warning 非标准恢复警告回调
-// 返回: error 预算、解码或取消错误
-func validateThumbnailPayloadWithWarning(ctx context.Context, data []byte, media string, maxPartBytes int64, maxImagePixels uint64, part string, warning func(Diagnostic)) error {
-	if int64(len(data)) > maxPartBytes {
-		return fmt.Errorf("%w: thumbnail byte budget", ErrLimit)
-	}
-	_, err := decodeRasterImageWithWarning(ctx, data, media, maxImagePixels, 0, part, warning)
+// validateThumbnailPayloadWithWarning 按警告回调校验原始缩略图图像的像素解码
+// 入参: ctx 已规范化取消Context, data 原始缩略图图像字节, media 已识别的图像媒体类型, part 所属缩略图部件URI, warning 非标准恢复警告回调
+// 返回: error 解码或取消错误
+func validateThumbnailPayloadWithWarning(ctx context.Context, data []byte, media string, part string, warning func(Diagnostic)) error {
+	_, err := decodeRasterImageWithWarning(ctx, data, media, part, warning)
 	return err
 }
 
-// validatePrintTicketPayload 按方言、作用域与资源预算校验原始打印票据媒体类型及标准PrintTicket结构，供Package与StreamWriter共用
-// 入参: ctx 已规范化取消Context, format 文档方言, scope 目标打印作用域, contentType 声明媒体类型，空值采用标准PrintTicket类型, data 原始票据载荷, limits 资源限制
-// 返回: string 规范化后的媒体类型, error 载荷为空、媒体类型、Framework结构、预算或取消错误
-func validatePrintTicketPayload(ctx context.Context, format Format, scope PrintScope, contentType string, data []byte, limits Limits) (string, error) {
+// validatePrintTicketPayload 按方言与作用域校验原始打印票据媒体类型及标准PrintTicket结构，供Package与StreamWriter共用
+// 入参: ctx 已规范化取消Context, format 文档方言, scope 目标打印作用域, contentType 声明媒体类型，空值采用标准PrintTicket类型, data 原始票据载荷
+// 返回: string 规范化后的媒体类型, error 载荷为空、媒体类型、Framework结构或取消错误
+func validatePrintTicketPayload(ctx context.Context, format Format, scope PrintScope, contentType string, data []byte) (string, error) {
 	if len(data) == 0 {
 		return "", fmt.Errorf("%w: empty print ticket data", ErrInvalid)
 	}
@@ -102,14 +95,11 @@ func validatePrintTicketPayload(ctx context.Context, format Format, scope PrintS
 	baseType := opcMediaTypeBase(contentType)
 	known, capabilities := printResourceMedia(baseType)
 	if known && !capabilities {
-		if int64(len(data)) > min(limits.MaxMetadataBytes, limits.MaxPartBytes) {
-			return "", fmt.Errorf("%w: print ticket byte budget", ErrLimit)
-		}
-		cfg, err := printSettingsOptions(ctx, &PrintSettingsOptions{Limits: limits, Scope: scope})
+		cfg, err := printSettingsOptions(ctx, &PrintSettingsOptions{Scope: scope})
 		if err != nil {
 			return "", err
 		}
-		root, err := decodeXML(data, cfg.Limits)
+		root, err := decodeXML(data)
 		if err != nil {
 			return "", err
 		}
@@ -172,50 +162,43 @@ func relationshipSource(part string) string {
 }
 
 // appendRelationshipMarkup 向原关系XML追加消费分支的标准关系，移除忽略内容并保留输入编码
-// 入参: source 源部件或包根, original 原XML, relations 新增关系, limits 资源上限, ctx 取消Context
-// 返回: []byte 更新后的关系XML, error XML、编码、资源或取消错误
-func appendRelationshipMarkup(source string, original []byte, relations []Relationship, limits Limits, ctx context.Context) ([]byte, error) {
+// 入参: source 源部件或包根, original 原XML, relations 新增关系, ctx 取消Context
+// 返回: []byte 更新后的关系XML, error XML、编码或取消错误
+func appendRelationshipMarkup(source string, original []byte, relations []Relationship, ctx context.Context) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	maximum := min(limits.MaxMetadataBytes, limits.MaxPartBytes)
-	if int64(len(original)) > maximum {
-		return nil, fmt.Errorf("%w: relationship XML byte budget", ErrLimit)
-	}
-	previous, err := parseRelationshipMarkup(source, original, limits, ctx)
+	previous, err := parseRelationshipMarkup(source, original, ctx)
 	if err != nil {
 		return nil, err
 	}
 	if len(relations) == 0 {
 		return bytes.Clone(original), nil
 	}
-	if len(relations) >= limits.MaxXMLNodes-len(previous) {
-		return nil, fmt.Errorf("%w: relationship XML complexity", ErrLimit)
-	}
-	data, err := createdRelationshipMarkup(append(previous, relations...), limits, ctx)
+	data, err := createdRelationshipMarkup(append(previous, relations...), ctx)
 	if err != nil {
 		return nil, err
 	}
-	data, err = restoreXMLEncoding(original, data, maximum, ctx)
+	data, err = restoreXMLEncoding(original, data, ctx)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := parseRelationshipMarkup(source, data, limits, ctx); err != nil {
+	if _, err := parseRelationshipMarkup(source, data, ctx); err != nil {
 		return nil, err
 	}
 	return data, checkContext(ctx)
 }
 
 // parseRelationshipMarkup 沿用OPC关系与兼容性校验，使用独立索引读取指定关系标记
-// 入参: source 已规范化源部件或包根, data 完整关系XML, limits 资源上限, ctx 取消Context
+// 入参: source 已规范化源部件或包根, data 完整关系XML, ctx 取消Context
 // 返回: []Relationship 当前消费分支的关系, error 标记或取消错误
-func parseRelationshipMarkup(source string, data []byte, limits Limits, ctx context.Context) ([]Relationship, error) {
+func parseRelationshipMarkup(source string, data []byte, ctx context.Context) ([]Relationship, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
 	name := createdRelationshipPart(source)
 	key := strings.ToLower(name)
-	pkg := &packageReader{parts: map[string]packagePartEntry{strings.ToLower(source): {lower: strings.ToLower(source), singleRec: -1}, key: {name: name, lower: key, singleRec: -1, data: data, hasData: true}}, memory: true, limits: limits}
+	pkg := &packageReader{parts: map[string]packagePartEntry{strings.ToLower(source): {lower: strings.ToLower(source), singleRec: -1}, key: {name: name, lower: key, singleRec: -1, data: data, hasData: true}}, memory: true}
 	relations, err := pkg.relationshipsContext(ctx, source)
 	if err != nil {
 		return nil, err
@@ -229,7 +212,7 @@ func parseRelationshipMarkup(source string, data []byte, limits Limits, ctx cont
 func storyStructures(r *Reader, affected ...int) ([]*DocumentStructure, map[string]int, error) {
 	result := make([]*DocumentStructure, len(r.documents))
 	owners := make(map[string]int)
-	graph := createdStoryGraph{reader: r, backend: r.pkg, work: r.limits.MaxXMLNodes, relations: make(map[string][]Relationship)}
+	graph := createdStoryGraph{reader: r, backend: r.pkg, relations: make(map[string][]Relationship)}
 	for _, document := range r.documents {
 		part, err := graph.target(document.Part, "documentstructure")
 		if err != nil {
@@ -314,26 +297,26 @@ func uniqueStoryName(original string, used map[string]bool) string {
 }
 
 // createdDocumentStructure 编码文档目录和有序故事定义，不输出模型的部件定位信息
-// 入参: value 已解析的结构模型, format 输出方言, limits 资源上限, ctx 取消Context
-// 返回: []byte 结构XML, error 模型、预算或取消错误
-func createdDocumentStructure(value *DocumentStructure, format Format, limits Limits, ctx context.Context) ([]byte, error) {
-	p, err := newCreatedStoryEncoder(format, limits, ctx)
+// 入参: value 已解析的结构模型, format 输出方言, ctx 取消Context
+// 返回: []byte 结构XML, error 模型或取消错误
+func createdDocumentStructure(value *DocumentStructure, format Format, ctx context.Context) ([]byte, error) {
+	p, err := newCreatedStoryEncoder(format, ctx)
 	if err != nil {
 		return nil, err
 	}
 	if value == nil {
 		return nil, fmt.Errorf("%w: missing document structure", ErrInvalid)
 	}
-	root, err := p.node("DocumentStructure", 1)
+	root, err := p.node("DocumentStructure")
 	if err != nil {
 		return nil, err
 	}
 	if value.Outline != nil {
-		container, err := p.node("DocumentStructure.Outline", 2)
+		container, err := p.node("DocumentStructure.Outline")
 		if err != nil {
 			return nil, err
 		}
-		outline, err := p.node("DocumentOutline", 3)
+		outline, err := p.node("DocumentOutline")
 		if err != nil {
 			return nil, err
 		}
@@ -341,7 +324,7 @@ func createdDocumentStructure(value *DocumentStructure, format Format, limits Li
 			return nil, err
 		}
 		for _, entry := range value.Outline.Entries {
-			child, err := p.node("OutlineEntry", 4)
+			child, err := p.node("OutlineEntry")
 			if err != nil {
 				return nil, err
 			}
@@ -371,7 +354,7 @@ func createdDocumentStructure(value *DocumentStructure, format Format, limits Li
 		root.Children = append(root.Children, container)
 	}
 	for _, story := range value.Stories {
-		child, err := p.node("Story", 2)
+		child, err := p.node("Story")
 		if err != nil {
 			return nil, err
 		}
@@ -379,7 +362,7 @@ func createdDocumentStructure(value *DocumentStructure, format Format, limits Li
 			return nil, err
 		}
 		for _, reference := range story.Fragments {
-			node, err := p.node("StoryFragmentReference", 3)
+			node, err := p.node("StoryFragmentReference")
 			if err != nil {
 				return nil, err
 			}
@@ -405,22 +388,22 @@ func createdDocumentStructure(value *DocumentStructure, format Format, limits Li
 }
 
 // createdStoryFragments 编码片段、首尾断点和语义树，保留可选名称的存在性
-// 入参: value 已解析的片段模型, format 输出方言, limits 资源上限, ctx 取消Context
-// 返回: []byte 片段XML, error 模型、预算或取消错误
-func createdStoryFragments(value *StoryFragments, format Format, limits Limits, ctx context.Context) ([]byte, error) {
-	p, err := newCreatedStoryEncoder(format, limits, ctx)
+// 入参: value 已解析的片段模型, format 输出方言, ctx 取消Context
+// 返回: []byte 片段XML, error 模型或取消错误
+func createdStoryFragments(value *StoryFragments, format Format, ctx context.Context) ([]byte, error) {
+	p, err := newCreatedStoryEncoder(format, ctx)
 	if err != nil {
 		return nil, err
 	}
 	if value == nil {
 		return nil, fmt.Errorf("%w: missing story fragments", ErrInvalid)
 	}
-	root, err := p.node("StoryFragments", 1)
+	root, err := p.node("StoryFragments")
 	if err != nil {
 		return nil, err
 	}
 	for _, fragment := range value.Fragments {
-		child, err := p.node("StoryFragment", 2)
+		child, err := p.node("StoryFragment")
 		if err != nil {
 			return nil, err
 		}
@@ -449,21 +432,21 @@ func createdStoryFragments(value *StoryFragments, format Format, limits Limits, 
 			}
 		}
 		if fragment.BreakBefore {
-			node, err := p.node("StoryBreak", 3)
+			node, err := p.node("StoryBreak")
 			if err != nil {
 				return nil, err
 			}
 			child.Children = append(child.Children, node)
 		}
 		for index := range fragment.Content {
-			node, err := p.content(&fragment.Content[index], 3)
+			node, err := p.content(&fragment.Content[index])
 			if err != nil {
 				return nil, err
 			}
 			child.Children = append(child.Children, node)
 		}
 		if fragment.BreakAfter {
-			node, err := p.node("StoryBreak", 3)
+			node, err := p.node("StoryBreak")
 			if err != nil {
 				return nil, err
 			}
@@ -474,32 +457,24 @@ func createdStoryFragments(value *StoryFragments, format Format, limits Limits, 
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	if _, err := parseStoryFragments(root, p.namespace, limits.MaxXMLDepth); err != nil {
+	if _, err := parseStoryFragments(root, p.namespace); err != nil {
 		return nil, err
 	}
 	return p.markup(root)
 }
 
-// newCreatedStoryEncoder 校验方言和显式上限，预留根命名空间声明的字节
-// 入参: format 输出方言, limits 资源上限, ctx 取消Context
-// 返回: *createdStoryEncoder 编码状态, error 参数、预算或取消错误
-func newCreatedStoryEncoder(format Format, limits Limits, ctx context.Context) (*createdStoryEncoder, error) {
+// newCreatedStoryEncoder 校验方言并初始化结构编码状态
+// 入参: format 输出方言, ctx 取消Context
+// 返回: *createdStoryEncoder 编码状态, error 参数或取消错误
+func newCreatedStoryEncoder(format Format, ctx context.Context) (*createdStoryEncoder, error) {
 	if err := checkContext(ctx); err != nil {
-		return nil, err
-	}
-	if err := validateLimits(limits); err != nil {
 		return nil, err
 	}
 	namespace := structureNamespace(format)
 	if namespace == "" {
 		return nil, fmt.Errorf("%w: invalid structure format", ErrInvalid)
 	}
-	limits.MaxPartBytes = min(limits.MaxPartBytes, limits.MaxPackageBytes)
-	p := &createdStoryEncoder{namespace: namespace, limits: limits, context: ctx}
-	if err := p.reserve(int64(len(namespace) + 9)); err != nil {
-		return nil, err
-	}
-	return p, nil
+	return &createdStoryEncoder{namespace: namespace, context: ctx}, nil
 }
 
 // remapOutlineTargets 按页面移动或删除结果同步文档目录目标，移除指向已删页面的条目
@@ -647,7 +622,7 @@ func storyTargetNames(r *Reader, document int, value *DocumentStructure) (map[st
 	for index := 0; index < document; index++ {
 		first += len(r.documents[index].Pages)
 	}
-	graph := createdStoryGraph{reader: r, backend: r.pkg, work: r.limits.MaxXMLNodes, relations: make(map[string][]Relationship), fragments: make(map[string]*StoryFragments)}
+	graph := createdStoryGraph{reader: r, backend: r.pkg, relations: make(map[string][]Relationship), fragments: make(map[string]*StoryFragments)}
 	seen := make(map[string]bool)
 	for index := range r.documents[document].Pages {
 		fragments, err := graph.pageFragments(first + index)
@@ -702,27 +677,18 @@ func storyFragmentOwners(r *Reader, part string) (int, error) {
 }
 
 // rewriteExtractMarkup 在词元级MCE作用域过滤下按属性顺序改写XML逻辑值，跳过被忽略或保留扩展子树并保留原编码
-// 入参: data 原始XML, limits 资源上限, ctx 取消Context, filter 可选词元级跳过回调, rewrite 属性改写函数
-// 返回: []byte 独立的原编码结果，失败为nil, error XML、作用域、回调、资源或取消错误
-func rewriteExtractMarkup(data []byte, limits Limits, ctx context.Context, filter func(xml.Token, *xmlElement) (bool, error), rewrite func(*xmlElement, xml.Attr) (string, bool, error)) ([]byte, error) {
+// 入参: data 原始XML, ctx 取消Context, filter 可选词元级跳过回调, rewrite 属性改写函数
+// 返回: []byte 独立的原编码结果，失败为nil, error XML、作用域、回调或取消错误
+func rewriteExtractMarkup(data []byte, ctx context.Context, filter func(xml.Token, *xmlElement) (bool, error), rewrite func(*xmlElement, xml.Attr) (string, bool, error)) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
 	if rewrite == nil {
 		return nil, fmt.Errorf("%w: missing extraction markup rewriter", ErrInvalid)
 	}
-	bindingLimit := limits.MaxXMLBindings
-	if bindingLimit == 0 {
-		bindingLimit = DefaultLimits().MaxXMLBindings
-	}
-	bindings := 0
 	var source, snapshot *xmlElement
-	output, _, err := rewriteXMLAttributes(data, limits, ctx, nil, filter, func(node *xmlElement, attribute xml.Attr) (string, bool, error) {
+	output, _, err := rewriteXMLAttributes(data, ctx, nil, filter, func(node *xmlElement, attribute xml.Attr) (string, bool, error) {
 		if source != node {
-			if len(node.Namespaces) > bindingLimit-bindings {
-				return "", false, fmt.Errorf("%w: extraction markup namespace copy budget", ErrLimit)
-			}
-			bindings += len(node.Namespaces)
 			snapshot = &xmlElement{Name: node.Name, Attr: slices.Clone(node.Attr), Namespaces: maps.Clone(node.Namespaces)}
 			snapshot.namespaceOwner = snapshot
 			source = node
@@ -1036,7 +1002,7 @@ func (p *Package) SetPrintTicketSettings(ctx context.Context, targetPart string,
 		return "", fmt.Errorf("%w: print ticket source", ErrInvalid)
 	}
 	var buf bytes.Buffer
-	if _, err := EncodePrintSettings(ctx, &buf, settings, &PrintSettingsOptions{Limits: p.limits}); err != nil {
+	if _, err := EncodePrintSettings(ctx, &buf, settings, nil); err != nil {
 		return "", err
 	}
 	q := p.signingCopy()
@@ -1169,7 +1135,7 @@ func (p *Package) SetThumbnail(ctx context.Context, source, part string) error {
 		if !exists || !thumbnailMedia(value.media) {
 			return fmt.Errorf("%w: thumbnail requires existing JPEG or PNG part", ErrInvalid)
 		}
-		if _, err := decodeRasterImageWithWarning(ctx, value.data, value.media, p.maxImagePixels, 0, part, collect); err != nil {
+		if _, err := decodeRasterImageWithWarning(ctx, value.data, value.media, part, collect); err != nil {
 			return &PartError{Part: part, Err: err}
 		}
 	}
@@ -1245,7 +1211,7 @@ func (p *Package) SetThumbnailImage(ctx context.Context, targetPart string, data
 	}
 	collect, flush := newWarningBuffer(p.warning)
 	q.warning = collect
-	if err := validateThumbnailPayloadWithWarning(ctx, data, media, p.limits.MaxPartBytes, p.maxImagePixels, part, collect); err != nil {
+	if err := validateThumbnailPayloadWithWarning(ctx, data, media, part, collect); err != nil {
 		return "", err
 	}
 	if err := q.storePart(part, media, data, false); err != nil {
@@ -1356,7 +1322,7 @@ func (p *Package) SetDiscardControl(ctx context.Context, hints []DiscardHint) er
 		}
 	}
 	var buffer bytes.Buffer
-	if _, err := EncodeDiscardControl(ctx, &buffer, hints, &EncodeOptions{Format: p.format, Limits: p.limits, Part: part}); err != nil {
+	if _, err := EncodeDiscardControl(ctx, &buffer, hints, &EncodeOptions{Format: p.format, Part: part}); err != nil {
 		return err
 	}
 	normalizedHints := make([]DiscardHint, len(hints))
@@ -1445,7 +1411,7 @@ func (p *Package) SetDocumentStructure(docIndex int, structure *DocumentStructur
 			}
 		}
 	}
-	data, err := createdDocumentStructure(structure, p.format, p.limits, nil)
+	data, err := createdDocumentStructure(structure, p.format, nil)
 	if err != nil {
 		return err
 	}
@@ -1489,7 +1455,7 @@ func (p *Package) SetStoryFragments(docIndex, pageIndex int, fragments *StoryFra
 		p.commitStory(q)
 		return nil
 	}
-	data, err := createdStoryFragments(fragments, p.format, p.limits, nil)
+	data, err := createdStoryFragments(fragments, p.format, nil)
 	if err != nil {
 		return err
 	}
@@ -1513,8 +1479,8 @@ func (p *Package) SetStoryFragments(docIndex, pageIndex int, fragments *StoryFra
 }
 
 // Edit 复制已有包为独立编辑模型，不修改源数据，未修改的XML、关系、签名和扩展部件保留原字节
-// 入参: ctx 取消Context，nil采用Background, options 模型资源选项，nil沿用读取上限
-// 返回: *Package 独立编辑模型, error 封装、资源或取消错误
+// 入参: ctx 取消Context，nil采用Background, options 模型选项，nil采用默认值
+// 返回: *Package 独立编辑模型, error 封装或取消错误
 func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, error) {
 	ctx = normalizeContext(ctx)
 	if err := r.readLock(); err != nil {
@@ -1524,10 +1490,8 @@ func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, e
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
-	configuration := PackageOptions{Limits: r.limits, Warning: r.warning}
+	configuration := PackageOptions{Warning: r.warning}
 	if options != nil {
-		configuration.Limits = mergeLimits(configuration.Limits, options.Limits)
-		configuration.MaxImagePixels = options.MaxImagePixels
 		configuration.Compact = options.Compact
 		configuration.Warning = mergeWarning(configuration.Warning, options.Warning)
 	}
@@ -1545,9 +1509,6 @@ func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, e
 	p.comment = r.pkg.comment
 	p.original = make(map[string]packagePart)
 	p.originalRels = make(map[string][]Relationship)
-	if len(r.pkg.parts) > p.limits.MaxPartCount {
-		return nil, fmt.Errorf("%w: imported package part count", ErrLimit)
-	}
 	keys := slices.Sorted(maps.Keys(r.pkg.parts))
 	for _, key := range keys {
 		if err := checkContext(ctx); err != nil {
@@ -1557,16 +1518,12 @@ func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, e
 		if r.pkg.isSkippedUntypedPart(partName, p.warning != nil) {
 			continue
 		}
-		limit := min(p.limits.MaxPartBytes, p.limits.MaxPackageBytes-p.total)
-		if key == strings.ToLower(opcTypesName) || opcRelationshipName(partName) {
-			limit = min(limit, p.limits.MaxMetadataBytes)
-		}
-		data, err := r.pkg.readItems(key, limit)
+		data, err := r.pkg.readItems(key)
 		if err != nil {
 			return nil, err
 		}
 		if key == strings.ToLower(opcTypesName) {
-			metadata := &packageReader{limits: p.limits, defaults: make(map[string]string), overrides: make(map[string]string)}
+			metadata := &packageReader{defaults: make(map[string]string), overrides: make(map[string]string)}
 			if err := metadata.parseContentTypes(data); err != nil {
 				return nil, err
 			}
@@ -1587,7 +1544,7 @@ func (r *Reader) Edit(ctx context.Context, options *PackageOptions) (*Package, e
 		p.original[key] = value
 		p.total += int64(len(data))
 	}
-	view := &Reader{pkg: p.partReader(), format: p.format, limits: p.limits, warning: p.warning}
+	view := &Reader{pkg: p.partReader(), format: p.format, warning: p.warning}
 	if err := view.readSequence(); err != nil {
 		return nil, err
 	}
@@ -1721,10 +1678,8 @@ func (r *Reader) ExtractDocument(ctx context.Context, docIndex int, options *Pac
 	if docIndex < 0 || docIndex >= len(r.documents) {
 		return nil, fmt.Errorf("%w: document index", ErrInvalid)
 	}
-	configuration := PackageOptions{Limits: r.limits, Warning: r.warning}
+	configuration := PackageOptions{Warning: r.warning}
 	if options != nil {
-		configuration.Limits = mergeLimits(configuration.Limits, options.Limits)
-		configuration.MaxImagePixels = options.MaxImagePixels
 		configuration.Compact = options.Compact
 		configuration.Warning = mergeWarning(configuration.Warning, options.Warning)
 	}
@@ -1743,15 +1698,12 @@ func (r *Reader) ExtractDocument(ctx context.Context, docIndex int, options *Pac
 	p.originalRels = make(map[string][]Relationship)
 	document := r.documents[docIndex]
 	document.Pages = slices.Clone(document.Pages)
-	if len(document.Pages) > p.limits.MaxPageCount {
-		return nil, fmt.Errorf("%w: extracted page count", ErrLimit)
-	}
 	p.documents, p.pageCount = []Document{document}, len(document.Pages)
 	sigDefs, err := r.signatureDefinitionParts(ctx)
 	if err != nil {
 		return nil, err
 	}
-	s := documentExtraction{reader: r, output: p, context: ctx, count: len(document.Pages), queued: make(map[extractionPart]bool), scanned: make(map[string]bool), scopes: make(map[string]extractionLinkScope), targets: make(map[string]map[string]int), sigDefs: sigDefs, work: p.limits.MaxXMLNodes}
+	s := documentExtraction{reader: r, output: p, context: ctx, count: len(document.Pages), queued: make(map[extractionPart]bool), scanned: make(map[string]bool), scopes: make(map[string]extractionLinkScope), targets: make(map[string]map[string]int), sigDefs: sigDefs}
 	for _, prior := range r.documents[:docIndex] {
 		if err := s.step(1); err != nil {
 			return nil, err
@@ -1930,7 +1882,7 @@ func (p *Package) composeRelationships(pkg *packageReader, source string, wanted
 	original, hasOriginal := p.original[relationKey]
 	if current, present := p.parts[relationKey]; present && p.dirty[relationKey] && !p.dirtyRels[key] {
 		var err error
-		previous, err = parseRelationshipMarkup(source, current.data, p.limits, ctx)
+		previous, err = parseRelationshipMarkup(source, current.data, ctx)
 		if err != nil {
 			return err
 		}
@@ -2018,7 +1970,7 @@ func (p *Package) composeRelationships(pkg *packageReader, source string, wanted
 	}
 	if !p.dirtyRels[key] && len(result) > len(previous) && slices.Equal(result[:len(previous)], previous) {
 		if hasOriginal {
-			data, err := appendRelationshipMarkup(source, original.data, result[len(previous):], p.limits, ctx)
+			data, err := appendRelationshipMarkup(source, original.data, result[len(previous):], ctx)
 			if err != nil {
 				return err
 			}
@@ -2038,7 +1990,7 @@ func (p *Package) composeRelationships(pkg *packageReader, source string, wanted
 		delete(pkg.overrides, relationKey)
 		return nil
 	}
-	_, err := createdPutRelations(pkg, source, result, p.limits, ctx)
+	_, err := createdPutRelations(pkg, source, result, ctx)
 	return err
 }
 
@@ -2061,7 +2013,7 @@ func (p *Package) originalTypes(pkg *packageReader) []byte {
 // partReader 为当前不可变部件建立独立内存索引，不复制已由模型拥有的字节
 // 返回: *packageReader 独立索引
 func (p *Package) partReader() *packageReader {
-	pkg := &packageReader{parts: make(map[string]packagePartEntry), memory: true, original: p.original, comment: p.comment, defaults: make(map[string]string), overrides: make(map[string]string), limits: p.limits, warning: p.warning}
+	pkg := &packageReader{parts: make(map[string]packagePartEntry), memory: true, original: p.original, comment: p.comment, defaults: make(map[string]string), overrides: make(map[string]string), warning: p.warning}
 	for _, value := range p.parts {
 		createdPut(pkg, value.name, value.media, value.data)
 	}
@@ -2153,23 +2105,16 @@ func (p *Package) setRelationships(source string, relations []Relationship) erro
 		return nil
 	}
 	if source != "/" && !p.names[relationKey] {
-		if len(p.names)+1 >= p.limits.MaxPartCount {
-			return fmt.Errorf("%w: package part count", ErrLimit)
-		}
 		if err := p.availableName(name); err != nil {
 			return err
 		}
 	}
-	pkg := &packageReader{parts: map[string]packagePartEntry{key: {lower: key, singleRec: -1}}, memory: true, overrides: make(map[string]string), limits: p.limits}
-	validated, err := createdPutRelations(pkg, source, relations, p.limits, nil)
+	pkg := &packageReader{parts: map[string]packagePartEntry{key: {lower: key, singleRec: -1}}, memory: true, overrides: make(map[string]string)}
+	validated, err := createdPutRelations(pkg, source, relations, nil)
 	if err != nil {
 		return err
 	}
 	size := int64(len(pkg.parts[relationKey].data))
-	remaining := p.limits.MaxPackageBytes - (p.total - p.relationSizes[key] - rawSize)
-	if size > remaining {
-		return fmt.Errorf("%w: package byte budget", ErrLimit)
-	}
 	p.total += size - p.relationSizes[key] - rawSize
 	delete(p.parts, relationKey)
 	p.relationSizes[key] = size
@@ -2183,7 +2128,7 @@ func (p *Package) setRelationships(source string, relations []Relationship) erro
 
 // setRelationshipMarkup 保存已校验的完整关系标记并同步显式关系索引，调用方须持有包写锁
 // 入参: source 源部件或包根, data 原编码关系XML, ctx 取消Context
-// 返回: error 来源、标记、名称或资源错误，失败时不改变包
+// 返回: error 来源、标记、名称或取消错误，失败时不改变包
 func (p *Package) setRelationshipMarkup(source string, data []byte, ctx context.Context) error {
 	if source != "/" {
 		canonical, err := opcPartName(source)
@@ -2195,10 +2140,7 @@ func (p *Package) setRelationshipMarkup(source string, data []byte, ctx context.
 		}
 		source = canonical
 	}
-	if int64(len(data)) > min(p.limits.MaxPartBytes, p.limits.MaxMetadataBytes) {
-		return fmt.Errorf("%w: relationship markup byte budget", ErrLimit)
-	}
-	relations, err := parseRelationshipMarkup(source, data, p.limits, ctx)
+	relations, err := parseRelationshipMarkup(source, data, ctx)
 	if err != nil {
 		return err
 	}
@@ -2211,17 +2153,11 @@ func (p *Package) setRelationshipMarkup(source string, data []byte, ctx context.
 	name := createdRelationshipPart(source)
 	relationKey := strings.ToLower(name)
 	if !p.names[relationKey] {
-		if len(p.names)+1 >= p.limits.MaxPartCount {
-			return fmt.Errorf("%w: relationship markup part count", ErrLimit)
-		}
 		if err := p.availableName(name); err != nil {
 			return err
 		}
 	}
 	size := p.total - int64(len(p.parts[relationKey].data)) - p.relationSizes[key]
-	if int64(len(data)) > p.limits.MaxPackageBytes-size {
-		return fmt.Errorf("%w: relationship markup package budget", ErrLimit)
-	}
 	var explicit []Relationship
 	for _, relation := range relations {
 		if relation.Type == opcCoreRel && source != "/" {
@@ -2273,7 +2209,7 @@ func (p *Package) syncDiscardControl() error {
 	if !strings.EqualFold(raw.media, fixedContentType("discard-control")) {
 		return &PartError{Part: part, Err: fmt.Errorf("%w: discard control content type", ErrInvalid)}
 	}
-	control, err := readDiscardControl(raw.data, part, p.format, p.limits, nil)
+	control, err := readDiscardControl(raw.data, part, p.format, nil)
 	if err != nil {
 		return &PartError{Part: part, Err: err}
 	}
@@ -2287,8 +2223,8 @@ func (p *Package) syncDiscardControl() error {
 			return err
 		}
 		defer view.Close()
-		budget := resourceMergeBudget{bytes: p.limits.MaxPackageBytes, work: p.limits.MaxXMLNodes, seen: make(map[string]bool)}
-		graph, pageIndex, last, uncertain, err := view.discardResourceLifetimes(&budget)
+		opCtx := resourceOpContext{}
+		graph, pageIndex, last, uncertain, err := view.discardResourceLifetimes(&opCtx)
 		if err != nil {
 			return err
 		}
@@ -2343,7 +2279,7 @@ func (p *Package) syncDiscardControl() error {
 		return nil
 	}
 	var buffer bytes.Buffer
-	if _, err := EncodeDiscardControl(nil, &buffer, updated, &EncodeOptions{Format: p.format, Limits: p.limits, Part: part}); err != nil {
+	if _, err := EncodeDiscardControl(nil, &buffer, updated, &EncodeOptions{Format: p.format, Part: part}); err != nil {
 		return err
 	}
 	return p.store(part, fixedContentType("discard-control"), buffer.Bytes())
@@ -2553,7 +2489,7 @@ func (p *Package) editStoryReader(ctx context.Context) (*Reader, error) {
 	if _, present := pkg.parts[strings.ToLower(p.sequence)]; !present {
 		createdPut(pkg, p.sequence, fixedContentType("fixeddocumentsequence"), []byte(`<FixedDocumentSequence xmlns="`+ns+`"/>`))
 	}
-	r := &Reader{pkg: pkg, format: p.format, limits: p.limits, warning: p.warning, sequence: p.sequence, documents: p.documents}
+	r := &Reader{pkg: pkg, format: p.format, warning: p.warning, sequence: p.sequence, documents: p.documents}
 	pageSet := make(map[string]bool)
 	for _, document := range p.documents {
 		if err := checkContext(ctx); err != nil {
@@ -2674,7 +2610,7 @@ func (p *Package) setStoryPage(document, index int, page *Page, ctx context.Cont
 // 入参: document 文档序号, value 待写结构, owners 原结构部件使用次数
 // 返回: error 编码、关联或资源错误
 func (p *Package) writeStoryStructure(document int, value *DocumentStructure, owners map[string]int) error {
-	data, err := createdDocumentStructure(value, p.format, p.limits, nil)
+	data, err := createdDocumentStructure(value, p.format, nil)
 	if err != nil {
 		return err
 	}
@@ -2694,7 +2630,7 @@ func (p *Package) writeStoryStructure(document int, value *DocumentStructure, ow
 	}
 	if value.Part != "" {
 		original := p.parts[strings.ToLower(value.Part)].data
-		data, err = restoreXMLEncoding(original, data, p.limits.MaxPartBytes, nil)
+		data, err = restoreXMLEncoding(original, data, nil)
 		if err != nil {
 			return err
 		}
@@ -2740,49 +2676,21 @@ func (p *Package) replaceStoryRelationship(source, kind, target string) error {
 	return p.setRelationships(source, result)
 }
 
-// node 在分配元素及其两个命名空间绑定前检查深度、节点和字节预算
-// 入参: name 元素名, depth 从一开始的XML深度
-// 返回: *xmlElement 独立节点, error 预算或取消错误
-func (p *createdStoryEncoder) node(name string, depth int) (*xmlElement, error) {
+// node 分配指定名称的结构元素节点并检查取消状态
+// 入参: name 元素名
+// 返回: *xmlElement 独立节点, error 取消错误
+func (p *createdStoryEncoder) node(name string) (*xmlElement, error) {
 	if err := checkContext(p.context); err != nil {
 		return nil, err
 	}
-	if depth > p.limits.MaxXMLDepth || p.nodes >= p.limits.MaxXMLNodes || p.nodes >= p.limits.MaxXMLBindings/2 {
-		return nil, fmt.Errorf("%w: generated story structure complexity", ErrLimit)
-	}
-	if err := p.reserve(int64(2*len(name) + 5)); err != nil {
-		return nil, err
-	}
-	p.nodes++
 	return createdNode(p.namespace, name), nil
 }
 
-// reserve 累计输出字节，使用剩余额度比较避免整数溢出
-// 入参: size 新增字节数
-// 返回: error 字节预算错误
-func (p *createdStoryEncoder) reserve(size int64) error {
-	if size > p.limits.MaxPartBytes-p.bytes {
-		return fmt.Errorf("%w: generated story structure bytes", ErrLimit)
-	}
-	p.bytes += size
-	return nil
-}
-
-// attribute 在添加属性前检查字符并累计XML转义后的完整字节数
+// attribute 在添加属性前校验字符合法性
 // 入参: node 目标元素, name 属性展开名称, value 属性值
-// 返回: error 字符、预算或取消错误
+// 返回: error 字符或取消错误
 func (p *createdStoryEncoder) attribute(node *xmlElement, name xml.Name, value string) error {
 	if err := checkContext(p.context); err != nil {
-		return err
-	}
-	size := int64(len(name.Local) + 4)
-	if name.Space == xmlNamespace {
-		size += 4
-	}
-	if err := p.reserve(size); err != nil {
-		return err
-	}
-	if err := p.reserve(int64(len(value))); err != nil {
 		return err
 	}
 	for offset := 0; offset < len(value); {
@@ -2793,16 +2701,6 @@ func (p *createdStoryEncoder) attribute(node *xmlElement, name xml.Name, value s
 		if character == utf8.RuneError && width == 1 || character < 0x20 && character != '\t' && character != '\r' && character != '\n' || character == 0xfffe || character == 0xffff {
 			return fmt.Errorf("%w: invalid story structure attribute %s", ErrInvalid, name.Local)
 		}
-		var extra int64
-		switch character {
-		case '&', '\'', '"', '\t', '\r', '\n':
-			extra = 4
-		case '<', '>':
-			extra = 3
-		}
-		if err := p.reserve(extra); err != nil {
-			return err
-		}
 		offset += width
 	}
 	node.Attr = append(node.Attr, xml.Attr{Name: name, Value: value})
@@ -2811,15 +2709,15 @@ func (p *createdStoryEncoder) attribute(node *xmlElement, name xml.Name, value s
 
 // attr 添加无命名空间的结构属性
 // 入参: node 目标元素, name 属性名, value 属性值
-// 返回: error 字符、预算或取消错误
+// 返回: error 字符或取消错误
 func (p *createdStoryEncoder) attr(node *xmlElement, name, value string) error {
 	return p.attribute(node, xml.Name{Local: name}, value)
 }
 
 // content 递归编码语义节点，拒绝当前类型不能表达的字段以免静默丢失模型数据
-// 入参: value 内容节点, depth XML深度
-// 返回: *xmlElement 语义节点, error 模型、预算或取消错误
-func (p *createdStoryEncoder) content(value *ContentStructure, depth int) (*xmlElement, error) {
+// 入参: value 内容节点
+// 返回: *xmlElement 语义节点, error 模型或取消错误
+func (p *createdStoryEncoder) content(value *ContentStructure) (*xmlElement, error) {
 	if err := checkContext(p.context); err != nil {
 		return nil, err
 	}
@@ -2851,7 +2749,7 @@ func (p *createdStoryEncoder) content(value *ContentStructure, depth int) (*xmlE
 	default:
 		return nil, fmt.Errorf("%w: invalid structure kind", ErrInvalid)
 	}
-	node, err := p.node(name, depth)
+	node, err := p.node(name)
 	if err != nil {
 		return nil, err
 	}
@@ -2881,7 +2779,7 @@ func (p *createdStoryEncoder) content(value *ContentStructure, depth int) (*xmlE
 		}
 	}
 	for index := range value.Children {
-		child, err := p.content(&value.Children[index], depth+1)
+		child, err := p.content(&value.Children[index])
 		if err != nil {
 			return nil, err
 		}
@@ -2892,12 +2790,12 @@ func (p *createdStoryEncoder) content(value *ContentStructure, depth int) (*xmlE
 
 // markup 输出已校验的独立结构标记，取消或编码失败时不返回部分数据
 // 入参: root 已完成模式校验的根元素
-// 返回: []byte 结构XML, error 字符、预算或取消错误
+// 返回: []byte 结构XML, error 字符或取消错误
 func (p *createdStoryEncoder) markup(root *xmlElement) ([]byte, error) {
 	if err := checkContext(p.context); err != nil {
 		return nil, err
 	}
-	data, err := createdMarkup(root, p.limits, p.context)
+	data, err := createdMarkup(root, p.context)
 	if err != nil {
 		return nil, err
 	}
@@ -3225,7 +3123,7 @@ func (p *Package) renamePageStories(r *Reader, page string, renames map[string]s
 			}
 		}
 	}
-	data, err := createdStoryFragments(fragments, p.format, p.limits, nil)
+	data, err := createdStoryFragments(fragments, p.format, nil)
 	if err != nil {
 		return err
 	}
@@ -3240,7 +3138,7 @@ func (p *Package) renamePageStories(r *Reader, page string, renames map[string]s
 			return err
 		}
 	}
-	data, err = restoreXMLEncoding(p.parts[strings.ToLower(fragments.Part)].data, data, p.limits.MaxPartBytes, nil)
+	data, err = restoreXMLEncoding(p.parts[strings.ToLower(fragments.Part)].data, data, nil)
 	if err != nil {
 		return err
 	}
@@ -3256,18 +3154,11 @@ func (p *Package) renamePageStories(r *Reader, page string, renames map[string]s
 	return nil
 }
 
-// step 在扩展引用或解析属性前扣除工作量，并检查取消状态
-// 入参: count 本次工作单元数
-// 返回: error 预算或取消错误
-func (s *documentExtraction) step(count int) error {
-	if err := checkContext(s.context); err != nil {
-		return err
-	}
-	if count > s.work {
-		return fmt.Errorf("%w: document extraction work budget", ErrLimit)
-	}
-	s.work -= count
-	return nil
+// step 检查提取过程的取消状态
+// 入参: int 忽略的工作计数参数
+// 返回: error 取消错误
+func (s *documentExtraction) step(int) error {
+	return checkContext(s.context)
 }
 
 // add 按实际部件类型登记引用，不允许把未选择的固定布局部件作为隐藏资源带入
@@ -3313,9 +3204,9 @@ func (s *documentExtraction) add(part, owner string) error {
 	return nil
 }
 
-// load 只复制闭包内的部件，保留原字节和物理条目属性，累计检查输出容量
+// load 只复制闭包内的部件，保留原字节和物理条目属性
 // 入参: part 原包中的部件URI
-// 返回: packagePart 独立部件数据, error 读取、名称、预算或取消错误
+// 返回: packagePart 独立部件数据, error 读取、名称或取消错误
 func (s *documentExtraction) load(part string) (packagePart, error) {
 	if err := s.step(1); err != nil {
 		return packagePart{}, err
@@ -3325,18 +3216,11 @@ func (s *documentExtraction) load(part string) (packagePart, error) {
 	if old, exists := p.original[key]; exists {
 		return old, nil
 	}
-	if len(p.parts)+2 > p.limits.MaxPartCount {
-		return packagePart{}, fmt.Errorf("%w: extracted part count", ErrLimit)
-	}
-	limit := min(p.limits.MaxPartBytes, p.limits.MaxPackageBytes-p.total)
 	media, err := s.reader.pkg.contentType(part)
 	if err != nil {
 		return packagePart{}, err
 	}
-	if opcMetadataPart(part, media) {
-		limit = min(limit, p.limits.MaxMetadataBytes)
-	}
-	data, err := s.reader.pkg.readItems(key, limit)
+	data, err := s.reader.pkg.readItems(key)
 	if err != nil {
 		return packagePart{}, &PartError{Part: part, Err: err}
 	}
@@ -3356,7 +3240,7 @@ func (s *documentExtraction) load(part string) (packagePart, error) {
 
 // relationships 保留闭包内的附属关系，包级签名和释放提示不继承到新包
 // 入参: source 关系源URI，包根为/, owner 当前所属页面
-// 返回: error 关系、引用、预算或取消错误
+// 返回: error 关系、引用或取消错误
 func (s *documentExtraction) relationships(source, owner string) error {
 	name := createdRelationshipPart(source)
 	key := strings.ToLower(name)
@@ -3367,7 +3251,7 @@ func (s *documentExtraction) relationships(source, owner string) error {
 	if err != nil {
 		return err
 	}
-	relations, err := parseRelationshipMarkup(source, value.data, s.output.limits, s.context)
+	relations, err := parseRelationshipMarkup(source, value.data, s.context)
 	if err != nil {
 		return err
 	}
@@ -3375,7 +3259,7 @@ func (s *documentExtraction) relationships(source, owner string) error {
 	s.output.originalRels[sourceKey] = relations
 	if source == "/" {
 		discard := formatNamespace(s.reader.format) + "/discard-control"
-		if _, err := decodeXMLVisit(value.data, s.output.limits, func(token xml.Token, node *xmlElement) error {
+		if _, err := decodeXMLVisit(value.data, func(token xml.Token, node *xmlElement) error {
 			if _, start := token.(xml.StartElement); !start {
 				return checkContext(s.context)
 			}
@@ -3441,7 +3325,7 @@ func (s *documentExtraction) part(item extractionPart) error {
 		return nil
 	}
 	tracker := newResourceMarkupScopeTracker(s.reader.format, s.reader.format == FormatOpenXPS, s.context).withRelaxStructure(s.output.warning != nil)
-	if _, err := decodeXMLVisit(value.data, s.output.limits, func(token xml.Token, node *xmlElement) error {
+	if _, err := decodeXMLVisit(value.data, func(token xml.Token, node *xmlElement) error {
 		if _, start := token.(xml.StartElement); start {
 			if err := s.step(1); err != nil {
 				return err
@@ -3456,7 +3340,7 @@ func (s *documentExtraction) part(item extractionPart) error {
 		return nil
 	}
 	rewriteTracker := newResourceMarkupScopeTracker(s.reader.format, s.reader.format == FormatOpenXPS, s.context).withRelaxStructure(s.output.warning != nil)
-	data, err := rewriteExtractMarkup(value.data, s.output.limits, s.context, func(token xml.Token, node *xmlElement) (bool, error) {
+	data, err := rewriteExtractMarkup(value.data, s.context, func(token xml.Token, node *xmlElement) (bool, error) {
 		skip, _, err := rewriteTracker.visit(token, node)
 		return skip, err
 	}, func(node *xmlElement, attribute xml.Attr) (string, bool, error) {
@@ -3501,9 +3385,6 @@ func (s *documentExtraction) part(item extractionPart) error {
 	s.scanned[key] = true
 	if !bytes.Equal(value.data, data) {
 		current := int64(len(s.output.parts[key].data))
-		if int64(len(data)) > s.output.limits.MaxPackageBytes-(s.output.total-current) {
-			return fmt.Errorf("%w: extracted markup byte budget", ErrLimit)
-		}
 		value.data, value.items = data, nil
 		s.output.total += int64(len(data)) - current
 		s.output.parts[key], s.output.dirty[key] = value, true

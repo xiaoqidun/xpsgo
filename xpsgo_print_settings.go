@@ -252,30 +252,25 @@ type PrintValue struct {
 	QName xml.Name
 }
 
-// PrintSettingsOptions 设置资源预算、票据关联层级与向前兼容校验选项，参数算术默认最多处理4096位数字
-// Option匹配默认最多执行100000次比较，预算不足返回ErrLimit，不改为近似匹配
+// PrintSettingsOptions 设置票据关联层级与向前兼容校验选项
 // 非Unknown层级会在Framework校验前移除更宽作用域的根设置，不推断私有设备约束
 // IgnoreUndeclaredFeatures开启时，ValidatePrintSelection对已知命名空间中能力文档未声明的扩展Feature记录非致命诊断并忽略，仍严格拦截不支持的Option值
 type PrintSettingsOptions struct {
-	Limits                   Limits
 	Scope                    PrintScope
-	MaxNumericDigits         int
-	MaxOptionComparisons     int
 	IgnoreUndeclaredFeatures bool
 }
 
-// printSettingsConfig 保存已校验的打印设置预算、关联层级、忽略策略与取消Context
+// printSettingsConfig 保存已校验的打印设置关联层级、忽略策略与取消Context
 type printSettingsConfig struct {
 	PrintSettingsOptions
 	context           context.Context
 	ignoreUnsupported bool
 }
 
-// printSettingsEncoder 在纯内存中执行两遍命名空间收集与流式XML编码或精确字节计费
+// printSettingsEncoder 在纯内存中执行两遍命名空间收集与流式XML编码
 type printSettingsEncoder struct {
 	options      printSettingsConfig
 	framework    string
-	limit        int64
 	prefixes     map[string]string
 	scope        map[string]string
 	out          io.Writer
@@ -396,33 +391,29 @@ type printParameterDomain struct {
 	multiple     *big.Rat
 }
 
-// printSelectionChecker 校验能力快照中的选择声明并约束Option及标量比较工作量
+// printSelectionChecker 校验能力快照中的选择声明与选项匹配
 type printSelectionChecker struct {
 	options     printSettingsConfig
 	domains     map[xml.Name]*printParameterDomain
 	namespaces  map[string]bool
 	diagnostics []Diagnostic
-	remaining   int
 }
 
-// printModelValidator 在纯内存中校验PrintSettings结构、作用域、嵌套、节点与字节预算
+// printModelValidator 在纯内存中校验PrintSettings结构、作用域与命名空间合法性
 type printModelValidator struct {
 	options      printSettingsConfig
 	capabilities bool
 	strictURI    bool
-	limit        int64
-	nodes        int
-	bytes        int64
 }
 
-// PrintNormalizeOptions 设置PrintTicket规范化合并、设备能力补全的作用域、资源预算及私有命名空间白名单透传策略
+// PrintNormalizeOptions 设置PrintTicket规范化合并、设备能力补全的作用域及私有命名空间白名单透传策略
 // PreserveNamespaces中的私有扩展命名空间URI允许其未在能力文档声明的Feature、ParameterInit与Property原样透传保留
 type PrintNormalizeOptions struct {
 	Settings           PrintSettingsOptions
 	PreserveNamespaces []string
 }
 
-// printNormalizer 在单次规范化调用中保存能力索引、参数域、请求来源、白名单命名空间、比较预算及诊断列表
+// printNormalizer 在单次规范化调用中保存能力索引、参数域、请求来源、白名单命名空间及诊断列表
 type printNormalizer struct {
 	options     printSettingsConfig
 	domains     map[xml.Name]*printParameterDomain
@@ -431,19 +422,18 @@ type printNormalizer struct {
 	reqFeats    map[xml.Name]bool
 	preserveNS  map[string]bool
 	diagnostics []Diagnostic
-	remaining   int
 }
 
 // DefaultPrintSettingsOptions 返回默认的打印设置解析与校验参数
 // 返回: PrintSettingsOptions 打印设置参数
 func DefaultPrintSettingsOptions() PrintSettingsOptions {
-	return PrintSettingsOptions{Limits: DefaultLimits(), MaxNumericDigits: 4096, MaxOptionComparisons: 100000}
+	return PrintSettingsOptions{}
 }
 
 // ParsePrintSettings 解析Microsoft PrintTicket并校验Framework结构、QName及基本值类型
 // 保留未知关键字，不验证关键字专属参数、设备能力或ParameterRef的设备默认值
 // 入参: ctx 取消Context，nil采用Background, data UTF-8或UTF-16票据XML, options 解析参数，nil采用默认值
-// 返回: *PrintSettings 独立设置结构, error XML、Framework、资源或取消错误
+// 返回: *PrintSettings 独立设置结构, error XML、Framework或取消错误
 func ParsePrintSettings(ctx context.Context, data []byte, options *PrintSettingsOptions) (*PrintSettings, error) {
 	configuration, err := printSettingsOptions(ctx, options)
 	if err != nil {
@@ -452,10 +442,7 @@ func ParsePrintSettings(ctx context.Context, data []byte, options *PrintSettings
 	if err := checkContext(configuration.context); err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > min(configuration.Limits.MaxPartBytes, configuration.Limits.MaxMetadataBytes, configuration.Limits.MaxPackageBytes) {
-		return nil, fmt.Errorf("%w: print settings byte budget", ErrLimit)
-	}
-	root, err := decodeXML(data, configuration.Limits)
+	root, err := decodeXML(data)
 	if err != nil {
 		return nil, err
 	}
@@ -464,8 +451,8 @@ func ParsePrintSettings(ctx context.Context, data []byte, options *PrintSettings
 
 // MergePrintSettings 合并根设置，同名Feature递归合并子Feature、Option与Property，其他同名项由delta覆盖
 // 同族不同作用域前缀按高优先级作用域覆盖低层级项，作用域过滤分别应用于两个输入，不执行设备默认值或约束求解
-// 入参: ctx 取消Context，nil采用Background, baseline 基础设置, delta 优先设置, options 合并结果的关联层级及资源参数
-// 返回: *PrintSettings 独立合并结构, error 结构、资源或取消错误
+// 入参: ctx 取消Context，nil采用Background, baseline 基础设置, delta 优先设置, options 合并结果的关联层级参数
+// 返回: *PrintSettings 独立合并结构, error 结构或取消错误
 func MergePrintSettings(ctx context.Context, baseline, delta *PrintSettings, options *PrintSettingsOptions) (*PrintSettings, error) {
 	configuration, err := printSettingsOptions(ctx, options)
 	if err != nil {
@@ -479,20 +466,13 @@ func MergePrintSettings(ctx context.Context, baseline, delta *PrintSettings, opt
 	if err != nil {
 		return nil, err
 	}
-	result, err := mergePrintSettingsInternal(base, change, configuration)
-	if err != nil {
-		return nil, err
-	}
-	if err := validatePrintSettingsOutputBudget(result, configuration, printDocumentTicket); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return mergePrintSettingsInternal(base, change, configuration)
 }
 
 // EncodePrintSettings 校验并编码Framework票据，省略的版本采用1，Value始终写出明确类型
-// 结构、预算或取消错误发生在写入调用方流之前，不接管输出流生命周期
+// 结构或取消错误发生在写入调用方流之前，不接管输出流生命周期
 // 入参: ctx 取消Context，nil采用Background, output 输出流, settings 设置结构, options 编码参数，nil采用默认值
-// 返回: int64 实际写入字节数, error 结构、预算、取消或输出错误
+// 返回: int64 实际写入字节数, error 结构、取消或输出错误
 func EncodePrintSettings(ctx context.Context, output io.Writer, settings *PrintSettings, options *PrintSettingsOptions) (int64, error) {
 	configuration, err := printSettingsOptions(ctx, options)
 	if err != nil {
@@ -510,8 +490,8 @@ func EncodePrintSettings(ctx context.Context, output io.Writer, settings *PrintS
 
 // ParsePrintCapabilities 校验能力文档的Framework结构、参数域、默认值及选择约束声明
 // 不推断私有关键字语义，不访问打印机或外部资源
-// 入参: ctx 取消Context，nil采用Background, data UTF-8或UTF-16能力XML, options 资源参数，Scope须为Unknown
-// 返回: *PrintCapabilities 独立能力结构, error XML、Framework、资源或取消错误
+// 入参: ctx 取消Context，nil采用Background, data UTF-8或UTF-16能力XML, options 参数，Scope须为Unknown
+// 返回: *PrintCapabilities 独立能力结构, error XML、Framework或取消错误
 func ParsePrintCapabilities(ctx context.Context, data []byte, options *PrintSettingsOptions) (*PrintCapabilities, error) {
 	configuration, err := printSettingsOptions(ctx, options)
 	if err != nil {
@@ -523,10 +503,7 @@ func ParsePrintCapabilities(ctx context.Context, data []byte, options *PrintSett
 	if err := checkContext(configuration.context); err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > min(configuration.Limits.MaxPartBytes, configuration.Limits.MaxMetadataBytes, configuration.Limits.MaxPackageBytes) {
-		return nil, fmt.Errorf("%w: print capabilities byte budget", ErrLimit)
-	}
-	root, err := decodeXML(data, configuration.Limits)
+	root, err := decodeXML(data)
 	if err != nil {
 		return nil, err
 	}
@@ -538,9 +515,9 @@ func ParsePrintCapabilities(ctx context.Context, data []byte, options *PrintSett
 }
 
 // EncodePrintCapabilities 校验并编码能力文档，省略的版本采用1，不修改调用方模型
-// Framework、预算或取消错误不会提前写入输出流
-// 入参: ctx 取消Context，nil采用Background, output 输出流, capabilities 能力结构, options 资源参数，Scope须为Unknown
-// 返回: int64 实际写入字节数, error 结构、预算、取消或输出错误
+// Framework或取消错误不会提前写入输出流
+// 入参: ctx 取消Context，nil采用Background, output 输出流, capabilities 能力结构, options 参数，Scope须为Unknown
+// 返回: int64 实际写入字节数, error 结构、取消或输出错误
 func EncodePrintCapabilities(ctx context.Context, output io.Writer, capabilities *PrintCapabilities, options *PrintSettingsOptions) (int64, error) {
 	configuration, err := printSettingsOptions(ctx, options)
 	if err != nil {
@@ -558,8 +535,8 @@ func EncodePrintCapabilities(ctx context.Context, output io.Writer, capabilities
 
 // ResolvePrintParameters 按能力文档校验票据的已知参数初始值，并将ParameterRef替换为独立值
 // 检查Unconditional和被引用的Conditional参数，不按Multiple舍入，不进行Feature选择或设备约束求解
-// 入参: ctx 取消Context，nil采用Background, settings 候选票据, capabilities 当前能力描述, options 资源、关联层级及算术预算
-// 返回: *PrintSettings 独立解析结构, error 参数缺失、定义、基础域、资源或取消错误
+// 入参: ctx 取消Context，nil采用Background, settings 候选票据, capabilities 当前能力描述, options 关联层级参数
+// 返回: *PrintSettings 独立解析结构, error 参数缺失、定义、基础域或取消错误
 func ResolvePrintParameters(ctx context.Context, settings *PrintSettings, capabilities *PrintCapabilities, options *PrintSettingsOptions) (*PrintSettings, error) {
 	configuration, err := printSettingsOptions(ctx, options)
 	if err != nil {
@@ -593,20 +570,13 @@ func ResolvePrintParameters(ctx context.Context, settings *PrintSettings, capabi
 	if err := resolvePrintParameterModel(model, domains, configuration); err != nil {
 		return nil, err
 	}
-	result, err := validatePrintSettingsModel(model, configuration, printDocumentTicket)
-	if err != nil {
-		return nil, err
-	}
-	if err := validatePrintSettingsOutputBudget(result, configuration, printDocumentTicket); err != nil {
-		return nil, err
-	}
-	return result, nil
+	return validatePrintSettingsModel(model, configuration, printDocumentTicket)
 }
 
 // ValidatePrintSelection 校验已知Feature的Option数量、声明值及当前快照约束，报告被忽略的未知命名空间
 // 不修改输入，不补充缺少设置，不执行近似评分、动态设备约束或默认配置调整
-// 入参: ctx 取消Context，nil采用Background, settings 候选票据, capabilities 当前能力快照, options 资源、作用域及比较预算
-// 返回: []Diagnostic 非致命诊断, error 选择、参数、未支持能力、资源或取消错误
+// 入参: ctx 取消Context，nil采用Background, settings 候选票据, capabilities 当前能力快照, options 作用域与校验参数
+// 返回: []Diagnostic 非致命诊断, error 选择、参数、未支持能力或取消错误
 func ValidatePrintSelection(ctx context.Context, settings *PrintSettings, capabilities *PrintCapabilities, options *PrintSettingsOptions) ([]Diagnostic, error) {
 	configuration, err := printSettingsOptions(ctx, options)
 	if err != nil {
@@ -623,7 +593,7 @@ func ValidatePrintSelection(ctx context.Context, settings *PrintSettings, capabi
 	if err != nil {
 		return nil, err
 	}
-	checker := printSelectionChecker{options: configuration, domains: make(map[xml.Name]*printParameterDomain), namespaces: make(map[string]bool), remaining: configuration.MaxOptionComparisons}
+	checker := printSelectionChecker{options: configuration, domains: make(map[xml.Name]*printParameterDomain), namespaces: make(map[string]bool)}
 	checker.collectNamespaces(capModel.Elements)
 	for _, setting := range capModel.Elements {
 		if setting.Kind == PrintSettingParameterDef {
@@ -645,7 +615,7 @@ func ValidatePrintSelection(ctx context.Context, settings *PrintSettings, capabi
 // ParsePrintDeviceCapabilities 解析Windows V4驱动PrintDeviceCapabilities文档并校验PSF2结构与参数域
 // 支持标准psf2:PrintDeviceCapabilities根元素并允许省略或显式声明version="2"，Scope须为Unknown
 // 入参: ctx 取消Context，nil采用Background, data UTF-8或UTF-16设备能力XML, options 解析参数，nil采用默认值
-// 返回: *PrintSettings 独立设备能力结构, error XML、Framework、资源或取消错误
+// 返回: *PrintSettings 独立设备能力结构, error XML、Framework或取消错误
 func ParsePrintDeviceCapabilities(ctx context.Context, data []byte, options *PrintSettingsOptions) (*PrintSettings, error) {
 	configuration, err := printSettingsOptions(ctx, options)
 	if err != nil {
@@ -657,10 +627,7 @@ func ParsePrintDeviceCapabilities(ctx context.Context, data []byte, options *Pri
 	if err := checkContext(configuration.context); err != nil {
 		return nil, err
 	}
-	if int64(len(data)) > min(configuration.Limits.MaxPartBytes, configuration.Limits.MaxMetadataBytes, configuration.Limits.MaxPackageBytes) {
-		return nil, fmt.Errorf("%w: print device capabilities byte budget", ErrLimit)
-	}
-	root, err := decodeXML(data, configuration.Limits)
+	root, err := decodeXML(data)
 	if err != nil {
 		return nil, err
 	}
@@ -697,13 +664,13 @@ func NormalizePrintTicket(ctx context.Context, capabilities *PrintCapabilities, 
 	if err != nil {
 		return nil, nil, err
 	}
-	return normalizePrintSettingsInternal(base, delta, &PrintSettings{Version: capabilities.Version, Elements: capabilities.Elements}, printDocumentCapabilities, configuration, nil, false, true)
+	return normalizePrintSettingsInternal(base, delta, &PrintSettings{Version: capabilities.Version, Elements: capabilities.Elements}, printDocumentCapabilities, configuration, nil, false)
 }
 
 // NormalizePrintSettings 按Microsoft Print Schema规范对基础票据与增量票据执行合并、设备能力校验、约束消解、默认补全与参数量化
 // capabilities支持PrintCapabilities或PrintDeviceCapabilities模型，输出完全合法且独立的PrintSettings
 // 入参: ctx 取消Context，nil采用Background, base 基础票据，允许为nil, delta 优先增量票据，允许为nil, capabilities 设备能力文档, options 规范化参数，nil采用默认值
-// 返回: *PrintSettings 规范化后的独立打印设置, []Diagnostic 规范化过程产生的诊断记录, error 结构、能力、预算或取消错误
+// 返回: *PrintSettings 规范化后的独立打印设置, []Diagnostic 规范化过程产生的诊断记录, error 结构、能力或取消错误
 func NormalizePrintSettings(ctx context.Context, base, delta, capabilities *PrintSettings, options *PrintNormalizeOptions) (*PrintSettings, []Diagnostic, error) {
 	var settingsOpts *PrintSettingsOptions
 	var preserveNS map[string]bool
@@ -723,7 +690,7 @@ func NormalizePrintSettings(ctx context.Context, base, delta, capabilities *Prin
 	if capabilities == nil {
 		return nil, nil, fmt.Errorf("%w: nil print capabilities", ErrInvalid)
 	}
-	return normalizePrintSettingsInternal(base, delta, capabilities, printCapabilitiesDocumentMode(capabilities), configuration, preserveNS, false, true)
+	return normalizePrintSettingsInternal(base, delta, capabilities, printCapabilitiesDocumentMode(capabilities), configuration, preserveNS, false)
 }
 
 // printFrameworkSpace 判断命名空间是否属于Print Schema v1或v2框架命名空间
@@ -860,29 +827,19 @@ func printTicketTarget(source string, relations []Relationship, format Format) (
 	return part, nil
 }
 
-// printSettingsOptions 合并默认资源上限并检查作用域和上限
+// printSettingsOptions 检查打印设置作用域并构造内部配置
 // 入参: ctx 取消Context, options 调用方参数
 // 返回: printSettingsConfig 独立内部配置, error 参数错误
 func printSettingsOptions(ctx context.Context, options *PrintSettingsOptions) (printSettingsConfig, error) {
 	value := DefaultPrintSettingsOptions()
 	if options != nil {
 		value = *options
-		value.Limits = mergeLimits(DefaultLimits(), options.Limits)
-		if value.MaxNumericDigits == 0 {
-			value.MaxNumericDigits = 4096
-		}
-		if value.MaxOptionComparisons == 0 {
-			value.MaxOptionComparisons = 100000
-		}
 	}
 	config := printSettingsConfig{PrintSettingsOptions: value, context: normalizeContext(ctx)}
 	if value.Scope > PrintScopePage {
 		return config, fmt.Errorf("%w: print settings scope", ErrInvalid)
 	}
-	if value.MaxNumericDigits < 1 || value.MaxOptionComparisons < 1 {
-		return config, fmt.Errorf("%w: print settings parameter budget", ErrInvalid)
-	}
-	return config, validateLimits(value.Limits)
+	return config, nil
 }
 
 // parsePrintSettings 校验根版本并在作用域过滤后解析根设置
@@ -980,7 +937,7 @@ func parsePrintDocumentMode(root *xmlElement, options printSettingsConfig, mode 
 				return nil, fmt.Errorf("%w: duplicate print setting {%s}%s", ErrInvalid, name.Space, name.Local)
 			}
 			seen[key] = true
-			setting, err := parsePrintSetting(child, 1, [len(printSettingNames)]uint8{}, options.context, true)
+			setting, err := parsePrintSetting(child, 1, options.context, true)
 			if err != nil {
 				return nil, err
 			}
@@ -1019,7 +976,7 @@ func parsePrintDocumentMode(root *xmlElement, options printSettingsConfig, mode 
 			return nil, fmt.Errorf("%w: duplicate print setting {%s}%s", ErrInvalid, name.Space, name.Local)
 		}
 		seen[key] = true
-		setting, err := parsePrintSetting(child, parsedVersion, [len(printSettingNames)]uint8{}, options.context, capabilities)
+		setting, err := parsePrintSetting(child, parsedVersion, options.context, capabilities)
 		if err != nil {
 			return nil, err
 		}
@@ -1114,10 +1071,10 @@ func printSettingsPrefixConflicts(settings []PrintSetting) error {
 	return nil
 }
 
-// parsePrintSetting 校验单个Framework元素及其子结构，按根版本严格区分PSF1与PSF2节点语法，能力文档同类型元素及票据Feature不得嵌套超过十层
-// 入参: node XML元素, version 框架版本号, nesting 各类型已包含的层数, ctx 取消Context, capabilities 是否为设备能力文档
+// parsePrintSetting 校验单个Framework元素及其子结构，按根版本严格区分PSF1与PSF2节点语法
+// 入参: node XML元素, version 框架版本号, ctx 取消Context, capabilities 是否为设备能力文档
 // 返回: PrintSetting 独立设置元素, error 结构、值或取消错误
-func parsePrintSetting(node *xmlElement, version uint32, nesting [len(printSettingNames)]uint8, ctx context.Context, capabilities bool) (PrintSetting, error) {
+func parsePrintSetting(node *xmlElement, version uint32, ctx context.Context, capabilities bool) (PrintSetting, error) {
 	kind, psf2, err := printSettingKindForVersion(node, version)
 	if err != nil {
 		return PrintSetting{}, err
@@ -1128,10 +1085,6 @@ func parsePrintSetting(node *xmlElement, version uint32, nesting [len(printSetti
 	}
 	if value.Kind == PrintSettingUnknown {
 		return value, fmt.Errorf("%w: print settings element {%s}%s", ErrInvalid, node.Name.Space, node.Name.Local)
-	}
-	nesting[value.Kind]++
-	if (capabilities || value.Kind == PrintSettingFeature) && nesting[value.Kind] > 10 {
-		return value, fmt.Errorf("%w: print settings element nesting", ErrInvalid)
 	}
 	if value.Kind == PrintSettingValue {
 		value.Value, err = parsePrintValue(node)
@@ -1222,7 +1175,7 @@ func parsePrintSetting(node *xmlElement, version uint32, nesting [len(printSetti
 		if !allowed {
 			return value, fmt.Errorf("%w: %s child in print settings %s", ErrInvalid, child.Name.Local, node.Name.Local)
 		}
-		parsed, err := parsePrintSetting(child, version, nesting, ctx, capabilities)
+		parsed, err := parsePrintSetting(child, version, ctx, capabilities)
 		if err != nil {
 			return value, err
 		}
@@ -1634,52 +1587,11 @@ func mergePrintSettingsInternal(base, change *PrintSettings, configuration print
 	return merged, nil
 }
 
-// validatePrintSettingsMergedFast 对由已校验票据合并生成的模型执行零拷贝节点数、深度、Feature嵌套、下界字节与作用域前缀冲突复验
+// validatePrintSettingsMergedFast 对由已校验票据合并生成的模型执行取消检查与作用域前缀冲突复验
 // 入参: settings 合并后的票据模型, configuration 已校验配置
-// 返回: error 结构深度、冲突、预算或取消错误
+// 返回: error 冲突或取消错误
 func validatePrintSettingsMergedFast(settings *PrintSettings, configuration printSettingsConfig) error {
-	limit := min(configuration.Limits.MaxMetadataBytes, configuration.Limits.MaxPartBytes, configuration.Limits.MaxPackageBytes)
-	nodes := 1
-	bytesCount := int64(32)
-	if bytesCount > limit || nodes > configuration.Limits.MaxXMLNodes || configuration.Limits.MaxXMLDepth < 1 {
-		return fmt.Errorf("%w: print settings budget", ErrLimit)
-	}
-	var walk func(items []PrintSetting, depth int, featureDepth int) error
-	walk = func(items []PrintSetting, depth int, featureDepth int) error {
-		if depth > configuration.Limits.MaxXMLDepth {
-			return fmt.Errorf("%w: print settings depth", ErrLimit)
-		}
-		for _, item := range items {
-			if err := checkContext(configuration.context); err != nil {
-				return err
-			}
-			nodes++
-			if nodes > configuration.Limits.MaxXMLNodes {
-				return fmt.Errorf("%w: print settings nodes", ErrLimit)
-			}
-			bytesCount += int64(len(item.Name.Local)) + 16
-			if item.Value != nil {
-				bytesCount += int64(len(item.Value.Text)) + int64(len(item.Value.QName.Local)) + 8
-			}
-			if bytesCount > limit {
-				return fmt.Errorf("%w: print settings byte budget", ErrLimit)
-			}
-			nextFeat := featureDepth
-			if item.Kind == PrintSettingFeature {
-				nextFeat++
-				if nextFeat > 10 {
-					return fmt.Errorf("%w: print settings element nesting", ErrInvalid)
-				}
-			}
-			if len(item.Children) > 0 {
-				if err := walk(item.Children, depth+1, nextFeat); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	if err := walk(settings.Elements, 2, 0); err != nil {
+	if err := checkContext(configuration.context); err != nil {
 		return err
 	}
 	return printSettingsPrefixConflicts(settings.Elements)
@@ -1891,22 +1803,22 @@ func mergePrintFeature(baseline, delta PrintSetting, ctx context.Context) (Print
 	return result, nil
 }
 
-// writeEncodedPrintSettings 先在内存缓冲完成完整编码与预算检查，再原子写入调用方输出流
-// 入参: output 调用方输出流, validated 已校验设置模型, options 已校验预算参数, mode 文档类别模式
-// 返回: int64 实际写入字节数, error 预算、命名空间、取消或输出错误
+// writeEncodedPrintSettings 先在内存缓冲完成完整编码，再原子写入调用方输出流
+// 入参: output 调用方输出流, validated 已校验设置模型, options 已校验参数, mode 文档类别模式
+// 返回: int64 实际写入字节数, error 命名空间、取消或输出错误
 func writeEncodedPrintSettings(output io.Writer, validated *PrintSettings, options printSettingsConfig, mode printDocumentMode) (int64, error) {
 	var buffer bytes.Buffer
 	if _, err := encodePrintSettingsDocument(&buffer, validated, options, mode); err != nil {
 		return 0, err
 	}
-	counted := packageOutput{writer: output, context: options.context, limit: min(options.Limits.MaxMetadataBytes, options.Limits.MaxPartBytes, options.Limits.MaxPackageBytes)}
+	counted := packageOutput{writer: output, context: options.context}
 	_, err := counted.Write(buffer.Bytes())
 	return counted.count, err
 }
 
-// encodePrintSettingsDocument 按两遍纯内存流式策略收集冻结根前缀表并直接写出或精确计费XML
-// 入参: output 目标输出流，nil表示仅纯内存精确计费并校验输出预算与命名空间, settings 已校验打印设置模型, options 已校验预算参数, mode 文档类别模式
-// 返回: int64 精确写出或计费字节数, error 版本、命名空间、预算、取消或写入错误
+// encodePrintSettingsDocument 按两遍纯内存流式策略收集冻结根前缀表并直接写出XML
+// 入参: output 目标输出流，nil表示仅校验命名空间与结构, settings 已校验打印设置模型, options 已校验参数, mode 文档类别模式
+// 返回: int64 精确写出字节数, error 版本、命名空间、取消或写入错误
 func encodePrintSettingsDocument(output io.Writer, settings *PrintSettings, options printSettingsConfig, mode printDocumentMode) (int64, error) {
 	if err := checkContext(options.context); err != nil {
 		return 0, err
@@ -1941,7 +1853,6 @@ func encodePrintSettingsDocument(output io.Writer, settings *PrintSettings, opti
 	enc := printSettingsEncoder{
 		options:      options,
 		framework:    framework,
-		limit:        min(options.Limits.MaxMetadataBytes, options.Limits.MaxPartBytes, options.Limits.MaxPackageBytes),
 		prefixes:     map[string]string{framework: rootPrefix},
 		scope:        map[string]string{rootPrefix: framework},
 		out:          output,
@@ -2191,32 +2102,20 @@ func printParameterDefinition(parameter PrintSetting, options printSettingsConfi
 	if domain.minimum.Cmp(domain.maximum) > 0 || (domain.kind.Local == "string" && domain.minimum.Sign() < 0) || (domain.kind.Local == "QName" && domain.minimum.Sign() <= 0) {
 		return nil, fmt.Errorf("%w: print parameter range", ErrInvalid)
 	}
-	if printPublicKeywordSpace(parameter.Name.Space) && (domain.kind.Local == "string" && domain.unit != "base64" || domain.kind.Local == "QName") && domain.maximum.Cmp(big.NewRat(65535, 1)) > 0 {
-		return nil, fmt.Errorf("%w: public print parameter string length", ErrInvalid)
-	}
 	if _, err := domain.value(&domain.defaultValue, options); err != nil {
 		return nil, err
 	}
 	return domain, nil
 }
 
-// printParameterNumber 在算术精度预算内解析有限十进制数，不使用浮点近似
+// printParameterNumber 精确解析有限十进制数，不使用浮点近似
 // 入参: text 数字文本, options 已校验参数
-// 返回: *big.Rat 精确数值, error 词法、资源或取消错误
+// 返回: *big.Rat 精确数值, error 词法或取消错误
 func printParameterNumber(text string, options printSettingsConfig) (*big.Rat, error) {
 	if err := checkContext(options.context); err != nil {
 		return nil, err
 	}
 	text = strings.Trim(text, " \t\r\n")
-	remaining := options.MaxNumericDigits
-	for _, character := range text {
-		if character >= '0' && character <= '9' {
-			remaining--
-			if remaining < 0 {
-				return nil, fmt.Errorf("%w: print parameter numeric precision", ErrLimit)
-			}
-		}
-	}
 	if !printDecimal(text) {
 		return nil, fmt.Errorf("%w: print parameter number", ErrInvalid)
 	}
@@ -2509,29 +2408,16 @@ func validatePrintSettingsModelMode(settings *PrintSettings, options printSettin
 			return nil, fmt.Errorf("%w: print settings framework version", ErrUnsupported)
 		}
 	}
-	limit := min(options.Limits.MaxMetadataBytes, options.Limits.MaxPartBytes, options.Limits.MaxPackageBytes)
 	validator := printModelValidator{
 		options:      options,
 		capabilities: capabilities,
 		strictURI:    strictURI,
-		limit:        limit,
-		nodes:        1,
 	}
 	result := &PrintSettings{Version: version}
 	if mode == printDocumentDeviceCapabilities && settings.CapabilitiesChangeID != "" {
 		changeID := settings.CapabilitiesChangeID
 		if strings.TrimSpace(changeID) == "" || !xmlTextValid(changeID) {
 			return nil, fmt.Errorf("%w: print device capabilities CapabilitiesChangeID", ErrInvalid)
-		}
-		if int64(len(changeID)) > limit {
-			return nil, fmt.Errorf("%w: print settings byte budget", ErrLimit)
-		}
-		validator.nodes++
-		if validator.nodes > options.Limits.MaxXMLNodes {
-			return nil, fmt.Errorf("%w: print settings XML complexity", ErrLimit)
-		}
-		if err := validator.reserve(int64(len(changeID)) + 75); err != nil {
-			return nil, err
 		}
 		result.CapabilitiesChangeID = changeID
 	}
@@ -2546,9 +2432,6 @@ func validatePrintSettingsModelMode(settings *PrintSettings, options printSettin
 		}
 		if element.Kind != PrintSettingFeature && element.Kind != parameterKind && element.Kind != PrintSettingProperty {
 			return nil, fmt.Errorf("%w: print settings root child", ErrInvalid)
-		}
-		if int64(len(element.Name.Space)) > limit-int64(len(element.Name.Local)) {
-			return nil, fmt.Errorf("%w: print settings name byte budget", ErrLimit)
 		}
 		if element.Name.Space == "" || !xmlNCName(element.Name.Local) || !xmlTextValid(element.Name.Space) || element.Name.Space == xmlnsNamespace || strictURI && !uriReference(element.Name.Space) {
 			return nil, fmt.Errorf("%w: print settings name", ErrInvalid)
@@ -2566,7 +2449,7 @@ func validatePrintSettingsModelMode(settings *PrintSettings, options printSettin
 		if mode == printDocumentDeviceCapabilities && element.Kind == PrintSettingParameterDef {
 			elemVersion = 1
 		}
-		validated, err := validator.setting(element, elemVersion, 2, [len(printSettingNames)]uint8{})
+		validated, err := validator.setting(element, elemVersion)
 		if err != nil {
 			return nil, err
 		}
@@ -2588,30 +2471,23 @@ func validatePrintSettingsModelMode(settings *PrintSettings, options printSettin
 	return result, nil
 }
 
-// validatePrintValueModel 在纯内存中校验单个PrintValue的类型、词法、QName、命名空间URI与字节预算，不构造临时XML节点
-// 入参: value 待校验标量值, allowPSF2 是否允许PSF2能力专属ImageableAreaType, options 已校验资源预算参数
-// 返回: *PrintValue 校验并规范化后的独立值副本, error 类型、词法、命名空间或预算错误
+// validatePrintValueModel 在纯内存中校验单个PrintValue的类型、词法、QName与命名空间URI，不构造临时XML节点
+// 入参: value 待校验标量值, allowPSF2 是否允许PSF2能力专属ImageableAreaType, options 已校验参数
+// 返回: *PrintValue 校验并规范化后的独立值副本, error 类型、词法或命名空间错误
 func validatePrintValueModel(value *PrintValue, allowPSF2 bool, options printSettingsConfig) (*PrintValue, error) {
 	return validatePrintValueModelMode(value, allowPSF2, true, options)
 }
 
 // validatePrintValueModelMode 在纯内存中校验单个PrintValue，strictURI控制是否按RFC3986强制校验命名空间URI引用
-// 入参: value 待校验标量值, allowPSF2 是否允许PSF2能力专属ImageableAreaType, strictURI 是否强制校验命名空间uriReference, options 已校验资源预算参数
-// 返回: *PrintValue 校验并规范化后的独立值副本, error 类型、词法、命名空间或预算错误
+// 入参: value 待校验标量值, allowPSF2 是否允许PSF2能力专属ImageableAreaType, strictURI 是否强制校验命名空间uriReference, options 已校验参数
+// 返回: *PrintValue 校验并规范化后的独立值副本, error 类型、词法或命名空间错误
 func validatePrintValueModelMode(value *PrintValue, allowPSF2, strictURI bool, options printSettingsConfig) (*PrintValue, error) {
 	if value == nil {
 		return nil, fmt.Errorf("%w: nil print settings value", ErrInvalid)
 	}
-	limit := min(options.Limits.MaxMetadataBytes, options.Limits.MaxPartBytes, options.Limits.MaxPackageBytes)
-	if int64(len(value.Text)) > limit {
-		return nil, fmt.Errorf("%w: print settings value byte budget", ErrLimit)
-	}
 	kind := value.Type
 	if kind == (xml.Name{}) {
 		kind = xml.Name{Space: printValueNS, Local: "string"}
-	}
-	if int64(len(kind.Space)) > limit-int64(len(kind.Local)) {
-		return nil, fmt.Errorf("%w: print settings expanded name byte budget", ErrLimit)
 	}
 	if !xmlNCName(kind.Local) || !xmlTextValid(kind.Space) || kind.Space == xmlnsNamespace || strictURI && kind.Space != "" && !uriReference(kind.Space) {
 		return nil, fmt.Errorf("%w: print settings Value type", ErrInvalid)
@@ -2631,9 +2507,6 @@ func validatePrintValueModelMode(value *PrintValue, allowPSF2, strictURI bool, o
 	out := &PrintValue{Type: kind, Text: value.Text, QName: value.QName}
 	if kind.Local == "QName" || kind.Local == "string" && value.QName != (xml.Name{}) {
 		if value.QName != (xml.Name{}) {
-			if int64(len(value.QName.Space)) > limit-int64(len(value.QName.Local)) {
-				return nil, fmt.Errorf("%w: print settings expanded name byte budget", ErrLimit)
-			}
 			text, err := validatePrintValueQName(*out, strictURI)
 			if err != nil {
 				return nil, err
@@ -2755,14 +2628,6 @@ func validatePrintParameterDefaultQName(value *PrintSetting, strictURI bool) err
 		return nil
 	}
 	return fmt.Errorf("%w: print settings QName %q", ErrInvalid, item.Text)
-}
-
-// validatePrintSettingsOutputBudget 在纯内存中按与流式编码完全一致的规则精确核算输出字节数与命名空间URI合法性
-// 入参: settings 已校验打印设置模型, options 已校验资源预算配置, mode 文档类别模式
-// 返回: error 命名空间URI非法、字节预算超限或取消错误
-func validatePrintSettingsOutputBudget(settings *PrintSettings, options printSettingsConfig, mode printDocumentMode) error {
-	_, err := encodePrintSettingsDocument(nil, settings, options, mode)
-	return err
 }
 
 // printOptionUnconstrained 判断能力Option是否未受约束
@@ -2960,9 +2825,9 @@ func printOptionScoredValue(option PrintSetting, local string, paramValues map[x
 }
 
 // printOptionScoredInt64 读取Option指定公共ScoredProperty的64位整数值，支持ParameterRef、xs:integer及xs:decimal数值
-// 入参: option 选项节点, local 公共关键字本地名称, paramValues 参数值映射，可为nil, maxDigits 允许的最大数字长度
-// 返回: int64 数值结果，不可解析或超限时为0
-func printOptionScoredInt64(option PrintSetting, local string, paramValues map[xml.Name]*PrintValue, maxDigits int) int64 {
+// 入参: option 选项节点, local 公共关键字本地名称, paramValues 参数值映射，可为nil
+// 返回: int64 数值结果，不可解析时为0
+func printOptionScoredInt64(option PrintSetting, local string, paramValues map[xml.Name]*PrintValue) int64 {
 	val := printOptionScoredValue(option, local, paramValues)
 	if val == nil || (val.Type != (xml.Name{Space: printValueNS, Local: "integer"}) && val.Type != (xml.Name{Space: printValueNS, Local: "decimal"})) {
 		return 0
@@ -2970,18 +2835,6 @@ func printOptionScoredInt64(option PrintSetting, local string, paramValues map[x
 	trimmed := strings.Trim(val.Text, " \t\r\n")
 	if trimmed == "" {
 		return 0
-	}
-	if maxDigits <= 0 {
-		maxDigits = DefaultPrintSettingsOptions().MaxNumericDigits
-	}
-	remaining := maxDigits
-	for _, character := range trimmed {
-		if character >= '0' && character <= '9' {
-			remaining--
-			if remaining < 0 {
-				return 0
-			}
-		}
 	}
 	if parsed, err := strconv.ParseInt(trimmed, 10, 64); err == nil {
 		return parsed
@@ -3005,10 +2858,10 @@ func printOptionScoredInt64(option PrintSetting, local string, paramValues map[x
 }
 
 // printOptionScoredInt 读取Option指定公共ScoredProperty的int数值，支持ParameterRef、xs:integer及xs:decimal
-// 入参: option 选项节点, local 公共关键字本地名称, paramValues 参数值映射，可为nil, maxDigits 允许的最大数字长度
-// 返回: int 数值结果，不可解析或超限时为0
-func printOptionScoredInt(option PrintSetting, local string, paramValues map[xml.Name]*PrintValue, maxDigits int) int {
-	v := printOptionScoredInt64(option, local, paramValues, maxDigits)
+// 入参: option 选项节点, local 公共关键字本地名称, paramValues 参数值映射，可为nil
+// 返回: int 数值结果，不可解析时为0
+func printOptionScoredInt(option PrintSetting, local string, paramValues map[xml.Name]*PrintValue) int {
+	v := printOptionScoredInt64(option, local, paramValues)
 	if v < int64(math.MinInt) || v > int64(math.MaxInt) {
 		return 0
 	}
@@ -3068,9 +2921,9 @@ func printCapabilitiesDocumentMode(capabilities *PrintSettings) printDocumentMod
 }
 
 // normalizePrintSettingsInternal 在纯内存中执行票据合并、能力校验、跨Feature冲突消解、约束回退、白名单私有透传与参数规范化
-// 入参: base 基础票据或nil, delta 增量票据或nil, capabilities 设备能力模型, capMode 能力文档模式, configuration 已校验配置, preserveNS 私有命名空间白名单, capValidated 能力模型是否已预校验, checkBudget 是否执行最终序列化字节预算检查
-// 返回: *PrintSettings 规范化后的独立打印设置, []Diagnostic 诊断列表, error 校验、预算或取消错误
-func normalizePrintSettingsInternal(base, delta, capabilities *PrintSettings, capMode printDocumentMode, configuration printSettingsConfig, preserveNS map[string]bool, capValidated, checkBudget bool) (*PrintSettings, []Diagnostic, error) {
+// 入参: base 基础票据或nil, delta 增量票据或nil, capabilities 设备能力模型, capMode 能力文档模式, configuration 已校验配置, preserveNS 私有命名空间白名单, capValidated 能力模型是否已预校验
+// 返回: *PrintSettings 规范化后的独立打印设置, []Diagnostic 诊断列表, error 校验或取消错误
+func normalizePrintSettingsInternal(base, delta, capabilities *PrintSettings, capMode printDocumentMode, configuration printSettingsConfig, preserveNS map[string]bool, capValidated bool) (*PrintSettings, []Diagnostic, error) {
 	capConfig := configuration
 	capConfig.Scope = PrintScopeUnknown
 	capModel := capabilities
@@ -3131,7 +2984,6 @@ func normalizePrintSettingsInternal(base, delta, capabilities *PrintSettings, ca
 		deltaParams: deltaParams,
 		reqFeats:    reqFeats,
 		preserveNS:  preserveNS,
-		remaining:   configuration.MaxOptionComparisons,
 	}
 	for _, element := range capModel.Elements {
 		if element.Kind != PrintSettingParameterDef {
@@ -3287,11 +3139,6 @@ func normalizePrintSettingsInternal(base, delta, capabilities *PrintSettings, ca
 	result, err := validatePrintSettingsModel(candidate, configuration, printDocumentTicket)
 	if err != nil {
 		return nil, nil, err
-	}
-	if checkBudget {
-		if err := validatePrintSettingsOutputBudget(result, configuration, printDocumentTicket); err != nil {
-			return nil, nil, err
-		}
 	}
 	return result, normalizer.diagnostics, nil
 }
@@ -3459,9 +3306,9 @@ func printMergeMissingScored(dstChildren, capChildren []PrintSetting) []PrintSet
 }
 
 // printFormatDecimalRat 将有限十进制有理数精确格式化为XML Schema十进制词法字符串
-// 入参: value 精确有理数, maxDigits 最大允许小数位数上限
+// 入参: value 精确有理数
 // 返回: string 无多余尾随零的十进制字符串
-func printFormatDecimalRat(value *big.Rat, maxDigits int) string {
+func printFormatDecimalRat(value *big.Rat) string {
 	if value.IsInt() {
 		return value.Num().String()
 	}
@@ -3486,8 +3333,8 @@ func printFormatDecimalRat(value *big.Rat, maxDigits int) string {
 		c5++
 	}
 	prec := max(c2, c5)
-	if denom.Cmp(big.NewInt(1)) != 0 || prec > maxDigits {
-		prec = min(maxDigits, 32)
+	if denom.Cmp(big.NewInt(1)) != 0 {
+		prec = 32
 	}
 	text := value.FloatString(prec)
 	if strings.Contains(text, ".") {
@@ -3857,7 +3704,7 @@ func (r *Reader) PrintTicketHierarchy(ctx context.Context, pageIndex int) ([]Pri
 		return nil, err
 	}
 	defer r.mu.RUnlock()
-	return r.readPrintTicketHierarchyOptions(pageIndex, r.limits, ctx)
+	return r.readPrintTicketHierarchyOptions(pageIndex, ctx)
 }
 
 // Settings 解析Print Schema1.1及2.0票据，默认采用票据关联层级过滤根设置
@@ -4027,8 +3874,8 @@ func (p *PrintCapabilities) SummaryWithOptions(ctx context.Context, options *Pri
 				if printPublicKeywordSpace(child.Name.Space) {
 					media.StandardName = child.Name.Local
 				}
-				media.WidthMicrons = printOptionScoredInt64(child, "MediaSizeWidth", paramDefaults, configuration.MaxNumericDigits)
-				media.HeightMicrons = printOptionScoredInt64(child, "MediaSizeHeight", paramDefaults, configuration.MaxNumericDigits)
+				media.WidthMicrons = printOptionScoredInt64(child, "MediaSizeWidth", paramDefaults)
+				media.HeightMicrons = printOptionScoredInt64(child, "MediaSizeHeight", paramDefaults)
 				if (media.WidthMicrons == 0 || media.HeightMicrons == 0) && media.StandardName != "" {
 					if dims, ok := printMediaSizes[media.StandardName]; ok {
 						if media.WidthMicrons == 0 {
@@ -4064,8 +3911,8 @@ func (p *PrintCapabilities) SummaryWithOptions(ctx context.Context, options *Pri
 				}
 				summary.Resolutions = append(summary.Resolutions, PrintResolutionSummary{
 					Name:        child.Name,
-					X:           printOptionScoredInt(child, "ResolutionX", paramDefaults, configuration.MaxNumericDigits),
-					Y:           printOptionScoredInt(child, "ResolutionY", paramDefaults, configuration.MaxNumericDigits),
+					X:           printOptionScoredInt(child, "ResolutionX", paramDefaults),
+					Y:           printOptionScoredInt(child, "ResolutionY", paramDefaults),
 					Qualitative: printOptionScoredKeyword(child, "QualitativeResolution", paramDefaults),
 					Default:     optIdx == defaultIdx,
 					Constrained: child.Constraint,
@@ -4107,7 +3954,7 @@ func (p *PrintCapabilities) SummaryWithOptions(ctx context.Context, options *Pri
 				if child.Kind != PrintSettingOption || !printOptionUnconstrained(child) {
 					continue
 				}
-				if count := printOptionScoredInt(child, "PagesPerSheet", paramDefaults, configuration.MaxNumericDigits); count > 0 && !slices.Contains(summary.NUpCounts, count) {
+				if count := printOptionScoredInt(child, "PagesPerSheet", paramDefaults); count > 0 && !slices.Contains(summary.NUpCounts, count) {
 					summary.NUpCounts = append(summary.NUpCounts, count)
 				}
 			}
@@ -4116,7 +3963,7 @@ func (p *PrintCapabilities) SummaryWithOptions(ctx context.Context, options *Pri
 				if child.Kind != PrintSettingOption || !printOptionUnconstrained(child) {
 					continue
 				}
-				if count := printOptionScoredInt(child, "SheetsPerPage", paramDefaults, configuration.MaxNumericDigits); count > 0 && !slices.Contains(summary.PosterCounts, count) {
+				if count := printOptionScoredInt(child, "SheetsPerPage", paramDefaults); count > 0 && !slices.Contains(summary.PosterCounts, count) {
 					summary.PosterCounts = append(summary.PosterCounts, count)
 				}
 			}
@@ -4184,10 +4031,10 @@ func (p *PrintCapabilities) SummaryWithOptions(ctx context.Context, options *Pri
 	return summary, nil
 }
 
-// readPrintTicketHierarchyOptions 按调用方和阅读器的共同预算读取票据链，在读取步骤检查取消
-// 入参: index 页面序号, limits 本次读取预算, ctx 取消Context
-// 返回: []PrintTicket 独立票据链, error 状态、关联、读取、资源或取消错误
-func (r *Reader) readPrintTicketHierarchyOptions(index int, limits Limits, ctx context.Context) ([]PrintTicket, error) {
+// readPrintTicketHierarchyOptions 读取指定页面的票据链并在读取步骤检查取消
+// 入参: index 页面序号, ctx 取消Context
+// 返回: []PrintTicket 独立票据链, error 状态、关联、读取或取消错误
+func (r *Reader) readPrintTicketHierarchyOptions(index int, ctx context.Context) ([]PrintTicket, error) {
 	if r.closed {
 		return nil, ErrClosed
 	}
@@ -4200,7 +4047,6 @@ func (r *Reader) readPrintTicketHierarchyOptions(index int, limits Limits, ctx c
 	page := r.pages[index].Part
 	document, _, _ := r.pageLocation(index)
 	var result []PrintTicket
-	remaining := min(r.limits.MaxPackageBytes, r.limits.MaxMetadataBytes, limits.MaxPackageBytes, limits.MaxMetadataBytes)
 	for _, source := range []string{r.sequence, document, page} {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -4212,23 +4058,19 @@ func (r *Reader) readPrintTicketHierarchyOptions(index int, limits Limits, ctx c
 		if value == nil {
 			continue
 		}
-		if err := r.readPrintTicketData(value, min(remaining, r.limits.MaxPartBytes, limits.MaxPartBytes), ctx); err != nil {
+		if err := r.readPrintTicketData(value, ctx); err != nil {
 			return nil, err
 		}
-		remaining -= int64(len(value.Data))
 		result = append(result, *value)
 	}
 	return result, nil
 }
 
-// readPrintTicketData 在给定载荷预算内读取已定位的票据，供层级读取和作业缓存共用
-// 入参: ticket 票据位置及数据接收者, maximum 字节上限, ctx 取消Context
-// 返回: error 输入、资源或取消错误
-func (r *Reader) readPrintTicketData(ticket *PrintTicket, maximum int64, ctx context.Context) error {
-	if maximum <= 0 {
-		return &PartError{Part: ticket.Part, Err: fmt.Errorf("%w: print ticket bytes", ErrLimit)}
-	}
-	input, err := r.pkg.openPartStream(ctx, strings.ToLower(ticket.Part), PartReadOptions{MaxBytes: maximum})
+// readPrintTicketData 读取已定位的票据载荷，供层级读取和作业缓存共用
+// 入参: ticket 票据位置及数据接收者, ctx 取消Context
+// 返回: error 输入或取消错误
+func (r *Reader) readPrintTicketData(ticket *PrintTicket, ctx context.Context) error {
+	input, err := r.pkg.openPartStream(ctx, strings.ToLower(ticket.Part))
 	if err != nil {
 		return &PartError{Part: ticket.Part, Err: err}
 	}
@@ -4249,7 +4091,7 @@ func (r *Reader) readPrintTicketData(ticket *PrintTicket, maximum int64, ctx con
 
 // readPrintTicket 在调用方持有读锁时读取一个层级的独立票据数据
 // 入参: ctx 取消Context, source 源部件名称
-// 返回: *PrintTicket 票据数据, error 关联、读取、预算或取消错误
+// 返回: *PrintTicket 票据数据, error 关联、读取或取消错误
 func (r *Reader) readPrintTicket(ctx context.Context, source string) (*PrintTicket, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
@@ -4258,7 +4100,7 @@ func (r *Reader) readPrintTicket(ctx context.Context, source string) (*PrintTick
 	if err != nil || value == nil {
 		return value, err
 	}
-	if err := r.readPrintTicketData(value, min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes, r.limits.MaxPackageBytes), ctx); err != nil {
+	if err := r.readPrintTicketData(value, ctx); err != nil {
 		return nil, err
 	}
 	return value, nil
@@ -4341,15 +4183,15 @@ func (r *Reader) validatePrintTicketLinks(ctx context.Context) error {
 		if !profile || checked[partKey][scope] {
 			continue
 		}
-		data, err := r.pkg.readItems(partKey, min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes))
+		data, err := r.pkg.readItems(partKey)
 		if err != nil {
 			return &PartError{Part: part, Err: err}
 		}
-		configuration, err := printSettingsOptions(ctx, &PrintSettingsOptions{Limits: r.limits, Scope: scope})
+		configuration, err := printSettingsOptions(ctx, &PrintSettingsOptions{Scope: scope})
 		if err != nil {
 			return &PartError{Part: part, Err: err}
 		}
-		root, err := decodeXML(data, configuration.Limits)
+		root, err := decodeXML(data)
 		if err != nil {
 			return &PartError{Part: part, Err: err}
 		}
@@ -4369,13 +4211,9 @@ func (r *Reader) validatePrintTicketLinks(ctx context.Context) error {
 
 // writeRaw 累计字节并按需向输出流写入未转义原始片段
 // 入参: text 待写入原始字符串
-// 返回: error 字节预算超限或输出错误
+// 返回: error 输出错误
 func (e *printSettingsEncoder) writeRaw(text string) error {
-	size := int64(len(text))
-	if size > e.limit-e.bytes {
-		return fmt.Errorf("%w: print settings byte budget", ErrLimit)
-	}
-	e.bytes += size
+	e.bytes += int64(len(text))
 	if e.out == nil {
 		return nil
 	}
@@ -4389,7 +4227,7 @@ func (e *printSettingsEncoder) writeRaw(text string) error {
 
 // writeEscaped 按XML属性或字符数据规则转义并写出字符串，文本模式保持制表符与换行符单字节不膨胀
 // 入参: text 待转义文本, attr 是否作为XML属性值转义
-// 返回: error 字节预算超限或输出错误
+// 返回: error 输出错误
 func (e *printSettingsEncoder) writeEscaped(text string, attr bool) error {
 	start := 0
 	for i := range len(text) {
@@ -4437,7 +4275,7 @@ func (e *printSettingsEncoder) writeEscaped(text string, attr bool) error {
 
 // writeAttr 写出单个带前导空格与双引号转义值的XML属性
 // 入参: name 属性词法名称, value 属性值文本
-// 返回: error 字节预算超限或输出错误
+// 返回: error 输出错误
 func (e *printSettingsEncoder) writeAttr(name, value string) error {
 	if err := e.writeRaw(" "); err != nil {
 		return err
@@ -4494,7 +4332,7 @@ func (e *printSettingsEncoder) resolveQName(scope map[string]string, name xml.Na
 
 // writeQName 按当前命名空间作用域零拼接写出或计费限定名
 // 入参: scope 命名空间作用域, name 展开名称, attr 是否按属性值规则转义本地名
-// 返回: error 字节预算超限或输出错误
+// 返回: error 输出错误
 func (e *printSettingsEncoder) writeQName(scope map[string]string, name xml.Name, attr bool) error {
 	if name.Space != "" {
 		if err := e.writeRaw(printSettingsPrefix(scope, name.Space)); err != nil {
@@ -4509,7 +4347,7 @@ func (e *printSettingsEncoder) writeQName(scope map[string]string, name xml.Name
 
 // writeAttrQName 零拼接写出属性限定名与QName属性值
 // 入参: scope 命名空间作用域, attrName 属性展开名称, value QName属性值
-// 返回: error 字节预算超限或输出错误
+// 返回: error 输出错误
 func (e *printSettingsEncoder) writeAttrQName(scope map[string]string, attrName, value xml.Name) error {
 	if err := e.writeRaw(" "); err != nil {
 		return err
@@ -5099,17 +4937,10 @@ func (c *printSelectionChecker) filter(settings, supported []PrintSetting) []Pri
 	return result
 }
 
-// step 在比较前检查取消及总工作量上限
-// 返回: error 资源或取消错误
+// step 在比较前检查取消状态
+// 返回: error 取消错误
 func (c *printSelectionChecker) step() error {
-	if err := checkContext(c.options.context); err != nil {
-		return err
-	}
-	if c.remaining == 0 {
-		return fmt.Errorf("%w: print Option comparison budget", ErrLimit)
-	}
-	c.remaining--
-	return nil
+	return checkContext(c.options.context)
 }
 
 // features 在同一层级按展开名称匹配Feature，未知命名空间不影响已知设置的校验
@@ -5210,24 +5041,10 @@ func (c *printSelectionChecker) feature(requested, supported PrintSetting) error
 	return c.features(requested.Children, supported.Children)
 }
 
-// reserve 在纯内存校验阶段累计最小序列化字节下界并检查是否超出预算
-// 入参: size 本次新增最小字节数
-// 返回: error 字节预算超限错误
-func (v *printModelValidator) reserve(size int64) error {
-	if size > v.limit-v.bytes {
-		return fmt.Errorf("%w: print settings byte budget", ErrLimit)
-	}
-	v.bytes += size
-	return nil
-}
-
-// validateName 校验展开名称的本地名、命名空间URI合法性及字节预算
+// validateName 校验展开名称的本地名与命名空间URI合法性
 // 入参: name 待校验展开名称
-// 返回: error 名称非法或预算超限错误
+// 返回: error 名称非法错误
 func (v *printModelValidator) validateName(name xml.Name) error {
-	if int64(len(name.Space)) > v.limit-int64(len(name.Local)) {
-		return fmt.Errorf("%w: print settings expanded name byte budget", ErrLimit)
-	}
 	if !xmlNCName(name.Local) || !xmlTextValid(name.Space) || name.Space == xmlnsNamespace || v.strictURI && name.Space != "" && !uriReference(name.Space) {
 		return fmt.Errorf("%w: print settings expanded name", ErrInvalid)
 	}
@@ -5235,25 +5052,21 @@ func (v *printModelValidator) validateName(name xml.Name) error {
 }
 
 // setting 按节点所属框架版本分派纯内存结构校验
-// 入参: value 待校验设置元素, version 节点适用框架版本, depth 当前XML深度, nesting 各类型祖先嵌套层数
-// 返回: PrintSetting 校验并深拷贝后的元素, error 结构、预算或取消错误
-func (v *printModelValidator) setting(value PrintSetting, version uint32, depth int, nesting [len(printSettingNames)]uint8) (PrintSetting, error) {
+// 入参: value 待校验设置元素, version 节点适用框架版本
+// 返回: PrintSetting 校验并深拷贝后的元素, error 结构或取消错误
+func (v *printModelValidator) setting(value PrintSetting, version uint32) (PrintSetting, error) {
 	if version == 2 {
-		return v.settingV2(value, depth, nesting)
+		return v.settingV2(value)
 	}
-	return v.settingV1(value, depth, nesting)
+	return v.settingV1(value)
 }
 
 // settingV1 按Print Schema v1语法规则纯内存校验设置节点及其子树
-// 入参: value 待校验设置元素, depth 当前XML深度, nesting 各类型祖先嵌套层数
-// 返回: PrintSetting 校验并深拷贝后的元素, error 结构、预算或取消错误
-func (v *printModelValidator) settingV1(value PrintSetting, depth int, nesting [len(printSettingNames)]uint8) (PrintSetting, error) {
+// 入参: value 待校验设置元素
+// 返回: PrintSetting 校验并深拷贝后的元素, error 结构或取消错误
+func (v *printModelValidator) settingV1(value PrintSetting) (PrintSetting, error) {
 	if err := checkContext(v.options.context); err != nil {
 		return PrintSetting{}, err
-	}
-	v.nodes++
-	if v.nodes > v.options.Limits.MaxXMLNodes || depth > v.options.Limits.MaxXMLDepth {
-		return PrintSetting{}, fmt.Errorf("%w: print settings XML complexity", ErrLimit)
 	}
 	if value.Kind == PrintSettingUnknown || int(value.Kind) >= len(printSettingNames) {
 		return PrintSetting{}, fmt.Errorf("%w: print settings element kind", ErrInvalid)
@@ -5261,17 +5074,10 @@ func (v *printModelValidator) settingV1(value PrintSetting, depth int, nesting [
 	if value.HasDefault || value.Default {
 		return PrintSetting{}, fmt.Errorf("%w: print settings Option default requires version 2", ErrInvalid)
 	}
-	nesting[value.Kind]++
-	if (v.capabilities || value.Kind == PrintSettingFeature) && nesting[value.Kind] > 10 {
-		return PrintSetting{}, fmt.Errorf("%w: print settings element nesting", ErrInvalid)
-	}
-	local := printSettingNames[value.Kind]
-	cost := int64(2*len(local) + 13)
 	if value.Constraint != PrintConstraintUnknown {
 		if !v.capabilities || value.Kind != PrintSettingOption || int(value.Constraint) >= len(printConstraintNames) {
 			return PrintSetting{}, fmt.Errorf("%w: print settings Option constraint", ErrInvalid)
 		}
-		cost += int64(len(printConstraintNames[value.Constraint])) + 19
 	}
 	if value.Kind == PrintSettingValue {
 		if value.Value == nil || value.Name != (xml.Name{}) || len(value.Children) != 0 {
@@ -5279,10 +5085,6 @@ func (v *printModelValidator) settingV1(value PrintSetting, depth int, nesting [
 		}
 		validatedVal, err := validatePrintValueModelMode(value.Value, false, v.strictURI, v.options)
 		if err != nil {
-			return PrintSetting{}, err
-		}
-		cost += int64(len(validatedVal.Text)) + int64(len(validatedVal.Type.Local)) + 12
-		if err := v.reserve(cost); err != nil {
 			return PrintSetting{}, err
 		}
 		return PrintSetting{Kind: PrintSettingValue, Value: validatedVal}, nil
@@ -5301,10 +5103,6 @@ func (v *printModelValidator) settingV1(value PrintSetting, depth int, nesting [
 		if err := v.validateName(value.Name); err != nil {
 			return PrintSetting{}, err
 		}
-		cost += int64(len(value.Name.Local)) + 10
-	}
-	if err := v.reserve(cost); err != nil {
-		return PrintSetting{}, err
 	}
 	out := PrintSetting{Kind: value.Kind, Name: value.Name, Constraint: value.Constraint}
 	seen := make(map[xml.Name]bool, len(value.Children))
@@ -5328,7 +5126,7 @@ func (v *printModelValidator) settingV1(value PrintSetting, depth int, nesting [
 		if !allowed {
 			return PrintSetting{}, fmt.Errorf("%w: %s child in print settings %s", ErrInvalid, child.Kind.String(), value.Kind.String())
 		}
-		parsed, err := v.settingV1(child, depth+1, nesting)
+		parsed, err := v.settingV1(child)
 		if err != nil {
 			return PrintSetting{}, err
 		}
@@ -5372,15 +5170,11 @@ func (v *printModelValidator) settingV1(value PrintSetting, depth int, nesting [
 }
 
 // settingV2 按Print Schema v2语法规则纯内存校验直接关键字节点、内联值、内联ParameterRef与属性约束
-// 入参: value 待校验设置元素, depth 当前XML深度, nesting 各类型祖先嵌套层数
-// 返回: PrintSetting 校验并深拷贝后的元素, error 结构、预算或取消错误
-func (v *printModelValidator) settingV2(value PrintSetting, depth int, nesting [len(printSettingNames)]uint8) (PrintSetting, error) {
+// 入参: value 待校验设置元素
+// 返回: PrintSetting 校验并深拷贝后的元素, error 结构或取消错误
+func (v *printModelValidator) settingV2(value PrintSetting) (PrintSetting, error) {
 	if err := checkContext(v.options.context); err != nil {
 		return PrintSetting{}, err
-	}
-	v.nodes++
-	if v.nodes > v.options.Limits.MaxXMLNodes || depth > v.options.Limits.MaxXMLDepth {
-		return PrintSetting{}, fmt.Errorf("%w: print settings XML complexity", ErrLimit)
 	}
 	if value.Kind == PrintSettingUnknown || int(value.Kind) >= len(printSettingNames) || value.Kind == PrintSettingValue {
 		return PrintSetting{}, fmt.Errorf("%w: print settings v2 element kind", ErrInvalid)
@@ -5403,22 +5197,10 @@ func (v *printModelValidator) settingV2(value PrintSetting, depth int, nesting [
 	if err := v.validateName(value.Name); err != nil {
 		return PrintSetting{}, err
 	}
-	nesting[value.Kind]++
-	if (v.capabilities || value.Kind == PrintSettingFeature) && nesting[value.Kind] > 10 {
-		return PrintSetting{}, fmt.Errorf("%w: print settings element nesting", ErrInvalid)
-	}
-	local := printSettingNames[value.Kind]
-	cost := int64(2*len(value.Name.Local) + len(local) + 22)
 	out := PrintSetting{Kind: value.Kind, Name: value.Name, Constraint: value.Constraint}
-	if value.Kind == PrintSettingOption {
-		if value.HasDefault || value.Default {
-			out.HasDefault = true
-			out.Default = value.Default
-			cost += 20
-		}
-		if value.Constraint != PrintConstraintUnknown {
-			cost += int64(len(printConstraintNames[value.Constraint])) + 24
-		}
+	if value.Kind == PrintSettingOption && (value.HasDefault || value.Default) {
+		out.HasDefault = true
+		out.Default = value.Default
 	}
 	selectionIndex, valueIndex, refIndex := -1, -1, -1
 	var selectionProp *PrintSetting
@@ -5453,7 +5235,6 @@ func (v *printModelValidator) settingV2(value PrintSetting, depth int, nesting [
 				}},
 			}
 			selectionProp = &prop
-			cost += int64(len(valChild.Value.Text)) + int64(len(validatedSel.QName.Local)) + 26
 			selectionIndex = index
 			continue
 		}
@@ -5476,9 +5257,6 @@ func (v *printModelValidator) settingV2(value PrintSetting, depth int, nesting [
 			refIndex = index
 		}
 	}
-	if err := v.reserve(cost); err != nil {
-		return PrintSetting{}, err
-	}
 	seen := make(map[xml.Name]bool, len(value.Children))
 	values, choices := 0, 0
 	if selectionProp != nil {
@@ -5493,9 +5271,6 @@ func (v *printModelValidator) settingV2(value PrintSetting, depth int, nesting [
 		if err := v.validateName(refChild.Name); err != nil {
 			return PrintSetting{}, err
 		}
-		if err := v.reserve(int64(len(refChild.Name.Local)) + 26); err != nil {
-			return PrintSetting{}, err
-		}
 		values++
 		out.Children = append(out.Children, PrintSetting{Kind: PrintSettingParameterRef, Name: refChild.Name})
 	}
@@ -5506,9 +5281,6 @@ func (v *printModelValidator) settingV2(value PrintSetting, depth int, nesting [
 		}
 		validatedVal, err := validatePrintValueModelMode(valChild.Value, v.capabilities, v.strictURI, v.options)
 		if err != nil {
-			return PrintSetting{}, err
-		}
-		if err := v.reserve(int64(len(validatedVal.Text)) + int64(len(validatedVal.Type.Local)) + 12); err != nil {
 			return PrintSetting{}, err
 		}
 		values++
@@ -5534,7 +5306,7 @@ func (v *printModelValidator) settingV2(value PrintSetting, depth int, nesting [
 		if !allowed {
 			return PrintSetting{}, fmt.Errorf("%w: %s child in print settings %s", ErrInvalid, child.Kind.String(), value.Kind.String())
 		}
-		parsed, err := v.settingV2(child, depth+1, nesting)
+		parsed, err := v.settingV2(child)
 		if err != nil {
 			return PrintSetting{}, err
 		}
@@ -5680,17 +5452,10 @@ func (n *printNormalizer) addDiagnostic(element, attribute, message string) {
 	n.diagnostics = append(n.diagnostics, Diagnostic{Element: element, Attribute: attribute, Message: message})
 }
 
-// step 在选项比较前检查取消状态与比较预算
-// 返回: error 取消或预算超限错误
+// step 在选项比较前检查取消状态
+// 返回: error 取消错误
 func (n *printNormalizer) step() error {
-	if err := checkContext(n.options.context); err != nil {
-		return err
-	}
-	if n.remaining == 0 {
-		return fmt.Errorf("%w: print Option comparison budget", ErrLimit)
-	}
-	n.remaining--
-	return nil
+	return checkContext(n.options.context)
 }
 
 // featurePriority 返回根级Feature的冲突消解优先级，delta显式声明最高，base次之，默认补全最低
@@ -5777,7 +5542,7 @@ func (n *printNormalizer) resolveCrossFeatureConflicts(features, capElements []P
 			return false
 		}
 		for _, child := range features[idx].Children {
-			if child.Kind == PrintSettingOption && printOptionScoredInt(child, "PagesPerSheet", paramValues, n.options.MaxNumericDigits) > 1 {
+			if child.Kind == PrintSettingOption && printOptionScoredInt(child, "PagesPerSheet", paramValues) > 1 {
 				return true
 			}
 		}
@@ -5788,7 +5553,7 @@ func (n *printNormalizer) resolveCrossFeatureConflicts(features, capElements []P
 			return false
 		}
 		for _, child := range features[idx].Children {
-			if child.Kind == PrintSettingOption && printOptionScoredInt(child, "SheetsPerPage", paramValues, n.options.MaxNumericDigits) > 1 {
+			if child.Kind == PrintSettingOption && printOptionScoredInt(child, "SheetsPerPage", paramValues) > 1 {
 				return true
 			}
 		}
@@ -5810,13 +5575,13 @@ func (n *printNormalizer) resolveCrossFeatureConflicts(features, capElements []P
 	}
 	dropNUp := func(nupIdx int, rival string) {
 		fallback := findCapOption(features[nupIdx], func(o PrintSetting) bool {
-			return printOptionScoredInt(o, "PagesPerSheet", paramValues, n.options.MaxNumericDigits) == 1
+			return printOptionScoredInt(o, "PagesPerSheet", paramValues) == 1
 		})
 		replaceOrDrop(nupIdx, fallback, fmt.Sprintf("conflicting print Feature %s resolved in favor of %s", features[nupIdx].Name.Local, rival))
 	}
 	dropPoster := func(posterIdx int, rival string) {
 		fallback := findCapOption(features[posterIdx], func(o PrintSetting) bool {
-			return printOptionScoredInt(o, "SheetsPerPage", paramValues, n.options.MaxNumericDigits) == 1
+			return printOptionScoredInt(o, "SheetsPerPage", paramValues) == 1
 		})
 		replaceOrDrop(posterIdx, fallback, fmt.Sprintf("conflicting print Feature %s resolved in favor of %s", features[posterIdx].Name.Local, rival))
 	}
@@ -6511,7 +6276,7 @@ func (n *printNormalizer) normalizeValueForDomain(val PrintValue, domain *printP
 			if domain.kind.Local == "integer" {
 				val.Text = num.Num().String()
 			} else {
-				val.Text = printFormatDecimalRat(num, n.options.MaxNumericDigits)
+				val.Text = printFormatDecimalRat(num)
 			}
 		}
 		return val, adjusted, "", nil

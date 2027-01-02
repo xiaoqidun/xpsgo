@@ -85,22 +85,20 @@ var writeCopyBufPool sync.Pool
 // zipBufioWriterPool 池化64KiB底层ZIP写缓冲，复用并取代archive/zip内部4KiB写缓冲
 var zipBufioWriterPool = sync.Pool{New: func() any { return bufio.NewWriterSize(nil, 64<<10) }}
 
-// EncodeOptions 设置页面、资源字典或释放提示编码的方言、部件名、紧凑输出及资源上限，零值字段采用默认值
+// EncodeOptions 设置页面、资源字典或释放提示编码的方言、部件名及紧凑输出，零值字段采用默认值
 // Format未指定时页面编码沿用Page.Format，缺省采用OpenXPS；Part用于EncodeDiscardControl或EncodeResourceDictionary
-// Compact启用后连ContextColor实色画刷也按属性简写输出；MaxPartBytes、MaxXMLDepth与MaxXMLNodes分别约束输出字节、嵌套深度与模型展开工作量
+// Compact启用后连ContextColor实色画刷也按属性简写输出
 type EncodeOptions struct {
 	Format  Format
-	Limits  Limits
 	Part    string
 	Compact bool
 }
 
-// pageEncoder 构造独立的固定页面或资源字典标记，限制展开工作量、检测引用循环并隔离共享元素与VisualBrush内联命名冲突
+// pageEncoder 构造独立的固定页面或资源字典标记，检测引用循环并隔离共享元素与VisualBrush内联命名冲突
 type pageEncoder struct {
 	format          Format
 	ns              string
 	part            string
-	limits          Limits
 	compact         bool
 	ctx             context.Context
 	active          map[any]bool
@@ -108,9 +106,6 @@ type pageEncoder struct {
 	mainElemCount   map[Element]int
 	emittedName     map[Element]bool
 	inVisualBrush   int
-	prescanWork     int
-	work            int
-	bytes           int64
 	scope           map[string]string
 	refCache        map[pageRefKey]pageRefTarget
 	relCache        map[string]string
@@ -185,7 +180,6 @@ type directPageEncoder struct {
 	format              Format
 	ns                  string
 	part                string
-	limits              Limits
 	compact             bool
 	collectMeta         bool
 	inRemoteDict        bool
@@ -200,11 +194,8 @@ type directPageEncoder struct {
 	removeSpans         []directByteSpan
 	removedBytes        int
 	seenNames           map[string]Element
-	remoteSeen          map[string]bool
-	remoteCount         int
 	inVisualBrush       int
 	inResourceDict      int
-	work                int
 	refCache            map[pageRefKey]pageRefTarget
 	relCache            map[string]string
 	rootNSInsertPos     int
@@ -221,23 +212,21 @@ type directPageEncoder struct {
 // Compression 选择保留原压缩数据、直接存储、重新Deflate或无损优化，不改变逻辑部件内容
 type Compression uint8
 
-// WriteOptions 设置整包写出压缩方式、字体子集化、紧凑字形重映射、交错分片、普通部件顺序及输出字节上限
+// WriteOptions 设置整包写出压缩方式、字体子集化、紧凑字形重映射、交错分片及普通部件顺序
 // 零值保留原压缩数据（内存包沿用导入方法或Deflate），Optimize仅在候选更小时替换，SubsetFonts与CompactFontGIDs仅作用于Package写出
-// InterleaveBytes非零时按至多8MiB分片并按元数据优先与PartOrder轮转写出，MaxBytes零值沿用包上限
+// InterleaveBytes非零时按该分片大小并按元数据优先与PartOrder轮转写出
 type WriteOptions struct {
 	Compression     Compression
 	SubsetFonts     bool
 	CompactFontGIDs bool
 	InterleaveBytes int64
 	PartOrder       []string
-	MaxBytes        int64
 }
 
-// packageOutput 记录实际写出的字节并约束输出预算，不接管调用方的Writer生命周期
+// packageOutput 记录实际写出的字节并响应取消信号，不接管调用方的Writer生命周期
 type packageOutput struct {
 	writer  io.Writer
 	context context.Context
-	limit   int64
 	count   int64
 }
 
@@ -286,7 +275,7 @@ type partNameRegistry struct {
 // DefaultEncodeOptions 返回默认编码选项
 // 返回: EncodeOptions 编码选项
 func DefaultEncodeOptions() EncodeOptions {
-	return EncodeOptions{Format: FormatOpenXPS, Limits: DefaultLimits()}
+	return EncodeOptions{Format: FormatOpenXPS}
 }
 
 // EncodePage 将页面模型编码为UTF-8固定页面XML，不验证外部资源二进制内容，调用期间模型不得修改
@@ -298,12 +287,12 @@ func EncodePage(ctx context.Context, output io.Writer, page *Page, options *Enco
 	if output == nil || page == nil {
 		return 0, fmt.Errorf("%w: missing page or output", ErrInvalid)
 	}
-	buf, limits, _, err := encodePageDirectBuffer(ctx, page, options, false)
+	buf, _, err := encodePageDirectBuffer(ctx, page, options, false)
 	if err != nil {
 		return 0, err
 	}
 	defer releaseEncodeBuffer(buf)
-	counted := packageOutput{writer: output, context: ctx, limit: limits.MaxPartBytes}
+	counted := packageOutput{writer: output, context: ctx}
 	if _, err := counted.Write(buf.Bytes()); err != nil {
 		return counted.count, err
 	}
@@ -313,7 +302,7 @@ func EncodePage(ctx context.Context, output io.Writer, page *Page, options *Enco
 // DefaultWriteOptions 返回默认整包写出选项
 // 返回: WriteOptions 写出选项
 func DefaultWriteOptions() WriteOptions {
-	return WriteOptions{Compression: CompressionOriginal, MaxBytes: DefaultLimits().MaxPackageBytes}
+	return WriteOptions{Compression: CompressionOriginal}
 }
 
 // acquireZIPFlateWriter 从复用池借用ZIP条目高速无损DEFLATE压缩器（级别6）
@@ -343,12 +332,10 @@ func releaseDirectPageEncoder(d *directPageEncoder) {
 	d.ns = ""
 	d.part = ""
 	d.inRemoteDict = false
-	d.remoteCount = 0
 	d.inVisualBrush = 0
 	d.inResourceDict = 0
 	d.dictOnlyNameCount = 0
 	d.vbNamedCount = 0
-	d.work = 0
 	d.removedBytes = 0
 	d.rootNSInsertPos = 0
 	d.rootWroteKeyNS = false
@@ -382,11 +369,6 @@ func releaseDirectPageEncoder(d *directPageEncoder) {
 		d.seenNames = nil
 	} else if len(d.seenNames) > 0 {
 		clear(d.seenNames)
-	}
-	if len(d.remoteSeen) > 256 {
-		d.remoteSeen = nil
-	} else if len(d.remoteSeen) > 0 {
-		clear(d.remoteSeen)
 	}
 	if len(d.refCache) > 256 {
 		d.refCache = nil
@@ -426,9 +408,9 @@ func releaseEncodeBuffer(buf *bytes.Buffer) {
 
 // encodePageDirect 单遍校验页面模型并直写UTF-8 XML字节，同步收集目标名称、导航引用、直接依赖与字形使用列表
 // 入参: ctx 已规范化取消Context, page 页面模型, options 编码选项，nil采用默认值
-// 返回: *encodedPageResult 页面直写字节与同步元数据, error 模型、资源、取消或预算错误
+// 返回: *encodedPageResult 页面直写字节与同步元数据, error 模型、资源或取消错误
 func encodePageDirect(ctx context.Context, page *Page, options *EncodeOptions) (*encodedPageResult, error) {
-	buf, _, res, err := encodePageDirectBuffer(ctx, page, options, true)
+	buf, res, err := encodePageDirectBuffer(ctx, page, options, true)
 	if err != nil {
 		return nil, err
 	}
@@ -439,25 +421,21 @@ func encodePageDirect(ctx context.Context, page *Page, options *EncodeOptions) (
 
 // encodePageDirectBuffer 单遍校验并直写页面至池化缓冲，调用方负责归还缓冲
 // 入参: ctx 已规范化取消Context, page 页面模型, options 编码选项, collectMeta 是否同步收集依赖、目标、导航与字形使用信息
-// 返回: *bytes.Buffer 已写缓冲, Limits 生效资源上限, *encodedPageResult 可选同步元数据, error 模型、资源、取消或预算错误
-func encodePageDirectBuffer(ctx context.Context, page *Page, options *EncodeOptions, collectMeta bool) (*bytes.Buffer, Limits, *encodedPageResult, error) {
-	configuration := EncodeOptions{Format: page.Format, Limits: DefaultLimits()}
+// 返回: *bytes.Buffer 已写缓冲, *encodedPageResult 可选同步元数据, error 模型、资源或取消错误
+func encodePageDirectBuffer(ctx context.Context, page *Page, options *EncodeOptions, collectMeta bool) (*bytes.Buffer, *encodedPageResult, error) {
+	configuration := EncodeOptions{Format: page.Format}
 	if options != nil {
 		if options.Format != FormatUnknown {
 			configuration.Format = options.Format
 		}
-		configuration.Limits = mergeLimits(configuration.Limits, options.Limits)
 		configuration.Compact = options.Compact
 	}
 	if configuration.Format == FormatUnknown {
 		configuration.Format = FormatOpenXPS
 	}
-	if err := validateLimits(configuration.Limits); err != nil {
-		return nil, Limits{}, nil, err
-	}
 	ns := formatNamespace(configuration.Format)
 	if ns == "" {
-		return nil, Limits{}, nil, fmt.Errorf("%w: invalid page format", ErrInvalid)
+		return nil, nil, fmt.Errorf("%w: invalid page format", ErrInvalid)
 	}
 	part := page.Part
 	if part == "" {
@@ -465,7 +443,7 @@ func encodePageDirectBuffer(ctx context.Context, page *Page, options *EncodeOpti
 	} else {
 		var err error
 		if part, err = opcPartName(part); err != nil {
-			return nil, Limits{}, nil, err
+			return nil, nil, err
 		}
 	}
 	buf := acquireEncodeBuffer()
@@ -473,19 +451,16 @@ func encodePageDirectBuffer(ctx context.Context, page *Page, options *EncodeOpti
 	d.format = configuration.Format
 	d.ns = ns
 	d.part = part
-	d.limits = configuration.Limits
 	d.compact = configuration.Compact
 	d.collectMeta = collectMeta
 	d.inRemoteDict = false
 	d.ctx = ctx
 	d.hasCancel = ctx != nil && ctx.Done() != nil
 	d.buf = buf
-	d.remoteCount = 0
 	d.inVisualBrush = 0
 	d.inResourceDict = 0
 	d.dictOnlyNameCount = 0
 	d.vbNamedCount = 0
-	d.work = 0
 	d.removedBytes = 0
 	d.rootNSInsertPos = 0
 	d.rootWroteKeyNS = false
@@ -494,12 +469,12 @@ func encodePageDirectBuffer(ctx context.Context, page *Page, options *EncodeOpti
 	if err := d.writePage(page); err != nil {
 		releaseDirectPageEncoder(d)
 		releaseEncodeBuffer(buf)
-		return nil, Limits{}, nil, err
+		return nil, nil, err
 	}
 	if err := checkContext(ctx); err != nil {
 		releaseDirectPageEncoder(d)
 		releaseEncodeBuffer(buf)
-		return nil, Limits{}, nil, err
+		return nil, nil, err
 	}
 	var res *encodedPageResult
 	if collectMeta {
@@ -511,57 +486,50 @@ func encodePageDirectBuffer(ctx context.Context, page *Page, options *EncodeOpti
 		}
 	}
 	releaseDirectPageEncoder(d)
-	return buf, configuration.Limits, res, nil
+	return buf, res, nil
 }
 
 // encodeResourceDictionaryDirectBuffer 单遍校验并直写独立远程资源字典至池化缓冲，可选同步收集依赖、导航与字形使用信息
 // 入参: ctx 已规范化取消Context, dict 资源字典模型，Source必须为空, options 编码选项, collectMeta 是否同步收集依赖、导航与字形使用信息
-// 返回: *bytes.Buffer 已写缓冲, Limits 生效资源上限, *encodedPageResult 可选同步元数据, error 模型、校验、取消或预算错误
-func encodeResourceDictionaryDirectBuffer(ctx context.Context, dict *ResourceDictionary, options *EncodeOptions, collectMeta bool) (*bytes.Buffer, Limits, *encodedPageResult, error) {
+// 返回: *bytes.Buffer 已写缓冲, *encodedPageResult 可选同步元数据, error 模型、校验或取消错误
+func encodeResourceDictionaryDirectBuffer(ctx context.Context, dict *ResourceDictionary, options *EncodeOptions, collectMeta bool) (*bytes.Buffer, *encodedPageResult, error) {
 	if dict == nil || dict.Source != "" {
-		return nil, Limits{}, nil, fmt.Errorf("%w: remote resource dictionary cannot specify Source", ErrInvalid)
+		return nil, nil, fmt.Errorf("%w: remote resource dictionary cannot specify Source", ErrInvalid)
 	}
 	configuration := DefaultEncodeOptions()
 	if options != nil {
 		if options.Format != FormatUnknown {
 			configuration.Format = options.Format
 		}
-		configuration.Limits = mergeLimits(configuration.Limits, options.Limits)
 		configuration.Part = options.Part
 		configuration.Compact = options.Compact
 	}
-	if err := validateLimits(configuration.Limits); err != nil {
-		return nil, Limits{}, nil, err
-	}
 	ns := formatNamespace(configuration.Format)
 	if ns == "" {
-		return nil, Limits{}, nil, fmt.Errorf("%w: invalid resource dictionary format", ErrInvalid)
+		return nil, nil, fmt.Errorf("%w: invalid resource dictionary format", ErrInvalid)
 	}
 	part := configuration.Part
 	var err error
 	if part == "" {
 		part = "/Resources/Dictionary.dict"
 	} else if part, err = opcPartName(part); err != nil {
-		return nil, Limits{}, nil, err
+		return nil, nil, err
 	}
 	buf := acquireEncodeBuffer()
 	d := acquireDirectPageEncoder()
 	d.format = configuration.Format
 	d.ns = ns
 	d.part = part
-	d.limits = configuration.Limits
 	d.compact = configuration.Compact
 	d.collectMeta = collectMeta
 	d.inRemoteDict = true
 	d.ctx = ctx
 	d.hasCancel = ctx != nil && ctx.Done() != nil
 	d.buf = buf
-	d.remoteCount = 0
 	d.inVisualBrush = 0
 	d.inResourceDict = 0
 	d.dictOnlyNameCount = 0
 	d.vbNamedCount = 0
-	d.work = 0
 	d.removedBytes = 0
 	d.rootNSInsertPos = 0
 	d.rootWroteKeyNS = false
@@ -570,12 +538,12 @@ func encodeResourceDictionaryDirectBuffer(ctx context.Context, dict *ResourceDic
 	if err := d.writeRemoteResourceDictionary(dict); err != nil {
 		releaseDirectPageEncoder(d)
 		releaseEncodeBuffer(buf)
-		return nil, Limits{}, nil, err
+		return nil, nil, err
 	}
 	if err := checkContext(ctx); err != nil {
 		releaseDirectPageEncoder(d)
 		releaseEncodeBuffer(buf)
-		return nil, Limits{}, nil, err
+		return nil, nil, err
 	}
 	var res *encodedPageResult
 	if collectMeta {
@@ -586,20 +554,20 @@ func encodeResourceDictionaryDirectBuffer(ctx context.Context, dict *ResourceDic
 		}
 	}
 	releaseDirectPageEncoder(d)
-	return buf, configuration.Limits, res, nil
+	return buf, res, nil
 }
 
 // encodePageTree 编码并校验页面模型，同时返回已校验XML节点树与UTF-8序列化字节，消除写侧二次解码
 // 入参: ctx 已规范化取消Context, page 页面模型, options 编码选项，nil采用默认值
 // 返回: *xmlElement 已校验FixedPage根节点, []byte UTF-8页面XML字节, error 模型、资源、取消或编码错误
 func encodePageTree(ctx context.Context, page *Page, options *EncodeOptions) (*xmlElement, []byte, error) {
-	root, limits, err := encodePageRoot(ctx, page, options)
+	root, err := encodePageRoot(ctx, page, options)
 	if err != nil {
 		return nil, nil, err
 	}
 	buf := acquireEncodeBuffer()
 	defer releaseEncodeBuffer(buf)
-	if err := writeXMLNodeToBuffer(ctx, buf, root, limits.MaxPartBytes); err != nil {
+	if err := writeXMLNodeToBuffer(ctx, buf, root); err != nil {
 		return nil, nil, err
 	}
 	return root, bytes.Clone(buf.Bytes()), nil
@@ -607,86 +575,82 @@ func encodePageTree(ctx context.Context, page *Page, options *EncodeOptions) (*x
 
 // encodePageRoot 构造并校验页面XML节点树，编码期间同步验证视觉、画刷、几何与字形属性并完成资源图检查
 // 入参: ctx 已规范化取消Context, page 页面模型, options 编码选项，nil采用默认值
-// 返回: *xmlElement 已校验FixedPage根节点, Limits 生效资源上限, error 模型、资源、取消或预算错误
-func encodePageRoot(ctx context.Context, page *Page, options *EncodeOptions) (*xmlElement, Limits, error) {
-	configuration := EncodeOptions{Format: page.Format, Limits: DefaultLimits()}
+// 返回: *xmlElement 已校验FixedPage根节点, error 模型、资源或取消错误
+func encodePageRoot(ctx context.Context, page *Page, options *EncodeOptions) (*xmlElement, error) {
+	configuration := EncodeOptions{Format: page.Format}
 	if options != nil {
 		if options.Format != FormatUnknown {
 			configuration.Format = options.Format
 		}
-		configuration.Limits = mergeLimits(configuration.Limits, options.Limits)
 		configuration.Compact = options.Compact
 	}
 	if configuration.Format == FormatUnknown {
 		configuration.Format = FormatOpenXPS
 	}
-	if err := validateLimits(configuration.Limits); err != nil {
-		return nil, Limits{}, err
-	}
 	if formatNamespace(configuration.Format) == "" {
-		return nil, Limits{}, fmt.Errorf("%w: invalid page format", ErrInvalid)
+		return nil, fmt.Errorf("%w: invalid page format", ErrInvalid)
 	}
-	p := pageEncoder{format: configuration.Format, ns: formatNamespace(configuration.Format), part: page.Part, limits: configuration.Limits, compact: configuration.Compact, ctx: ctx}
+	p := pageEncoder{format: configuration.Format, ns: formatNamespace(configuration.Format), part: page.Part, compact: configuration.Compact, ctx: ctx}
 	p.scope = map[string]string{"": p.ns, "xml": xmlNamespace}
 	var err error
 	if p.part == "" {
 		p.part = "/"
 	} else if p.part, err = opcPartName(p.part); err != nil {
-		return nil, Limits{}, err
+		return nil, err
 	}
 	if err := p.prescanPage(page); err != nil {
-		return nil, Limits{}, err
+		return nil, err
 	}
 	if p.hasResourceKeys {
 		p.scope["r"] = p.ns + "/resourcedictionary-key"
 	}
 	root, err := p.page(page)
 	if err != nil {
-		return nil, Limits{}, err
+		return nil, err
 	}
 	if err := validateFixedStructure(root, p.format); err != nil {
-		return nil, Limits{}, err
+		return nil, err
 	}
 	if err := validateFixedNames(root, p.format); err != nil {
-		return nil, Limits{}, err
+		return nil, err
 	}
 	part := p.part
 	if part == "/" {
 		part = "/FixedPage.fpage"
 	}
-	graph, err := parseResourceGraphMode(part, root, p.format, p.limits, nil, p.ctx, p.hasRemoteDict)
+	graph, err := parseResourceGraphMode(part, root, p.format, nil, p.ctx, p.hasRemoteDict)
 	if err != nil {
-		return nil, Limits{}, err
+		return nil, err
 	}
 	if _, err := collectRequiredResources(graph, p.format); err != nil {
-		return nil, Limits{}, err
+		return nil, err
 	}
 	if err := checkContext(p.ctx); err != nil {
-		return nil, Limits{}, err
+		return nil, err
 	}
-	return root, p.limits, nil
+	return root, nil
 }
 
-// writeEncodedXMLNode 将已校验XML节点树受预算约束地直写到目标输出流，免除encoding/xml逐词元装箱
-// 入参: ctx 已规范化取消Context, output 输出流, root 根节点, maxBytes 字节上限
-// 返回: int64 已写字节数, error 预算、取消或输出错误
-func writeEncodedXMLNode(ctx context.Context, output io.Writer, root *xmlElement, maxBytes int64) (int64, error) {
+// writeEncodedXMLNode 将已校验XML节点树直写到目标输出流，免除encoding/xml逐词元装箱
+// 入参: ctx 已规范化取消Context, output 输出流, root 根节点
+// 返回: int64 已写字节数, error 取消或输出错误
+func writeEncodedXMLNode(ctx context.Context, output io.Writer, root *xmlElement) (int64, error) {
 	buf := acquireEncodeBuffer()
 	defer releaseEncodeBuffer(buf)
-	if err := writeXMLNodeToBuffer(ctx, buf, root, maxBytes); err != nil {
+	if err := writeXMLNodeToBuffer(ctx, buf, root); err != nil {
 		return 0, err
 	}
-	counted := packageOutput{writer: output, context: ctx, limit: maxBytes}
+	counted := packageOutput{writer: output, context: ctx}
 	if _, err := counted.Write(buf.Bytes()); err != nil {
 		return counted.count, err
 	}
 	return counted.count, checkContext(ctx)
 }
 
-// writeXMLNodeToBuffer 将已校验XML节点树直接序列化为UTF-8字节并受预算约束
-// 入参: ctx 已规范化取消Context, buf 目标缓冲, node 当前节点, maxBytes 字节上限
-// 返回: error 命名空间、非法字符、取消或字节预算错误
-func writeXMLNodeToBuffer(ctx context.Context, buf *bytes.Buffer, node *xmlElement, maxBytes int64) error {
+// writeXMLNodeToBuffer 将已校验XML节点树直接序列化为UTF-8字节
+// 入参: ctx 已规范化取消Context, buf 目标缓冲, node 当前节点
+// 返回: error 命名空间、非法字符或取消错误
+func writeXMLNodeToBuffer(ctx context.Context, buf *bytes.Buffer, node *xmlElement) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
@@ -721,9 +685,6 @@ func writeXMLNodeToBuffer(ctx context.Context, buf *bytes.Buffer, node *xmlEleme
 		buf.WriteString(`="`)
 		writeXMLEscapedString(buf, attr.Value, true)
 		buf.WriteByte('"')
-		if int64(buf.Len()) > maxBytes {
-			return fmt.Errorf("%w: package output byte budget", ErrLimit)
-		}
 	}
 	buf.WriteByte('>')
 	if node.Text != "" {
@@ -733,20 +694,14 @@ func writeXMLNodeToBuffer(ctx context.Context, buf *bytes.Buffer, node *xmlEleme
 			return fmt.Errorf("%w: invalid generated XML text", ErrInvalid)
 		}
 	}
-	if int64(buf.Len()) > maxBytes {
-		return fmt.Errorf("%w: package output byte budget", ErrLimit)
-	}
 	for _, child := range node.Children {
-		if err := writeXMLNodeToBuffer(ctx, buf, child, maxBytes); err != nil {
+		if err := writeXMLNodeToBuffer(ctx, buf, child); err != nil {
 			return err
 		}
 	}
 	buf.WriteString("</")
 	buf.WriteString(node.Name.Local)
 	buf.WriteByte('>')
-	if int64(buf.Len()) > maxBytes {
-		return fmt.Errorf("%w: package output byte budget", ErrLimit)
-	}
 	return nil
 }
 
@@ -1234,22 +1189,19 @@ func appendUintInt(dst []byte, v int) []byte {
 	return strconv.AppendInt(dst, int64(v), 10)
 }
 
-// appendValidatedGlyphIndices 单遍融合校验字形簇与已去转义文本的UTF-16映射并直写Indices属性字节，批量扣减工作预算消除闭包调用
-// 入参: dst 目标缓冲, values 非空字形簇切片, text 已去转义合法UTF-8文本, ctx 取消Context, hasCancel 是否需检查取消, work 已消耗工作量指针, maxWork 工作量上限, depth 所属节点深度, maxDepth 深度上限, maxLen 本属性允许最大字节数
-// 返回: []byte 追加后的缓冲, bool 是否包含除分号外的有效内容, error 簇结构、映射、数值或预算错误
-func appendValidatedGlyphIndices(dst []byte, values []GlyphCluster, text string, ctx context.Context, hasCancel bool, work *int, maxWork, depth, maxDepth int, maxLen int64) ([]byte, bool, error) {
+// appendValidatedGlyphIndices 单遍融合校验字形簇与已去转义文本的UTF-16映射并直写Indices属性字节
+// 入参: dst 目标缓冲, values 非空字形簇切片, text 已去转义合法UTF-8文本, ctx 取消Context, hasCancel 是否需检查取消
+// 返回: []byte 追加后的缓冲, bool 是否包含除分号外的有效内容, error 簇结构、映射、数值或取消错误
+func appendValidatedGlyphIndices(dst []byte, values []GlyphCluster, text string, ctx context.Context, hasCancel bool) ([]byte, bool, error) {
 	if hasCancel {
 		if err := checkContext(ctx); err != nil {
 			return nil, false, err
 		}
 	}
-	start := len(dst)
 	remaining := text
 	hasText := text != ""
 	entries := 0
 	hasNonSemicolon := false
-	w := *work
-	defer func() { *work = w }()
 	for i, cluster := range values {
 		if cluster.CodeUnitCount < 1 || len(cluster.Glyphs) == 0 {
 			return nil, false, fmt.Errorf("%w: cluster %d: counts must be positive", ErrInvalid, i)
@@ -1289,21 +1241,11 @@ func appendValidatedGlyphIndices(dst []byte, values []GlyphCluster, text string,
 			}
 		}
 		glyphCount := len(cluster.Glyphs)
-		batchOK := !hasCancel && depth <= maxDepth && w+glyphCount <= maxWork
-		if batchOK {
-			w += glyphCount
-		}
 		for index, glyph := range cluster.Glyphs {
-			if !batchOK {
-				if hasCancel {
-					if err := checkContext(ctx); err != nil {
-						return nil, false, err
-					}
+			if hasCancel && entries&255 == 0 {
+				if err := checkContext(ctx); err != nil {
+					return nil, false, err
 				}
-				if depth > maxDepth || w >= maxWork {
-					return nil, false, fmt.Errorf("%w: page encoding complexity", ErrLimit)
-				}
-				w++
 			}
 			if !glyph.HasIndex && (!hasText || glyphCount != 1) {
 				return nil, false, fmt.Errorf("%w: cluster %d: glyph index cannot be inferred", ErrInvalid, i)
@@ -1356,9 +1298,6 @@ func appendValidatedGlyphIndices(dst []byte, values []GlyphCluster, text string,
 					dst = appendNumber(dst, glyph.VOffset)
 				}
 			}
-			if int64(len(dst)-start) > maxLen {
-				return nil, false, fmt.Errorf("%w: glyph encoding bytes", ErrLimit)
-			}
 		}
 	}
 	if err := validateUnmappedBMPText(remaining); err != nil {
@@ -1367,39 +1306,26 @@ func appendValidatedGlyphIndices(dst []byte, values []GlyphCluster, text string,
 	return dst, hasNonSemicolon, nil
 }
 
-// appendGlyphIndices 将字形簇列表按标准Indices词法零分配追加至目标缓冲，批量扣减工作预算消除闭包调用
-// 入参: dst 目标缓冲, values 字形簇切片, ctx 取消Context, hasCancel 是否需检查取消, work 已消耗工作量指针, maxWork 工作量上限, depth 所属节点深度, maxDepth 深度上限, maxLen 本属性允许最大字节数
-// 返回: []byte 追加后的缓冲, error 簇结构、数值或预算错误
-func appendGlyphIndices(dst []byte, values []GlyphCluster, ctx context.Context, hasCancel bool, work *int, maxWork, depth, maxDepth int, maxLen int64) ([]byte, error) {
+// appendGlyphIndices 将字形簇列表按标准Indices词法零分配追加至目标缓冲
+// 入参: dst 目标缓冲, values 字形簇切片, ctx 取消Context, hasCancel 是否需检查取消
+// 返回: []byte 追加后的缓冲, error 簇结构、数值或取消错误
+func appendGlyphIndices(dst []byte, values []GlyphCluster, ctx context.Context, hasCancel bool) ([]byte, error) {
 	if hasCancel {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
 	}
-	start := len(dst)
 	entries := 0
-	w := *work
-	defer func() { *work = w }()
 	for _, cluster := range values {
 		glyphCount := len(cluster.Glyphs)
 		if cluster.CodeUnitCount < 1 || glyphCount == 0 || !cluster.HasMapping && (cluster.CodeUnitCount != 1 || glyphCount != 1 || cluster.HasGlyphCount) || !cluster.HasGlyphCount && glyphCount != 1 {
 			return nil, fmt.Errorf("%w: glyph cluster structure", ErrInvalid)
 		}
-		batchOK := !hasCancel && depth <= maxDepth && w+glyphCount <= maxWork
-		if batchOK {
-			w += glyphCount
-		}
 		for index, glyph := range cluster.Glyphs {
-			if !batchOK {
-				if hasCancel {
-					if err := checkContext(ctx); err != nil {
-						return nil, err
-					}
+			if hasCancel && entries&255 == 0 {
+				if err := checkContext(ctx); err != nil {
+					return nil, err
 				}
-				if depth > maxDepth || w >= maxWork {
-					return nil, fmt.Errorf("%w: page encoding complexity", ErrLimit)
-				}
-				w++
 			}
 			if glyph.HasAdvanceWidth && (!finite1(glyph.AdvanceWidth) || glyph.AdvanceWidth < 0) || glyph.HasUOffset && !finite1(glyph.UOffset) || glyph.HasVOffset && !finite1(glyph.VOffset) {
 				return nil, fmt.Errorf("%w: invalid glyph index metrics", ErrInvalid)
@@ -1446,38 +1372,27 @@ func appendGlyphIndices(dst []byte, values []GlyphCluster, ctx context.Context, 
 					dst = appendNumber(dst, glyph.VOffset)
 				}
 			}
-			if int64(len(dst)-start) > maxLen {
-				return nil, fmt.Errorf("%w: glyph encoding bytes", ErrLimit)
-			}
 		}
 	}
 	return dst, nil
 }
 
-// appendGeometryFigures 将紧凑绝对几何路径零分配追加至目标缓冲，批量扣减工作预算消除闭包调用
-// 入参: dst 目标缓冲, values 子路径列表, ctx 取消Context, hasCancel 是否需检查取消, work 已消耗工作量指针, maxWork 工作量上限, depth 所属节点深度, maxDepth 深度上限, maxLen 本属性允许最大字节数
-// 返回: []byte 追加后的缓冲, error 路径结构、数值或预算错误
-func appendGeometryFigures(dst []byte, values []GeometryFigure, ctx context.Context, hasCancel bool, work *int, maxWork, depth, maxDepth int, maxLen int64) ([]byte, error) {
+// appendGeometryFigures 将紧凑绝对几何路径零分配追加至目标缓冲
+// 入参: dst 目标缓冲, values 子路径列表, ctx 取消Context, hasCancel 是否需检查取消
+// 返回: []byte 追加后的缓冲, error 路径结构、数值或取消错误
+func appendGeometryFigures(dst []byte, values []GeometryFigure, ctx context.Context, hasCancel bool) ([]byte, error) {
 	if hasCancel {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
 	}
-	start := len(dst)
-	w := *work
-	defer func() { *work = w }()
 	for figIdx, figure := range values {
 		if hasCancel {
 			if err := checkContext(ctx); err != nil {
 				return nil, err
 			}
 		}
-		if depth > maxDepth || w >= maxWork {
-			return nil, fmt.Errorf("%w: page encoding complexity", ErrLimit)
-		}
-		w++
-		segCount := len(figure.Segments)
-		if segCount == 0 {
+		if len(figure.Segments) == 0 {
 			return nil, fmt.Errorf("%w: geometry figure requires a segment", ErrInvalid)
 		}
 		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
@@ -1488,21 +1403,11 @@ func appendGeometryFigures(dst []byte, values []GeometryFigure, ctx context.Cont
 		}
 		dst = append(dst, 'M')
 		dst = appendPoint(dst, figure.StartPoint)
-		batchOK := !hasCancel && w+segCount <= maxWork
-		if batchOK {
-			w += segCount
-		}
-		for _, segment := range figure.Segments {
-			if !batchOK {
-				if hasCancel {
-					if err := checkContext(ctx); err != nil {
-						return nil, err
-					}
+		for segIdx, segment := range figure.Segments {
+			if hasCancel && segIdx&255 == 0 {
+				if err := checkContext(ctx); err != nil {
+					return nil, err
 				}
-				if w >= maxWork {
-					return nil, fmt.Errorf("%w: page encoding complexity", ErrLimit)
-				}
-				w++
 			}
 			if !finite2(segment.Point.X, segment.Point.Y) {
 				return nil, fmt.Errorf("%w: non-finite geometry point", ErrInvalid)
@@ -1553,9 +1458,6 @@ func appendGeometryFigures(dst []byte, values []GeometryFigure, ctx context.Cont
 				return nil, fmt.Errorf("%w: unknown geometry segment", ErrInvalid)
 			}
 			dst = appendPoint(dst, segment.Point)
-			if int64(len(dst)-start) > maxLen {
-				return nil, fmt.Errorf("%w: geometry encoding bytes", ErrLimit)
-			}
 		}
 		if figure.IsClosed {
 			dst = append(dst, " Z"...)
@@ -2311,15 +2213,12 @@ func (r *Reader) Write(ctx context.Context, output io.Writer, options *WriteOpti
 		return 0, err
 	}
 	defer r.mu.RUnlock()
-	configuration := WriteOptions{Compression: CompressionOriginal, MaxBytes: r.limits.MaxPackageBytes}
+	configuration := WriteOptions{Compression: CompressionOriginal}
 	if options != nil {
 		configuration.Compression = options.Compression
 		configuration.InterleaveBytes, configuration.PartOrder = options.InterleaveBytes, options.PartOrder
-		if options.MaxBytes != 0 {
-			configuration.MaxBytes = options.MaxBytes
-		}
 	}
-	if output == nil || configuration.MaxBytes < 1 || configuration.Compression > CompressionOptimize || configuration.InterleaveBytes < 0 || configuration.InterleaveBytes > compressionBufferLimit || configuration.InterleaveBytes == 0 && len(configuration.PartOrder) != 0 {
+	if output == nil || configuration.Compression > CompressionOptimize || configuration.InterleaveBytes < 0 || configuration.InterleaveBytes > int64(^uint(0)>>1) || configuration.InterleaveBytes == 0 && len(configuration.PartOrder) != 0 {
 		return 0, fmt.Errorf("%w: package write parameters", ErrInvalid)
 	}
 	if err := checkContext(ctx); err != nil {
@@ -2345,7 +2244,7 @@ func (r *Reader) Write(ctx context.Context, output io.Writer, options *WriteOpti
 			return 0, err
 		}
 	}
-	counted := packageOutput{writer: output, context: ctx, limit: configuration.MaxBytes}
+	counted := packageOutput{writer: output, context: ctx}
 	archive := newZIPMetadataWriter(&counted, ctx)
 	defer archive.release()
 	if err := archive.SetComment(r.pkg.comment); err != nil {
@@ -2380,15 +2279,12 @@ func (r *Reader) Write(ctx context.Context, output io.Writer, options *WriteOpti
 	return counted.count, archive.Close()
 }
 
-// Write 约束一次底层输出，保留短写和原始错误，计数始终反映调用方实际接收的字节
+// Write 执行一次底层输出并累计已写字节，保留短写和原始错误，计数始终反映调用方实际接收的字节
 // 入参: data 待写数据
-// 返回: int 已接收字节数, error 输出、取消或预算错误
+// 返回: int 已接收字节数, error 输出或取消错误
 func (w *packageOutput) Write(data []byte) (int, error) {
 	if err := checkContext(w.context); err != nil {
 		return 0, err
-	}
-	if int64(len(data)) > w.limit-w.count {
-		return 0, fmt.Errorf("%w: package output byte budget", ErrLimit)
 	}
 	n, err := w.writer.Write(data)
 	if n < 0 || n > len(data) {
@@ -2570,39 +2466,18 @@ func (s *directResourceScope) hasRemote() bool {
 	return false
 }
 
-// step 累计单遍直写展开工作量并检查深度、复杂度与取消信号
+// step 检查单遍直写取消信号
 // 入参: depth 当前XML深度
-// 返回: error 取消或复杂度错误
+// 返回: error 取消错误
 func (d *directPageEncoder) step(depth int) error {
 	if d.hasCancel {
-		if err := checkContext(d.ctx); err != nil {
-			return err
-		}
-	}
-	if depth > d.limits.MaxXMLDepth || d.work >= d.limits.MaxXMLNodes {
-		return fmt.Errorf("%w: page encoding complexity", ErrLimit)
-	}
-	d.work++
-	return nil
-}
-
-// remainingBudget 计算当前单遍直写缓冲剩余可用字节预算（计入待插入xmlns:r与待剔除共享Name字节差）
-// 返回: int64 剩余可用字节数
-func (d *directPageEncoder) remainingBudget() int64 {
-	return d.limits.MaxPartBytes - int64(d.buf.Len()+d.pendingRootKeyNSLen-d.removedBytes)
-}
-
-// checkBudget 检查当前直写缓冲区字节长度是否超出单部件字节预算上限
-// 返回: error 字节预算超限错误
-func (d *directPageEncoder) checkBudget() error {
-	if int64(d.buf.Len()+d.pendingRootKeyNSLen-d.removedBytes) > d.limits.MaxPartBytes {
-		return fmt.Errorf("%w: page encoding byte budget", ErrLimit)
+		return checkContext(d.ctx)
 	}
 	return nil
 }
 
 // finalizeDirectXML 在单遍直写收尾阶段核验仅现于字典的非法Name、原地剔除已迁移至主树的VisualBrush Name片段并补插根xmlns:r声明
-// 返回: error 非法字典命名或字节预算错误
+// 返回: error 非法字典命名错误
 func (d *directPageEncoder) finalizeDirectXML() error {
 	if d.dictOnlyNameCount > 0 {
 		for _, st := range d.nameStates {
@@ -2650,12 +2525,12 @@ func (d *directPageEncoder) finalizeDirectXML() error {
 		copy(raw[d.rootNSInsertPos:], ins)
 		d.pendingRootKeyNSLen = 0
 	}
-	return d.checkBudget()
+	return nil
 }
 
 // writeAttrGlyphString 按已通过合法性校验的字形文本属性直写，按需补齐前导{}转义并免去临时拼接分配
 // 入参: name 属性名, value 已通过validateGlyphTextForWrite校验的纯文本, needsEscape 是否需要写前导{}
-// 返回: error 字节预算错误
+// 返回: error 恒为nil
 func (d *directPageEncoder) writeAttrGlyphString(name, value string, needsEscape bool) error {
 	d.buf.WriteByte(' ')
 	d.buf.WriteString(name)
@@ -2665,12 +2540,12 @@ func (d *directPageEncoder) writeAttrGlyphString(name, value string, needsEscape
 	}
 	writeXMLEscapedString(d.buf, value, true)
 	d.buf.WriteByte('"')
-	return d.checkBudget()
+	return nil
 }
 
-// writeAttrString 单遍融合校验XML文本合法性与转义写出属性值并检查字节预算，遇非法字符回滚缓冲
+// writeAttrString 单遍融合校验XML文本合法性与转义写出属性值，遇非法字符回滚缓冲
 // 入参: name 属性名（可含xml:或r:前缀）, value 属性文本
-// 返回: error 非法字符或字节预算错误
+// 返回: error 非法字符错误
 func (d *directPageEncoder) writeAttrString(name, value string) error {
 	savedLen := d.buf.Len()
 	d.buf.WriteByte(' ')
@@ -2681,31 +2556,31 @@ func (d *directPageEncoder) writeAttrString(name, value string) error {
 		return fmt.Errorf("%w: invalid XML text in %s", ErrInvalid, name)
 	}
 	d.buf.WriteByte('"')
-	return d.checkBudget()
+	return nil
 }
 
-// writeAttrRaw 零转义直写仅含安全ASCII字符（数字、颜色、路径、标识等）的属性并检查字节预算
+// writeAttrRaw 零转义直写仅含安全ASCII字符（数字、颜色、路径、标识等）的属性
 // 入参: name 属性名, value 保证无XML特殊字符的安全文本
-// 返回: error 字节预算错误
+// 返回: error 恒为nil
 func (d *directPageEncoder) writeAttrRaw(name, value string) error {
 	d.buf.WriteByte(' ')
 	d.buf.WriteString(name)
 	d.buf.WriteString(`="`)
 	d.buf.WriteString(value)
 	d.buf.WriteByte('"')
-	return d.checkBudget()
+	return nil
 }
 
-// writeAttrRawBytes 零转义直写安全ASCII字节切片属性并检查字节预算
+// writeAttrRawBytes 零转义直写安全ASCII字节切片属性
 // 入参: name 属性名, value 保证无XML特殊字符的安全字节切片
-// 返回: error 字节预算错误
+// 返回: error 恒为nil
 func (d *directPageEncoder) writeAttrRawBytes(name string, value []byte) error {
 	d.buf.WriteByte(' ')
 	d.buf.WriteString(name)
 	d.buf.WriteString(`="`)
 	d.buf.Write(value)
 	d.buf.WriteByte('"')
-	return d.checkBudget()
+	return nil
 }
 
 // source 返回模型的有效来源部件，缺省采用当前页面路径
@@ -2912,27 +2787,18 @@ func (d *directPageEncoder) writePage(value *Page) error {
 		}
 	}
 	d.buf.WriteByte('>')
-	if err := d.checkBudget(); err != nil {
-		return err
-	}
 	var scope *directResourceScope
 	if value.Resources != nil {
 		if err := d.step(2); err != nil {
 			return err
 		}
 		d.buf.WriteString("<FixedPage.Resources>")
-		if err := d.checkBudget(); err != nil {
-			return err
-		}
 		var err error
 		scope, err = d.writeResourceDictionary(value.Resources, 3, nil)
 		if err != nil {
 			return err
 		}
 		d.buf.WriteString("</FixedPage.Resources>")
-		if err := d.checkBudget(); err != nil {
-			return err
-		}
 	}
 	for _, element := range value.Elements {
 		if err := d.writeElement(element, 2, scope, ""); err != nil {
@@ -2987,9 +2853,6 @@ func (d *directPageEncoder) writeResourceDictionary(dict *ResourceDictionary, de
 	} else if dict.Source == "" && len(dict.Entries) != 0 && !d.hasResourceKeys {
 		d.hasResourceKeys = true
 		d.pendingRootKeyNSLen = len(` xmlns:r="`) + len(d.ns) + len(`/resourcedictionary-key"`)
-		if err := d.checkBudget(); err != nil {
-			return nil, err
-		}
 	}
 	if dict.Source != "" {
 		if d.inRemoteDict || len(dict.Entries) != 0 {
@@ -2999,31 +2862,14 @@ func (d *directPageEncoder) writeResourceDictionary(dict *ResourceDictionary, de
 		if err != nil {
 			return nil, err
 		}
-		key := strings.ToLower(target)
-		if d.remoteSeen == nil {
-			d.remoteSeen = make(map[string]bool, 4)
-		}
-		if !d.remoteSeen[key] {
-			if d.remoteCount >= d.limits.MaxPartCount || depth+1 > d.limits.MaxXMLDepth {
-				return nil, fmt.Errorf("%w: remote dictionary count or depth", ErrLimit)
-			}
-			d.remoteSeen[key] = true
-			d.remoteCount++
-		}
 		d.addDep(target, requiredDictionary, 0, false)
 		if err := d.writeAttrString("Source", rel); err != nil {
 			return nil, err
 		}
 		d.buf.WriteString("></ResourceDictionary>")
-		if err := d.checkBudget(); err != nil {
-			return nil, err
-		}
 		return &directResourceScope{parent: parent, remote: true}, nil
 	}
 	d.buf.WriteByte('>')
-	if err := d.checkBudget(); err != nil {
-		return nil, err
-	}
 	scope := &directResourceScope{parent: parent, entries: make(map[string]string, len(dict.Entries))}
 	for _, entry := range dict.Entries {
 		if !fixedNamePattern(entry.Key) || scope.entries[entry.Key] != "" {
@@ -3063,9 +2909,6 @@ func (d *directPageEncoder) writeResourceDictionary(dict *ResourceDictionary, de
 				return nil, err
 			}
 			d.buf.WriteString("></MatrixTransform>")
-			if err := d.checkBudget(); err != nil {
-				return nil, err
-			}
 			kind = "Transform"
 		case Matrix:
 			if !geometryFillMatrixFinite(typed) {
@@ -3083,9 +2926,6 @@ func (d *directPageEncoder) writeResourceDictionary(dict *ResourceDictionary, de
 				return nil, err
 			}
 			d.buf.WriteString("></MatrixTransform>")
-			if err := d.checkBudget(); err != nil {
-				return nil, err
-			}
 			kind = "Transform"
 		case *Canvas:
 			if typed == nil || typed.Name != "" {
@@ -3126,9 +2966,6 @@ func (d *directPageEncoder) writeResourceDictionary(dict *ResourceDictionary, de
 		scope.entries[entry.Key] = kind
 	}
 	d.buf.WriteString("</ResourceDictionary>")
-	if err := d.checkBudget(); err != nil {
-		return nil, err
-	}
 	return scope, nil
 }
 
@@ -3205,26 +3042,17 @@ func (d *directPageEncoder) writeElement(value Element, depth int, scope *direct
 			}
 		}
 		d.buf.WriteByte('>')
-		if err := d.checkBudget(); err != nil {
-			return err
-		}
 		childScope := scope
 		if typed.Resources != nil {
 			if err := d.step(depth + 1); err != nil {
 				return err
 			}
 			d.buf.WriteString("<Canvas.Resources>")
-			if err := d.checkBudget(); err != nil {
-				return err
-			}
 			childScope, err = d.writeResourceDictionary(typed.Resources, depth+2, scope)
 			if err != nil {
 				return err
 			}
 			d.buf.WriteString("</Canvas.Resources>")
-			if err := d.checkBudget(); err != nil {
-				return err
-			}
 		}
 		if clipElem {
 			if err := d.writeGeometryPropElement("Canvas.Clip", properties.Clip, depth+1, clipAllowAbbrev, childScope); err != nil {
@@ -3253,9 +3081,6 @@ func (d *directPageEncoder) writeElement(value Element, depth int, scope *direct
 			}
 		}
 		d.buf.WriteByte('>')
-		if err := d.checkBudget(); err != nil {
-			return err
-		}
 		if clipElem {
 			if err := d.writeGeometryPropElement("Path.Clip", properties.Clip, depth+1, clipAllowAbbrev, scope); err != nil {
 				return err
@@ -3293,9 +3118,6 @@ func (d *directPageEncoder) writeElement(value Element, depth int, scope *direct
 			}
 		}
 		d.buf.WriteByte('>')
-		if err := d.checkBudget(); err != nil {
-			return err
-		}
 		if clipElem {
 			if err := d.writeGeometryPropElement("Glyphs.Clip", properties.Clip, depth+1, clipAllowAbbrev, scope); err != nil {
 				return err
@@ -3313,7 +3135,7 @@ func (d *directPageEncoder) writeElement(value Element, depth int, scope *direct
 		}
 		d.buf.WriteString("</Glyphs>")
 	}
-	return d.checkBudget()
+	return nil
 }
 
 // writeCommonAttrs 直写绘制元素的共同属性并返回需延迟为属性元素的Clip与OpacityMask状态
@@ -3457,7 +3279,7 @@ func (d *directPageEncoder) writeStaticResourceAttr(attrName, key string) error 
 	d.buf.WriteString(`="{StaticResource `)
 	writeXMLEscapedString(d.buf, key, true)
 	d.buf.WriteString(`}"`)
-	return d.checkBudget()
+	return nil
 }
 
 // writeGeometryAttr 按StaticResource或紧凑缩写尝试以属性形式写出几何，不可简写时指示改用属性元素
@@ -3487,8 +3309,7 @@ func (d *directPageEncoder) writeGeometryAttr(attrName, elemName string, value *
 			if value.FillRule == GeometryNonZero {
 				d.scratch = append(d.scratch, "F1 "...)
 			}
-			maxLen := d.remainingBudget()
-			d.scratch, err = appendGeometryFigures(d.scratch, value.Figures, d.ctx, d.hasCancel, &d.work, d.limits.MaxXMLNodes, depth, d.limits.MaxXMLDepth, maxLen)
+			d.scratch, err = appendGeometryFigures(d.scratch, value.Figures, d.ctx, d.hasCancel)
 			if err != nil {
 				return false, false, err
 			}
@@ -3524,7 +3345,7 @@ func (d *directPageEncoder) writeBrushAttr(attrName, elemName string, value *Bru
 			d.buf.WriteString(`="`)
 			writeXMLEscapedBytes(d.buf, d.scratch, true)
 			d.buf.WriteByte('"')
-			return false, d.checkBudget()
+			return false, nil
 		}
 	}
 	return true, nil
@@ -3540,21 +3361,18 @@ func (d *directPageEncoder) writeGeometryPropElement(propTag string, value *Geom
 	d.buf.WriteByte('<')
 	d.buf.WriteString(propTag)
 	d.buf.WriteByte('>')
-	if err := d.checkBudget(); err != nil {
-		return err
-	}
 	if err := d.writeGeometry(value, propDepth+1, allowAbbreviated, scope, ""); err != nil {
 		return err
 	}
 	d.buf.WriteString("</")
 	d.buf.WriteString(propTag)
 	d.buf.WriteByte('>')
-	return d.checkBudget()
+	return nil
 }
 
 // writeBrushPropElement 直写包装画刷的属性元素
 // 入参: propTag 属性元素名, value 画刷模型, propDepth 属性元素深度, scope 资源作用域
-// 返回: error 画刷、引用或预算错误
+// 返回: error 画刷或引用错误
 func (d *directPageEncoder) writeBrushPropElement(propTag string, value *Brush, propDepth int, scope *directResourceScope) error {
 	if err := d.step(propDepth); err != nil {
 		return err
@@ -3562,16 +3380,13 @@ func (d *directPageEncoder) writeBrushPropElement(propTag string, value *Brush, 
 	d.buf.WriteByte('<')
 	d.buf.WriteString(propTag)
 	d.buf.WriteByte('>')
-	if err := d.checkBudget(); err != nil {
-		return err
-	}
 	if err := d.writeBrush(value, propDepth+1, scope, ""); err != nil {
 		return err
 	}
 	d.buf.WriteString("</")
 	d.buf.WriteString(propTag)
 	d.buf.WriteByte('>')
-	return d.checkBudget()
+	return nil
 }
 
 // writePathAttrs 校验并直写Path特有属性，返回需延后写出的Fill、Stroke与Data属性元素状态
@@ -3662,9 +3477,6 @@ func (d *directPageEncoder) writePathAttrs(value *Path, depth int, scope *direct
 		if len(value.StrokeDashArray) < 2 || len(value.StrokeDashArray)%2 != 0 {
 			return false, false, false, false, fmt.Errorf("%w: StrokeDashArray requires a nonempty even number of values", ErrInvalid)
 		}
-		if len(value.StrokeDashArray) > d.limits.MaxXMLNodes-d.work {
-			return false, false, false, false, fmt.Errorf("%w: dash encoding complexity", ErrLimit)
-		}
 		d.scratch = d.scratch[:0]
 		for i, item := range value.StrokeDashArray {
 			if err := d.step(depth); err != nil {
@@ -3677,9 +3489,6 @@ func (d *directPageEncoder) writePathAttrs(value *Path, depth int, scope *direct
 				d.scratch = append(d.scratch, ' ')
 			}
 			d.scratch = appendNumber(d.scratch, item)
-			if int64(len(d.scratch)) > d.limits.MaxPartBytes-int64(d.buf.Len()) {
-				return false, false, false, false, fmt.Errorf("%w: page encoding byte budget", ErrLimit)
-			}
 		}
 		if err := d.writeAttrRawBytes("StrokeDashArray", d.scratch); err != nil {
 			return false, false, false, false, err
@@ -3773,9 +3582,6 @@ func (d *directPageEncoder) writeGlyphsAttrs(value *Glyphs, depth int, scope *di
 		d.buf.WriteString(` FontUri="`)
 		writeXMLEscapedBytes(d.buf, d.scratch, true)
 		d.buf.WriteByte('"')
-		if err := d.checkBudget(); err != nil {
-			return false, err
-		}
 	} else if err := d.writeAttrString("FontUri", relFont); err != nil {
 		return false, err
 	}
@@ -3824,9 +3630,8 @@ func (d *directPageEncoder) writeGlyphsAttrs(value *Glyphs, depth int, scope *di
 	}
 	var usedIndices []GlyphCluster
 	if len(value.Indices) != 0 {
-		maxLen := d.remainingBudget()
 		var hasNonSemicolon bool
-		d.scratch, hasNonSemicolon, err = appendValidatedGlyphIndices(d.scratch[:0], value.Indices, value.Text, d.ctx, d.hasCancel, &d.work, d.limits.MaxXMLNodes, depth, d.limits.MaxXMLDepth, maxLen)
+		d.scratch, hasNonSemicolon, err = appendValidatedGlyphIndices(d.scratch[:0], value.Indices, value.Text, d.ctx, d.hasCancel)
 		if err != nil {
 			return false, err
 		}
@@ -3931,7 +3736,7 @@ func (d *directPageEncoder) writeBrush(value *Brush, depth int, scope *directRes
 			}
 		}
 		d.buf.WriteString("></SolidColorBrush>")
-		return d.checkBudget()
+		return nil
 	}
 	if value.Kind == BrushLinearGradient || value.Kind == BrushRadialGradient {
 		return d.writeGradientTail(name, value, depth, resourceKey)
@@ -3997,7 +3802,7 @@ func (d *directPageEncoder) writeBrush(value *Brush, depth int, scope *directRes
 			}
 		}
 		d.buf.WriteString("></ImageBrush>")
-		return d.checkBudget()
+		return nil
 	}
 	if value.VisualReference != "" {
 		if value.Visual != nil {
@@ -4015,7 +3820,7 @@ func (d *directPageEncoder) writeBrush(value *Brush, depth int, scope *directRes
 			}
 		}
 		d.buf.WriteString("></VisualBrush>")
-		return d.checkBudget()
+		return nil
 	}
 	if contentProperties(value.Visual) == nil {
 		return fmt.Errorf("%w: missing or unknown brush visual", ErrInvalid)
@@ -4026,16 +3831,10 @@ func (d *directPageEncoder) writeBrush(value *Brush, depth int, scope *directRes
 		}
 	}
 	d.buf.WriteByte('>')
-	if err := d.checkBudget(); err != nil {
-		return err
-	}
 	if err := d.step(depth + 1); err != nil {
 		return err
 	}
 	d.buf.WriteString("<VisualBrush.Visual>")
-	if err := d.checkBudget(); err != nil {
-		return err
-	}
 	d.inVisualBrush++
 	err := d.writeElement(value.Visual, depth+2, scope, "")
 	d.inVisualBrush--
@@ -4043,7 +3842,7 @@ func (d *directPageEncoder) writeBrush(value *Brush, depth int, scope *directRes
 		return err
 	}
 	d.buf.WriteString("</VisualBrush.Visual></VisualBrush>")
-	return d.checkBudget()
+	return nil
 }
 
 // writeGradientTail 直写渐变画刷的属性、GradientStops容器与闭合标签
@@ -4124,9 +3923,6 @@ func (d *directPageEncoder) writeGradientTail(name string, value *Brush, depth i
 	d.buf.WriteByte('<')
 	d.buf.WriteString(name)
 	d.buf.WriteString(".GradientStops>")
-	if err := d.checkBudget(); err != nil {
-		return err
-	}
 	for _, stop := range value.Stops {
 		if !finite1(stop.Offset) {
 			return fmt.Errorf("%w: invalid gradient stop offset", ErrInvalid)
@@ -4145,16 +3941,13 @@ func (d *directPageEncoder) writeGradientTail(name string, value *Brush, depth i
 		d.scratch = appendNumber(d.scratch[:0], stop.Offset)
 		d.buf.Write(d.scratch)
 		d.buf.WriteString(`"></GradientStop>`)
-		if err := d.checkBudget(); err != nil {
-			return err
-		}
 	}
 	d.buf.WriteString("</")
 	d.buf.WriteString(name)
 	d.buf.WriteString(".GradientStops></")
 	d.buf.WriteString(name)
 	d.buf.WriteByte('>')
-	return d.checkBudget()
+	return nil
 }
 
 // writeGeometry 单遍直写PathGeometry元素，支持紧凑Figures缩写与显式PathFigure子段
@@ -4198,8 +3991,7 @@ func (d *directPageEncoder) writeGeometry(value *Geometry, depth int, allowAbbre
 			return err
 		}
 		if abbreviated {
-			maxLen := d.remainingBudget()
-			d.scratch, err = appendGeometryFigures(d.scratch[:0], value.Figures, d.ctx, d.hasCancel, &d.work, d.limits.MaxXMLNodes, depth, d.limits.MaxXMLDepth, maxLen)
+			d.scratch, err = appendGeometryFigures(d.scratch[:0], value.Figures, d.ctx, d.hasCancel)
 			if err != nil {
 				return err
 			}
@@ -4212,7 +4004,7 @@ func (d *directPageEncoder) writeGeometry(value *Geometry, depth int, allowAbbre
 				}
 			}
 			d.buf.WriteString("></PathGeometry>")
-			return d.checkBudget()
+			return nil
 		}
 	}
 	if resourceKey != "" {
@@ -4221,9 +4013,6 @@ func (d *directPageEncoder) writeGeometry(value *Geometry, depth int, allowAbbre
 		}
 	}
 	d.buf.WriteByte('>')
-	if err := d.checkBudget(); err != nil {
-		return err
-	}
 	for _, figure := range value.Figures {
 		if len(figure.Segments) == 0 {
 			return fmt.Errorf("%w: explicit PathFigure requires a segment", ErrInvalid)
@@ -4250,21 +4039,15 @@ func (d *directPageEncoder) writeGeometry(value *Geometry, depth int, allowAbbre
 			}
 		}
 		d.buf.WriteByte('>')
-		if err := d.checkBudget(); err != nil {
-			return err
-		}
 		for _, segment := range figure.Segments {
 			if err := d.writeGeometrySegment(segment, depth+2); err != nil {
 				return err
 			}
 		}
 		d.buf.WriteString("</PathFigure>")
-		if err := d.checkBudget(); err != nil {
-			return err
-		}
 	}
 	d.buf.WriteString("</PathGeometry>")
-	return d.checkBudget()
+	return nil
 }
 
 // writeGeometrySegment 单遍直写显式路径段元素
@@ -4325,7 +4108,7 @@ func (d *directPageEncoder) writeGeometrySegment(value GeometrySegment, depth in
 		d.buf.WriteString("></")
 		d.buf.WriteString(name)
 		d.buf.WriteByte('>')
-		return d.checkBudget()
+		return nil
 	}
 	d.scratch = appendPoint(d.scratch[:0], value.Point)
 	if err := d.writeAttrRawBytes("Point", d.scratch); err != nil {
@@ -4356,36 +4139,27 @@ func (d *directPageEncoder) writeGeometrySegment(value GeometrySegment, depth in
 		return err
 	}
 	d.buf.WriteString("></ArcSegment>")
-	return d.checkBudget()
+	return nil
 }
 
 // geometryCanAbbreviate 判断子路径列表是否全部采用默认填充与描边标志
 // 入参: figures 子路径切片, depth 节点深度
-// 返回: bool 是否可缩写编码, error 深度、复杂度或取消错误
+// 返回: bool 是否可缩写编码, error 取消错误
 func (d *directPageEncoder) geometryCanAbbreviate(figures []GeometryFigure, depth int) (bool, error) {
-	if depth > d.limits.MaxXMLDepth {
-		return false, fmt.Errorf("%w: page encoding complexity", ErrLimit)
-	}
-	scanned := 0
-	remaining := d.limits.MaxXMLNodes - d.work
 	for _, figure := range figures {
-		if err := checkContext(d.ctx); err != nil {
-			return false, err
-		}
-		scanned++
-		if scanned > remaining {
-			return false, fmt.Errorf("%w: page encoding complexity", ErrLimit)
+		if d.hasCancel {
+			if err := checkContext(d.ctx); err != nil {
+				return false, err
+			}
 		}
 		if !figure.IsFilled {
 			return false, nil
 		}
-		for _, segment := range figure.Segments {
-			if err := checkContext(d.ctx); err != nil {
-				return false, err
-			}
-			scanned++
-			if scanned > remaining {
-				return false, fmt.Errorf("%w: page encoding complexity", ErrLimit)
+		for i, segment := range figure.Segments {
+			if d.hasCancel && i&255 == 0 {
+				if err := checkContext(d.ctx); err != nil {
+					return false, err
+				}
 			}
 			if !segment.IsStroked {
 				return false, nil
@@ -4409,34 +4183,26 @@ func (d *directPageEncoder) appendColor(dst []byte, value Color, part string) ([
 	})
 }
 
-// prescanStep 累计预扫描工作量并检查深度、复杂度与取消信号
-// 入参: depth 当前对象图深度
-// 返回: error 取消或复杂度错误
-func (p *pageEncoder) prescanStep(depth int) error {
-	if err := checkContext(p.ctx); err != nil {
-		return err
-	}
-	if depth > p.limits.MaxXMLDepth || p.prescanWork >= p.limits.MaxXMLNodes {
-		return fmt.Errorf("%w: page encoding complexity", ErrLimit)
-	}
-	p.prescanWork++
-	return nil
+// prescanStep 检查预扫描取消信号
+// 返回: error 取消错误
+func (p *pageEncoder) prescanStep() error {
+	return checkContext(p.ctx)
 }
 
 // prescanPage 预扫描整页资源字典、元素与VisualBrush指针引用计数，区分正文主树与画刷内联展开位置
 // 入参: value 页面模型
-// 返回: error 循环引用、复杂度或取消错误
+// 返回: error 循环引用或取消错误
 func (p *pageEncoder) prescanPage(value *Page) error {
-	if err := p.prescanStep(1); err != nil {
+	if err := p.prescanStep(); err != nil {
 		return err
 	}
 	if value.Resources != nil {
-		if err := p.prescanDictionary(value.Resources, 2); err != nil {
+		if err := p.prescanDictionary(value.Resources); err != nil {
 			return err
 		}
 	}
 	for _, element := range value.Elements {
-		if err := p.prescanElement(element, 2, false); err != nil {
+		if err := p.prescanElement(element, false); err != nil {
 			return err
 		}
 	}
@@ -4444,13 +4210,13 @@ func (p *pageEncoder) prescanPage(value *Page) error {
 }
 
 // prescanDictionary 预扫描资源字典中的远程引用标志、内联键标志与嵌套元素循环
-// 入参: dict 资源字典, depth 当前深度
-// 返回: error 循环引用、复杂度或取消错误
-func (p *pageEncoder) prescanDictionary(dict *ResourceDictionary, depth int) error {
+// 入参: dict 资源字典
+// 返回: error 循环引用或取消错误
+func (p *pageEncoder) prescanDictionary(dict *ResourceDictionary) error {
 	if p.active != nil && p.active[dict] {
 		return fmt.Errorf("%w: cyclic resource dictionary", ErrInvalid)
 	}
-	if err := p.prescanStep(depth); err != nil {
+	if err := p.prescanStep(); err != nil {
 		return err
 	}
 	if p.active == nil {
@@ -4468,12 +4234,12 @@ func (p *pageEncoder) prescanDictionary(dict *ResourceDictionary, depth int) err
 	for _, entry := range dict.Entries {
 		switch typed := entry.Value.(type) {
 		case *Brush:
-			if err := p.prescanBrush(typed, depth+1); err != nil {
+			if err := p.prescanBrush(typed); err != nil {
 				delete(p.active, dict)
 				return err
 			}
 		case Element:
-			if err := p.prescanElement(typed, depth+1, true); err != nil {
+			if err := p.prescanElement(typed, true); err != nil {
 				delete(p.active, dict)
 				return err
 			}
@@ -4484,9 +4250,9 @@ func (p *pageEncoder) prescanDictionary(dict *ResourceDictionary, depth int) err
 }
 
 // prescanElement 递归统计带Name元素指针出现次数，并仅对可成环对象执行循环检测
-// 入参: value 绘制元素, depth 当前深度, inBrush 是否位于VisualBrush内联展开中
-// 返回: error 循环引用、复杂度或取消错误
-func (p *pageEncoder) prescanElement(value Element, depth int, inBrush bool) error {
+// 入参: value 绘制元素, inBrush 是否位于VisualBrush内联展开中
+// 返回: error 循环引用或取消错误
+func (p *pageEncoder) prescanElement(value Element, inBrush bool) error {
 	switch typed := value.(type) {
 	case *Canvas:
 		if typed == nil {
@@ -4495,7 +4261,7 @@ func (p *pageEncoder) prescanElement(value Element, depth int, inBrush bool) err
 		if p.active != nil && p.active[value] {
 			return fmt.Errorf("%w: cyclic drawing model", ErrInvalid)
 		}
-		if err := p.prescanStep(depth); err != nil {
+		if err := p.prescanStep(); err != nil {
 			return err
 		}
 		if typed.Name != "" {
@@ -4512,18 +4278,18 @@ func (p *pageEncoder) prescanElement(value Element, depth int, inBrush bool) err
 			p.active = make(map[any]bool, 4)
 		}
 		p.active[value] = true
-		if err := p.prescanBrush(typed.OpacityMask, depth+2); err != nil {
+		if err := p.prescanBrush(typed.OpacityMask); err != nil {
 			delete(p.active, value)
 			return err
 		}
 		if typed.Resources != nil {
-			if err := p.prescanDictionary(typed.Resources, depth+1); err != nil {
+			if err := p.prescanDictionary(typed.Resources); err != nil {
 				delete(p.active, value)
 				return err
 			}
 		}
 		for _, child := range typed.Elements {
-			if err := p.prescanElement(child, depth+1, inBrush); err != nil {
+			if err := p.prescanElement(child, inBrush); err != nil {
 				delete(p.active, value)
 				return err
 			}
@@ -4537,7 +4303,7 @@ func (p *pageEncoder) prescanElement(value Element, depth int, inBrush bool) err
 		if mayCycle && p.active != nil && p.active[value] {
 			return fmt.Errorf("%w: cyclic drawing model", ErrInvalid)
 		}
-		if err := p.prescanStep(depth); err != nil {
+		if err := p.prescanStep(); err != nil {
 			return err
 		}
 		if typed.Name != "" {
@@ -4557,15 +4323,15 @@ func (p *pageEncoder) prescanElement(value Element, depth int, inBrush bool) err
 			p.active = make(map[any]bool, 4)
 		}
 		p.active[value] = true
-		if err := p.prescanBrush(typed.OpacityMask, depth+2); err != nil {
+		if err := p.prescanBrush(typed.OpacityMask); err != nil {
 			delete(p.active, value)
 			return err
 		}
-		if err := p.prescanBrush(typed.Fill, depth+2); err != nil {
+		if err := p.prescanBrush(typed.Fill); err != nil {
 			delete(p.active, value)
 			return err
 		}
-		if err := p.prescanBrush(typed.Stroke, depth+2); err != nil {
+		if err := p.prescanBrush(typed.Stroke); err != nil {
 			delete(p.active, value)
 			return err
 		}
@@ -4578,7 +4344,7 @@ func (p *pageEncoder) prescanElement(value Element, depth int, inBrush bool) err
 		if mayCycle && p.active != nil && p.active[value] {
 			return fmt.Errorf("%w: cyclic drawing model", ErrInvalid)
 		}
-		if err := p.prescanStep(depth); err != nil {
+		if err := p.prescanStep(); err != nil {
 			return err
 		}
 		if typed.Name != "" {
@@ -4598,11 +4364,11 @@ func (p *pageEncoder) prescanElement(value Element, depth int, inBrush bool) err
 			p.active = make(map[any]bool, 4)
 		}
 		p.active[value] = true
-		if err := p.prescanBrush(typed.OpacityMask, depth+2); err != nil {
+		if err := p.prescanBrush(typed.OpacityMask); err != nil {
 			delete(p.active, value)
 			return err
 		}
-		if err := p.prescanBrush(typed.Fill, depth+2); err != nil {
+		if err := p.prescanBrush(typed.Fill); err != nil {
 			delete(p.active, value)
 			return err
 		}
@@ -4612,9 +4378,9 @@ func (p *pageEncoder) prescanElement(value Element, depth int, inBrush bool) err
 }
 
 // prescanBrush 预扫描画刷中的VisualBrush子树并检测画刷循环引用
-// 入参: value 画刷模型, depth 当前深度
-// 返回: error 循环引用、复杂度或取消错误
-func (p *pageEncoder) prescanBrush(value *Brush, depth int) error {
+// 入参: value 画刷模型
+// 返回: error 循环引用或取消错误
+func (p *pageEncoder) prescanBrush(value *Brush) error {
 	if !brushMayCycle(value) {
 		return nil
 	}
@@ -4625,79 +4391,38 @@ func (p *pageEncoder) prescanBrush(value *Brush, depth int) error {
 		p.active = make(map[any]bool, 4)
 	}
 	p.active[value] = true
-	err := p.prescanElement(value.Visual, depth+2, true)
+	err := p.prescanElement(value.Visual, true)
 	delete(p.active, value)
 	return err
 }
 
-// step 累计一次模型展开工作，不以共享对象数量代替实际输出复杂度
-// 入参: depth 当前XML深度
-// 返回: error 取消或复杂度错误
-func (p *pageEncoder) step(depth int) error {
-	if err := checkContext(p.ctx); err != nil {
-		return err
-	}
-	if depth > p.limits.MaxXMLDepth || p.work >= p.limits.MaxXMLNodes {
-		return fmt.Errorf("%w: page encoding complexity", ErrLimit)
-	}
-	p.work++
-	return nil
+// step 检查编码取消信号
+// 返回: error 取消错误
+func (p *pageEncoder) step() error {
+	return checkContext(p.ctx)
 }
 
 // node 创建具有正确展开名称的元素，声明词法命名空间由最终写出步骤统一处理
-// 入参: name 元素名称, depth 元素深度
-// 返回: *xmlElement 新元素, error 取消或复杂度错误
-func (p *pageEncoder) node(name string, depth int) (*xmlElement, error) {
-	if err := p.step(depth); err != nil {
-		return nil, err
-	}
-	if err := p.reserve(int64(len(name)*2 + 5)); err != nil {
+// 入参: name 元素名称
+// 返回: *xmlElement 新元素, error 取消错误
+func (p *pageEncoder) node(name string) (*xmlElement, error) {
+	if err := p.step(); err != nil {
 		return nil, err
 	}
 	return &xmlElement{Name: xml.Name{Space: p.ns, Local: name}, Namespaces: p.scope}, nil
 }
 
-// reserve 累计编码后的字节量，不在输出前消耗调用方的Writer
-// 入参: size 待计入的字节数
-// 返回: error 字节预算错误
-func (p *pageEncoder) reserve(size int64) error {
-	if size > p.limits.MaxPartBytes-p.bytes {
-		return fmt.Errorf("%w: page encoding byte budget", ErrLimit)
-	}
-	p.bytes += size
-	return nil
-}
-
-// attribute 添加经字符检查的属性并累计实际转义字节量，不允许编码器替换非法字符
+// attribute 添加经字符检查的属性，不允许编码器替换非法字符
 // 入参: node 属性所属节点, name 属性展开名称, value 属性值
-// 返回: error 字符或字节预算错误
+// 返回: error 字符或命名空间错误
 func (p *pageEncoder) attribute(node *xmlElement, name xml.Name, value string) error {
 	if !xmlTextValid(value) {
 		return fmt.Errorf("%w: invalid XML text in %s", ErrInvalid, name.Local)
 	}
-	size := int64(len(value))
-	for i := range len(value) {
-		switch value[i] {
-		case '&', '\'', '"', '\t', '\n', '\r':
-			size += 4
-		case '<', '>':
-			size += 3
-		}
-	}
-	size += int64(len(name.Local) + 4)
 	switch name.Space {
-	case "":
-	case xmlNamespace:
-		size += 4
-	case xmlnsNamespace:
-		size += 6
-	case p.ns + "/resourcedictionary-key":
-		size += 2
+	case "", xmlNamespace, xmlnsNamespace, p.ns + "/resourcedictionary-key":
 	default:
 		return fmt.Errorf("%w: encoding attribute namespace", ErrInvalid)
-	}
-	if err := p.reserve(size); err != nil {
-		return err
 	}
 	node.Attr = append(node.Attr, xml.Attr{Name: name, Value: value})
 	return nil
@@ -4705,19 +4430,19 @@ func (p *pageEncoder) attribute(node *xmlElement, name xml.Name, value string) e
 
 // attr 添加无命名空间的属性
 // 入参: node 属性所属节点, name 本地名称, value 属性值
-// 返回: error 字符或字节预算错误
+// 返回: error 字符错误
 func (p *pageEncoder) attr(node *xmlElement, name, value string) error {
 	return p.attribute(node, xml.Name{Local: name}, value)
 }
 
 // page 构造页面尺寸、区域和绘制内容，不将非法区域替换为另一块区域后写出
 // 入参: value 页面模型
-// 返回: *xmlElement 页面节点, error 模型或预算错误
+// 返回: *xmlElement 页面节点, error 模型或取消错误
 func (p *pageEncoder) page(value *Page) (*xmlElement, error) {
 	if !finite2(value.Width, value.Height) || value.Width < 1 || value.Height < 1 || !fixedLanguageTag(value.Language) {
 		return nil, fmt.Errorf("%w: page dimensions or language", ErrInvalid)
 	}
-	root, err := p.node("FixedPage", 1)
+	root, err := p.node("FixedPage")
 	if err != nil {
 		return nil, err
 	}
@@ -4766,16 +4491,16 @@ func (p *pageEncoder) page(value *Page) (*xmlElement, error) {
 		}
 	}
 	if value.Resources != nil {
-		dictNode, err := p.resourceDictionary(value.Resources, 3, false)
+		dictNode, err := p.resourceDictionary(value.Resources, false)
 		if err != nil {
 			return nil, err
 		}
-		if err := p.property(root, "Resources", dictNode, 2); err != nil {
+		if err := p.property(root, "Resources", dictNode); err != nil {
 			return nil, err
 		}
 	}
 	for _, element := range value.Elements {
-		child, err := p.element(element, 2)
+		child, err := p.element(element)
 		if err != nil {
 			return nil, err
 		}
@@ -4785,9 +4510,9 @@ func (p *pageEncoder) page(value *Page) (*xmlElement, error) {
 }
 
 // resourceDictionary 编码页面内联字典、远程字典引用或独立远程资源字典节点
-// 入参: dict 资源字典模型, depth 节点深度, remoteRoot 是否为独立远程资源字典根元素
-// 返回: *xmlElement 资源字典节点, error 键名、类型、循环或预算错误
-func (p *pageEncoder) resourceDictionary(dict *ResourceDictionary, depth int, remoteRoot bool) (*xmlElement, error) {
+// 入参: dict 资源字典模型, remoteRoot 是否为独立远程资源字典根元素
+// 返回: *xmlElement 资源字典节点, error 键名、类型、循环或取消错误
+func (p *pageEncoder) resourceDictionary(dict *ResourceDictionary, remoteRoot bool) (*xmlElement, error) {
 	if p.active != nil && p.active[dict] {
 		return nil, fmt.Errorf("%w: cyclic resource dictionary", ErrInvalid)
 	}
@@ -4796,7 +4521,7 @@ func (p *pageEncoder) resourceDictionary(dict *ResourceDictionary, depth int, re
 	}
 	p.active[dict] = true
 	defer delete(p.active, dict)
-	node, err := p.node("ResourceDictionary", depth)
+	node, err := p.node("ResourceDictionary")
 	if err != nil {
 		return nil, err
 	}
@@ -4834,17 +4559,17 @@ func (p *pageEncoder) resourceDictionary(dict *ResourceDictionary, depth int, re
 			if typed == nil || typed.ResourceKey != "" {
 				return nil, fmt.Errorf("%w: invalid brush resource definition %q", ErrInvalid, entry.Key)
 			}
-			child, err = p.brush(typed, depth+1)
+			child, err = p.brush(typed)
 		case *Geometry:
 			if typed == nil || typed.ResourceKey != "" {
 				return nil, fmt.Errorf("%w: invalid geometry resource definition %q", ErrInvalid, entry.Key)
 			}
-			child, err = p.geometryWithMode(typed, depth+1, true)
+			child, err = p.geometryWithMode(typed, true)
 		case *Matrix:
 			if typed == nil || !geometryFillMatrixFinite(*typed) {
 				return nil, fmt.Errorf("%w: invalid matrix resource definition %q", ErrInvalid, entry.Key)
 			}
-			child, err = p.node("MatrixTransform", depth+1)
+			child, err = p.node("MatrixTransform")
 			if err == nil {
 				err = p.attr(child, "Matrix", encodeMatrix(*typed))
 			}
@@ -4852,7 +4577,7 @@ func (p *pageEncoder) resourceDictionary(dict *ResourceDictionary, depth int, re
 			if !geometryFillMatrixFinite(typed) {
 				return nil, fmt.Errorf("%w: invalid matrix resource definition %q", ErrInvalid, entry.Key)
 			}
-			child, err = p.node("MatrixTransform", depth+1)
+			child, err = p.node("MatrixTransform")
 			if err == nil {
 				err = p.attr(child, "Matrix", encodeMatrix(typed))
 			}
@@ -4861,21 +4586,21 @@ func (p *pageEncoder) resourceDictionary(dict *ResourceDictionary, depth int, re
 				return nil, fmt.Errorf("%w: visual resource definition cannot be nil or carry Name", ErrInvalid)
 			}
 			p.inVisualBrush++
-			child, err = p.element(typed, depth+1)
+			child, err = p.element(typed)
 			p.inVisualBrush--
 		case *Path:
 			if typed == nil || typed.Name != "" {
 				return nil, fmt.Errorf("%w: visual resource definition cannot be nil or carry Name", ErrInvalid)
 			}
 			p.inVisualBrush++
-			child, err = p.element(typed, depth+1)
+			child, err = p.element(typed)
 			p.inVisualBrush--
 		case *Glyphs:
 			if typed == nil || typed.Name != "" {
 				return nil, fmt.Errorf("%w: visual resource definition cannot be nil or carry Name", ErrInvalid)
 			}
 			p.inVisualBrush++
-			child, err = p.element(typed, depth+1)
+			child, err = p.element(typed)
 			p.inVisualBrush--
 		default:
 			return nil, fmt.Errorf("%w: unsupported resource definition value for %q", ErrInvalid, entry.Key)
@@ -4959,9 +4684,9 @@ func (p *pageEncoder) color(value Color, part string) (string, error) {
 }
 
 // brush 编码五类画刷的实际参数，支持StaticResource变换及视觉引用，内联视觉输出VisualBrush.Visual属性元素
-// 入参: value 画刷模型, depth 画刷节点深度
-// 返回: *xmlElement 画刷节点, error 属性、资源、循环或预算错误
-func (p *pageEncoder) brush(value *Brush, depth int) (*xmlElement, error) {
+// 入参: value 画刷模型
+// 返回: *xmlElement 画刷节点, error 属性、资源、循环或取消错误
+func (p *pageEncoder) brush(value *Brush) (*xmlElement, error) {
 	if value == nil || value.Kind < BrushSolidColor || value.Kind > BrushVisual || !finite1(value.Opacity) || value.Opacity < 0 || value.Opacity > 1 {
 		return nil, fmt.Errorf("%w: brush model", ErrInvalid)
 	}
@@ -4976,7 +4701,7 @@ func (p *pageEncoder) brush(value *Brush, depth int) (*xmlElement, error) {
 		defer delete(p.active, value)
 	}
 	names := [6]string{"", "SolidColorBrush", "LinearGradientBrush", "RadialGradientBrush", "ImageBrush", "VisualBrush"}
-	node, err := p.node(names[value.Kind], depth)
+	node, err := p.node(names[value.Kind])
 	if err != nil {
 		return nil, err
 	}
@@ -5011,7 +4736,7 @@ func (p *pageEncoder) brush(value *Brush, depth int) (*xmlElement, error) {
 		return node, p.attr(node, "Color", text)
 	}
 	if value.Kind == BrushLinearGradient || value.Kind == BrushRadialGradient {
-		return node, p.gradient(node, value, depth)
+		return node, p.gradient(node, value)
 	}
 	if value.TileMode > TileFlipXY {
 		return nil, fmt.Errorf("%w: tile brush mode", ErrInvalid)
@@ -5064,17 +4789,17 @@ func (p *pageEncoder) brush(value *Brush, depth int) (*xmlElement, error) {
 	}
 	p.inVisualBrush++
 	defer func() { p.inVisualBrush-- }()
-	visual, err := p.element(value.Visual, depth+2)
+	visual, err := p.element(value.Visual)
 	if err != nil {
 		return nil, err
 	}
-	return node, p.property(node, "Visual", visual, depth+1)
+	return node, p.property(node, "Visual", visual)
 }
 
 // brushProperty 按属性简写、StaticResource引用或属性元素形式编码画刷属性
-// 入参: node 属性所属节点, name 属性名, value 画刷模型, depth 所属节点深度
-// 返回: error 属性、颜色、引用或预算错误
-func (p *pageEncoder) brushProperty(node *xmlElement, name string, value *Brush, depth int) error {
+// 入参: node 属性所属节点, name 属性名, value 画刷模型
+// 返回: error 属性、颜色、引用或取消错误
+func (p *pageEncoder) brushProperty(node *xmlElement, name string, value *Brush) error {
 	if value == nil {
 		return nil
 	}
@@ -5093,17 +4818,17 @@ func (p *pageEncoder) brushProperty(node *xmlElement, name string, value *Brush,
 			return p.attr(node, name, text)
 		}
 	}
-	brush, err := p.brush(value, depth+2)
+	brush, err := p.brush(value)
 	if err != nil {
 		return err
 	}
-	return p.property(node, name, brush, depth+1)
+	return p.property(node, name, brush)
 }
 
 // gradient 编码渐变参数与停靠点，省略标准默认插值空间与延展方式并保留停靠点顺序
-// 入参: node 画刷节点, value 渐变模型, depth 节点深度
-// 返回: error 属性、颜色或预算错误
-func (p *pageEncoder) gradient(node *xmlElement, value *Brush, depth int) error {
+// 入参: node 画刷节点, value 渐变模型
+// 返回: error 属性、颜色或取消错误
+func (p *pageEncoder) gradient(node *xmlElement, value *Brush) error {
 	if value.ColorInterpolationMode > ColorInterpolationScRGB || value.SpreadMethod > SpreadRepeat || len(value.Stops) < 2 {
 		return fmt.Errorf("%w: gradient model", ErrInvalid)
 	}
@@ -5150,7 +4875,7 @@ func (p *pageEncoder) gradient(node *xmlElement, value *Brush, depth int) error 
 			return err
 		}
 	}
-	container, err := p.node(node.Name.Local+".GradientStops", depth+1)
+	container, err := p.node(node.Name.Local + ".GradientStops")
 	if err != nil {
 		return err
 	}
@@ -5158,7 +4883,7 @@ func (p *pageEncoder) gradient(node *xmlElement, value *Brush, depth int) error 
 		if !finite1(stop.Offset) {
 			return fmt.Errorf("%w: invalid gradient stop offset", ErrInvalid)
 		}
-		child, err := p.node("GradientStop", depth+2)
+		child, err := p.node("GradientStop")
 		if err != nil {
 			return err
 		}
@@ -5179,9 +4904,9 @@ func (p *pageEncoder) gradient(node *xmlElement, value *Brush, depth int) error 
 }
 
 // element 编码三类绘制元素，保持局部属性和子元素顺序，不把共享模型视为可重复声明的XML标识
-// 入参: value 绘制模型, depth 当前XML深度
-// 返回: *xmlElement 绘制节点, error 模型、循环或预算错误
-func (p *pageEncoder) element(value Element, depth int) (*xmlElement, error) {
+// 入参: value 绘制模型
+// 返回: *xmlElement 绘制节点, error 模型、循环或取消错误
+func (p *pageEncoder) element(value Element) (*xmlElement, error) {
 	var name string
 	var properties ElementProperties
 	mayCycle := false
@@ -5216,20 +4941,20 @@ func (p *pageEncoder) element(value Element, depth int) (*xmlElement, error) {
 		p.active[value] = true
 		defer delete(p.active, value)
 	}
-	node, err := p.node(name, depth)
+	node, err := p.node(name)
 	if err != nil {
 		return nil, err
 	}
 	if canvas, ok := value.(*Canvas); ok && canvas.Resources != nil {
-		dictNode, err := p.resourceDictionary(canvas.Resources, depth+2, false)
+		dictNode, err := p.resourceDictionary(canvas.Resources, false)
 		if err != nil {
 			return nil, err
 		}
-		if err := p.property(node, "Resources", dictNode, depth+1); err != nil {
+		if err := p.property(node, "Resources", dictNode); err != nil {
 			return nil, err
 		}
 	}
-	if err := p.properties(node, value, properties, depth); err != nil {
+	if err := p.properties(node, value, properties); err != nil {
 		return nil, err
 	}
 	switch value := value.(type) {
@@ -5253,18 +4978,18 @@ func (p *pageEncoder) element(value Element, depth int) (*xmlElement, error) {
 			}
 		}
 		for _, child := range value.Elements {
-			element, err := p.element(child, depth+1)
+			element, err := p.element(child)
 			if err != nil {
 				return nil, err
 			}
 			node.Children = append(node.Children, element)
 		}
 	case *Path:
-		if err := p.path(node, value, depth); err != nil {
+		if err := p.path(node, value); err != nil {
 			return nil, err
 		}
 	case *Glyphs:
-		if err := p.glyphs(node, value, depth); err != nil {
+		if err := p.glyphs(node, value); err != nil {
 			return nil, err
 		}
 	}
@@ -5272,9 +4997,9 @@ func (p *pageEncoder) element(value Element, depth int) (*xmlElement, error) {
 }
 
 // properties 编码所有绘制元素的共同局部属性，显式零透明度不会被当作缺省值，共享指针仅在主树或首次展开保留唯一Name
-// 入参: node 目标节点, owner 当前元素指针, value 局部属性, depth 节点深度
-// 返回: error 属性、循环或预算错误
-func (p *pageEncoder) properties(node *xmlElement, owner Element, value ElementProperties, depth int) error {
+// 入参: node 目标节点, owner 当前元素指针, value 局部属性
+// 返回: error 属性、循环或取消错误
+func (p *pageEncoder) properties(node *xmlElement, owner Element, value ElementProperties) error {
 	if !finite1(value.Opacity) || value.Opacity < 0 || value.Opacity > 1 {
 		return fmt.Errorf("%w: element opacity", ErrInvalid)
 	}
@@ -5339,20 +5064,20 @@ func (p *pageEncoder) properties(node *xmlElement, owner Element, value ElementP
 			return err
 		}
 	}
-	if err := p.geometryProperty(node, "Clip", value.Clip, depth); err != nil {
+	if err := p.geometryProperty(node, "Clip", value.Clip); err != nil {
 		return err
 	}
-	if err := p.brushProperty(node, "OpacityMask", value.OpacityMask, depth); err != nil {
+	if err := p.brushProperty(node, "OpacityMask", value.OpacityMask); err != nil {
 		return err
 	}
 	return nil
 }
 
 // property 将已构造的值放入唯一的属性元素
-// 入参: node 属性所属节点, name 属性名称, value 属性值节点, depth 属性元素深度
-// 返回: error 复杂度或预算错误
-func (p *pageEncoder) property(node *xmlElement, name string, value *xmlElement, depth int) error {
-	container, err := p.node(node.Name.Local+"."+name, depth)
+// 入参: node 属性所属节点, name 属性名称, value 属性值节点
+// 返回: error 取消错误
+func (p *pageEncoder) property(node *xmlElement, name string, value *xmlElement) error {
+	container, err := p.node(node.Name.Local + "." + name)
 	if err != nil {
 		return err
 	}
@@ -5362,9 +5087,9 @@ func (p *pageEncoder) property(node *xmlElement, name string, value *xmlElement,
 }
 
 // geometryProperty 按StaticResource引用、紧凑缩写属性或PathGeometry属性元素形式编码几何属性
-// 入参: node 所属元素节点, name 属性名, value 几何模型, depth 所属节点深度
-// 返回: error 几何、引用或预算错误
-func (p *pageEncoder) geometryProperty(node *xmlElement, name string, value *Geometry, depth int) error {
+// 入参: node 所属元素节点, name 属性名, value 几何模型
+// 返回: error 几何、引用或取消错误
+func (p *pageEncoder) geometryProperty(node *xmlElement, name string, value *Geometry) error {
 	if value == nil {
 		return nil
 	}
@@ -5379,7 +5104,7 @@ func (p *pageEncoder) geometryProperty(node *xmlElement, name string, value *Geo
 	}
 	allowAbbreviated := true
 	if value.Transform == nil && value.TransformResource == "" && len(value.Figures) != 0 {
-		abbreviated, err := p.geometryCanAbbreviate(value.Figures, depth)
+		abbreviated, err := p.geometryCanAbbreviate(value.Figures)
 		if err != nil {
 			return err
 		}
@@ -5388,7 +5113,7 @@ func (p *pageEncoder) geometryProperty(node *xmlElement, name string, value *Geo
 			if value.FillRule == GeometryNonZero {
 				p.scratch = append(p.scratch, "F1 "...)
 			}
-			p.scratch, err = appendGeometryFigures(p.scratch, value.Figures, p.ctx, p.ctx != nil && p.ctx.Done() != nil, &p.work, p.limits.MaxXMLNodes, depth, p.limits.MaxXMLDepth, p.limits.MaxPartBytes-p.bytes)
+			p.scratch, err = appendGeometryFigures(p.scratch, value.Figures, p.ctx, p.ctx != nil && p.ctx.Done() != nil)
 			if err != nil {
 				return err
 			}
@@ -5396,17 +5121,17 @@ func (p *pageEncoder) geometryProperty(node *xmlElement, name string, value *Geo
 		}
 		allowAbbreviated = false
 	}
-	geometry, err := p.geometryWithMode(value, depth+2, allowAbbreviated)
+	geometry, err := p.geometryWithMode(value, allowAbbreviated)
 	if err != nil {
 		return err
 	}
-	return p.property(node, name, geometry, depth+1)
+	return p.property(node, name, geometry)
 }
 
 // path 编码路径描边、画刷及几何，省略标准默认描边属性并在无描边时省略零值描边参数
-// 入参: node 路径节点, value 路径模型, depth 节点深度
-// 返回: error 属性、几何或预算错误
-func (p *pageEncoder) path(node *xmlElement, value *Path, depth int) error {
+// 入参: node 路径节点, value 路径模型
+// 返回: error 属性、几何或取消错误
+func (p *pageEncoder) path(node *xmlElement, value *Path) error {
 	if !finite1(value.StrokeThickness) || value.StrokeThickness < 0 {
 		return fmt.Errorf("%w: invalid StrokeThickness", ErrInvalid)
 	}
@@ -5471,12 +5196,9 @@ func (p *pageEncoder) path(node *xmlElement, value *Path, depth int) error {
 		if len(value.StrokeDashArray) < 2 || len(value.StrokeDashArray)%2 != 0 {
 			return fmt.Errorf("%w: StrokeDashArray requires a nonempty even number of values", ErrInvalid)
 		}
-		if len(value.StrokeDashArray) > p.limits.MaxXMLNodes-p.work {
-			return fmt.Errorf("%w: dash encoding complexity", ErrLimit)
-		}
 		p.scratch = p.scratch[:0]
 		for i, item := range value.StrokeDashArray {
-			if err := p.step(depth); err != nil {
+			if err := p.step(); err != nil {
 				return err
 			}
 			if !finite1(item) || item < 0 {
@@ -5491,19 +5213,19 @@ func (p *pageEncoder) path(node *xmlElement, value *Path, depth int) error {
 			return err
 		}
 	}
-	if err := p.brushProperty(node, "Fill", value.Fill, depth); err != nil {
+	if err := p.brushProperty(node, "Fill", value.Fill); err != nil {
 		return err
 	}
-	if err := p.brushProperty(node, "Stroke", value.Stroke, depth); err != nil {
+	if err := p.brushProperty(node, "Stroke", value.Stroke); err != nil {
 		return err
 	}
-	return p.geometryProperty(node, "Data", value.Data, depth)
+	return p.geometryProperty(node, "Data", value.Data)
 }
 
 // glyphs 编码字形簇、原始文字和定位信息，省略标准默认属性且不从Unicode重新推断显式字形索引
-// 入参: node 字形节点, value 字形模型, depth 节点深度
-// 返回: error 字形、资源或预算错误
-func (p *pageEncoder) glyphs(node *xmlElement, value *Glyphs, depth int) error {
+// 入参: node 字形节点, value 字形模型
+// 返回: error 字形、资源或取消错误
+func (p *pageEncoder) glyphs(node *xmlElement, value *Glyphs) error {
 	if !finite3(value.FontRenderingEmSize, value.Origin.X, value.Origin.Y) || value.FontRenderingEmSize < 0 {
 		return fmt.Errorf("%w: invalid glyphs font size or origin", ErrInvalid)
 	}
@@ -5605,7 +5327,7 @@ func (p *pageEncoder) glyphs(node *xmlElement, value *Glyphs, depth int) error {
 		}
 	}
 	if len(value.Indices) != 0 {
-		p.scratch, err = appendGlyphIndices(p.scratch[:0], value.Indices, p.ctx, p.ctx != nil && p.ctx.Done() != nil, &p.work, p.limits.MaxXMLNodes, depth, p.limits.MaxXMLDepth, p.limits.MaxPartBytes-p.bytes)
+		p.scratch, err = appendGlyphIndices(p.scratch[:0], value.Indices, p.ctx, p.ctx != nil && p.ctx.Done() != nil)
 		if err != nil {
 			return err
 		}
@@ -5618,19 +5340,19 @@ func (p *pageEncoder) glyphs(node *xmlElement, value *Glyphs, depth int) error {
 		}
 	}
 	if value.Fill != nil {
-		return p.brushProperty(node, "Fill", value.Fill, depth)
+		return p.brushProperty(node, "Fill", value.Fill)
 	}
 	return nil
 }
 
-// geometryWithMode 按可选缩写判定编码PathGeometry节点，避免非紧凑路径在属性预检后重复消耗预算
-// 入参: value 几何模型, depth 几何节点深度, allowAbbreviated 是否检查并允许紧凑Figures缩写
-// 返回: *xmlElement 几何节点, error 模型或预算错误
-func (p *pageEncoder) geometryWithMode(value *Geometry, depth int, allowAbbreviated bool) (*xmlElement, error) {
+// geometryWithMode 按可选缩写判定编码PathGeometry节点
+// 入参: value 几何模型, allowAbbreviated 是否检查并允许紧凑Figures缩写
+// 返回: *xmlElement 几何节点, error 模型或取消错误
+func (p *pageEncoder) geometryWithMode(value *Geometry, allowAbbreviated bool) (*xmlElement, error) {
 	if value.FillRule > GeometryNonZero {
 		return nil, fmt.Errorf("%w: geometry model", ErrInvalid)
 	}
-	node, err := p.node("PathGeometry", depth)
+	node, err := p.node("PathGeometry")
 	if err != nil {
 		return nil, err
 	}
@@ -5658,12 +5380,12 @@ func (p *pageEncoder) geometryWithMode(value *Geometry, depth int, allowAbbrevia
 		}
 	}
 	if allowAbbreviated && len(value.Figures) != 0 {
-		abbreviated, err := p.geometryCanAbbreviate(value.Figures, depth)
+		abbreviated, err := p.geometryCanAbbreviate(value.Figures)
 		if err != nil {
 			return nil, err
 		}
 		if abbreviated {
-			p.scratch, err = appendGeometryFigures(p.scratch[:0], value.Figures, p.ctx, p.ctx != nil && p.ctx.Done() != nil, &p.work, p.limits.MaxXMLNodes, depth, p.limits.MaxXMLDepth, p.limits.MaxPartBytes-p.bytes)
+			p.scratch, err = appendGeometryFigures(p.scratch[:0], value.Figures, p.ctx, p.ctx != nil && p.ctx.Done() != nil)
 			if err != nil {
 				return nil, err
 			}
@@ -5680,7 +5402,7 @@ func (p *pageEncoder) geometryWithMode(value *Geometry, depth int, allowAbbrevia
 		if !finite2(figure.StartPoint.X, figure.StartPoint.Y) {
 			return nil, fmt.Errorf("%w: non-finite geometry StartPoint", ErrInvalid)
 		}
-		child, err := p.node("PathFigure", depth+1)
+		child, err := p.node("PathFigure")
 		if err != nil {
 			return nil, err
 		}
@@ -5698,7 +5420,7 @@ func (p *pageEncoder) geometryWithMode(value *Geometry, depth int, allowAbbrevia
 			}
 		}
 		for _, segment := range figure.Segments {
-			entry, err := p.geometrySegment(segment, depth+2)
+			entry, err := p.geometrySegment(segment)
 			if err != nil {
 				return nil, err
 			}
@@ -5709,33 +5431,22 @@ func (p *pageEncoder) geometryWithMode(value *Geometry, depth int, allowAbbrevia
 	return node, nil
 }
 
-// geometryCanAbbreviate 判断子路径列表是否全部采用默认填充与描边标志，校验深度与上限但不重复扣减节点工作量
-// 入参: figures 子路径切片, depth 节点深度
-// 返回: bool 是否可缩写编码, error 深度、复杂度或取消错误
-func (p *pageEncoder) geometryCanAbbreviate(figures []GeometryFigure, depth int) (bool, error) {
-	if depth > p.limits.MaxXMLDepth {
-		return false, fmt.Errorf("%w: page encoding complexity", ErrLimit)
-	}
-	scanned := 0
-	remaining := p.limits.MaxXMLNodes - p.work
+// geometryCanAbbreviate 判断子路径列表是否全部采用默认填充与描边标志
+// 入参: figures 子路径切片
+// 返回: bool 是否可缩写编码, error 取消错误
+func (p *pageEncoder) geometryCanAbbreviate(figures []GeometryFigure) (bool, error) {
 	for _, figure := range figures {
 		if err := checkContext(p.ctx); err != nil {
 			return false, err
 		}
-		scanned++
-		if scanned > remaining {
-			return false, fmt.Errorf("%w: page encoding complexity", ErrLimit)
-		}
 		if !figure.IsFilled {
 			return false, nil
 		}
-		for _, segment := range figure.Segments {
-			if err := checkContext(p.ctx); err != nil {
-				return false, err
-			}
-			scanned++
-			if scanned > remaining {
-				return false, fmt.Errorf("%w: page encoding complexity", ErrLimit)
+		for i, segment := range figure.Segments {
+			if i&255 == 0 {
+				if err := checkContext(p.ctx); err != nil {
+					return false, err
+				}
 			}
 			if !segment.IsStroked {
 				return false, nil
@@ -5746,9 +5457,9 @@ func (p *pageEncoder) geometryCanAbbreviate(figures []GeometryFigure, depth int)
 }
 
 // geometrySegment 编码单个显式段，保留段级描边标志及圆弧方向
-// 入参: value 路径段, depth 段节点深度
-// 返回: *xmlElement 段元素, error 类型或预算错误
-func (p *pageEncoder) geometrySegment(value GeometrySegment, depth int) (*xmlElement, error) {
+// 入参: value 路径段
+// 返回: *xmlElement 段元素, error 类型或取消错误
+func (p *pageEncoder) geometrySegment(value GeometrySegment) (*xmlElement, error) {
 	if !finite2(value.Point.X, value.Point.Y) {
 		return nil, fmt.Errorf("%w: non-finite geometry point", ErrInvalid)
 	}
@@ -5784,7 +5495,7 @@ func (p *pageEncoder) geometrySegment(value GeometrySegment, depth int) (*xmlEle
 	default:
 		return nil, fmt.Errorf("%w: unknown geometry segment", ErrInvalid)
 	}
-	node, err := p.node(name, depth)
+	node, err := p.node(name)
 	if err != nil {
 		return nil, err
 	}
@@ -5944,7 +5655,7 @@ func (r *Reader) writeInterleaved(ctx context.Context, output io.Writer, options
 		maximum = max(maximum, min(uint64(options.InterleaveBytes), part.remaining))
 	}
 	payload := make([]byte, int(maximum))
-	counted := packageOutput{writer: output, context: ctx, limit: options.MaxBytes}
+	counted := packageOutput{writer: output, context: ctx}
 	archive := newZIPMetadataWriter(&counted, ctx)
 	defer archive.release()
 	if err := archive.SetComment(r.pkg.comment); err != nil {
@@ -5978,7 +5689,7 @@ func (r *Reader) writeInterleaved(ctx context.Context, output io.Writer, options
 					return counted.count, err
 				}
 				if part.input == nil {
-					part.input, err = r.pkg.openPartStream(ctx, part.key, PartReadOptions{MaxBytes: r.limits.MaxPartBytes})
+					part.input, err = r.pkg.openPartStream(ctx, part.key)
 					if err != nil {
 						return counted.count, err
 					}
@@ -6018,16 +5729,13 @@ func (r *Reader) writeInterleaved(ctx context.Context, output io.Writer, options
 	return counted.count, archive.Close()
 }
 
-// interleavePlan 检查完整输出分片数及名称，再安排元数据优先级和调用方指定的普通部件顺序
+// interleavePlan 检查完整输出分片名称，再安排元数据优先级和调用方指定的普通部件顺序
 // 入参: ctx 取消Context, options 分片大小及部件顺序参数
-// 返回: []*interleavePart 独立输出状态, error 部件、名称、数量或取消错误
+// 返回: []*interleavePart 独立输出状态, error 部件、名称或取消错误
 func (r *Reader) interleavePlan(ctx context.Context, options WriteOptions) ([]*interleavePart, error) {
 	priority, err := r.interleavePriorities(ctx)
 	if err != nil {
 		return nil, err
-	}
-	if len(options.PartOrder) > r.limits.MaxPartCount {
-		return nil, fmt.Errorf("%w: interleaved part order count", ErrLimit)
 	}
 	order := make(map[string]int)
 	for index, name := range options.PartOrder {
@@ -6054,7 +5762,6 @@ func (r *Reader) interleavePlan(ctx context.Context, options WriteOptions) ([]*i
 		order[key] = index
 	}
 	var plan []*interleavePart
-	var entries uint64
 	for _, key := range slices.Sorted(maps.Keys(r.pkg.parts)) {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -6067,22 +5774,13 @@ func (r *Reader) interleavePlan(ctx context.Context, options WriteOptions) ([]*i
 		if err != nil {
 			return nil, err
 		}
-		limit := min(r.limits.MaxPartBytes, r.limits.MaxPackageBytes)
-		if opcRelationshipName(entry.name) || key == strings.ToLower(opcTypesName) {
-			limit = min(limit, r.limits.MaxMetadataBytes)
-		}
-		if size > uint64(limit) {
-			return nil, &PartError{Part: entry.name, Err: fmt.Errorf("%w: interleaved logical part bytes", ErrLimit)}
-		}
 		count := uint64(1)
 		if size != 0 {
 			count += (size - 1) / uint64(options.InterleaveBytes)
 		}
-		maxEntries := uint64(streamMaxPhysicalEntries(r.limits.MaxPartCount))
-		if count > maxEntries-entries {
-			return nil, fmt.Errorf("%w: interleaved ZIP entry count", ErrLimit)
+		if count-1 > uint64(^uint(0)>>1) {
+			return nil, fmt.Errorf("%w: interleaved piece index overflow", ErrInvalid)
 		}
-		entries += count
 		var first zip.FileHeader
 		if r.pkg.memory {
 			first = r.pkg.memoryItems(key)[0].header
@@ -6143,16 +5841,11 @@ func (r *Reader) writeMemory(ctx context.Context, output io.Writer, options Writ
 		end    int
 	}
 	planned := make([]memoryWriteItem, 0, len(keys))
-	count := 0
 	for _, key := range keys {
 		if err := checkContext(ctx); err != nil {
 			return 0, err
 		}
 		items := r.pkg.memoryItems(key)
-		if len(items) > r.limits.MaxPartCount-count {
-			return 0, fmt.Errorf("%w: output ZIP entry count", ErrLimit)
-		}
-		count += len(items)
 		for _, item := range items {
 			header, err := writeEntryHeader(&zip.File{FileHeader: item.header}, options.Compression)
 			if err != nil {
@@ -6161,7 +5854,7 @@ func (r *Reader) writeMemory(ctx context.Context, output io.Writer, options Writ
 			planned = append(planned, memoryWriteItem{key: key, header: header, start: item.start, end: item.end})
 		}
 	}
-	counted := packageOutput{writer: output, context: ctx, limit: options.MaxBytes}
+	counted := packageOutput{writer: output, context: ctx}
 	archive := newZIPMetadataWriter(&counted, ctx)
 	defer archive.release()
 	if err := archive.SetComment(r.pkg.comment); err != nil {

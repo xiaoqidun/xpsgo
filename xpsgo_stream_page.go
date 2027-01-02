@@ -306,7 +306,7 @@ func NewStreamPrintPlanner(ctx context.Context, defaults *PrintSettings, options
 	if err != nil {
 		return nil, err
 	}
-	jobCopies, err := control.count("JobCopiesAllDocuments", 1, configuration.MaxPlacements)
+	jobCopies, err := control.count("JobCopiesAllDocuments", 1, math.MaxInt)
 	if err != nil {
 		return nil, err
 	}
@@ -318,7 +318,7 @@ func NewStreamPrintPlanner(ctx context.Context, defaults *PrintSettings, options
 	if err != nil {
 		return nil, err
 	}
-	jobNUp, jobDirection, err := control.nup("JobNUpAllDocumentsContiguously", configuration.MaxPlacements)
+	jobNUp, jobDirection, err := control.nup("JobNUpAllDocumentsContiguously", math.MaxInt)
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +348,6 @@ func NewStreamPrintPlanner(ctx context.Context, defaults *PrintSettings, options
 	planner.builder = printPlanBuilder{
 		options:      configuration,
 		settings:     settingsCfg,
-		remaining:    configuration.MaxWork,
 		jobFinishing: jobFinishing,
 	}
 	planner.packer = printSheetPacker{
@@ -366,9 +365,9 @@ func NewStreamPrintPlanner(ctx context.Context, defaults *PrintSettings, options
 
 // ConsumeStreamPrintPlan 以有界窗口流式消费XPS或OpenXPS输入并实时驱动StreamPrintPlanner产出物理纸张视图
 // 在OnSheet回调期间可直接执行WalkPrintSide、RenderPrintSide或RenderPrintSideDevice，窗口滑出后立即释放不再被引用的源页面与资源存储
-// 内存占用严格受Stream.MaxMemoryBytes约束；支持非Ignore数字签名延迟验签、错误报告纸与OnComplete完流汇总回调，并与Reader.PrintPlan保持等价
+// 支持非Ignore数字签名延迟验签、错误报告纸与OnComplete完流汇总回调，并与Reader.PrintPlan保持等价
 // 入参: ctx 取消Context，nil采用Background, input 前向输入, options 流式读取、打印计划、纸张与完流汇总回调参数，nil采用默认值
-// 返回: error 输入、封装、票据、拼版、签名、存储、回调、预算或取消错误
+// 返回: error 输入、封装、票据、拼版、签名、存储、回调或取消错误
 func ConsumeStreamPrintPlan(ctx context.Context, input io.Reader, options *StreamPrintOptions) error {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -428,23 +427,9 @@ func ConsumeStreamPrintPlan(ctx context.Context, input io.Reader, options *Strea
 		}
 	}
 	if needFullStream && streamOpts.Storage == nil {
-		limits := mergeLimits(DefaultLimits(), streamOpts.Limits)
-		maxInput := streamOpts.MaxInputBytes
-		if maxInput == 0 {
-			maxInput = limits.MaxPackageBytes
-		}
-		memLimit := streamOpts.MaxMemoryBytes
-		if memLimit == 0 {
-			memLimit = maxInput
-		}
-		if maxInput > 0 && maxInput < memLimit {
-			memLimit = maxInput
-		}
-		if memLimit > 0 && maxInput > 0 {
-			retained := &streamMemory{limit: memLimit, reclaim: false}
-			defer retained.Close()
-			streamOpts.Storage = retained
-		}
+		retained := &streamMemory{reclaim: false}
+		defer retained.Close()
+		streamOpts.Storage = retained
 	}
 	warnFlush := func() {}
 	if streamOpts.Warning != nil && !hasStreamReadCallbacks(streamOpts) {
@@ -947,7 +932,7 @@ func streamVerifyOptionsEqual(a, b SignatureVerifyOptions) bool {
 	return true
 }
 
-// streamSignatureOptionsUnchanged 判断纸面回调传入的签名选项相对完流阶段已通过的验签选项是否存在策略或预算覆盖
+// streamSignatureOptionsUnchanged 判断纸面回调传入的签名选项相对完流阶段已通过的验签选项是否存在策略覆盖
 // 入参: base 完流验签使用的签名选项, req 回调传入的签名选项
 // 返回: bool 是否未引入新的验签覆盖策略
 func streamSignatureOptionsUnchanged(base, req *PrintSignatureOptions) bool {
@@ -961,24 +946,12 @@ func streamSignatureOptionsUnchanged(base, req *PrintSignatureOptions) bool {
 	if req.ReportPage != "" && req.ReportPage != b.ReportPage {
 		return false
 	}
-	if req.MaxSignatures != 0 && req.MaxSignatures != b.MaxSignatures {
-		return false
-	}
-	if req.MaxBytes != 0 && req.MaxBytes != b.MaxBytes {
-		return false
-	}
-	if req.MaxWork != 0 && req.MaxWork != b.MaxWork {
-		return false
-	}
-	if req.MaxEvidence != 0 && req.MaxEvidence != b.MaxEvidence {
-		return false
-	}
 	return streamVerifyOptionsEqual(b.Verify, req.Verify)
 }
 
-// promoteStreamMemoryToRetained 在流中途发现需要完流签名验签且尚未发生任何分块回收时，就地将可回收内存存储原子转换为有界非回收内存存储
+// promoteStreamMemoryToRetained 在流中途发现需要完流签名验签且尚未发生任何分块回收时，就地将可回收内存存储原子转换为非回收内存存储
 // 入参: owner 流式包状态
-// 返回: error 已回收、缺失分块或超限错误
+// 返回: error 已回收或缺失分块错误
 func promoteStreamMemoryToRetained(owner *streamPackage) error {
 	if owner.reclaimed {
 		return fmt.Errorf("%w: digital signature verification requires completed package stream", ErrUnsupported)
@@ -993,9 +966,6 @@ func promoteStreamMemoryToRetained(owner *streamPackage) error {
 		return ErrClosed
 	}
 	if mem.reclaim {
-		if mem.size > mem.limit {
-			return fmt.Errorf("%w: stream memory bytes", ErrLimit)
-		}
 		blockSize := mem.chunkSize
 		if blockSize <= 0 {
 			blockSize = streamBufferBytes
@@ -1014,8 +984,7 @@ func promoteStreamMemoryToRetained(owner *streamPackage) error {
 				dstIdx := int(offset / streamBufferBytes)
 				dstPos := int(offset % streamBufferBytes)
 				if dstIdx == len(chunks) {
-					capacity := int(min(int64(streamBufferBytes), mem.limit-int64(dstIdx)*streamBufferBytes))
-					chunks = append(chunks, make([]byte, capacity))
+					chunks = append(chunks, make([]byte, streamBufferBytes))
 				}
 				n := copy(chunks[dstIdx][dstPos:], data)
 				offset += int64(n)
@@ -1031,7 +1000,6 @@ func promoteStreamMemoryToRetained(owner *streamPackage) error {
 	}
 	owner.ownedMemory = nil
 	owner.input.ownedMemory = nil
-	owner.input.onLimit = nil
 	return nil
 }
 
@@ -1069,9 +1037,8 @@ func readSingleScopePrintSettings(ctx context.Context, r *Reader, sourcePart str
 	if err != nil {
 		return nil, err
 	}
-	limit := min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes, r.limits.MaxPackageBytes, normalized.Limits.MaxMetadataBytes, normalized.Limits.MaxPartBytes, normalized.Limits.MaxPackageBytes)
 	ticket := PrintTicket{Source: sourceName, Part: partName, Scope: scope, ContentType: typeName}
-	if err := r.readPrintTicketData(&ticket, limit, ctx); err != nil {
+	if err := r.readPrintTicketData(&ticket, ctx); err != nil {
 		return nil, err
 	}
 	settings, err := ticket.Settings(ctx, &normalized.PrintSettingsOptions)
@@ -1290,21 +1257,21 @@ func (p *StreamPage) Page(ctx context.Context) (*Page, error) {
 // PrintTicketHierarchy 按作业、文档及页面顺序读取当前临时页关联的PrintTicket链，省略未关联层级
 // 未指定Context时沿用流读取Context并同时响应两者取消信号，回调完成后返回ErrClosed
 // 入参: ctx 取消Context，nil沿用流读取Context
-// 返回: []PrintTicket 独立票据数据, error 关联、读取、资源、取消或关闭错误
+// 返回: []PrintTicket 独立票据数据, error 关联、读取、关闭或取消错误
 func (p *StreamPage) PrintTicketHierarchy(ctx context.Context) ([]PrintTicket, error) {
 	r, ticketCtx, release, err := p.lockReader(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	return r.streamPrintTicketHierarchy(ticketCtx, p.view.index, r.limits)
+	return r.streamPrintTicketHierarchy(ticketCtx, p.view.index)
 }
 
 // Walk 在前向读取回调期间按严格绘制顺序遍历当前临时页面场景
 // 回调期间不持有阅读器读锁，允许回调安全调用Font或Image读取已到达资源；回调完成后返回ErrClosed
 // 回调交付的所有事件指针、切片及底层数据仅在当前回调返回前只读有效，不得修改且不得在回调返回后保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 // 入参: ctx 取消Context，nil沿用流读取Context, visitor 事件回调集合, options 遍历选项，nil采用默认值
-// 返回: error 页面读取、参数、资源上限、取消、关闭或回调返回的错误
+// 返回: error 页面读取、参数、取消、关闭或回调返回的错误
 func (p *StreamPage) Walk(ctx context.Context, visitor *SceneVisitor, options *WalkOptions) error {
 	r, walkCtx, cleanup, err := p.prepareCall(ctx)
 	if err != nil {
@@ -1315,16 +1282,14 @@ func (p *StreamPage) Walk(ctx context.Context, visitor *SceneVisitor, options *W
 	if err != nil {
 		return err
 	}
-	if config.limits == r.limits {
-		p.view.pageMu.Lock()
-		cached := p.view.parsedPage
-		if cached != nil {
-			p.view.parsedPageShared = true
-		}
-		p.view.pageMu.Unlock()
-		if cached != nil {
-			return r.walkPageModel(walkCtx, cached, p.view.index, p.view.documentIndex, p.view.pageIndex, visitor, config)
-		}
+	p.view.pageMu.Lock()
+	cached := p.view.parsedPage
+	if cached != nil {
+		p.view.parsedPageShared = true
+	}
+	p.view.pageMu.Unlock()
+	if cached != nil {
+		return r.walkPageModel(walkCtx, cached, p.view.index, p.view.documentIndex, p.view.pageIndex, visitor, config)
 	}
 	return r.Walk(walkCtx, p.view.index, visitor, options)
 }
@@ -1356,7 +1321,7 @@ func (p *StreamPage) Font(ctx context.Context, fontURI string) (*FontResource, e
 
 // ResolveGlyphsOutlines 在前向读取回调期间按需解析单行字形事件的矢量轮廓列表，复用流式阅读器字体与轮廓缓存
 // 入参: ctx 取消Context，nil沿用流读取Context, event Walk回调交付的字形绘制事件
-// 返回: []*Geometry 只读轮廓视图切片, error 参数、字体、纯位图无矢量轮廓、限额、取消或关闭错误
+// 返回: []*Geometry 只读轮廓视图切片, error 参数、字体、纯位图无矢量轮廓、取消或关闭错误
 func (p *StreamPage) ResolveGlyphsOutlines(ctx context.Context, event WalkGlyphsEvent) ([]*Geometry, error) {
 	r, outlineCtx, cleanup, err := p.prepareCall(ctx)
 	if err != nil {
@@ -1371,9 +1336,9 @@ func (p *StreamPage) ResolveGlyphsOutlines(ctx context.Context, event WalkGlyphs
 
 // Image 在前向读取回调期间相对当前页或包根解析URI并读取已到达图像资源，不访问未到达部件
 // 未指定Context时沿用流读取Context并同时响应两者取消信号，回调完成后返回ErrClosed
-// 入参: ctx 取消Context，nil沿用流读取Context, part 相对或包根图像部件URI, options 图像参数，nil采用默认值
-// 返回: *ImageResource 独立图像数据, error 输入、URI、解码、资源、取消或关闭错误
-func (p *StreamPage) Image(ctx context.Context, part string, options *ImageOptions) (*ImageResource, error) {
+// 入参: ctx 取消Context，nil沿用流读取Context, part 相对或包根图像部件URI
+// 返回: *ImageResource 独立图像数据, error 输入、URI、解码、取消或关闭错误
+func (p *StreamPage) Image(ctx context.Context, part string) (*ImageResource, error) {
 	r, imageCtx, cleanup, err := p.prepareCall(ctx)
 	if err != nil {
 		return nil, err
@@ -1383,12 +1348,12 @@ func (p *StreamPage) Image(ctx context.Context, part string, options *ImageOptio
 	if err != nil {
 		return nil, err
 	}
-	return r.Image(imageCtx, resolved, options)
+	return r.Image(imageCtx, resolved)
 }
 
 // ImageInfo 相对当前页或包根解析URI并仅读取已到达图像文件头元数据，不解码像素，回调完成后返回ErrClosed
 // 入参: ctx 取消Context，nil沿用流读取Context, part 相对或包根图像部件URI
-// 返回: *ImageInfo 轻量图像头元数据, error URI、媒体类型、文件头、预算、取消或关闭错误
+// 返回: *ImageInfo 轻量图像头元数据, error URI、媒体类型、文件头、取消或关闭错误
 func (p *StreamPage) ImageInfo(ctx context.Context, part string) (*ImageInfo, error) {
 	r, imageCtx, cleanup, err := p.prepareCall(ctx)
 	if err != nil {
@@ -1403,9 +1368,9 @@ func (p *StreamPage) ImageInfo(ctx context.Context, part string) (*ImageInfo, er
 }
 
 // DecodeImageRows 在前向读取回调期间按行流式解码并色彩管理导出已到达图像为八位非预乘sRGB行字节，回调完成后返回ErrClosed
-// 入参: ctx 取消Context，nil沿用流读取Context, part 相对或包根图像部件URI, options 图像解码选项，nil采用默认值, convert 色彩转换选项，nil采用默认值, fn 逐行消费回调
+// 入参: ctx 取消Context，nil沿用流读取Context, part 相对或包根图像部件URI, convert 色彩转换选项，nil采用默认值, fn 逐行消费回调
 // 返回: error 状态、参数、URI、媒体类型、解码、色彩、回调、关闭或取消错误
-func (p *StreamPage) DecodeImageRows(ctx context.Context, part string, options *ImageOptions, convert *ImageConvertOptions, fn func(y int, nrgba []byte) error) error {
+func (p *StreamPage) DecodeImageRows(ctx context.Context, part string, convert *ImageConvertOptions, fn func(y int, nrgba []byte) error) error {
 	r, imageCtx, cleanup, err := p.prepareCall(ctx)
 	if err != nil {
 		return err
@@ -1415,7 +1380,7 @@ func (p *StreamPage) DecodeImageRows(ctx context.Context, part string, options *
 	if err != nil {
 		return err
 	}
-	return r.DecodeImageRows(imageCtx, resolved, options, convert, fn)
+	return r.DecodeImageRows(imageCtx, resolved, convert, fn)
 }
 
 // StoryFragments 返回当前页已关联且已到达的故事片段独立副本，未关联或尚未到达时返回nil，回调完成后返回ErrClosed
@@ -1514,9 +1479,9 @@ func (p *StreamPage) ThumbnailParts(ctx context.Context) ([]PartInfo, error) {
 }
 
 // Thumbnail 读取当前页已关联且已到达的缩略图图像资源，未关联或目标尚未到达时返回nil，回调完成后返回ErrClosed
-// 入参: ctx 取消Context，nil沿用流读取Context, options 图像参数，nil采用默认值
-// 返回: *ImageResource 独立缩略图图像或nil, error 关系、类型、解码、资源、取消或关闭错误
-func (p *StreamPage) Thumbnail(ctx context.Context, options *ImageOptions) (*ImageResource, error) {
+// 入参: ctx 取消Context，nil沿用流读取Context
+// 返回: *ImageResource 独立缩略图图像或nil, error 关系、类型、解码、取消或关闭错误
+func (p *StreamPage) Thumbnail(ctx context.Context) (*ImageResource, error) {
 	parts, err := p.ThumbnailParts(ctx)
 	if err != nil || len(parts) == 0 {
 		return nil, err
@@ -1526,7 +1491,7 @@ func (p *StreamPage) Thumbnail(ctx context.Context, options *ImageOptions) (*Ima
 		return nil, err
 	}
 	defer cleanup()
-	return r.Image(thumbCtx, parts[0].Name, options)
+	return r.Image(thumbCtx, parts[0].Name)
 }
 
 // ResolveColor 以当前页部件为基准解析sRGB、scRGB及含ICC配置的ContextColor，回调完成后返回ErrClosed
@@ -2078,7 +2043,7 @@ func (s *StreamPrintSheet) Font(ctx context.Context, fontURI string) (*FontResou
 
 // ResolveGlyphsOutlines 在OnSheet回调期间按需解析单行字形事件的矢量轮廓列表，回调完成后返回ErrClosed
 // 入参: ctx 取消Context，nil沿用流读取Context, event Walk回调交付的字形绘制事件
-// 返回: []*Geometry 只读轮廓视图切片, error 参数、字体、纯位图无矢量轮廓、限额、取消或关闭错误
+// 返回: []*Geometry 只读轮廓视图切片, error 参数、字体、纯位图无矢量轮廓、取消或关闭错误
 func (s *StreamPrintSheet) ResolveGlyphsOutlines(ctx context.Context, event WalkGlyphsEvent) ([]*Geometry, error) {
 	r, outlineCtx, cleanup, err := s.prepareCall(ctx)
 	if err != nil {
@@ -2089,20 +2054,20 @@ func (s *StreamPrintSheet) ResolveGlyphsOutlines(ctx context.Context, event Walk
 }
 
 // Image 在OnSheet回调期间读取已到达的包根图像资源，回调完成后返回ErrClosed
-// 入参: ctx 取消Context，nil沿用流读取Context, part 包根图像部件URI, options 图像参数，nil采用默认值
-// 返回: *ImageResource 独立图像数据, error 输入、解码、资源、取消或关闭错误
-func (s *StreamPrintSheet) Image(ctx context.Context, part string, options *ImageOptions) (*ImageResource, error) {
+// 入参: ctx 取消Context，nil沿用流读取Context, part 包根图像部件URI
+// 返回: *ImageResource 独立图像数据, error 输入、解码、取消或关闭错误
+func (s *StreamPrintSheet) Image(ctx context.Context, part string) (*ImageResource, error) {
 	r, imageCtx, cleanup, err := s.prepareCall(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
-	return r.Image(imageCtx, part, options)
+	return r.Image(imageCtx, part)
 }
 
 // ImageInfo 在OnSheet回调期间读取已到达图像的轻量文件头元数据，回调完成后返回ErrClosed
 // 入参: ctx 取消Context，nil沿用流读取Context, part 包根图像部件URI
-// 返回: *ImageInfo 轻量图像头元数据, error URI、媒体类型、文件头、预算、取消或关闭错误
+// 返回: *ImageInfo 轻量图像头元数据, error URI、媒体类型、文件头、取消或关闭错误
 func (s *StreamPrintSheet) ImageInfo(ctx context.Context, part string) (*ImageInfo, error) {
 	r, imageCtx, cleanup, err := s.prepareCall(ctx)
 	if err != nil {
@@ -2113,15 +2078,15 @@ func (s *StreamPrintSheet) ImageInfo(ctx context.Context, part string) (*ImageIn
 }
 
 // DecodeImageRows 在OnSheet回调期间按行流式解码并色彩管理导出已到达图像为八位非预乘sRGB行字节，回调完成后返回ErrClosed
-// 入参: ctx 取消Context，nil沿用流读取Context, part 包根图像部件URI, options 图像解码选项，nil采用默认值, convert 色彩转换选项，nil采用默认值, fn 逐行消费回调
+// 入参: ctx 取消Context，nil沿用流读取Context, part 包根图像部件URI, convert 色彩转换选项，nil采用默认值, fn 逐行消费回调
 // 返回: error 状态、参数、URI、媒体类型、解码、色彩、回调、关闭或取消错误
-func (s *StreamPrintSheet) DecodeImageRows(ctx context.Context, part string, options *ImageOptions, convert *ImageConvertOptions, fn func(y int, nrgba []byte) error) error {
+func (s *StreamPrintSheet) DecodeImageRows(ctx context.Context, part string, convert *ImageConvertOptions, fn func(y int, nrgba []byte) error) error {
 	r, imageCtx, cleanup, err := s.prepareCall(ctx)
 	if err != nil {
 		return err
 	}
 	defer cleanup()
-	return r.DecodeImageRows(imageCtx, part, options, convert, fn)
+	return r.DecodeImageRows(imageCtx, part, convert, fn)
 }
 
 // ReadPart 在OnSheet回调期间读取已到达的任意包内部件原始字节，回调完成后返回ErrClosed
@@ -2599,7 +2564,7 @@ func (p *streamPackage) registerPagePart(part *streamPart) {
 // preparePagePackage 建立临时完整部件后端，并通过独立关系快照支持未结束的元数据，不伪造完整部件
 func (p *streamPackage) preparePagePackage() {
 	if p.needsIndex() && p.pagePkg == nil {
-		p.pagePkg = &packageReader{limits: p.options.Limits, warning: p.options.Warning, parts: make(map[string]packagePartEntry), defaults: p.types.defaults, overrides: p.types.overrides, cache: p.cache}
+		p.pagePkg = &packageReader{warning: p.options.Warning, parts: make(map[string]packagePartEntry), defaults: p.types.defaults, overrides: p.types.overrides, cache: p.cache}
 		p.pagePkg.open = func(key string) (io.ReadCloser, error) {
 			part := p.parts[key]
 			if part == nil || part.reclaimed || part.partiallyReclaimed || part.compactData == nil && (!part.isComplete() || len(part.entries) != part.last+1) {
@@ -2833,7 +2798,7 @@ func (p *streamPackage) notifyPage(source *Reader, index int, parsed *Page, pars
 		releaseSceneArena(parsedArena)
 		return err
 	}
-	view := &Reader{pkg: source.pkg, limits: source.limits, warning: source.warning, format: source.format, sequence: source.sequence, documents: source.documents, pages: source.pages, fixedXML: source.fixedXML}
+	view := &Reader{pkg: source.pkg, warning: source.warning, format: source.format, sequence: source.sequence, documents: source.documents, pages: source.pages, fixedXML: source.fixedXML}
 	pageView := &streamPageView{reader: view, owner: p, format: source.format, index: index, streamIncomplete: source == p.index && (!p.centralVerified || p.reclaimed), context: p.context, parsedPage: parsed, parsedPageArena: parsedArena, parsedHeader: pageHeaderFromPage(parsed)}
 	defer func() {
 		pageView.close()
@@ -3119,7 +3084,7 @@ func (p *streamPackage) streamPageTicketsReady(index int) ([]string, bool, error
 		if _, complete := p.pagePkg.parts[relsKey]; complete {
 			relations, err := p.index.pkg.relationshipsContext(p.context, source)
 			if err != nil {
-				if errors.Is(err, ErrLimit) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return nil, false, err
 				}
 				return nil, true, nil
@@ -3165,9 +3130,9 @@ func (p *streamPackage) streamPageTicketsReady(index int) ([]string, bool, error
 }
 
 // streamPrintTicketHierarchy 在流式视图读锁内按作业、文档及页面顺序读取已关联票据
-// 入参: ctx 取消Context, index 页面序号, limits 载荷预算
-// 返回: []PrintTicket 独立票据链, error 状态、关联、读取、资源或取消错误
-func (r *Reader) streamPrintTicketHierarchy(ctx context.Context, index int, limits Limits) ([]PrintTicket, error) {
+// 入参: ctx 取消Context, index 页面序号
+// 返回: []PrintTicket 独立票据链, error 状态、关联、读取或取消错误
+func (r *Reader) streamPrintTicketHierarchy(ctx context.Context, index int) ([]PrintTicket, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -3188,7 +3153,6 @@ func (r *Reader) streamPrintTicketHierarchy(ctx context.Context, index int, limi
 		{page, PrintScopePage},
 	}
 	var result []PrintTicket
-	remaining := min(r.limits.MaxPackageBytes, r.limits.MaxMetadataBytes, limits.MaxPackageBytes, limits.MaxMetadataBytes)
 	for _, source := range sources {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -3221,17 +3185,16 @@ func (r *Reader) streamPrintTicketHierarchy(ctx context.Context, index int, limi
 			partName = part
 		}
 		ticket := PrintTicket{Source: sourceName, Part: partName, Scope: source.scope, ContentType: typeName}
-		if err := r.readPrintTicketData(&ticket, min(remaining, r.limits.MaxPartBytes, limits.MaxPartBytes), ctx); err != nil {
+		if err := r.readPrintTicketData(&ticket, ctx); err != nil {
 			return nil, err
 		}
-		remaining -= int64(len(ticket.Data))
 		result = append(result, ticket)
 	}
 	return result, nil
 }
 
 // streamReadPrintSettingsCached 在流式视图读锁内合并基础设置与三级PrintTicket，并复用作业与文档级已解析票据缓存
-// 入参: ctx 取消Context, index 页面序号, defaults 基础设置, options 输出过滤及资源参数, owner 流式包缓存持有者，可为nil
+// 入参: ctx 取消Context, index 页面序号, defaults 基础设置, options 输出过滤参数, owner 流式包缓存持有者，可为nil
 // 返回: *PrintSettings 独立合并设置, error 状态、读取、合并或取消错误
 func (r *Reader) streamReadPrintSettingsCached(ctx context.Context, index int, defaults *PrintSettings, options *PrintSettingsOptions, owner *streamPackage) (*PrintSettings, error) {
 	configuration, err := printSettingsOptions(ctx, options)
@@ -3259,9 +3222,6 @@ func (r *Reader) streamReadPrintSettingsCached(ctx context.Context, index int, d
 	if err != nil {
 		return nil, err
 	}
-	if err := validatePrintSettingsOutputBudget(result, configuration, printDocumentTicket); err != nil {
-		return nil, err
-	}
 	sources := [3]struct {
 		part  string
 		scope PrintScope
@@ -3270,7 +3230,6 @@ func (r *Reader) streamReadPrintSettingsCached(ctx context.Context, index int, d
 		{docPart, PrintScopeDocument},
 		{pagePart, PrintScopePage},
 	}
-	remaining := min(r.limits.MaxPackageBytes, r.limits.MaxMetadataBytes, configuration.Limits.MaxPackageBytes, configuration.Limits.MaxMetadataBytes)
 	for _, source := range sources {
 		if err := checkContext(configuration.context); err != nil {
 			return nil, err
@@ -3297,20 +3256,12 @@ func (r *Reader) streamReadPrintSettingsCached(ctx context.Context, index int, d
 		local := configuration.PrintSettingsOptions
 		local.Scope = source.scope
 		cacheKey := streamTicketCacheKey{
-			part:                 strings.ToLower(part),
-			scope:                source.scope,
-			limits:               local.Limits,
-			maxNumericDigits:     local.MaxNumericDigits,
-			maxOptionComparisons: local.MaxOptionComparisons,
+			part:  strings.ToLower(part),
+			scope: source.scope,
 		}
 		var settings *PrintSettings
 		if owner != nil && source.scope != PrintScopePage {
 			if cached, hit := owner.getCachedTicket(cacheKey); hit {
-				maxSingle := min(remaining, r.limits.MaxPartBytes, configuration.Limits.MaxPartBytes)
-				if cached.size > maxSingle {
-					return nil, &PartError{Part: partName, Err: fmt.Errorf("%w: print ticket bytes", ErrLimit)}
-				}
-				remaining -= cached.size
 				settings = cached.settings
 			}
 		}
@@ -3324,10 +3275,9 @@ func (r *Reader) streamReadPrintSettingsCached(ctx context.Context, index int, d
 				sourceName = canonical
 			}
 			ticket := PrintTicket{Source: sourceName, Part: partName, Scope: source.scope, ContentType: typeName}
-			if err := r.readPrintTicketData(&ticket, min(remaining, r.limits.MaxPartBytes, configuration.Limits.MaxPartBytes), configuration.context); err != nil {
+			if err := r.readPrintTicketData(&ticket, configuration.context); err != nil {
 				return nil, err
 			}
-			remaining -= int64(len(ticket.Data))
 			settings, err = ticket.Settings(configuration.context, &local)
 			if err != nil {
 				return nil, &PartError{Part: ticket.Part, Err: err}
@@ -3345,9 +3295,6 @@ func (r *Reader) streamReadPrintSettingsCached(ctx context.Context, index int, d
 		configuration.Scope = outputScope
 		filtered, err := validatePrintSettingsModel(result, configuration, printDocumentTicket)
 		if err != nil {
-			return nil, err
-		}
-		if err := validatePrintSettingsOutputBudget(filtered, configuration, printDocumentTicket); err != nil {
 			return nil, err
 		}
 		return filtered, nil
@@ -3408,11 +3355,11 @@ func (r *Reader) streamReadCorePropertiesPart(ctx context.Context, part string, 
 	if !strings.EqualFold(media, opcCoreType) {
 		return nil, false, &PartError{Part: part, Err: fmt.Errorf("%w: core properties content type %q", ErrInvalid, media)}
 	}
-	data, err := r.pkg.readItemsContext(ctx, key, min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes))
+	data, err := r.pkg.readItemsContext(ctx, key)
 	if err != nil {
 		return nil, false, &PartError{Part: part, Err: err}
 	}
-	root, content, err := decodeXMLContent(data, r.limits, ctx)
+	root, content, err := decodeXMLContent(data, ctx)
 	if err == nil {
 		var result *CoreProperties
 		result, err = parseCorePropertiesWithOptions(root, content, part, relaxDates)
@@ -3463,12 +3410,12 @@ func (r *Reader) streamReadStoryFragmentsPart(ctx context.Context, part string) 
 	if !matchStandardContentType(r.format, media, fixedContentType("storyfragments")) {
 		return nil, false, &PartError{Part: part, Err: fmt.Errorf("%w: StoryFragments content type %q", ErrInvalid, media)}
 	}
-	data, err := r.pkg.readItemsContext(ctx, key, r.limits.MaxPartBytes)
+	data, err := r.pkg.readItemsContext(ctx, key)
 	if err != nil {
 		return nil, false, &PartError{Part: part, Err: err}
 	}
 	relax := r.warning != nil
-	root, err := decodeXMLVisit(data, r.limits, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
+	root, err := decodeXMLVisit(data, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
 	if err == nil {
 		root, err = preprocessXMLContext(root, structureNamespaces(r.format, relax), ctx)
 	}
@@ -3478,7 +3425,7 @@ func (r *Reader) streamReadStoryFragmentsPart(ctx context.Context, part string) 
 	if !matchStructureNamespace(root.Name.Space, r.format, relax) || root.Name.Local != "StoryFragments" {
 		return nil, false, &PartError{Part: part, Element: root.Name.Local, Err: fmt.Errorf("%w: expected StoryFragments root", ErrInvalid)}
 	}
-	result, err := parseStoryFragments(root, root.Name.Space, r.limits.MaxXMLDepth)
+	result, err := parseStoryFragments(root, root.Name.Space)
 	if err != nil {
 		return nil, false, &PartError{Part: part, Element: root.Name.Local, Err: err}
 	}
@@ -3529,12 +3476,12 @@ func (r *Reader) streamReadDocumentStructurePart(ctx context.Context, part strin
 	if !matchStandardContentType(r.format, media, fixedContentType("documentstructure")) {
 		return nil, false, 0, &PartError{Part: part, Err: fmt.Errorf("%w: DocumentStructure content type %q", ErrInvalid, media)}
 	}
-	data, err := r.pkg.readItemsContext(ctx, key, r.limits.MaxPartBytes)
+	data, err := r.pkg.readItemsContext(ctx, key)
 	if err != nil {
 		return nil, false, 0, &PartError{Part: part, Err: err}
 	}
 	relax := r.warning != nil
-	root, err := decodeXMLVisit(data, r.limits, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
+	root, err := decodeXMLVisit(data, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
 	if err == nil {
 		root, err = preprocessXMLContext(root, structureNamespaces(r.format, relax), ctx)
 	}
@@ -3617,17 +3564,14 @@ func (r *Reader) streamReadJobPrintSettingsIfPresent(ctx context.Context, owner 
 	if _, exists := r.pkg.parts[key]; !exists {
 		return nil, target, false, nil
 	}
-	opts := PrintSettingsOptions{Scope: PrintScopeJob, Limits: r.limits}
+	opts := PrintSettingsOptions{Scope: PrintScopeJob}
 	normalized, err := printSettingsOptions(ctx, &opts)
 	if err != nil {
 		return nil, target, false, err
 	}
 	cacheKey := streamTicketCacheKey{
-		part:                 key,
-		scope:                PrintScopeJob,
-		limits:               normalized.Limits,
-		maxNumericDigits:     normalized.MaxNumericDigits,
-		maxOptionComparisons: normalized.MaxOptionComparisons,
+		part:  key,
+		scope: PrintScopeJob,
 	}
 	if cached, hit := owner.getCachedTicket(cacheKey); hit {
 		return printCloneSettings(cached.settings), target, true, nil
@@ -3645,7 +3589,7 @@ func (r *Reader) streamReadJobPrintSettingsIfPresent(ctx context.Context, owner 
 		sourceName = r.sequence
 	}
 	ticket := PrintTicket{Source: sourceName, Part: partName, Scope: PrintScopeJob, ContentType: typeName}
-	if err := r.readPrintTicketData(&ticket, min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes, r.limits.MaxPackageBytes), ctx); err != nil {
+	if err := r.readPrintTicketData(&ticket, ctx); err != nil {
 		return nil, target, false, err
 	}
 	if known, capabilities := printResourceMedia(ticket.ContentType); !known || capabilities {
@@ -3693,7 +3637,7 @@ func (p *streamPackage) emitMetadataCallbacks() error {
 		if err := checkContext(p.context); err != nil {
 			return err
 		}
-		probe := &Reader{pkg: p.pagePkg, limits: p.options.Limits, warning: p.options.Warning}
+		probe := &Reader{pkg: p.pagePkg, warning: p.options.Warning}
 		var props *CoreProperties
 		var arrived bool
 		var err error
@@ -4243,9 +4187,6 @@ func (p *streamPackage) appendLayoutReference(part *streamPart, node *xmlElement
 	if strings.EqualFold(part.name, p.index.sequence) {
 		target, err = referencePart(part.name, node)
 	} else {
-		if len(s.pages) >= p.options.Limits.MaxPageCount {
-			return fmt.Errorf("%w: streamed document page count", ErrLimit)
-		}
 		page, err = p.index.readPageReference(part.name, node)
 		target = page.Part
 	}
@@ -4463,9 +4404,6 @@ func (p *StreamPrintPlanner) skipUnselectedPage(ctx context.Context, docIndex, d
 	if docIndex < 0 || docPageIndex < 0 {
 		return fmt.Errorf("%w: negative stream plan page index", ErrInvalid)
 	}
-	if p.totalPushed >= p.settings.Limits.MaxPageCount {
-		return fmt.Errorf("%w: stream print planner page count", ErrLimit)
-	}
 	if docPageIndex != 0 {
 		if docPageIndex != p.docPageCount {
 			return fmt.Errorf("%w: non-sequential document page index %d", ErrInvalid, docPageIndex)
@@ -4510,9 +4448,6 @@ func (p *StreamPrintPlanner) pushPageWithColorPlan(ctx context.Context, page Str
 	}
 	if !finite2(page.Width, page.Height) || page.Width <= 0 || page.Height <= 0 {
 		return nil, nil, fmt.Errorf("%w: stream plan page dimensions", ErrInvalid)
-	}
-	if p.totalPushed >= p.settings.Limits.MaxPageCount {
-		return nil, nil, fmt.Errorf("%w: stream print planner page count", ErrLimit)
 	}
 	implicitSwitch := !p.activeDocSet || page.DocumentIndex != p.activeDocIndex
 	if implicitSwitch && p.seenDocs[page.DocumentIndex] {
@@ -4706,7 +4641,7 @@ func (p *StreamPrintPlanner) resolveDocumentConfig(ctx context.Context, docSetti
 			separateCopies = true
 		}
 	}
-	docCopies, err := control.count("DocumentCopiesAllPages", 1, p.options.MaxPlacements)
+	docCopies, err := control.count("DocumentCopiesAllPages", 1, math.MaxInt)
 	if err != nil {
 		return streamDocumentConfig{}, err
 	}
@@ -4714,7 +4649,7 @@ func (p *StreamPrintPlanner) resolveDocumentConfig(ctx context.Context, docSetti
 	if err != nil {
 		return streamDocumentConfig{}, err
 	}
-	docNUp, docDirection, err := control.nup("DocumentNUp", p.options.MaxPlacements)
+	docNUp, docDirection, err := control.nup("DocumentNUp", math.MaxInt)
 	if err != nil {
 		return streamDocumentConfig{}, err
 	}
@@ -4784,8 +4719,8 @@ func (p *StreamPrintPlanner) resolveDocumentConfig(ctx context.Context, docSetti
 		if continuous {
 			repeats := docCopies
 			if !p.jobCollated {
-				if p.jobCopies > p.options.MaxPlacements/repeats {
-					return streamDocumentConfig{}, fmt.Errorf("%w: stream print planner copy product", ErrLimit)
+				if p.jobCopies > math.MaxInt/repeats {
+					return streamDocumentConfig{}, fmt.Errorf("%w: stream print planner copy product overflow", ErrInvalid)
 				}
 				repeats *= p.jobCopies
 			}
@@ -4793,8 +4728,8 @@ func (p *StreamPrintPlanner) resolveDocumentConfig(ctx context.Context, docSetti
 				needsBuffer = true
 			}
 		} else {
-			if p.jobCopies > p.options.MaxPlacements/docCopies {
-				return streamDocumentConfig{}, fmt.Errorf("%w: stream print planner copy product", ErrLimit)
+			if p.jobCopies > math.MaxInt/docCopies {
+				return streamDocumentConfig{}, fmt.Errorf("%w: stream print planner copy product overflow", ErrInvalid)
 			}
 			totalCopies := p.jobCopies * docCopies
 			if totalCopies > 1 && collated {
@@ -4916,7 +4851,7 @@ func (p *StreamPrintPlanner) flushBufferedDocument(ctx context.Context, docCfg s
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	indices, outside, err := printPageRanges(docCfg.pageRanges, pageCount, p.options.MaxPlacements-p.builder.selected, p.builder.settings)
+	indices, outside, err := printPageRanges(docCfg.pageRanges, pageCount, p.builder.settings)
 	if err != nil {
 		return err
 	}
@@ -4945,8 +4880,8 @@ func (p *StreamPrintPlanner) flushBufferedDocument(ctx context.Context, docCfg s
 	if continuous {
 		repeats := doc.copies
 		if !p.jobCollated {
-			if p.jobCopies > p.options.MaxPlacements/repeats {
-				return fmt.Errorf("%w: print plan document copies", ErrLimit)
+			if p.jobCopies > math.MaxInt/repeats {
+				return fmt.Errorf("%w: print plan document copies overflow", ErrInvalid)
 			}
 			repeats *= p.jobCopies
 		}
@@ -4992,8 +4927,8 @@ func (p *StreamPrintPlanner) flushBufferedDocument(ctx context.Context, docCfg s
 	}
 	totalCopies := doc.copies
 	if p.jobCopies > 1 {
-		if doc.copies > p.options.MaxPlacements/p.jobCopies {
-			return fmt.Errorf("%w: print document copy product", ErrLimit)
+		if doc.copies > math.MaxInt/p.jobCopies {
+			return fmt.Errorf("%w: print document copy product overflow", ErrInvalid)
 		}
 		totalCopies *= p.jobCopies
 	}
@@ -5044,9 +4979,9 @@ func (p *StreamPrintPlanner) isActiveSheetFull() bool {
 	return p.packer.sheet.Back != nil && len(p.packer.sheet.Back.Pages) == p.packer.nup
 }
 
-// drainBatchSheets 在预检展开后总纸张、总放置与总工作预算满足上限后，取出本批次完整纸张并按需展开非逐份物理副本
+// drainBatchSheets 取出本批次完整纸张并按需展开非逐份物理副本
 // 入参: copies 当前物理纸张副本倍数
-// 返回: []PrintSheet 独立物理纸张切片, error 容量或取消错误
+// 返回: []PrintSheet 独立物理纸张切片, error 取消错误
 func (p *StreamPrintPlanner) drainBatchSheets(copies int) ([]PrintSheet, error) {
 	if len(p.batch.Sheets) == 0 {
 		return nil, nil
@@ -5055,24 +4990,6 @@ func (p *StreamPrintPlanner) drainBatchSheets(copies int) ([]PrintSheet, error) 
 	if copies <= 1 {
 		p.batch.Sheets = nil
 		return raw, nil
-	}
-	extraCopies := copies - 1
-	if len(raw) > (p.options.MaxSheets-p.builder.sheets)/extraCopies {
-		return nil, fmt.Errorf("%w: print plan output capacity", ErrLimit)
-	}
-	var rawPlacements int
-	for _, sheet := range raw {
-		rawPlacements += len(sheet.Front.Pages)
-		if sheet.Back != nil {
-			rawPlacements += len(sheet.Back.Pages)
-		}
-	}
-	if rawPlacements > (p.options.MaxPlacements-p.builder.placements)/extraCopies {
-		return nil, fmt.Errorf("%w: print plan output capacity", ErrLimit)
-	}
-	extraWork := uint64(rawPlacements+len(raw)) * uint64(extraCopies)
-	if extraWork > p.builder.remaining {
-		return nil, fmt.Errorf("%w: print plan work", ErrLimit)
 	}
 	p.batch.Sheets = nil
 	expanded := &PrintPlan{}
@@ -5109,7 +5026,7 @@ func (p *StreamPrintPlanner) preparePlanPage(ctx context.Context, page StreamPla
 		model = merged
 	}
 	control := newPrintLayoutSettings(model, p.builder.settings)
-	copies, err := control.count("PageCopies", 1, p.options.MaxPlacements)
+	copies, err := control.count("PageCopies", 1, math.MaxInt)
 	if err != nil {
 		return printPlanPage{}, err
 	}
@@ -5117,7 +5034,7 @@ func (p *StreamPrintPlanner) preparePlanPage(ctx context.Context, page StreamPla
 	if err != nil {
 		return printPlanPage{}, err
 	}
-	poster, err := control.poster(min(p.options.MaxSheets, p.options.MaxPlacements))
+	poster, err := control.poster(math.MaxInt)
 	if err != nil {
 		return printPlanPage{}, err
 	}
@@ -5165,7 +5082,7 @@ func (p *StreamPrintPlanner) flushRandomAccess(ctx context.Context) ([]PrintShee
 		if err := checkContext(ctx); err != nil {
 			return nil, err
 		}
-		indices, outside, err := printPageRanges(bufDoc.config.pageRanges, bufDoc.pageCount, p.options.MaxPlacements-selected, p.builder.settings)
+		indices, outside, err := printPageRanges(bufDoc.config.pageRanges, bufDoc.pageCount, p.builder.settings)
 		if err != nil {
 			return nil, err
 		}
@@ -5676,7 +5593,7 @@ func (c *streamPrintCoordinator) deliverSheets(ctx context.Context, source *Read
 // 入参: ctx 取消Context, source 底层只读阅读器, sheet 物理纸张, mode 规划器执行模式, progress 进度快照, incomplete 未完流标志
 // 返回: error 回调或取消错误
 func (c *streamPrintCoordinator) deliverOneSheet(ctx context.Context, source *Reader, sheet PrintSheet, mode PrintStreamMode, progress StreamProgress, incomplete bool) error {
-	viewReader := &Reader{pkg: source.pkg, limits: source.limits, warning: source.warning, format: source.format, sequence: source.sequence, documents: source.documents, pages: source.pages, fixedXML: source.fixedXML}
+	viewReader := &Reader{pkg: source.pkg, warning: source.warning, format: source.format, sequence: source.sequence, documents: source.documents, pages: source.pages, fixedXML: source.fixedXML}
 	sheetView := &streamPageView{
 		reader:            viewReader,
 		format:            source.format,

@@ -90,13 +90,7 @@ const (
 	defaultGradientResampleMaxStops = 64
 )
 
-// imageBrushFilterMaxWork 与同组常量限制图像画刷滤波采样工作量及颜色缓存上限
-const (
-	imageBrushFilterMaxWork  = 1 << 26
-	imageBrushFilterMaxCache = 1 << 20
-)
-
-// visualBrushFilterSamples 与同组常量限制视觉画刷平均积分点数及条带均值缓存
+// visualBrushFilterSamples 与同组常量配置视觉画刷平均积分点数及条带均值缓存
 const (
 	visualBrushFilterSamples    = 64
 	visualBrushFilterCache      = 8
@@ -104,7 +98,7 @@ const (
 	visualBrushFilterShardSlots = 4
 )
 
-// 预光栅化单瓦片只读查找表的最大尺寸与单元数上限
+// visualTileMaxDim 等常量定义预光栅化单瓦片只读查找表的启停阈值
 const (
 	visualTileMaxDim   = 1024
 	visualTileMaxCells = 1 << 18
@@ -312,15 +306,14 @@ type gradientSampler struct {
 	bucketHi   [gradientStopBucketCount]uint16
 }
 
-// imageSampleCache 保存单个工作Goroutine独占的像素中心颜色、JPEG XR滑动行缓存及并发批量工作预算
+// imageSampleCache 保存单个工作Goroutine独占的像素中心颜色与JPEG XR滑动行缓存
 type imageSampleCache struct {
-	sampler   *imageSampler
-	point     Point
-	color     renderColor
-	valid     bool
-	jxr       jxrRowCache
-	workLocal uint64
-	ctxTick   uint32
+	sampler *imageSampler
+	point   Point
+	color   renderColor
+	valid   bool
+	jxr     jxrRowCache
+	ctxTick uint32
 }
 
 // imageSampler 保存图像画刷的设备逆变换、物理坐标、色彩编码及颜色采样状态
@@ -336,16 +329,10 @@ type imageSampler struct {
 	alphaOnly      bool
 	filterX        bool
 	filterY        bool
-	filterMaxWork  uint64
-	filterMaxCache int
 	charge         func(uint64) error
-	reserve        func(int) error
-	release        func(int)
-	reserved       int
 	filter         *imageBrushFilter
 	filterErr      error
 	filterReady    atomic.Bool
-	filterWork     atomic.Uint64
 	lastPoint      Point
 	lastColor      renderColor
 	lastValid      bool
@@ -411,7 +398,6 @@ type visualTileSampler struct {
 	tileH    int
 	cells    []renderColor
 	rowEmpty []bool
-	reserved int
 }
 
 // visualBrushFilter 在独立参考坐标中平均细小图块，保留未缩小方向的覆盖及设备字体尺寸
@@ -431,7 +417,6 @@ type visualBrushFilter struct {
 	constReady atomic.Bool
 	constColor renderColor
 	shards     [visualBrushFilterShards]visualBrushFilterShard
-	reserved   atomic.Int64
 	cleanOnce  sync.Once
 	read       sceneSample
 	constMu    sync.Mutex
@@ -499,21 +484,21 @@ func ResolveBrushTilePattern(brush *Brush, stateMatrix Matrix) (*BrushTilePatter
 		}
 		brushMatrix = strokePathCompose(brushMatrix, *brush.Transform)
 		if !geometryFillMatrixFinite(brushMatrix) {
-			return nil, fmt.Errorf("%w: brush pattern transform overflow", ErrLimit)
+			return nil, fmt.Errorf("%w: brush pattern transform overflow", ErrInvalid)
 		}
 	}
 	patternToPage := strokePathCompose(brushMatrix, Matrix{A: 1, D: 1, E: brush.Viewport.X, F: brush.Viewport.Y})
 	if !geometryFillMatrixFinite(patternToPage) {
-		return nil, fmt.Errorf("%w: brush pattern origin overflow", ErrLimit)
+		return nil, fmt.Errorf("%w: brush pattern origin overflow", ErrInvalid)
 	}
 	sx := brush.Viewport.Width / brush.Viewbox.Width
 	sy := brush.Viewport.Height / brush.Viewbox.Height
 	viewboxToTile := Matrix{A: sx, D: sy, E: -brush.Viewbox.X * sx, F: -brush.Viewbox.Y * sy}
 	if !geometryFillMatrixFinite(viewboxToTile) {
-		return nil, fmt.Errorf("%w: brush viewbox mapping overflow", ErrLimit)
+		return nil, fmt.Errorf("%w: brush viewbox mapping overflow", ErrInvalid)
 	}
 	if _, err := geometryFillPoint(viewboxToTile, Point{X: brush.Viewbox.X + brush.Viewbox.Width, Y: brush.Viewbox.Y + brush.Viewbox.Height}); err != nil {
-		return nil, fmt.Errorf("%w: brush viewbox mapping overflow", ErrLimit)
+		return nil, fmt.Errorf("%w: brush viewbox mapping overflow", ErrInvalid)
 	}
 	w, h := brush.Viewport.Width, brush.Viewport.Height
 	stepX, stepY := w, h
@@ -544,11 +529,11 @@ func ResolveBrushTilePattern(brush *Brush, stateMatrix Matrix) (*BrushTilePatter
 		}
 	}
 	if !finite2(stepX, stepY) {
-		return nil, fmt.Errorf("%w: brush super tile period overflow", ErrLimit)
+		return nil, fmt.Errorf("%w: brush super tile period overflow", ErrInvalid)
 	}
 	for _, corner := range [6]Point{{X: w, Y: 0}, {X: 0, Y: h}, {X: w, Y: h}, {X: stepX, Y: 0}, {X: 0, Y: stepY}, {X: stepX, Y: stepY}} {
 		if _, err := geometryFillPoint(patternToPage, corner); err != nil {
-			return nil, fmt.Errorf("%w: brush pattern tile corner overflow", ErrLimit)
+			return nil, fmt.Errorf("%w: brush pattern tile corner overflow", ErrInvalid)
 		}
 	}
 	return &BrushTilePattern{
@@ -602,7 +587,7 @@ func ResolveGradientStops(ctx context.Context, r *Reader, brush *Brush, basePart
 		}
 		totalMatrix = strokePathCompose(totalMatrix, *brush.Transform)
 		if !geometryFillMatrixFinite(totalMatrix) {
-			return nil, fmt.Errorf("%w: gradient transform composition overflow", ErrLimit)
+			return nil, fmt.Errorf("%w: gradient transform composition overflow", ErrInvalid)
 		}
 	}
 	effectivePart := brush.Part
@@ -716,12 +701,12 @@ func ResolveGradientStops(ctx context.Context, r *Reader, brush *Brush, basePart
 		fx := (brush.GradientOrigin.X - brush.Center.X) / brush.RadiusX
 		fy := (brush.GradientOrigin.Y - brush.Center.Y) / brush.RadiusY
 		if !finite2(fx, fy) {
-			return nil, fmt.Errorf("%w: radial gradient focus overflow", ErrLimit)
+			return nil, fmt.Errorf("%w: radial gradient focus overflow", ErrInvalid)
 		}
 		ellipseToBrush := Matrix{A: brush.RadiusX, D: brush.RadiusY, E: brush.Center.X, F: brush.Center.Y}
 		shadingToPage := strokePathCompose(totalMatrix, ellipseToBrush)
 		if !geometryFillMatrixFinite(shadingToPage) {
-			return nil, fmt.Errorf("%w: radial gradient transform overflow", ErrLimit)
+			return nil, fmt.Errorf("%w: radial gradient transform overflow", ErrInvalid)
 		}
 		result.Center = Point{X: 0, Y: 0}
 		result.Focus = Point{X: fx, Y: fy}
@@ -1326,7 +1311,7 @@ func brushTileFilter(viewport Rect, transform Matrix) (bool, bool, error) {
 	x := fastHypot(transform.A, transform.B) * viewport.Width
 	y := fastHypot(transform.C, transform.D) * viewport.Height
 	if !finite2(x, y) || x < 0 || y < 0 {
-		return false, false, fmt.Errorf("%w: brush tile device extent", ErrLimit)
+		return false, false, fmt.Errorf("%w: brush tile device extent", ErrInvalid)
 	}
 	return x < 1, y < 1, nil
 }
@@ -1351,7 +1336,7 @@ func newGradientSampler(brush *Brush, transform Matrix) (*gradientSampler, error
 		}
 		transform = transform.Mul(m)
 		if !geometryFillMatrixFinite(transform) {
-			return nil, fmt.Errorf("%w: gradient transform composition overflow", ErrLimit)
+			return nil, fmt.Errorf("%w: gradient transform composition overflow", ErrInvalid)
 		}
 	}
 	s := &gradientSampler{kind: brush.Kind, space: ColorSRGB, spread: brush.SpreadMethod, opacity: brush.Opacity, inverse: IdentityMatrix(), start: brush.StartPoint, end: brush.EndPoint, origin: brush.GradientOrigin, center: brush.Center, radius: Point{brush.RadiusX, brush.RadiusY}}
@@ -1367,7 +1352,7 @@ func newGradientSampler(brush *Brush, transform Matrix) (*gradientSampler, error
 			s.singular = true
 			s.start, s.end = transform.Transform(s.start), transform.Transform(s.end)
 			if !finite4(s.start.X, s.start.Y, s.end.X, s.end.Y) {
-				return nil, fmt.Errorf("%w: transformed gradient endpoint overflow", ErrLimit)
+				return nil, fmt.Errorf("%w: transformed gradient endpoint overflow", ErrInvalid)
 			}
 		} else {
 			s.inverse = inverse
@@ -1403,7 +1388,7 @@ func newGradientSampler(brush *Brush, transform Matrix) (*gradientSampler, error
 	}
 	if s.kind == BrushRadialGradient {
 		inverse, err := transform.Inverse()
-		if errors.Is(err, ErrInvalid) {
+		if errors.Is(err, errSingularMatrix) {
 			s.singular, s.forward = true, transform
 		} else if err != nil {
 			return nil, err
@@ -1538,7 +1523,16 @@ func normalizeGradientStops[T any](stops []T, getOffset func(T) float64, withOff
 // 入参: stops 已排序并折叠重合点的停靠点序列, offset 端点偏移零或一, getOffset 读取停靠点偏移, withOffset 克隆停靠点并替换偏移, interpolate 区间线性插值回调
 // 返回: []T 裁剪并补齐端点后的停靠点序列
 func clipGradientStopBoundary[T any](stops []T, offset float64, getOffset func(T) float64, withOffset func(T, float64) T, interpolate func(T, T, float64, float64) T) []T {
-	i := sort.Search(len(stops), func(i int) bool { return getOffset(stops[i]) >= offset })
+	lo, hi := 0, len(stops)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if getOffset(stops[mid]) >= offset {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	i := lo
 	if i < len(stops) && getOffset(stops[i]) == offset {
 		if offset == 0 {
 			return stops[i:]
@@ -1632,7 +1626,7 @@ func gradientLinearParameter(p, start, end Point) (float64, error) {
 	d := new(big.Rat).Add(new(big.Rat).Mul(x, x), new(big.Rat).Mul(y, y))
 	t, _ := new(big.Rat).Quo(n, d).Float64()
 	if !finite1(t) {
-		return 0, fmt.Errorf("%w: linear gradient parameter overflow", ErrLimit)
+		return 0, fmt.Errorf("%w: linear gradient parameter overflow", ErrInvalid)
 	}
 	return t, nil
 }
@@ -1677,7 +1671,7 @@ func gradientRadialRoot(a, b, c *big.Rat) (float64, bool, error) {
 // 返回: float64 参数, bool 是否有效, error 数值范围错误
 func gradientRadialResult(t float64) (float64, bool, error) {
 	if !finite1(t) || t < 0 {
-		return 0, false, fmt.Errorf("%w: radial gradient parameter overflow", ErrLimit)
+		return 0, false, fmt.Errorf("%w: radial gradient parameter overflow", ErrInvalid)
 	}
 	return t, true, nil
 }
@@ -1870,21 +1864,6 @@ func makeImageByteToUnit() [256]float64 {
 	return table
 }
 
-// deriveImageFilterLimits 依据场景绘制配置派生图像画刷均值滤波的工作量与缓存槽位上限，零值回退至默认保底值
-// 入参: options 场景绘制资源配置
-// 返回: uint64 滤波最大工作量, int 滤波最大缓存槽位数
-func deriveImageFilterLimits(options sceneRenderOptions) (uint64, int) {
-	maxWork := uint64(imageBrushFilterMaxWork)
-	if options.work > 0 {
-		maxWork = options.work
-	}
-	maxCache := imageBrushFilterMaxCache
-	if options.pixels > 0 {
-		maxCache = options.pixels
-	}
-	return maxWork, maxCache
-}
-
 // newImageSampler 按渲染意图与HDR峰值亮度构建图像画刷采样器，统一处理JXR三模式、PNG CICP、gAMA/cHRM与色调映射
 // 入参: brush 图像画刷, source 图像资源, transform 所属元素的设备变换, space 合成空间, alphaOnly 是否仅读取透明度, jxrIntent 显式源渲染意图, hdrPeakNits 可选HDR参考峰值亮度
 // 返回: *imageSampler 本次绘制独占的采样器, error 属性、能力或数值错误
@@ -2020,7 +1999,7 @@ func newImageSampler(brush *Brush, source *rasterImage, transform Matrix, space 
 		transform = strokePathCompose(transform, *brush.Transform)
 	}
 	if !geometryFillMatrixFinite(transform) {
-		return nil, fmt.Errorf("%w: image brush transform range", ErrLimit)
+		return nil, fmt.Errorf("%w: image brush transform range", ErrInvalid)
 	}
 	collapsed := geometryMatrixSingular(transform)
 	if collapsed {
@@ -2317,7 +2296,7 @@ func imageTileCoordinate(value, origin, size float64, filtered, clip bool, tile 
 	}
 	u := (value - origin) / size
 	if !finite1(u) {
-		return 0, false, fmt.Errorf("%w: image tile coordinates", ErrLimit)
+		return 0, false, fmt.Errorf("%w: image tile coordinates", ErrInvalid)
 	}
 	if tile == TileNone {
 		if clip && (u < 0 || u >= 1) {
@@ -2326,7 +2305,7 @@ func imageTileCoordinate(value, origin, size float64, filtered, clip bool, tile 
 		return colorClamp(u), true, nil
 	}
 	if math.Abs(u) >= 1<<52 {
-		return 0, false, fmt.Errorf("%w: image tile phase precision", ErrLimit)
+		return 0, false, fmt.Errorf("%w: image tile phase precision", ErrInvalid)
 	}
 	return imageTileFraction(u, flip), true, nil
 }
@@ -2336,12 +2315,12 @@ func imageTileCoordinate(value, origin, size float64, filtered, clip bool, tile 
 // 返回: imageBrushFilterAxis 半开像素范围, error 源坐标溢出错误
 func newImageBrushFilterAxis(origin, size, scale float64, count int, average bool) (imageBrushFilterAxis, error) {
 	if count <= 0 || uint64(count) > 1<<52 {
-		return imageBrushFilterAxis{}, fmt.Errorf("%w: image brush filter source precision", ErrLimit)
+		return imageBrushFilterAxis{}, fmt.Errorf("%w: image brush filter source precision", ErrInvalid)
 	}
 	start, length := origin*scale, size*scale
 	end := start + length
 	if !finite3(start, length, end) {
-		return imageBrushFilterAxis{}, fmt.Errorf("%w: image brush filter source range", ErrLimit)
+		return imageBrushFilterAxis{}, fmt.Errorf("%w: image brush filter source range", ErrInvalid)
 	}
 	a := imageBrushFilterAxis{start: start, end: end, length: length, average: average}
 	if average && length > 0 {
@@ -2430,7 +2409,7 @@ func visualFilterAxis(point, center, start, extent float64, filtered bool, tile 
 		return 0.5, 0.5, true, nil
 	}
 	if !finite2(point, center) {
-		return 0, 0, false, fmt.Errorf("%w: visual filter coordinates", ErrLimit)
+		return 0, 0, false, fmt.Errorf("%w: visual filter coordinates", ErrInvalid)
 	}
 	if tile == TileNone && (extent == 0 || point < start || point >= start+extent) {
 		return 0, 0, false, nil
@@ -2440,11 +2419,11 @@ func visualFilterAxis(point, center, start, extent float64, filtered bool, tile 
 	}
 	u, c := (point-start)/extent, (center-start)/extent
 	if !finite2(u, c) {
-		return 0, 0, false, fmt.Errorf("%w: visual filter phase", ErrLimit)
+		return 0, 0, false, fmt.Errorf("%w: visual filter phase", ErrInvalid)
 	}
 	if tile != TileNone {
 		if math.Abs(u) >= 1<<52 {
-			return 0, 0, false, fmt.Errorf("%w: visual filter phase precision", ErrLimit)
+			return 0, 0, false, fmt.Errorf("%w: visual filter phase precision", ErrInvalid)
 		}
 		index := math.Floor(u)
 		u, c = u-index, c-index
@@ -2526,7 +2505,7 @@ func brushTileViewport(brush *Brush) (Rect, error) {
 		minY, maxY := min(start.Y, end.Y), max(start.Y, end.Y)
 		w, h := maxX-minX, maxY-minY
 		if !finite2(w, h) {
-			return Rect{}, fmt.Errorf("%w: linear gradient viewport range", ErrLimit)
+			return Rect{}, fmt.Errorf("%w: linear gradient viewport range", ErrInvalid)
 		}
 		if w == 0 {
 			w = 1
@@ -2567,7 +2546,7 @@ func brushTileViewport(brush *Brush) (Rect, error) {
 			rx = fastHypot(m.A*brush.RadiusX, m.C*brush.RadiusY)
 			ry = fastHypot(m.B*brush.RadiusX, m.D*brush.RadiusY)
 			if !finite2(rx, ry) {
-				return Rect{}, fmt.Errorf("%w: radial gradient viewport range", ErrLimit)
+				return Rect{}, fmt.Errorf("%w: radial gradient viewport range", ErrInvalid)
 			}
 		}
 		minX := min(center.X-rx, origin.X)
@@ -2576,7 +2555,7 @@ func brushTileViewport(brush *Brush) (Rect, error) {
 		maxY := max(center.Y+ry, origin.Y)
 		w, h := maxX-minX, maxY-minY
 		if !finite2(w, h) {
-			return Rect{}, fmt.Errorf("%w: radial gradient viewport range", ErrLimit)
+			return Rect{}, fmt.Errorf("%w: radial gradient viewport range", ErrInvalid)
 		}
 		if w == 0 {
 			w = 1
@@ -2754,7 +2733,16 @@ func (g *ResolvedGradient) SampleOffset(offset float64) (ResolvedColor, error) {
 		} else if t > 1 {
 			col = cloneResolvedColor(g.Stops[len(g.Stops)-1].Color)
 		} else {
-			i := sort.Search(len(g.Stops), func(i int) bool { return g.Stops[i].Offset > t })
+			lo, hi := 0, len(g.Stops)
+			for lo < hi {
+				mid := int(uint(lo+hi) >> 1)
+				if g.Stops[mid].Offset > t {
+					hi = mid
+				} else {
+					lo = mid + 1
+				}
+			}
+			i := lo
 			if i == 0 {
 				col = cloneResolvedColor(g.Stops[0].Color)
 			} else if i == len(g.Stops) {
@@ -2876,12 +2864,12 @@ func (r *Reader) RenderBrushTileWithState(ctx context.Context, brush *Brush, bas
 		scaleMatrix = strokePathCompose(scaleMatrix, *brush.Transform)
 	}
 	if !geometryFillMatrixFinite(scaleMatrix) {
-		return nil, Rect{}, fmt.Errorf("%w: brush tile scale range", ErrLimit)
+		return nil, Rect{}, fmt.Errorf("%w: brush tile scale range", ErrInvalid)
 	}
 	axisX := fastHypot(scaleMatrix.A, scaleMatrix.B)
 	axisY := fastHypot(scaleMatrix.C, scaleMatrix.D)
 	if !finite2(axisX, axisY) {
-		return nil, Rect{}, fmt.Errorf("%w: brush tile scale range", ErrLimit)
+		return nil, Rect{}, fmt.Errorf("%w: brush tile scale range", ErrInvalid)
 	}
 	if viewport.Width == 0 || viewport.Height == 0 || brush.Opacity == 0 || axisX == 0 || axisY == 0 || geometryMatrixSingular(scaleMatrix) {
 		return image.NewNRGBA(image.Rectangle{}), viewport, nil
@@ -2892,16 +2880,20 @@ func (r *Reader) RenderBrushTileWithState(ctx context.Context, brush *Brush, bas
 	}
 	scale := dpi / 96
 	rawW, rawH := viewport.Width*scale*axisX, viewport.Height*scale*axisY
-	if !finite2(rawW, rawH) || rawW > float64(rasterMaxDimension) || rawH > float64(rasterMaxDimension) {
-		return nil, Rect{}, fmt.Errorf("%w: brush tile pixel dimensions", ErrLimit)
+	maxDim := float64(int(^uint(0)>>1) / 4)
+	if !finite2(rawW, rawH) || rawW > maxDim || rawH > maxDim {
+		return nil, Rect{}, fmt.Errorf("%w: brush tile pixel dimensions overflow", ErrInvalid)
 	}
 	pixelW := max(1, int(math.Ceil(rawW)))
 	pixelH := max(1, int(math.Ceil(rawH)))
+	if uint64(pixelW) > uint64(int(^uint(0)>>1)/4)/uint64(pixelH) {
+		return nil, Rect{}, fmt.Errorf("%w: brush tile pixel dimensions overflow", ErrInvalid)
+	}
 	sx := float64(pixelW) / viewport.Width
 	sy := float64(pixelH) / viewport.Height
 	tileTransform := Matrix{A: sx, D: sy, E: -viewport.X * sx, F: -viewport.Y * sy}
 	if !geometryFillMatrixFinite(tileTransform) || geometryMatrixSingular(tileTransform) {
-		return nil, Rect{}, fmt.Errorf("%w: brush tile mapping range", ErrLimit)
+		return nil, Rect{}, fmt.Errorf("%w: brush tile mapping range", ErrInvalid)
 	}
 	tileBrush := *brush
 	tileBrush.Part = effectivePart
@@ -2992,7 +2984,7 @@ func (s *gradientSampler) sampleValues(point Point) ([4]float64, error) {
 		if !s.singular {
 			samplePoint = s.inverse.Transform(point)
 			if !finite2(samplePoint.X, samplePoint.Y) {
-				return [4]float64{}, fmt.Errorf("%w: gradient inverse coordinate overflow", ErrLimit)
+				return [4]float64{}, fmt.Errorf("%w: gradient inverse coordinate overflow", ErrInvalid)
 			}
 		}
 		resolved := false
@@ -3014,7 +3006,7 @@ func (s *gradientSampler) sampleValues(point Point) ([4]float64, error) {
 		} else {
 			p := s.inverse.Transform(point)
 			if !finite2(p.X, p.Y) {
-				return [4]float64{}, fmt.Errorf("%w: gradient inverse coordinate overflow", ErrLimit)
+				return [4]float64{}, fmt.Errorf("%w: gradient inverse coordinate overflow", ErrInvalid)
 			}
 			t, inside, err = s.radialParameter(p)
 		}
@@ -3401,7 +3393,7 @@ func (s *gradientSampler) radialExact(p Point) (float64, bool, error) {
 // 返回: Point 源像素坐标, bool 是否位于图块内, error 坐标范围错误
 func (s *imageSampler) coordinate(point Point, clip bool) (Point, bool, error) {
 	if !finite2(point.X, point.Y) {
-		return Point{}, false, fmt.Errorf("%w: image device coordinates", ErrLimit)
+		return Point{}, false, fmt.Errorf("%w: image device coordinates", ErrInvalid)
 	}
 	p := s.inverse.Transform(point)
 	u, visible, err := imageTileCoordinate(p.X, s.viewport.X, s.viewport.Width, s.filterX, clip, s.tile, s.tile == TileFlipX || s.tile == TileFlipXY)
@@ -3414,7 +3406,7 @@ func (s *imageSampler) coordinate(point Point, clip bool) (Point, bool, error) {
 	}
 	p = Point{(s.viewbox.X + u*s.viewbox.Width) * (s.image.dpi.X / 96), (s.viewbox.Y + v*s.viewbox.Height) * (s.image.dpi.Y / 96)}
 	if !finite2(p.X, p.Y) {
-		return Point{}, false, fmt.Errorf("%w: image source coordinates", ErrLimit)
+		return Point{}, false, fmt.Errorf("%w: image source coordinates", ErrInvalid)
 	}
 	return p, true, nil
 }
@@ -3463,7 +3455,7 @@ func (s *imageSampler) sampleAtPooled(point, center Point) (renderColor, error) 
 // 返回: renderColor 预乘颜色, error 采样或数值错误
 func (s *imageSampler) sampleAtWith(point, center Point, lastPoint *Point, lastColor *renderColor, lastValid *bool, jxr *jxrRowCache, concurrent bool) (renderColor, error) {
 	if !finite4(point.X, point.Y, center.X, center.Y) {
-		return renderColor{}, fmt.Errorf("%w: image device coordinates", ErrLimit)
+		return renderColor{}, fmt.Errorf("%w: image device coordinates", ErrInvalid)
 	}
 	filtered := s.filterX || s.filterY
 	if filtered {
@@ -3513,7 +3505,7 @@ func (s *imageSampler) axisVisMask(outCoord, samples int, scale, a, e, origin, s
 	u0 := (a*sub0 + e - origin) / size
 	u1 := (a*sub1 + e - origin) / size
 	if !finite2(u0, u1) {
-		return 0, fmt.Errorf("%w: image tile coordinates", ErrLimit)
+		return 0, fmt.Errorf("%w: image tile coordinates", ErrInvalid)
 	}
 	if s.tile == TileNone {
 		if u0 < 0 && u1 < 0 || u0 >= 1 && u1 >= 1 {
@@ -3523,7 +3515,7 @@ func (s *imageSampler) axisVisMask(outCoord, samples int, scale, a, e, origin, s
 			src0 := (vbOrigin + u0*vbSize) * dpiScale
 			src1 := (vbOrigin + u1*vbSize) * dpiScale
 			if !finite2(src0, src1) {
-				return 0, fmt.Errorf("%w: image source coordinates", ErrLimit)
+				return 0, fmt.Errorf("%w: image source coordinates", ErrInvalid)
 			}
 			if src0 >= 0 && src0 < maxPix && src1 >= 0 && src1 < maxPix {
 				return fullMask, nil
@@ -3537,14 +3529,14 @@ func (s *imageSampler) axisVisMask(outCoord, samples int, scale, a, e, origin, s
 			p := (float64(outCoord*samples+k) + 0.5) / scale
 			u := (a*p + e - origin) / size
 			if !finite1(u) {
-				return 0, fmt.Errorf("%w: image tile coordinates", ErrLimit)
+				return 0, fmt.Errorf("%w: image tile coordinates", ErrInvalid)
 			}
 			if u < 0 || u >= 1 {
 				continue
 			}
 			src := (vbOrigin + u*vbSize) * dpiScale
 			if !finite1(src) {
-				return 0, fmt.Errorf("%w: image source coordinates", ErrLimit)
+				return 0, fmt.Errorf("%w: image source coordinates", ErrInvalid)
 			}
 			if src >= 0 && src < maxPix {
 				mask |= 1 << uint(k)
@@ -3553,7 +3545,7 @@ func (s *imageSampler) axisVisMask(outCoord, samples int, scale, a, e, origin, s
 		return mask, nil
 	}
 	if math.Abs(u0) >= 1<<52 || math.Abs(u1) >= 1<<52 {
-		return 0, fmt.Errorf("%w: image tile phase precision", ErrLimit)
+		return 0, fmt.Errorf("%w: image tile phase precision", ErrInvalid)
 	}
 	if vbOrigin >= 0 && vbSize >= 0 {
 		lo := vbOrigin * dpiScale
@@ -3567,15 +3559,15 @@ func (s *imageSampler) axisVisMask(outCoord, samples int, scale, a, e, origin, s
 		p := (float64(outCoord*samples+k) + 0.5) / scale
 		u := (a*p + e - origin) / size
 		if !finite1(u) {
-			return 0, fmt.Errorf("%w: image tile coordinates", ErrLimit)
+			return 0, fmt.Errorf("%w: image tile coordinates", ErrInvalid)
 		}
 		if math.Abs(u) >= 1<<52 {
-			return 0, fmt.Errorf("%w: image tile phase precision", ErrLimit)
+			return 0, fmt.Errorf("%w: image tile phase precision", ErrInvalid)
 		}
 		frac := imageTileFraction(u, flip)
 		src := (vbOrigin + frac*vbSize) * dpiScale
 		if !finite1(src) {
-			return 0, fmt.Errorf("%w: image source coordinates", ErrLimit)
+			return 0, fmt.Errorf("%w: image source coordinates", ErrInvalid)
 		}
 		if src >= 0 && src < maxPix {
 			mask |= 1 << uint(k)
@@ -3594,7 +3586,7 @@ func (s *imageSampler) axisVisMaskFiltered(outCoord, samples int, scale, a, e, o
 	fullMask := uint8((1 << uint(samples)) - 1)
 	if s.tile != TileNone {
 		if !finite1(vbOrigin * dpiScale) {
-			return 0, fmt.Errorf("%w: image source coordinates", ErrLimit)
+			return 0, fmt.Errorf("%w: image source coordinates", ErrInvalid)
 		}
 		return fullMask, nil
 	}
@@ -3609,7 +3601,7 @@ func (s *imageSampler) axisVisMaskFiltered(outCoord, samples int, scale, a, e, o
 	if finite2(v0, v1) {
 		if v0 >= origin && v0 < hi && v1 >= origin && v1 < hi {
 			if !finite1(vbOrigin * dpiScale) {
-				return 0, fmt.Errorf("%w: image source coordinates", ErrLimit)
+				return 0, fmt.Errorf("%w: image source coordinates", ErrInvalid)
 			}
 			return fullMask, nil
 		}
@@ -3626,7 +3618,7 @@ func (s *imageSampler) axisVisMaskFiltered(outCoord, samples int, scale, a, e, o
 		}
 	}
 	if mask != 0 && !finite1(vbOrigin*dpiScale) {
-		return 0, fmt.Errorf("%w: image source coordinates", ErrLimit)
+		return 0, fmt.Errorf("%w: image source coordinates", ErrInvalid)
 	}
 	return mask, nil
 }
@@ -3890,10 +3882,10 @@ func (s *imageSampler) sampleCenterRowAxisAligned(outY, outX0, outX1, samples in
 	uLo := (s.inverse.A*pxLo + s.inverse.E - s.viewport.X) / s.viewport.Width
 	uHi := (s.inverse.A*pxHi + s.inverse.E - s.viewport.X) / s.viewport.Width
 	if !finite2(uLo, uHi) {
-		return 0, false, fmt.Errorf("%w: image tile coordinates", ErrLimit)
+		return 0, false, fmt.Errorf("%w: image tile coordinates", ErrInvalid)
 	}
 	if s.tile != TileNone && (math.Abs(uLo) >= 1<<52 || math.Abs(uHi) >= 1<<52) {
-		return 0, false, fmt.Errorf("%w: image tile phase precision", ErrLimit)
+		return 0, false, fmt.Errorf("%w: image tile phase precision", ErrInvalid)
 	}
 	yMask, err := s.axisVisMask(outY, samples, scale, s.inverse.D, s.inverse.F, s.viewport.Y, s.viewport.Height, s.viewbox.Y, s.viewbox.Height, s.dpiScaleY, s.dyF, s.flipY)
 	if err != nil || yMask == 0 {
@@ -3906,7 +3898,7 @@ func (s *imageSampler) sampleCenterRowAxisAligned(outY, outX0, outX1, samples in
 	}
 	srcCY := (s.viewbox.Y + vCenter*s.viewbox.Height) * s.dpiScaleY
 	if !finite1(srcCY) {
-		return 0, false, fmt.Errorf("%w: image source coordinates", ErrLimit)
+		return 0, false, fmt.Errorf("%w: image source coordinates", ErrInvalid)
 	}
 	var row0, row1 []byte
 	var ty, wy0, wy1 float64
@@ -3956,7 +3948,7 @@ func (s *imageSampler) sampleCenterRowAxisAligned(outY, outX0, outX1, samples in
 			}
 			srcCX := (s.viewbox.X + uCenter*s.viewbox.Width) * s.dpiScaleX
 			if !finite1(srcCX) {
-				return 0, false, fmt.Errorf("%w: image source coordinates", ErrLimit)
+				return 0, false, fmt.Errorf("%w: image source coordinates", ErrInvalid)
 			}
 			srcCXs[col] = srcCX
 			validMask |= uint32(1) << uint(col)
@@ -4000,7 +3992,7 @@ func (s *imageSampler) sampleCenterRowAxisAligned(outY, outX0, outX1, samples in
 		}
 		srcCX := (s.viewbox.X + uCenter*s.viewbox.Width) * s.dpiScaleX
 		if !finite1(srcCX) {
-			return 0, false, fmt.Errorf("%w: image source coordinates", ErrLimit)
+			return 0, false, fmt.Errorf("%w: image source coordinates", ErrInvalid)
 		}
 		var c renderColor
 		if useDirect {
@@ -4044,7 +4036,7 @@ func (s *imageSampler) sampleOutputPixelRotated(outX, outY, samples int, scale f
 			u := (tp.X - s.viewport.X) / s.viewport.Width
 			v := (tp.Y - s.viewport.Y) / s.viewport.Height
 			if !finite2(u, v) {
-				return renderColor{}, 0, false, false, fmt.Errorf("%w: image tile coordinates", ErrLimit)
+				return renderColor{}, 0, false, false, fmt.Errorf("%w: image tile coordinates", ErrInvalid)
 			}
 			if u >= 0 {
 				allULo = false
@@ -4066,7 +4058,7 @@ func (s *imageSampler) sampleOutputPixelRotated(outX, outY, samples int, scale f
 			srcX := (s.viewbox.X + u*s.viewbox.Width) * s.dpiScaleX
 			srcY := (s.viewbox.Y + v*s.viewbox.Height) * s.dpiScaleY
 			if !finite2(srcX, srcY) {
-				return renderColor{}, 0, false, false, fmt.Errorf("%w: image source coordinates", ErrLimit)
+				return renderColor{}, 0, false, false, fmt.Errorf("%w: image source coordinates", ErrInvalid)
 			}
 			if srcX >= 0 {
 				allXLo = false
@@ -4464,49 +4456,60 @@ func (s *imageSampler) pixelColorWithCache(x, y int, jxrCache *jxrRowCache) (ren
 						return s.grayLUT[src.Pix[(y-src.Rect.Min.Y)*src.Stride+(x-src.Rect.Min.X)]], nil
 					}
 				}
-			} else if s.image.transform != nil && s.cicp == nil && s.image.transform.isMatrixTRC() && imageProfileCompatible(s.image, s.image.transform) && !imageUseExtendedTRC(s.image, s.jxrMode) {
-				switch src := s.image.pixels.(type) {
-				case *image.NRGBA:
-					if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
-						return renderColor{}, nil
-					}
-					i := (y-src.Rect.Min.Y)*src.Stride + (x-src.Rect.Min.X)*4
-					a := src.Pix[i+3]
-					if a == 0 {
-						return renderColor{}, nil
-					}
-					if rgb, ok, err := s.image.transform.linearRGB8(src.Pix[i], src.Pix[i+1], src.Pix[i+2]); err != nil {
-						return renderColor{}, err
-					} else if ok {
-						return imageRGBToRenderColor(rgb[0], rgb[1], rgb[2], imageByteToUnit[a], ColorScRGB, s.space, s.toneMapPeak)
-					}
-				case *image.RGBA:
-					if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
-						return renderColor{}, nil
-					}
-					i := (y-src.Rect.Min.Y)*src.Stride + (x-src.Rect.Min.X)*4
-					a := src.Pix[i+3]
-					if a == 0 {
-						return renderColor{}, nil
-					}
-					if a == 255 {
+			} else if s.image.transform != nil && s.cicp == nil && imageProfileCompatible(s.image, s.image.transform) && !imageUseExtendedTRC(s.image, s.jxrMode) {
+				if s.image.transform.isFastRGB8() {
+					switch src := s.image.pixels.(type) {
+					case *image.NRGBA:
+						if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+							return renderColor{}, nil
+						}
+						i := (y-src.Rect.Min.Y)*src.Stride + (x-src.Rect.Min.X)*4
+						a := src.Pix[i+3]
+						if a == 0 {
+							return renderColor{}, nil
+						}
 						if rgb, ok, err := s.image.transform.linearRGB8(src.Pix[i], src.Pix[i+1], src.Pix[i+2]); err != nil {
+							return renderColor{}, err
+						} else if ok {
+							return imageRGBToRenderColor(rgb[0], rgb[1], rgb[2], imageByteToUnit[a], ColorScRGB, s.space, s.toneMapPeak)
+						}
+					case *image.RGBA:
+						if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+							return renderColor{}, nil
+						}
+						i := (y-src.Rect.Min.Y)*src.Stride + (x-src.Rect.Min.X)*4
+						a := src.Pix[i+3]
+						if a == 0 {
+							return renderColor{}, nil
+						}
+						if a == 255 {
+							if rgb, ok, err := s.image.transform.linearRGB8(src.Pix[i], src.Pix[i+1], src.Pix[i+2]); err != nil {
+								return renderColor{}, err
+							} else if ok {
+								return imageRGBToRenderColor(rgb[0], rgb[1], rgb[2], 1, ColorScRGB, s.space, s.toneMapPeak)
+							}
+						}
+					case *image.YCbCr:
+						if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+							return renderColor{a: 1}, nil
+						}
+						yi := src.YOffset(x, y)
+						ci := src.COffset(x, y)
+						rr, gg, bb := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
+						if rgb, ok, err := s.image.transform.linearRGB8(rr, gg, bb); err != nil {
 							return renderColor{}, err
 						} else if ok {
 							return imageRGBToRenderColor(rgb[0], rgb[1], rgb[2], 1, ColorScRGB, s.space, s.toneMapPeak)
 						}
 					}
-				case *image.YCbCr:
-					if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
-						return renderColor{a: 1}, nil
-					}
-					yi := src.YOffset(x, y)
-					ci := src.COffset(x, y)
-					rr, gg, bb := color.YCbCrToRGB(src.Y[yi], src.Cb[ci], src.Cr[ci])
-					if rgb, ok, err := s.image.transform.linearRGB8(rr, gg, bb); err != nil {
-						return renderColor{}, err
-					} else if ok {
-						return imageRGBToRenderColor(rgb[0], rgb[1], rgb[2], 1, ColorScRGB, s.space, s.toneMapPeak)
+				} else if s.image.transform.isFastCMYK8() {
+					if src, ok := s.image.pixels.(*image.CMYK); ok && x >= src.Rect.Min.X && x < src.Rect.Max.X && y >= src.Rect.Min.Y && y < src.Rect.Max.Y {
+						i := (y-src.Rect.Min.Y)*src.Stride + (x-src.Rect.Min.X)*4
+						if rgb, ok, err := s.image.transform.linearCMYK8(src.Pix[i], src.Pix[i+1], src.Pix[i+2], src.Pix[i+3]); err != nil {
+							return renderColor{}, err
+						} else if ok {
+							return imageRGBToRenderColor(rgb[0], rgb[1], rgb[2], 1, ColorScRGB, s.space, s.toneMapPeak)
+						}
 					}
 				}
 			}
@@ -4570,50 +4573,18 @@ func (s *imageSampler) context() context.Context {
 	return context.Background()
 }
 
-// effectiveFilterMaxWork 返回图像画刷均值滤波生效的工作量上限，零值回退至默认保底上限
-// 返回: uint64 滤波最大工作量
-func (s *imageSampler) effectiveFilterMaxWork() uint64 {
-	if s.filterMaxWork > 0 {
-		return s.filterMaxWork
-	}
-	return imageBrushFilterMaxWork
-}
-
-// effectiveFilterMaxCache 返回图像画刷均值滤波生效的单轴缓存槽位上限，零值回退至默认保底上限
-// 返回: int 滤波最大缓存槽位数
-func (s *imageSampler) effectiveFilterMaxCache() int {
-	if s.filterMaxCache > 0 {
-		return s.filterMaxCache
-	}
-	return imageBrushFilterMaxCache
-}
-
-// imageFilterCharge 在分配及积分前扣除共享工作量，并按生效上限限制采样器累计滤波工作量
-// 入参: amount 本次工作量，零值仅检查取消状态
-// 返回: error 共享预算、取消或滤波工作上限错误
+// imageFilterCharge 检查取消状态并向可选工作量钩子汇报本次工作量
+// 入参: amount 本次工作量计数
+// 返回: error 取消错误
 func (s *imageSampler) imageFilterCharge(amount uint64) error {
-	maxWork := s.effectiveFilterMaxWork()
-	if amount > 0 {
-		for {
-			cur := s.filterWork.Load()
-			if cur > maxWork || amount > maxWork-cur {
-				return fmt.Errorf("%w: image brush filter work", ErrLimit)
-			}
-			if s.filterWork.CompareAndSwap(cur, cur+amount) {
-				break
-			}
-		}
-	}
 	if s.charge != nil {
-		if err := s.charge(amount); err != nil {
-			return err
-		}
+		return s.charge(amount)
 	}
-	return nil
+	return checkContext(s.ctx)
 }
 
 // prepareImageFilter 延迟构建小图块面积加权均值缓存，零尺寸视口轴保留点或线采样
-// 返回: error 颜色、数值、资源或取消错误
+// 返回: error 颜色、数值或取消错误
 func (s *imageSampler) prepareImageFilter() error {
 	if s.filterReady.Load() {
 		return s.filterErr
@@ -4634,8 +4605,8 @@ func (s *imageSampler) prepareImageFilter() error {
 	return nil
 }
 
-// buildImageFilter 在完整预算通过后积分源像素，单轴仅缓存未平均方向的行或列
-// 返回: *imageBrushFilter 完整私有缓存, error 转换、预算或取消错误
+// buildImageFilter 积分源像素构建均值缓存，单轴仅缓存未平均方向的行或列
+// 返回: *imageBrushFilter 完整私有缓存, error 转换或取消错误
 func (s *imageSampler) buildImageFilter() (*imageBrushFilter, error) {
 	bounds := s.image.bounds()
 	x, err := newImageBrushFilterAxis(s.viewbox.X, s.viewbox.Width, s.image.dpi.X/96, bounds.Dx(), s.filterX)
@@ -4656,30 +4627,11 @@ func (s *imageSampler) buildImageFilter() (*imageBrushFilter, error) {
 	if nx == 0 || ny == 0 {
 		first, count = 0, 1
 	}
-	maxWork := s.effectiveFilterMaxWork()
-	maxCache := s.effectiveFilterMaxCache()
-	if count > maxCache || ny != 0 && nx > maxWork/ny {
-		return nil, fmt.Errorf("%w: image brush filter cache", ErrLimit)
-	}
-	if err := s.imageFilterCharge(nx*ny + uint64(count)*4); err != nil {
+	if err := s.imageFilterCharge(0); err != nil {
 		return nil, err
-	}
-	committed := false
-	if s.reserve != nil {
-		if err := s.reserve(count); err != nil {
-			return nil, err
-		}
-		s.reserved += count
-		defer func() {
-			if !committed && s.release != nil {
-				s.reserved -= count
-				s.release(count)
-			}
-		}()
 	}
 	values := make([]renderColor, count)
 	if nx == 0 || ny == 0 {
-		committed = true
 		return &imageBrushFilter{values: values}, nil
 	}
 	var rows jxrRowCache
@@ -4717,21 +4669,15 @@ func (s *imageSampler) buildImageFilter() (*imageBrushFilter, error) {
 	if err := s.imageFilterCharge(0); err != nil {
 		return nil, err
 	}
-	committed = true
 	return &imageBrushFilter{values: values, first: first}, nil
 }
 
-// releaseFilter 释放图像画刷过滤与行缓存并归还存活像素预算
+// releaseFilter 释放图像画刷过滤与行缓存
 func (s *imageSampler) releaseFilter() {
 	s.filter = nil
 	s.filterReady.Store(false)
 	s.jxr.source = nil
 	s.jxr.valid = [2]bool{}
-	if s.reserved != 0 && s.release != nil {
-		count := s.reserved
-		s.reserved = 0
-		s.release(count)
-	}
 }
 
 // filteredColor 读取缓存均值，未平均轴保持原设备像素中心的线性插值
@@ -4801,7 +4747,7 @@ func (r *sceneRenderer) visualBrush(brush *Brush, transform Matrix, aliased bool
 		transform = strokePathCompose(transform, *brush.Transform)
 	}
 	if !geometryFillMatrixFinite(transform) {
-		return nil, fmt.Errorf("%w: visual brush transform range", ErrLimit)
+		return nil, fmt.Errorf("%w: visual brush transform range", ErrInvalid)
 	}
 	if geometryMatrixSingular(transform) {
 		if brush.TileMode == TileNone {
@@ -4822,24 +4768,24 @@ func (r *sceneRenderer) visualBrush(brush *Brush, transform Matrix, aliased bool
 	if err != nil {
 		return nil, err
 	}
-	limit := float64((1 << 30) / r.options.samples)
+	limit := min(float64(int(^uint(0)>>1)), float64(1<<53)) / float64(max(1, r.options.samples))
 	for _, corner := range []Point{{brush.Viewport.X, brush.Viewport.Y}, {brush.Viewport.X + brush.Viewport.Width, brush.Viewport.Y}, {brush.Viewport.X, brush.Viewport.Y + brush.Viewport.Height}, {brush.Viewport.X + brush.Viewport.Width, brush.Viewport.Y + brush.Viewport.Height}} {
 		point := transform.Transform(corner)
 		if !finite2(point.X, point.Y) || math.Abs(point.X) > limit || math.Abs(point.Y) > limit {
-			return nil, fmt.Errorf("%w: visual base tile coordinates", ErrLimit)
+			return nil, fmt.Errorf("%w: visual base tile coordinates", ErrInvalid)
 		}
 	}
 	sx, sy := brush.Viewport.Width/brush.Viewbox.Width, brush.Viewport.Height/brush.Viewbox.Height
 	if sx == 0 || sy == 0 {
-		return nil, fmt.Errorf("%w: visual tile scale underflow", ErrLimit)
+		return nil, fmt.Errorf("%w: visual tile scale underflow", ErrInvalid)
 	}
 	mapping := Matrix{A: sx, D: sy, E: brush.Viewport.X - brush.Viewbox.X*sx, F: brush.Viewport.Y - brush.Viewbox.Y*sy}
 	effective := strokePathCompose(transform, mapping)
 	if !geometryFillMatrixFinite(effective) {
-		return nil, fmt.Errorf("%w: visual tile mapping range", ErrLimit)
+		return nil, fmt.Errorf("%w: visual tile mapping range", ErrInvalid)
 	}
 	if geometryMatrixSingular(effective) {
-		return nil, fmt.Errorf("%w: visual tile mapping precision", ErrLimit)
+		return nil, fmt.Errorf("%w: visual tile mapping precision", ErrInvalid)
 	}
 	nodes, err := r.prepare([]Element{brush.Visual}, effective, aliased, depth+1)
 	if err != nil {
@@ -4910,12 +4856,6 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 		}
 	}
 	total := tileW * tileH
-	if uint64(total)*16+4096 >= r.work || total*2 > r.options.pixels-r.live {
-		return nil, false, nil
-	}
-	if err := r.reservePixels(total); err != nil {
-		return nil, false, nil
-	}
 	cells := make([]renderColor, total)
 	rowEmpty := make([]bool, tileH)
 	exactSubOriginX := int(math.Round(originSubX))
@@ -4928,7 +4868,6 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 		drawErr := r.draw(s.node, tileSurface, tileOutBounds, tileSubBounds, nil, 0, 0, worker)
 		releaseSceneWorker(worker)
 		if drawErr != nil {
-			r.releaseLive(total)
 			if errors.Is(drawErr, context.Canceled) || errors.Is(drawErr, context.DeadlineExceeded) {
 				return nil, false, drawErr
 			}
@@ -4957,7 +4896,6 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 					}
 					mod, err := renderColorModulate(col, s.opacity, 1)
 					if err != nil {
-						r.releaseLive(total)
 						return nil, false, err
 					}
 					row[tx] = mod
@@ -4977,7 +4915,6 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 			tileH:    tileH,
 			cells:    cells,
 			rowEmpty: rowEmpty,
-			reserved: total,
 		}
 		r.registerCleanup(ts.release)
 		return ts, true, nil
@@ -4995,7 +4932,6 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 			c := scenePixelCenter(p)
 			col, err := r.sampleNode(s.node, p, c, nil)
 			if err != nil {
-				r.releaseLive(total)
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return nil, false, err
 				}
@@ -5003,7 +4939,6 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 			}
 			col, err = renderColorModulate(col, s.opacity, 1)
 			if err != nil {
-				r.releaseLive(total)
 				return nil, false, err
 			}
 			if col.a != 0 {
@@ -5022,18 +4957,24 @@ func (r *sceneRenderer) tryPreRasterVisualTile(s *visualSampler) (*visualTileSam
 		tileH:    tileH,
 		cells:    cells,
 		rowEmpty: rowEmpty,
-		reserved: total,
 	}
 	r.registerCleanup(ts.release)
 	return ts, true, nil
 }
 
-// chargeSample 在并发模式下从工作缓存以64K批次预支渲染预算，非并发模式直接精确扣减
-// 入参: cache 可选工作Goroutine独占缓存, count 待扣减工作量
-// 返回: error 取消或预算不足错误
-func (r *sceneRenderer) chargeSample(cache *imageSampleCache, count uint64) error {
-	if cache == nil || !r.concurrent || !r.workAtomicMode {
-		return r.charge(count)
+// chargeSample 在并发或单线程采样热路径轻量检查取消状态
+// 入参: cache 可选工作Goroutine独占缓存
+// 返回: error 取消错误
+func (r *sceneRenderer) chargeSample(cache *imageSampleCache) error {
+	if cache == nil || !r.concurrent {
+		return r.checkCancel()
+	}
+	cache.ctxTick++
+	if cache.ctxTick&63 != 0 {
+		return nil
+	}
+	if r.cancelled.Load() {
+		return context.Canceled
 	}
 	if contextHasCancel(r.options.context) {
 		if err := r.options.context.Err(); err != nil {
@@ -5041,34 +4982,7 @@ func (r *sceneRenderer) chargeSample(cache *imageSampleCache, count uint64) erro
 			return err
 		}
 	}
-	cache.ctxTick++
-	if cache.ctxTick&63 == 0 && r.cancelled.Load() {
-		return context.Canceled
-	}
-	if cache.workLocal >= count {
-		cache.workLocal -= count
-		return nil
-	}
-	if r.cancelled.Load() {
-		return context.Canceled
-	}
-	need := count - cache.workLocal
-	for {
-		cur := r.workAtomic.Load()
-		if need > cur {
-			return fmt.Errorf("%w: scene work budget", ErrLimit)
-		}
-		take := min(cur, max(need, uint64(65536)))
-		if capShare := cur / (r.workerCount * 2); capShare > need && capShare < take {
-			take = capShare
-		} else if capShare <= need {
-			take = need
-		}
-		if r.workAtomic.CompareAndSwap(cur, cur-take) {
-			cache.workLocal = take - need
-			return nil
-		}
-	}
+	return nil
 }
 
 // sampleNode 在单个位置完成视觉节点的内部合成，再应用节点裁剪、掩模及透明度，消除逐像素defer开销
@@ -5084,9 +4998,9 @@ func (r *sceneRenderer) sampleNode(node *sceneNode, point, center Point, cache *
 
 // sampleNodeCore 无defer执行单个视觉节点的裁剪、填充与子树隔离合成
 // 入参: node 已准备节点, point 基准图块位置, center 映射后的设备像素中心, cache 可选工作Goroutine图像缓存
-// 返回: renderColor 节点隔离颜色, error 原始绘制或预算错误
+// 返回: renderColor 节点隔离颜色, error 原始绘制或取消错误
 func (r *sceneRenderer) sampleNodeCore(node *sceneNode, point, center Point, cache *imageSampleCache) (renderColor, error) {
-	if err := r.chargeSample(cache, 1); err != nil {
+	if err := r.chargeSample(cache); err != nil {
 		return renderColor{}, err
 	}
 	if node.opacity == 0 {
@@ -5179,11 +5093,11 @@ func (r *sceneRenderer) sampleNodeCore(node *sceneNode, point, center Point, cac
 	return renderColorModulate(result, node.opacity, alpha)
 }
 
-// regionContainsIndexed 使用可选Y轴排序区间索引与无锁原子精确预算执行快速射线包含判定
+// regionContainsIndexed 使用可选Y轴排序区间索引与内联二分执行快速射线包含判定
 // 入参: region 独立填充区域, idx 可选Y轴区间索引, point 当前位置, center 设备像素中心, aliased 是否采用像素中心, cache 可选工作缓存
-// 返回: bool 是否命中区域, error 精确计算或资源错误
+// 返回: bool 是否命中区域, error 坐标或取消错误
 func (r *sceneRenderer) regionContainsIndexed(region rasterRegion, idx *rasterRegionYIndex, point, center Point, aliased bool, cache *imageSampleCache) (bool, error) {
-	if err := r.chargeSample(cache, 1+uint64(len(region.edges))); err != nil {
+	if err := r.chargeSample(cache); err != nil {
 		return false, err
 	}
 	if aliased {
@@ -5193,15 +5107,24 @@ func (r *sceneRenderer) regionContainsIndexed(region rasterRegion, idx *rasterRe
 		point = Point{point.X * scale, point.Y * scale}
 	}
 	if !finite2(point.X, point.Y) {
-		return false, fmt.Errorf("%w: visual sample coordinates", ErrLimit)
+		return false, fmt.Errorf("%w: visual sample coordinates", ErrInvalid)
 	}
-	useAtomic := r.concurrent && r.exactAtomicMode
+	point.X -= region.offset.X
+	point.Y -= region.offset.Y
 	if idx != nil {
 		if point.Y < idx.minY || point.Y >= idx.maxY || point.X < idx.minX {
 			return false, nil
 		}
 		edges := idx.edges
-		hi := sort.Search(len(edges), func(i int) bool { return edges[i].a.Y > point.Y })
+		lo, hi := 0, len(edges)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if edges[mid].a.Y > point.Y {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
 		winding := 0
 		for i := hi - 1; i >= 0; i-- {
 			if idx.prefixMaxY[i] <= point.Y {
@@ -5212,16 +5135,10 @@ func (r *sceneRenderer) regionContainsIndexed(region rasterRegion, idx *rasterRe
 				continue
 			}
 			var right bool
-			var err error
 			if point.X >= e.maxX {
 				right = true
-			} else if useAtomic {
-				right, err = rasterAtOrRightAtomic(e.a, e.b, point, &r.exactAtomic)
 			} else {
-				right, err = rasterAtOrRight(e.a, e.b, point, &r.exact)
-			}
-			if err != nil {
-				return false, err
+				right = rasterAtOrRight(e.a, e.b, point)
 			}
 			if !right {
 				continue
@@ -5246,17 +5163,7 @@ func (r *sceneRenderer) regionContainsIndexed(region rasterRegion, idx *rasterRe
 		if point.Y < a.Y || point.Y >= b.Y {
 			continue
 		}
-		var right bool
-		var err error
-		if useAtomic {
-			right, err = rasterAtOrRightAtomic(a, b, point, &r.exactAtomic)
-		} else {
-			right, err = rasterAtOrRight(a, b, point, &r.exact)
-		}
-		if err != nil {
-			return false, err
-		}
-		if !right {
+		if !rasterAtOrRight(a, b, point) {
 			continue
 		}
 		if region.rule == GeometryEvenOdd {
@@ -5296,7 +5203,7 @@ func (r *sceneRenderer) filteredVisualBrush(brush *Brush, transform Matrix, alia
 	sx, sy := w/width, h/height
 	reference := Matrix{A: sx, D: sy, E: -brush.Viewbox.X * sx, F: -brush.Viewbox.Y * sy}
 	if !geometryFillMatrixFinite(reference) || geometryMatrixSingular(reference) {
-		return nil, fmt.Errorf("%w: visual filter reference transform", ErrLimit)
+		return nil, fmt.Errorf("%w: visual filter reference transform", ErrInvalid)
 	}
 	back := Matrix{A: brush.Viewport.Width / w, D: brush.Viewport.Height / h, E: brush.Viewport.X, F: brush.Viewport.Y}
 	if brush.Viewbox.Width == 0 {
@@ -5331,15 +5238,10 @@ func (r *sceneRenderer) filteredVisualBrush(brush *Brush, transform Matrix, alia
 	return s.sample, nil
 }
 
-// release 释放预光栅化单瓦片只读缓冲并归还存活像素预算
+// release 释放预光栅化单瓦片只读缓冲
 func (s *visualTileSampler) release() {
 	s.cells = nil
 	s.rowEmpty = nil
-	if s.reserved != 0 {
-		count := s.reserved
-		s.reserved = 0
-		s.renderer.releaseLive(count)
-	}
 }
 
 // sample 执行无锁预光栅化单瓦片采样
@@ -5363,16 +5265,16 @@ func (s *visualTileSampler) sampleCached(point, center Point, cache *imageSample
 		}
 	}
 	if !finite4(point.X, point.Y, center.X, center.Y) {
-		return renderColor{}, fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+		return renderColor{}, fmt.Errorf("%w: visual tile coordinates", ErrInvalid)
 	}
 	p := s.inverse.Transform(point)
 	u := (p.X - s.viewport.X) / s.viewport.Width
 	v := (p.Y - s.viewport.Y) / s.viewport.Height
 	if !finite2(u, v) {
-		return renderColor{}, fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+		return renderColor{}, fmt.Errorf("%w: visual tile coordinates", ErrInvalid)
 	}
 	if math.Abs(u) >= 1<<52 || math.Abs(v) >= 1<<52 {
-		return renderColor{}, fmt.Errorf("%w: visual tile phase precision", ErrLimit)
+		return renderColor{}, fmt.Errorf("%w: visual tile phase precision", ErrInvalid)
 	}
 	col, row := math.Floor(u), math.Floor(v)
 	u -= col
@@ -5436,7 +5338,7 @@ func (s *visualSampler) coordinate(point, center Point) (Point, Point, bool, err
 		x, y = (c.X-s.viewport.X)/s.viewport.Width, (c.Y-s.viewport.Y)/s.viewport.Height
 	}
 	if !finite4(u, v, x, y) {
-		return Point{}, Point{}, false, fmt.Errorf("%w: visual tile coordinates", ErrLimit)
+		return Point{}, Point{}, false, fmt.Errorf("%w: visual tile coordinates", ErrInvalid)
 	}
 	if s.tile == TileNone {
 		if u < 0 || u >= 1 || v < 0 || v >= 1 {
@@ -5444,7 +5346,7 @@ func (s *visualSampler) coordinate(point, center Point) (Point, Point, bool, err
 		}
 	} else {
 		if math.Abs(u) >= 1<<52 || math.Abs(v) >= 1<<52 {
-			return Point{}, Point{}, false, fmt.Errorf("%w: visual tile phase precision", ErrLimit)
+			return Point{}, Point{}, false, fmt.Errorf("%w: visual tile phase precision", ErrInvalid)
 		}
 		column, row := math.Floor(u), math.Floor(v)
 		u, v, x, y = u-column, v-row, x-column, y-row
@@ -5462,27 +5364,27 @@ func (s *visualSampler) coordinate(point, center Point) (Point, Point, bool, err
 		c = s.transform.Transform(Point{s.viewport.X + x*s.viewport.Width, s.viewport.Y + y*s.viewport.Height})
 	}
 	if !finite4(p.X, p.Y, c.X, c.Y) {
-		return Point{}, Point{}, false, fmt.Errorf("%w: visual tile mapped coordinates", ErrLimit)
+		return Point{}, Point{}, false, fmt.Errorf("%w: visual tile mapped coordinates", ErrInvalid)
 	}
 	return p, c, true, nil
 }
 
 // sample 对缩小方向作有界分层积分，在预乘合成后施加一次画刷透明度
 // 入参: point 当前覆盖位置, center 设备像素中心
-// 返回: renderColor 平均预乘颜色, error 绘制、预算或取消错误
+// 返回: renderColor 平均预乘颜色, error 绘制或取消错误
 func (s *visualBrushFilter) sample(point, center Point) (renderColor, error) {
 	return s.sampleCached(point, center, nil)
 }
 
 // sampleCached 使用调用方图像采样缓存对缩小方向作有界分层积分
 // 入参: point 当前覆盖位置, center 设备像素中心, cache 可选工作Goroutine图像缓存
-// 返回: renderColor 平均预乘颜色, error 绘制、预算或取消错误
+// 返回: renderColor 平均预乘颜色, error 绘制或取消错误
 func (s *visualBrushFilter) sampleCached(point, center Point, cache *imageSampleCache) (renderColor, error) {
-	if err := s.renderer.chargeSample(cache, 0); err != nil {
+	if err := s.renderer.chargeSample(cache); err != nil {
 		return renderColor{}, err
 	}
 	if !finite4(point.X, point.Y, center.X, center.Y) {
-		return renderColor{}, fmt.Errorf("%w: visual filter device coordinates", ErrLimit)
+		return renderColor{}, fmt.Errorf("%w: visual filter device coordinates", ErrInvalid)
 	}
 	if s.filterX && s.filterY && s.tile != TileNone && s.constReady.Load() {
 		return s.constColor, nil
@@ -5504,7 +5406,7 @@ func (s *visualBrushFilter) sampleCached(point, center Point, cache *imageSample
 		p.Y, c.Y = 0, 0
 	}
 	if !finite4(p.X, p.Y, c.X, c.Y) {
-		return renderColor{}, fmt.Errorf("%w: visual filter mapped coordinates", ErrLimit)
+		return renderColor{}, fmt.Errorf("%w: visual filter mapped coordinates", ErrInvalid)
 	}
 	isConstant := s.filterX && s.filterY
 	if isConstant {
@@ -5529,7 +5431,7 @@ func (s *visualBrushFilter) sampleCached(point, center Point, cache *imageSample
 	if !s.filterX {
 		position, midpoint = p.X, c.X
 	}
-	if err := s.renderer.chargeSample(cache, 1); err != nil {
+	if err := s.renderer.chargeSample(cache); err != nil {
 		return renderColor{}, err
 	}
 	shard := &s.shards[0]
@@ -5559,14 +5461,6 @@ func (s *visualBrushFilter) sampleCached(point, center Point, cache *imageSample
 		shard.mu.Lock()
 	}
 	if shard.cache == nil {
-		reserveCount := slots * 2
-		if err := s.renderer.reservePixels(reserveCount); err != nil {
-			if s.renderer.concurrent {
-				shard.mu.Unlock()
-			}
-			return renderColor{}, err
-		}
-		s.reserved.Add(int64(reserveCount))
 		s.cleanOnce.Do(func() {
 			s.renderer.registerCleanup(s.releaseFilter)
 		})
@@ -5582,7 +5476,7 @@ func (s *visualBrushFilter) sampleCached(point, center Point, cache *imageSample
 
 // integrate 在参考坐标系下对缩小方向执行有界分层均值积分并施加一次画刷透明度
 // 入参: p 基准参考位置, c 基准像素中心, cache 可选工作缓存
-// 返回: renderColor 平均预乘颜色, error 绘制、预算或取消错误
+// 返回: renderColor 平均预乘颜色, error 绘制或取消错误
 func (s *visualBrushFilter) integrate(p, c Point, cache *imageSampleCache) (renderColor, error) {
 	nx, ny := 1, 1
 	if s.filterX && !s.pointX {
@@ -5591,7 +5485,7 @@ func (s *visualBrushFilter) integrate(p, c Point, cache *imageSampleCache) (rend
 	if s.filterY && !s.pointY {
 		ny = visualBrushFilterSamples
 	}
-	if err := s.renderer.chargeSample(cache, uint64(nx*ny)); err != nil {
+	if err := s.renderer.chargeSample(cache); err != nil {
 		return renderColor{}, err
 	}
 	var result renderColor
@@ -5623,19 +5517,16 @@ func (s *visualBrushFilter) integrate(p, c Point, cache *imageSampleCache) (rend
 			result.a += col.a * weight
 		}
 	}
-	if err := s.renderer.chargeSample(cache, 0); err != nil {
+	if err := s.renderer.chargeSample(cache); err != nil {
 		return renderColor{}, err
 	}
 	return renderColorModulate(result, s.opacity, 1)
 }
 
-// releaseFilter 释放视觉画刷全部分片条带均值缓存并归还存活像素预算
+// releaseFilter 释放视觉画刷全部分片条带均值缓存
 func (s *visualBrushFilter) releaseFilter() {
 	for i := range s.shards {
 		s.shards[i].cache = nil
 		s.shards[i].next = 0
-	}
-	if count := int(s.reserved.Swap(0)); count != 0 {
-		s.renderer.releaseLive(count)
 	}
 }

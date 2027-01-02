@@ -121,34 +121,22 @@ var (
 	printWorkingScRGB = &printWorkingSpace{space: ColorScRGB, channels: 3}
 )
 
-// PrintRenderOptions 设置单页或拼版纸面的打印绘制、水印、签名、色彩与加载预算，默认白色背景且Render.Transform须为nil
-// Print用于单页打印入口；Transform在DPI缩放前应用于介质输出，MaxPages、MaxPageBytes、MaxResourceBytes与MaxXMLNodes用于拼版纸面入口
-// MaxPages默认65536，MaxPageBytes与MaxResourceBytes默认64MiB，MaxXMLNodes零值采用阅读器上限，有符号预算字段负值表示不限制（仅保留平台切片可寻址防溢出检查）
+// PrintRenderOptions 设置单页或拼版纸面的打印绘制、水印、签名与色彩参数，默认白色背景且Render.Transform须为nil
+// Print用于单页打印入口；Transform在DPI缩放前应用于介质输出
 type PrintRenderOptions struct {
-	Print            PrintLayoutOptions
-	Render           RenderOptions
-	Transform        *Matrix
-	Watermark        *PrintWatermarkOptions
-	Signatures       *PrintSignatureOptions
-	Color            *PrintColorOptions
-	MaxPages         int
-	MaxPageBytes     int64
-	MaxResourceBytes int64
-	MaxXMLNodes      int
+	Print      PrintLayoutOptions
+	Render     RenderOptions
+	Transform  *Matrix
+	Watermark  *PrintWatermarkOptions
+	Signatures *PrintSignatureOptions
+	Color      *PrintColorOptions
 }
 
-// printSideXMLLoader 保存单次纸面绘制的XML预算及只读字典树，不与其他调用共享可变状态
+// printSideXMLLoader 保存单次纸面绘制的只读字典树，不与其他调用共享可变状态
 type printSideXMLLoader struct {
-	reader                 *Reader
-	context                context.Context
-	pageBytes              int64
-	resourceBytes          int64
-	totalBytes             int64
-	nodes                  int
-	unlimitedPageBytes     bool
-	unlimitedResourceBytes bool
-	unlimitedNodes         bool
-	dictionaries           map[string]*xmlElement
+	reader       *Reader
+	context      context.Context
+	dictionaries map[string]*xmlElement
 }
 
 // PrintWatermarkLayout 保存水印在源页坐标系中的定位矩阵、真实墨迹包围盒、字号、字形定位与合并矢量轮廓
@@ -160,15 +148,11 @@ type PrintWatermarkLayout struct {
 	Geometry  *Geometry
 }
 
-// printWatermarkRenderer 保存源页水印的字体缓存与累计几何物化预算
+// printWatermarkRenderer 保存源页水印的字体缓存与取消Context
 type printWatermarkRenderer struct {
 	fonts          *fontCache
 	options        *PrintWatermarkOptions
 	context        context.Context
-	glyphs         int
-	edges          int
-	resources      int
-	work           uint64
 	externalFont   *fontSource
 	externalLoaded bool
 	externalErr    error
@@ -192,13 +176,10 @@ type printResourceReference struct {
 	kind printResourceKind
 }
 
-// printResourceCollector 累计约束完整输入树、参数索引及输出引用，不访问包、文件或网络
+// printResourceCollector 按标准资源规则收集模型引用，不访问包、文件或网络
 type printResourceCollector struct {
 	document   printResourceDocument
 	options    printSettingsConfig
-	nodes      int
-	bytes      int64
-	namespaces map[string]bool
 	parameters map[xml.Name][]int
 	references []printResourceReference
 }
@@ -272,10 +253,9 @@ type PrintColorOptions struct {
 	Override       bool
 }
 
-// printSurfaceBuffer 保存可复用的多通道打印表面及其预留存活像素预算
+// printSurfaceBuffer 保存可复用的多通道打印表面
 type printSurfaceBuffer struct {
-	pixels   []printNativeColor
-	reserved int
+	pixels []printNativeColor
 }
 
 // printWorkingSpace 保存本次绘制的颜色编码及已准备的双向连接，不跨调用共享
@@ -351,25 +331,19 @@ type printImageSampler struct {
 	useExtendedTRC bool
 	filter         *printImageFilter
 	filterErr      error
-	reserved       int
 	cache          printImageSampleCache
 	cachePool      sync.Pool
 	mu             sync.Mutex
 }
 
-// DefaultPrintRenderOptions 返回白色背景及默认打印设置、绘制与拼版加载预算的打印绘制配置
+// DefaultPrintRenderOptions 返回白色背景及默认打印设置与绘制配置的打印绘制选项
 // 返回: PrintRenderOptions 打印绘制参数
 func DefaultPrintRenderOptions() PrintRenderOptions {
 	render := DefaultRenderOptions()
 	render.Background = color.White
-	limits := DefaultLimits()
 	return PrintRenderOptions{
-		Print:            PrintLayoutOptions{Settings: DefaultPrintSettingsOptions()},
-		Render:           render,
-		MaxPages:         printRenderDefaultMaxPages,
-		MaxPageBytes:     printRenderDefaultMaxPageBytes,
-		MaxResourceBytes: printRenderDefaultMaxResourceBytes,
-		MaxXMLNodes:      limits.MaxXMLNodes,
+		Print:  PrintLayoutOptions{Settings: DefaultPrintSettingsOptions()},
+		Render: render,
 	}
 }
 
@@ -411,10 +385,10 @@ func LayoutPrintWatermark(ctx context.Context, watermark PrintWatermark, options
 }
 
 // newPrintWatermarkRenderer 创建单次打印操作的水印物化器，不提前校验未使用的配置
-// 入参: r 持有读锁的阅读器, options 显式字体及内容原点配置, settings 绘制预算和取消Context
+// 入参: r 持有读锁的阅读器, options 显式字体及内容原点配置, settings 绘制参数与取消Context
 // 返回: *printWatermarkRenderer 串行使用且字体缓存不跨请求共享的物化器
 func newPrintWatermarkRenderer(r *Reader, options *PrintWatermarkOptions, settings sceneRenderOptions) *printWatermarkRenderer {
-	fonts := &fontCache{data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), remaining: settings.fontBytes, maxFaces: settings.fonts, ctx: settings.context, locked: true}
+	fonts := &fontCache{data: make(map[string][]byte), faces: make(map[fontCacheKey]*fontSource), ctx: settings.context, locked: true}
 	if r != nil {
 		fonts.pkg = r.pkg
 		fonts.reader = r
@@ -427,7 +401,7 @@ func newPrintWatermarkRenderer(r *Reader, options *PrintWatermarkOptions, settin
 		}
 		configuration = &copied
 	}
-	return &printWatermarkRenderer{fonts: fonts, options: configuration, context: settings.context, glyphs: settings.glyphs, edges: settings.edges, resources: settings.elements, work: settings.work}
+	return &printWatermarkRenderer{fonts: fonts, options: configuration, context: settings.context}
 }
 
 // watermarkFontError 在存在包内字体部件时包装为带位置信息的PartError
@@ -450,7 +424,7 @@ func validatePrintWatermarkDescriptor(mark PrintWatermark) error {
 	if mark.Layer != PrintWatermarkOverlay && mark.Layer != PrintWatermarkUnderlay {
 		return fmt.Errorf("%w: watermark layer descriptor", ErrInvalid)
 	}
-	if !utf8.ValidString(mark.Text) || !xmlTextValid(mark.Text) || len(mark.Text) > 4*printWatermarkTextLimit || utf8.RuneCountInString(mark.Text) > printWatermarkTextLimit {
+	if !utf8.ValidString(mark.Text) || !xmlTextValid(mark.Text) {
 		return fmt.Errorf("%w: watermark text descriptor", ErrInvalid)
 	}
 	return nil
@@ -632,7 +606,7 @@ func collectPrintResourceReferences(ctx context.Context, document printResourceD
 			return nil, err
 		}
 	}
-	c := &printResourceCollector{document: document, options: configuration, nodes: 1, namespaces: map[string]bool{printFrameworkNS: true}, parameters: make(map[xml.Name][]int)}
+	c := &printResourceCollector{document: document, options: configuration, parameters: make(map[xml.Name][]int)}
 	result, err := c.collect()
 	if err != nil {
 		if document.part != "" {
@@ -686,10 +660,10 @@ func printColorPlanName(name xml.Name) bool {
 	return false
 }
 
-// printColorProfileValue 解析包根URI或有界base64，不访问外部资源
-// 入参: value 字符串值, embedded 是否为嵌入数据, remaining 累计数据预算
-// 返回: PrintColorProfile 独立描述, error 类型、URI、编码或预算错误
-func printColorProfileValue(value *PrintValue, embedded bool, remaining *int64) (PrintColorProfile, error) {
+// printColorProfileValue 解析包根URI或base64嵌入数据，不访问外部资源
+// 入参: value 字符串值, embedded 是否为嵌入数据
+// 返回: PrintColorProfile 独立描述, error 类型、URI或编码错误
+func printColorProfileValue(value *PrintValue, embedded bool) (PrintColorProfile, error) {
 	if value == nil || value.Type != (xml.Name{Space: printValueNS, Local: "string"}) {
 		return PrintColorProfile{}, fmt.Errorf("%w: print color profile string", ErrInvalid)
 	}
@@ -700,9 +674,6 @@ func printColorProfileValue(value *PrintValue, embedded bool, remaining *int64) 
 		}
 		return PrintColorProfile{URI: uri}, nil
 	}
-	if int64(len(value.Text)) > *remaining {
-		return PrintColorProfile{}, fmt.Errorf("%w: embedded print profile input", ErrLimit)
-	}
 	text := strings.Map(func(r rune) rune {
 		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
 			return -1
@@ -712,20 +683,10 @@ func printColorProfileValue(value *PrintValue, embedded bool, remaining *int64) 
 	if len(text) == 0 || len(text)%4 != 0 {
 		return PrintColorProfile{}, fmt.Errorf("%w: embedded print profile base64", ErrInvalid)
 	}
-	n := base64.StdEncoding.DecodedLen(len(text))
-	if strings.HasSuffix(text, "==") {
-		n -= 2
-	} else if strings.HasSuffix(text, "=") {
-		n--
-	}
-	if int64(n) > *remaining {
-		return PrintColorProfile{}, fmt.Errorf("%w: embedded print profile bytes", ErrLimit)
-	}
 	data, err := base64.StdEncoding.Strict().DecodeString(text)
 	if err != nil || len(data) == 0 {
 		return PrintColorProfile{}, fmt.Errorf("%w: embedded print profile base64", ErrInvalid)
 	}
-	*remaining -= int64(len(data))
 	return PrintColorProfile{Data: data}, nil
 }
 
@@ -774,7 +735,7 @@ func printSideColorTargetEqual(side PrintSide, plan *PrintColorPlan) bool {
 	return len(side.Pages) == 0 || printColorTargetEqual(side.Pages[0].Color, plan)
 }
 
-// releasePrintSurfaceBuffer 将常规尺寸打印表面缓冲归还有界对象池并重置预留计数
+// releasePrintSurfaceBuffer 将常规尺寸打印表面缓冲归还有界对象池
 // 入参: buf 不再使用的打印表面缓冲
 func releasePrintSurfaceBuffer(buf *printSurfaceBuffer) {
 	if buf == nil || buf.pixels == nil {
@@ -786,7 +747,6 @@ func releasePrintSurfaceBuffer(buf *printSurfaceBuffer) {
 		printSurfacePool.Put(&pooled)
 	}
 	buf.pixels = nil
-	buf.reserved = 0
 }
 
 // allocPrintSurfacePixels 优先从对象池取出并清零打印表面像素切片，超限时独立分配
@@ -948,15 +908,8 @@ func newPrintColorRuntime(plan *PrintColorPlan, options *PrintColorOptions, colo
 		return nil, fmt.Errorf("%w: print destination profile selection", ErrInvalid)
 	}
 	if options != nil {
-		if len(options.NativeProfiles) > colors.maxProfiles || len(options.Colorants) > iccMaxChannels {
-			return nil, fmt.Errorf("%w: print native profile count", ErrLimit)
-		}
-		remaining := r.options.profileBytes
-		for _, data := range options.NativeProfiles {
-			if int64(len(data)) > remaining {
-				return nil, fmt.Errorf("%w: print native profile bytes", ErrLimit)
-			}
-			remaining -= int64(len(data))
+		if len(options.Colorants) > iccMaxChannels {
+			return nil, fmt.Errorf("%w: print device colorant count", ErrInvalid)
 		}
 		seen := make(map[string]bool)
 		for _, name := range options.Colorants {
@@ -1188,7 +1141,7 @@ func (r *Reader) renderPrint(ctx context.Context, pageIndex int, options *PrintR
 		}
 		transform = transform.Mul(*configuration.Transform)
 		if !geometryFillMatrixFinite(transform) {
-			return nil, fmt.Errorf("%w: print transform range", ErrLimit)
+			return nil, fmt.Errorf("%w: print transform range", ErrInvalid)
 		}
 	}
 	if device != nil {
@@ -1241,9 +1194,6 @@ func (r *Reader) renderPrint(ctx context.Context, pageIndex int, options *PrintR
 	if _, err := validateSceneOutput(bounds, transform, settings); err != nil {
 		return nil, err
 	}
-	if configuration.Render.Limits.MaxWork == 0 {
-		settings.work = defaultScaledSceneWork(bounds, settings.samples, settings.work)
-	}
 	page, err = r.readPageSceneContentMode(page, false, true, nil, settings.context)
 	if err != nil {
 		return nil, err
@@ -1268,7 +1218,7 @@ func (r *Reader) renderPrint(ctx context.Context, pageIndex int, options *PrintR
 		settings.negative = map[*Canvas]bool{content: true}
 	}
 	media := &Canvas{ElementProperties: ElementProperties{Part: page.Part, Opacity: 1, Clip: renderBoxGeometry(layout.MediaClip)}, Elements: []Element{content}}
-	result, err := r.renderLoadedElementsFonts([]Element{media}, transform, bounds, watermarks.remainingSettings(settings), watermarks.fonts)
+	result, err := r.renderLoadedElementsFonts([]Element{media}, transform, bounds, settings, watermarks.fonts)
 	if err != nil {
 		return nil, err
 	}
@@ -1321,7 +1271,7 @@ func (l *printSideXMLLoader) scenePart(part string, budget *printSideGeometryBud
 		return nil, err
 	}
 	root, err := r.readFixedPartLoader(part, "fixedpage", "FixedPage", func(name string) (*xmlElement, error) {
-		return l.read(name, false)
+		return l.read(name)
 	}, l.context)
 	if err != nil {
 		return nil, err
@@ -1330,11 +1280,7 @@ func (l *printSideXMLLoader) scenePart(part string, budget *printSideGeometryBud
 	if err != nil {
 		return nil, err
 	}
-	graphLimits := r.limits
-	if l.unlimitedNodes {
-		graphLimits.MaxXMLNodes = l.nodes
-	}
-	page.resources, err = parseResourceGraphContext(part, root, r.format, graphLimits, l.dictionary, l.context)
+	page.resources, err = parseResourceGraphContext(part, root, r.format, l.dictionary, l.context)
 	if err != nil {
 		return nil, err
 	}
@@ -1359,7 +1305,7 @@ func (l *printSideXMLLoader) scenePart(part string, budget *printSideGeometryBud
 
 // dictionary 每个不同字典只读取和预处理一次，跨页面复用不可变树
 // 入参: part 字典部件URI
-// 返回: *xmlElement 只读预处理字典, error 读取、校验、预算或取消错误
+// 返回: *xmlElement 只读预处理字典, error 读取、校验或取消错误
 func (l *printSideXMLLoader) dictionary(part string) (*xmlElement, error) {
 	if err := checkContext(l.context); err != nil {
 		return nil, err
@@ -1373,7 +1319,7 @@ func (l *printSideXMLLoader) dictionary(part string) (*xmlElement, error) {
 		return root, nil
 	}
 	root, err := l.reader.readResourceDictionaryLoader(canonical, func(name string) (*xmlElement, error) {
-		return l.read(name, true)
+		return l.read(name)
 	}, l.context)
 	if err != nil {
 		return nil, err
@@ -1382,10 +1328,10 @@ func (l *printSideXMLLoader) dictionary(part string) (*xmlElement, error) {
 	return root, nil
 }
 
-// read 先核对声明字节与剩余容量，再用剩余节点上限解析全部原始XML
-// 入参: part 部件URI, dictionary 是否计入远程字典字节预算
-// 返回: *xmlElement 原始树, error 读取、CRC、XML、预算或取消错误
-func (l *printSideXMLLoader) read(part string, dictionary bool) (*xmlElement, error) {
+// read 读取并解析页面或远程资源字典的原始XML树
+// 入参: part 部件URI
+// 返回: *xmlElement 原始树, error 读取、CRC、XML或取消错误
+func (l *printSideXMLLoader) read(part string) (*xmlElement, error) {
 	if err := checkContext(l.context); err != nil {
 		return nil, err
 	}
@@ -1393,60 +1339,9 @@ func (l *printSideXMLLoader) read(part string, dictionary bool) (*xmlElement, er
 	if err != nil {
 		return nil, err
 	}
-	size, err := l.reader.pkg.partSize(strings.ToLower(canonical))
-	if err != nil {
-		return nil, err
-	}
-	remaining := l.pageBytes
-	unlimitedBytes := l.unlimitedPageBytes
-	if dictionary {
-		remaining = l.resourceBytes
-		unlimitedBytes = l.unlimitedResourceBytes
-	}
-	limits := l.reader.limits
-	if unlimitedBytes {
-		limits.MaxPartBytes = min(remaining, renderUnlimitedBytes)
-	} else {
-		limits.MaxPartBytes = min(limits.MaxPartBytes, remaining, l.totalBytes)
-	}
-	if l.unlimitedNodes {
-		limits.MaxXMLNodes = l.nodes
-	} else {
-		limits.MaxXMLNodes = min(limits.MaxXMLNodes, l.nodes)
-	}
-	if limits.MaxPartBytes < 1 || limits.MaxXMLNodes < 1 || size > uint64(limits.MaxPartBytes) {
-		return nil, &PartError{Part: canonical, Err: fmt.Errorf("%w: print side XML capacity", ErrLimit)}
-	}
-	nodes := 0
-	root, err := l.reader.pkg.readXMLPartLimits(canonical, l.context, limits, func(token xml.Token, node *xmlElement, start, end int64) error {
-		if _, ok := token.(xml.StartElement); ok {
-			nodes++
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if !l.unlimitedNodes {
-		l.nodes -= nodes
-	}
-	if !unlimitedBytes {
-		l.totalBytes -= int64(size)
-		if dictionary {
-			l.resourceBytes -= int64(size)
-		} else {
-			l.pageBytes -= int64(size)
-		}
-	}
-	return root, nil
-}
-
-// remainingSettings 将物化水印已消费的字形预算从最终正文绘制预算中扣除
-// 入参: settings 原场景绘制参数，几何物化和最终栅格工作分别计费
-// 返回: sceneRenderOptions 保留色彩及其他设置、使用剩余字形容量的绘制参数
-func (r *printWatermarkRenderer) remainingSettings(settings sceneRenderOptions) sceneRenderOptions {
-	settings.glyphs = min(settings.glyphs, r.glyphs)
-	return settings
+	pkg := *l.reader.pkg
+	pkg.cache = nil
+	return pkg.readXMLPart(canonical, l.context)
 }
 
 // elements 在源页空间物化并按叠放层级组合水印元素，不修改正文切片及调用方描述
@@ -1495,9 +1390,6 @@ func (r *printWatermarkRenderer) loadWatermarkFont(part string) (*fontSource, st
 		if r.externalLoaded {
 			return r.externalFont, "", r.externalErr
 		}
-		if len(r.fonts.faces) >= r.fonts.maxFaces || r.fonts.remaining < 0 || int64(len(r.options.FontData)) > r.fonts.remaining {
-			return nil, "", fmt.Errorf("%w: watermark font budget", ErrLimit)
-		}
 		face, err := parseFontFace(r.options.FontData, r.options.CollectionIndex)
 		if err != nil {
 			r.externalLoaded, r.externalErr = true, err
@@ -1512,8 +1404,6 @@ func (r *printWatermarkRenderer) loadWatermarkFont(part string) (*fontSource, st
 			r.externalLoaded, r.externalErr = true, err
 			return nil, "", err
 		}
-		r.fonts.remaining -= int64(len(r.options.FontData))
-		r.fonts.maxFaces--
 		r.externalFont, r.externalLoaded = source, true
 		return source, "", nil
 	}
@@ -1562,12 +1452,6 @@ func (r *printWatermarkRenderer) materialize(part string, mark PrintWatermark, w
 	if !finite2(r.options.ImageableOrigin.X, r.options.ImageableOrigin.Y) || (r.options.FontURI != "" && !utf8.ValidString(r.options.FontURI)) {
 		return nil, nil, fmt.Errorf("%w: watermark configuration", ErrInvalid)
 	}
-	if r.options.Layout == nil {
-		count := utf8.RuneCountInString(mark.Text)
-		if count > r.glyphs || uint64(count) > r.work/2 {
-			return nil, nil, fmt.Errorf("%w: watermark nominal layout capacity", ErrLimit)
-		}
-	}
 	source, fontPart, err := r.loadWatermarkFont(part)
 	if err != nil {
 		return nil, nil, err
@@ -1591,8 +1475,7 @@ func (r *printWatermarkRenderer) materialize(part string, mark PrintWatermark, w
 			if err != nil {
 				return nil, nil, watermarkFontError(fontPart, err)
 			}
-			allowance := int(min(r.work, uint64(^uint(0)>>1)))
-			bitmapDecoder = fontBitmapDecode{font: source.bitmaps, strike: &source.bitmaps.strikes[bitmapSelection.strike], path: make(map[uint16]bool), cache: make(map[uint16]fontBitmapDecoded), components: min(fontBitmapMaxComponents, allowance), pixels: min(fontBitmapMaxPixels, allowance)}
+			bitmapDecoder = fontBitmapDecode{font: source.bitmaps, strike: &source.bitmaps.strikes[bitmapSelection.strike], path: make(map[uint16]bool), cache: make(map[uint16]fontBitmapDecoded)}
 			yMax = func(gid uint16) (float64, error) {
 				decoded, err := r.decodeBitmapGlyph(&bitmapDecoder, gid)
 				if err != nil {
@@ -1610,12 +1493,8 @@ func (r *printWatermarkRenderer) materialize(part string, mark PrintWatermark, w
 				return math.Round(float64(decoded.metrics.horizontal.bearingY)*bitmapSelection.scaleY) * float64(source.metrics.unitsPerEm) / float64(bitmapSelection.ppemY), nil
 			}
 		}
-		run, err = resolveGlyphRunWithStep(glyphs, source.metrics, source.glyphIndex, yMax, r.glyphs, func() error {
-			if err := r.charge(1); err != nil {
-				return err
-			}
-			r.glyphs--
-			return nil
+		run, err = resolveGlyphRunWithStep(glyphs, source.metrics, source.glyphIndex, yMax, func() error {
+			return r.charge(1)
 		})
 		if err != nil {
 			return nil, nil, err
@@ -1676,7 +1555,7 @@ func (r *printWatermarkRenderer) materialize(part string, mark PrintWatermark, w
 		geometry.Figures = figures
 		left := glyph.matrix.Transform(Point{X: minX, Y: maxY})
 		if !finite2(left.X, left.Y) {
-			return nil, nil, fmt.Errorf("%w: watermark ink position", ErrLimit)
+			return nil, nil, fmt.Errorf("%w: watermark ink position", ErrInvalid)
 		}
 		if !hasInk {
 			ink, hasInk = left, true
@@ -1693,7 +1572,7 @@ func (r *printWatermarkRenderer) materialize(part string, mark PrintWatermark, w
 	rotation := Matrix{A: cosine, B: -sine, C: sine, D: cosine, E: r.options.ImageableOrigin.X + mark.Origin.X, F: r.options.ImageableOrigin.Y + mark.Origin.Y}
 	matrix := rotation.Mul(Matrix{A: 1, D: 1, E: -ink.X, F: -ink.Y})
 	if !geometryFillMatrixFinite(matrix) {
-		return nil, nil, fmt.Errorf("%w: watermark positioning transform", ErrLimit)
+		return nil, nil, fmt.Errorf("%w: watermark positioning transform", ErrInvalid)
 	}
 	alpha := float64(mark.Color.A) / 255
 	if mark.HasTransparency {
@@ -1723,7 +1602,7 @@ func (r *printWatermarkRenderer) materialize(part string, mark PrintWatermark, w
 			}
 			combined := strokePathCompose(matrix, *p.RenderTransform)
 			if !geometryFillMatrixFinite(combined) {
-				return nil, nil, fmt.Errorf("%w: watermark outline transform", ErrLimit)
+				return nil, nil, fmt.Errorf("%w: watermark outline transform", ErrInvalid)
 			}
 			if err := fontTransformOutline(&copied, combined); err != nil {
 				return nil, nil, err
@@ -1750,13 +1629,10 @@ func (r *printWatermarkRenderer) materialize(part string, mark PrintWatermark, w
 
 // layout 获取并复制同一字体的簇映射，缺省只按Unicode选择字形而不重塑形
 // 入参: mark 值副本, source 所选字体
-// 返回: []GlyphCluster 独立且与Text一致的字形簇, error 回调、映射、预算或取消错误
+// 返回: []GlyphCluster 独立且与Text一致的字形簇, error 回调、映射或取消错误
 func (r *printWatermarkRenderer) layout(mark PrintWatermark, source *fontSource) ([]GlyphCluster, error) {
 	if r.options.Layout == nil {
 		count := utf8.RuneCountInString(mark.Text)
-		if count > r.glyphs {
-			return nil, fmt.Errorf("%w: watermark nominal glyph count", ErrLimit)
-		}
 		if err := r.charge(uint64(count)); err != nil {
 			return nil, err
 		}
@@ -1789,24 +1665,11 @@ func (r *printWatermarkRenderer) layout(mark PrintWatermark, source *fontSource)
 	if err != nil {
 		return nil, err
 	}
-	if len(clusters) > r.glyphs {
-		return nil, fmt.Errorf("%w: watermark layout cluster count", ErrLimit)
-	}
-	count := 0
-	for _, cluster := range clusters {
-		if len(cluster.Glyphs) > r.glyphs-count {
-			return nil, fmt.Errorf("%w: watermark layout glyph count", ErrLimit)
-		}
-		count += len(cluster.Glyphs)
-		if err := r.charge(uint64(len(cluster.Glyphs)) + 1); err != nil {
-			return nil, err
-		}
-	}
 	if mark.Text == "" && len(clusters) != 0 {
 		return nil, fmt.Errorf("%w: watermark layout has glyphs without text", ErrInvalid)
 	}
 	if mark.Text != "" {
-		if _, err := glyphRunCount(&Glyphs{Text: mark.Text, Indices: clusters, FontRenderingEmSize: mark.FontSize}, r.glyphs); err != nil {
+		if _, err := glyphRunCount(&Glyphs{Text: mark.Text, Indices: clusters, FontRenderingEmSize: mark.FontSize}); err != nil {
 			return nil, err
 		}
 	}
@@ -1818,9 +1681,9 @@ func (r *printWatermarkRenderer) layout(mark PrintWatermark, source *fontSource)
 	return owned, nil
 }
 
-// outline 用既有字体解码器展开轮廓，并将解码工作计入整个打印请求的累计预算
+// outline 用既有字体解码器展开轮廓
 // 入参: source 当前字体, gid 原始字形编号，保留缺字GID0
-// 返回: Geometry 独立设计单位轮廓, error 字体、位图能力、预算或取消错误
+// 返回: Geometry 独立设计单位轮廓, error 字体、位图能力或取消错误
 func (r *printWatermarkRenderer) outline(source *fontSource, gid uint16) (Geometry, error) {
 	if err := r.charge(1); err != nil {
 		return Geometry{}, err
@@ -1829,14 +1692,9 @@ func (r *printWatermarkRenderer) outline(source *fontSource, gid uint16) (Geomet
 	if source.outlineErr != nil {
 		return Geometry{}, source.outlineErr
 	}
-	limit := int(min(r.work, uint64(^uint(0)>>1)))
-	if limit == 0 {
-		return Geometry{}, fmt.Errorf("%w: watermark outline work", ErrLimit)
-	}
 	if source.trueType != nil {
-		budget := &trueTypeBudget{context: r.context, workLimit: limit}
-		glyph, err := source.trueType.load(gid, budget)
-		r.work -= uint64(budget.work)
+		state := &trueTypeLoadState{context: r.context}
+		glyph, err := source.trueType.load(gid, state)
 		if err != nil {
 			return Geometry{}, err
 		}
@@ -1856,9 +1714,7 @@ func (r *printWatermarkRenderer) outline(source *fontSource, gid uint16) (Geomet
 	if source.cff.paintType != 0 {
 		return Geometry{}, fmt.Errorf("%w: watermark CFF PaintType", ErrUnsupported)
 	}
-	glyph, err := r.cffGlyph(source.cff, gid, &limit)
-	consumed := min(r.work, uint64(^uint(0)>>1)) - uint64(limit)
-	r.work -= consumed
+	glyph, err := r.cffGlyph(source.cff, gid)
 	if err != nil {
 		return Geometry{}, err
 	}
@@ -1930,21 +1786,14 @@ func (r *printWatermarkRenderer) bitmapStrike(source *fontSource, size float64, 
 	return fontBitmapSelection{strike: best, ppemX: strike.ppemX, ppemY: strike.ppemY, scaleX: 1, scaleY: 1}, nil
 }
 
-// decodeBitmapGlyph 在水印累计工作预算内解码并缓存单个位图字形
+// decodeBitmapGlyph 解码并缓存单个位图字形
 // 入参: decoder 复用位图解码器, gid 字形编号
-// 返回: fontBitmapDecoded 解码后的掩码与度量, error 缺失、解码或预算错误
+// 返回: fontBitmapDecoded 解码后的掩码与度量, error 缺失、解码或取消错误
 func (r *printWatermarkRenderer) decodeBitmapGlyph(decoder *fontBitmapDecode, gid uint16) (fontBitmapDecoded, error) {
 	if err := r.charge(0); err != nil {
 		return fontBitmapDecoded{}, err
 	}
-	allowance := int(min(r.work, uint64(^uint(0)>>1)))
-	decoder.components = min(decoder.components, allowance)
-	decoder.pixels = min(decoder.pixels, allowance)
-	beforeComponents, beforePixels := decoder.components, decoder.pixels
 	decoded, present, err := decoder.decode(gid)
-	if charged := r.charge(uint64(beforeComponents-decoder.components) + uint64(beforePixels-decoder.pixels)); charged != nil {
-		return fontBitmapDecoded{}, charged
-	}
 	if err != nil {
 		return fontBitmapDecoded{}, err
 	}
@@ -1992,7 +1841,7 @@ func (r *printWatermarkRenderer) bitmapGlyphPaths(source *fontSource, selection 
 	pixels := Matrix{A: unitsX, D: -unitsY, E: math.Round(float64(axis.bearingX)*selection.scaleX) * unitsX, F: bearingY * unitsY}
 	pixelTransform := strokePathCompose(local, strokePathCompose(pixels, Matrix{A: selection.scaleX, D: selection.scaleY}))
 	if !geometryFillMatrixFinite(pixelTransform) {
-		return nil, Point{}, false, fmt.Errorf("%w: watermark bitmap transform range", ErrLimit)
+		return nil, Point{}, false, fmt.Errorf("%w: watermark bitmap transform range", ErrInvalid)
 	}
 	mask := decoded.mask
 	var coverage [256]Geometry
@@ -2009,13 +1858,6 @@ func (r *printWatermarkRenderer) bitmapGlyphPaths(source *fontSource, selection 
 				end++
 			}
 			if alpha != 0 {
-				if r.edges < 3 {
-					return nil, Point{}, false, fmt.Errorf("%w: watermark bitmap edges", ErrLimit)
-				}
-				if err := r.charge(4); err != nil {
-					return nil, Point{}, false, err
-				}
-				r.edges -= 3
 				box := Rect{X: float64(x), Y: float64(y), Width: float64(end - x), Height: 1}
 				geometry := &coverage[alpha]
 				geometry.FillRule = GeometryNonZero
@@ -2040,7 +1882,7 @@ func (r *printWatermarkRenderer) bitmapGlyphPaths(source *fontSource, selection 
 		}
 		for i, corner := range corners {
 			if !finite2(corner.X, corner.Y) {
-				return nil, Point{}, false, fmt.Errorf("%w: watermark bitmap pixel overflow", ErrLimit)
+				return nil, Point{}, false, fmt.Errorf("%w: watermark bitmap pixel overflow", ErrInvalid)
 			}
 			if i == 0 {
 				ink = corner
@@ -2063,30 +1905,22 @@ func (r *printWatermarkRenderer) bitmapGlyphPaths(source *fontSource, selection 
 	return paths, ink, hasInk, nil
 }
 
-// cffGlyph 在同一Type2累计预算内解析普通字形及合法的非嵌套seac组合
-// 入参: font 已解析CFF字体, gid 当前字形, remaining 剩余解码工作
-// 返回: *type2Glyph 独立原始轮廓, error 程序、组合或预算错误
-func (r *printWatermarkRenderer) cffGlyph(font *cffFont, gid uint16, remaining *int) (*type2Glyph, error) {
+// cffGlyph 解析普通字形及合法的非嵌套seac组合
+// 入参: font 已解析CFF字体, gid 当前字形
+// 返回: *type2Glyph 独立原始轮廓, error 程序、组合或取消错误
+func (r *printWatermarkRenderer) cffGlyph(font *cffFont, gid uint16) (*type2Glyph, error) {
 	if font.charstringType != 2 {
 		return nil, fmt.Errorf("%w: watermark CFF CharstringType %g", ErrUnsupported, font.charstringType)
 	}
-	geometryStep := func(edges int) error {
-		if err := checkContext(r.context); err != nil {
-			return err
-		}
-		if edges > r.edges || *remaining <= 0 {
-			return fmt.Errorf("%w: watermark CFF geometry capacity", ErrLimit)
-		}
-		r.edges -= edges
-		*remaining -= 1
-		return nil
+	geometryStep := func(int) error {
+		return checkContext(r.context)
 	}
 	decode := func(index uint16) (*type2Glyph, error) {
 		private := font.top.private
 		if font.cid {
 			private = font.fontDict[font.fdSelect[index]].private
 		}
-		return parseType2(font.charstrings[index], type2Context{globalSubr: font.set.globalSubr, localSubr: private.localSubr, defaultWidth: private.defaultWidth, nominalWidth: private.nominalWidth, randomSeed: private.randomSeed, context: r.context, work: remaining, geometryStep: geometryStep})
+		return parseType2(font.charstrings[index], type2Context{globalSubr: font.set.globalSubr, localSubr: private.localSubr, defaultWidth: private.defaultWidth, nominalWidth: private.nominalWidth, randomSeed: private.randomSeed, context: r.context, geometryStep: geometryStep})
 	}
 	glyph, err := decode(gid)
 	if err != nil || glyph.seac == nil {
@@ -2119,45 +1953,24 @@ func (r *printWatermarkRenderer) cffGlyph(font *cffFont, gid uint16, remaining *
 	return glyph, nil
 }
 
-// charge 检查取消并扣除累计物化工作，不因透明水印或空输出区域省略验证
-// 入参: count 本步骤工作量
-// 返回: error 取消或累计预算不足错误
-func (r *printWatermarkRenderer) charge(count uint64) error {
-	if err := checkContext(r.context); err != nil {
-		return err
-	}
-	if count > r.work {
-		return fmt.Errorf("%w: watermark materialization work", ErrLimit)
-	}
-	r.work -= count
-	return nil
+// charge 检查取消状态，不因透明水印或空输出区域省略验证
+// 入参: uint64 忽略的工作量参数
+// 返回: error 取消错误
+func (r *printWatermarkRenderer) charge(uint64) error {
+	return checkContext(r.context)
 }
 
-// resource 在追加画刷或绘制元素前检查累计资源外壳容量
-// 返回: error 资源容量、工作或取消错误
+// resource 在追加画刷或绘制元素前检查取消状态
+// 返回: error 取消错误
 func (r *printWatermarkRenderer) resource() error {
-	if err := r.charge(1); err != nil {
-		return err
-	}
-	if r.resources <= 0 {
-		return fmt.Errorf("%w: watermark materialization resources", ErrLimit)
-	}
-	r.resources--
-	return nil
+	return checkContext(r.context)
 }
 
-// reserveGeometry 在追加一个子路径或语义段前预留累计容量，包括不产生墨迹的退化轮廓
-// 入参: edges 本次语义段数，子路径为零、线段为一
-// 返回: error 几何物化预算或取消错误
-func (r *printWatermarkRenderer) reserveGeometry(edges int) error {
-	if edges > r.edges {
-		return fmt.Errorf("%w: watermark materialization edges", ErrLimit)
-	}
-	if err := r.charge(1); err != nil {
-		return err
-	}
-	r.edges -= edges
-	return nil
+// reserveGeometry 在追加子路径或语义段前检查取消状态
+// 入参: int 忽略的语义段数
+// 返回: error 取消错误
+func (r *printWatermarkRenderer) reserveGeometry(int) error {
+	return checkContext(r.context)
 }
 
 // computeLayout 按已校验且拆解完成的布局票据计算单页物理正面布局及可选的旋转背面布局，不再重复整树校验
@@ -2192,21 +2005,14 @@ func (s *preparedPrintPageState) computeLayout(config printSettingsConfig, page 
 	return nil
 }
 
-// collect 先校验累计输入规模和Framework，再按原始索引建立参数表及标准引用
-// 返回: []printResourceReference 完整结果, error 结构、标识、预算或取消错误
+// collect 先校验Framework结构，再按原始索引建立参数表及标准引用
+// 返回: []printResourceReference 完整结果, error 结构、标识或取消错误
 func (c *printResourceCollector) collect() ([]printResourceReference, error) {
-	if err := c.scan(c.document.model.Elements, 2); err != nil {
-		return nil, err
-	}
 	mode := printDocumentTicket
 	if c.document.capabilities {
 		mode = printDocumentCapabilities
 	}
-	validated, err := validatePrintSettingsModel(c.document.model, c.options, mode)
-	if err != nil {
-		return nil, err
-	}
-	if err := validatePrintSettingsOutputBudget(validated, c.options, mode); err != nil {
+	if _, err := validatePrintSettingsModel(c.document.model, c.options, mode); err != nil {
 		return nil, err
 	}
 	parameterKind := PrintSettingParameterInit
@@ -2228,9 +2034,6 @@ func (c *printResourceCollector) collect() ([]printResourceReference, error) {
 						path = []int{i, j, 0}
 					}
 				}
-			}
-			if err := c.reserve(int64(len(path)) * 8); err != nil {
-				return nil, err
 			}
 			c.parameters[printCanonicalKey(element.Name)] = path
 		}
@@ -2310,74 +2113,6 @@ func (c *printResourceCollector) features(element *PrintSetting, path []int) err
 	return nil
 }
 
-// scan 在复制XML或建立索引前累计计算全部输入，包括被层级过滤的设置与私有内容
-// 入参: elements 当前层内容, depth 包含Framework根的XML深度
-// 返回: error 节点、深度、字符串总量或取消错误
-func (c *printResourceCollector) scan(elements []PrintSetting, depth int) error {
-	for i := range elements {
-		if err := checkContext(c.options.context); err != nil {
-			return err
-		}
-		if c.nodes >= c.options.Limits.MaxXMLNodes || depth > c.options.Limits.MaxXMLDepth {
-			return fmt.Errorf("%w: print resource input complexity", ErrLimit)
-		}
-		c.nodes++
-		element := &elements[i]
-		for _, text := range []string{element.Name.Space, element.Name.Local} {
-			if err := c.reserve(int64(len(text))); err != nil {
-				return err
-			}
-		}
-		if err := c.namespace(element.Name.Space); err != nil {
-			return err
-		}
-		if element.Value != nil {
-			for _, text := range []string{element.Value.Type.Space, element.Value.Type.Local, element.Value.Text, element.Value.QName.Space, element.Value.QName.Local} {
-				if err := c.reserve(int64(len(text))); err != nil {
-					return err
-				}
-			}
-			for _, space := range []string{printValueNS, xsiNamespace, element.Value.Type.Space, element.Value.QName.Space} {
-				if err := c.namespace(space); err != nil {
-					return err
-				}
-			}
-		}
-		if len(element.Children) != 0 {
-			if err := c.scan(element.Children, depth+1); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// namespace 累计约束模型编码所需的不同命名空间，不为每个子树重置绑定限额
-// 入参: space 已计入字符串总量的命名空间，空值不占绑定
-// 返回: error 绑定预算错误
-func (c *printResourceCollector) namespace(space string) error {
-	if space == "" || c.namespaces[space] {
-		return nil
-	}
-	if len(c.namespaces) >= c.options.Limits.MaxXMLBindings {
-		return fmt.Errorf("%w: print resource namespace budget", ErrLimit)
-	}
-	c.namespaces[space] = true
-	return nil
-}
-
-// reserve 累计输入字符串及输出URI和路径的存储量，采用减法避免整数溢出
-// 入参: size 本次新增字节数
-// 返回: error 总量错误
-func (c *printResourceCollector) reserve(size int64) error {
-	limit := min(c.options.Limits.MaxMetadataBytes, c.options.Limits.MaxPartBytes, c.options.Limits.MaxPackageBytes)
-	if size < 0 || size > limit-c.bytes {
-		return fmt.Errorf("%w: print resource byte budget", ErrLimit)
-	}
-	c.bytes += size
-	return nil
-}
-
 // inScope 按关键字约定的作用域前缀过滤根设置，与现有票据解析保持一致
 // 入参: name 根设置的展开名称
 // 返回: bool 是否保留该设置
@@ -2425,12 +2160,6 @@ func (c *printResourceCollector) value(path []int, kind printResourceKind) error
 	}
 	uri, err := opcPartName(value.Text)
 	if err != nil {
-		return err
-	}
-	if len(c.references) >= c.options.Limits.MaxPartCount {
-		return fmt.Errorf("%w: print resource reference budget", ErrLimit)
-	}
-	if err := c.reserve(int64(len(uri)) + int64(len(path))*8); err != nil {
 		return err
 	}
 	c.references = append(c.references, printResourceReference{path: slices.Clone(path), uri: uri, kind: kind})
@@ -2568,9 +2297,8 @@ func (s *printLayoutSettings) extractColorPlan() (*PrintColorPlan, bool, error) 
 			return nil, false, fmt.Errorf("%w: print rendering intent", ErrUnsupported)
 		}
 	}
-	remaining := min(s.options.Limits.MaxPartBytes, s.options.Limits.MaxMetadataBytes, s.options.Limits.MaxPackageBytes)
 	if value := printParamValue(s.values, "PageDeviceColorSpaceProfileURI"); value != nil {
-		p.Device, err = printColorProfileValue(value, false, &remaining)
+		p.Device, err = printColorProfileValue(value, false)
 		if err != nil {
 			return nil, false, err
 		}
@@ -2615,9 +2343,9 @@ func (s *printLayoutSettings) extractColorPlan() (*PrintColorPlan, bool, error) 
 			return nil, false, fmt.Errorf("%w: ambiguous print color profile", ErrUnsupported)
 		}
 		if uri != nil {
-			*f.output, err = printColorProfileValue(uri, false, &remaining)
+			*f.output, err = printColorProfileValue(uri, false)
 		} else {
-			*f.output, err = printColorProfileValue(embedded, true, &remaining)
+			*f.output, err = printColorProfileValue(embedded, true)
 		}
 		if err != nil {
 			return nil, false, err
@@ -2852,8 +2580,7 @@ func (c *printColorRuntime) image(brush *Brush, transform Matrix, alphaOnly bool
 			return nil, err
 		}
 		sampler.ctx = normalizeContext(c.renderer.options.context)
-		sampler.filterMaxWork, sampler.filterMaxCache = deriveImageFilterLimits(c.renderer.options)
-		sampler.charge, sampler.reserve, sampler.release = c.renderer.charge, c.renderer.reservePixels, c.renderer.releaseLive
+		sampler.charge = c.renderer.charge
 		if sampler.filterX || sampler.filterY {
 			c.renderer.hasFiltered = true
 		}
@@ -2937,8 +2664,7 @@ func (c *printColorRuntime) image(brush *Brush, transform Matrix, alphaOnly bool
 		return nil, err
 	}
 	sampler.ctx = normalizeContext(c.renderer.options.context)
-	sampler.filterMaxWork, sampler.filterMaxCache = deriveImageFilterLimits(c.renderer.options)
-	sampler.charge, sampler.reserve, sampler.release = c.renderer.charge, c.renderer.reservePixels, c.renderer.releaseLive
+	sampler.charge = c.renderer.charge
 	if sampler.filterX || sampler.filterY {
 		c.renderer.hasFiltered = true
 	}
@@ -3429,31 +3155,11 @@ func (p *printImageSampler) buildFilter() (*printImageFilter, error) {
 	if nx == 0 || ny == 0 {
 		first, count = 0, 1
 	}
-	maxWork := s.effectiveFilterMaxWork()
-	maxCache := s.effectiveFilterMaxCache()
-	if count > maxCache || ny != 0 && nx > maxWork/ny {
-		return nil, fmt.Errorf("%w: image brush filter cache", ErrLimit)
-	}
 	if err := s.imageFilterCharge(nx*ny + uint64(count)*4); err != nil {
 		return nil, err
 	}
-	reserveUnits := count * ((p.working.channels + 2) / 3)
-	committed := false
-	if s.reserve != nil {
-		if err := s.reserve(reserveUnits); err != nil {
-			return nil, err
-		}
-		p.reserved += reserveUnits
-		defer func() {
-			if !committed && s.release != nil && reserveUnits > 0 {
-				p.reserved -= reserveUnits
-				s.release(reserveUnits)
-			}
-		}()
-	}
 	values := make([]printNativePixel, count)
 	if nx == 0 || ny == 0 {
-		committed = true
 		return &printImageFilter{values: values}, nil
 	}
 	var rows jxrRowCache
@@ -3492,7 +3198,6 @@ func (p *printImageSampler) buildFilter() (*printImageFilter, error) {
 	if err := s.imageFilterCharge(0); err != nil {
 		return nil, err
 	}
-	committed = true
 	return &printImageFilter{values: values, first: first}, nil
 }
 
@@ -3529,24 +3234,19 @@ func (p *printImageSampler) filteredColor(point Point) (printNativePixel, error)
 	return out, nil
 }
 
-// releaseFilter 释放多通道过滤与行缓存并归还存活像素预算
+// releaseFilter 释放多通道过滤与行缓存
 func (p *printImageSampler) releaseFilter() {
 	p.filter = nil
 	p.cache.jxr.source = nil
 	p.cache.jxr.valid = [2]bool{}
-	if p.reserved != 0 && p.base != nil && p.base.release != nil {
-		count := p.reserved
-		p.reserved = 0
-		p.base.release(count)
-	}
 }
 
 // sample 并发安全地采样多通道打印图像画刷，非滤波路径通过对象池零锁复用单点及JPEG XR行缓存
 // 入参: point 当前覆盖位置, center 设备像素中心
-// 返回: printNativeColor 非预乘多通道工作颜色, error 采样、预算或数值错误
+// 返回: printNativeColor 非预乘多通道工作颜色, error 采样或数值错误
 func (p *printImageSampler) sample(point, center Point) (printNativeColor, error) {
 	if !finite4(point.X, point.Y, center.X, center.Y) {
-		return printNativeColor{}, fmt.Errorf("%w: image device coordinates", ErrLimit)
+		return printNativeColor{}, fmt.Errorf("%w: image device coordinates", ErrInvalid)
 	}
 	s := p.base
 	filtered := s.filterX || s.filterY
@@ -3649,7 +3349,7 @@ func (r *sceneRenderer) renderPrintColorScene(elements []Element, transform Matr
 	if bounds.Empty() {
 		return nil, nil
 	}
-	if err := runPreparedTiles(r, nodes, bounds, 4, r.acquirePrintSurface, r.releasePrintSurface, func(surface *printSurfaceBuffer, tile image.Rectangle, worker *sceneWorkerState) error {
+	if err := runPreparedTiles(r, nodes, bounds, r.acquirePrintSurface, r.releasePrintSurface, func(surface *printSurfaceBuffer, tile image.Rectangle, worker *sceneWorkerState) error {
 		return r.printColorTile(nodes, surface, background, tile, worker)
 	}); err != nil {
 		return nil, err
@@ -3659,7 +3359,7 @@ func (r *sceneRenderer) renderPrintColorScene(elements []Element, transform Matr
 
 // printColorTile 绘制单个打印颜色图块并降采样编码写入设备输出缓冲
 // 入参: nodes 已准备根节点, storage 复用打印表面, background 背景原生颜色, tileOut 输出像素范围, worker 工作Goroutine独占状态
-// 返回: error 绘制、预算或编码错误
+// 返回: error 绘制、取消或编码错误
 func (r *sceneRenderer) printColorTile(nodes []*sceneNode, storage *printSurfaceBuffer, background printNativeColor, tileOut image.Rectangle, worker *sceneWorkerState) error {
 	samples := r.options.samples
 	tile := image.Rect(tileOut.Min.X*samples, tileOut.Min.Y*samples, tileOut.Max.X*samples, tileOut.Max.Y*samples)
@@ -3734,52 +3434,42 @@ func (r *sceneRenderer) preparePrintColorContext(elements []Element) error {
 	return nil
 }
 
-// reservePrintSurface 检查表面尺寸并预留存活像素预算与工作量
+// reservePrintSurface 检查表面尺寸溢出与取消状态
 // 入参: bounds 表面像素范围
-// 返回: int 像素数量, int 预留存活像素单位, error 容量或取消错误
-func (r *sceneRenderer) reservePrintSurface(bounds image.Rectangle) (int, int, error) {
+// 返回: int 像素数量, error 溢出或取消错误
+func (r *sceneRenderer) reservePrintSurface(bounds image.Rectangle) (int, error) {
 	count := uint64(bounds.Dx()) * uint64(bounds.Dy())
 	if count > uint64(^uint(0)>>1)/256 {
-		return 0, 0, fmt.Errorf("%w: print channel surface", ErrLimit)
-	}
-	reserved := int(count) * 4
-	if err := r.reservePixels(reserved); err != nil {
-		return 0, 0, fmt.Errorf("%w: print channel surface", ErrLimit)
+		return 0, fmt.Errorf("%w: print channel surface", ErrInvalid)
 	}
 	if err := r.charge(count); err != nil {
-		r.releaseLive(reserved)
-		return 0, 0, err
+		return 0, err
 	}
-	return int(count), reserved, nil
+	return int(count), nil
 }
 
-// acquirePrintSurface 按四个RGB等价单位预留存活预算并从对象池租用多通道打印表面
+// acquirePrintSurface 从对象池租用多通道打印表面
 // 入参: bounds 表面范围
-// 返回: *printSurfaceBuffer 可复用打印表面, error 容量或取消错误
+// 返回: *printSurfaceBuffer 可复用打印表面, error 溢出或取消错误
 func (r *sceneRenderer) acquirePrintSurface(bounds image.Rectangle) (*printSurfaceBuffer, error) {
-	count, reserved, err := r.reservePrintSurface(bounds)
+	count, err := r.reservePrintSurface(bounds)
 	if err != nil {
 		return nil, err
 	}
-	return &printSurfaceBuffer{pixels: allocPrintSurfacePixels(count), reserved: reserved}, nil
+	return &printSurfaceBuffer{pixels: allocPrintSurfacePixels(count)}, nil
 }
 
-// releasePrintSurface 归还打印表面缓冲并按原始预留容量精确释放存活像素预算
+// releasePrintSurface 归还打印表面缓冲
 // 入参: buf 待释放的打印表面
 func (r *sceneRenderer) releasePrintSurface(buf *printSurfaceBuffer) {
-	if buf == nil {
-		return
-	}
-	reserved := buf.reserved
 	releasePrintSurfaceBuffer(buf)
-	r.releaseLive(reserved)
 }
 
-// acquirePrintIsolatedSurface 按嵌套深度复用工作Goroutine的打印隔离表面并扣减存活像素预算
+// acquirePrintIsolatedSurface 按嵌套深度复用工作Goroutine的打印隔离表面
 // 入参: bounds 子像素范围, depth 当前隔离深度, worker 工作Goroutine独占状态
-// 返回: *printSurfaceBuffer 已清零的打印隔离表面, error 容量或取消错误
+// 返回: *printSurfaceBuffer 已清零的打印隔离表面, error 溢出或取消错误
 func (r *sceneRenderer) acquirePrintIsolatedSurface(bounds image.Rectangle, depth int, worker *sceneWorkerState) (*printSurfaceBuffer, error) {
-	count, reserved, err := r.reservePrintSurface(bounds)
+	count, err := r.reservePrintSurface(bounds)
 	if err != nil {
 		return nil, err
 	}
@@ -3789,7 +3479,6 @@ func (r *sceneRenderer) acquirePrintIsolatedSurface(bounds image.Rectangle, dept
 	buf := worker.printIsolated[depth]
 	if buf != nil && cap(buf.pixels) >= count {
 		buf.pixels = buf.pixels[:count]
-		buf.reserved = reserved
 		clear(buf.pixels)
 		return buf, nil
 	}
@@ -3797,7 +3486,7 @@ func (r *sceneRenderer) acquirePrintIsolatedSurface(bounds image.Rectangle, dept
 		releasePrintSurfaceBuffer(buf)
 		worker.printIsolated[depth] = nil
 	}
-	buf = &printSurfaceBuffer{pixels: allocPrintSurfacePixels(count), reserved: reserved}
+	buf = &printSurfaceBuffer{pixels: allocPrintSurfacePixels(count)}
 	worker.printIsolated[depth] = buf
 	return buf, nil
 }
@@ -3876,11 +3565,6 @@ func (r *sceneRenderer) drawPrintColor(node *sceneNode, target []printNativeColo
 		if err != nil {
 			return err
 		}
-		defer func() {
-			reserved := isoBuf.reserved
-			isoBuf.reserved = 0
-			r.releaseLive(reserved)
-		}()
 		surface = isoBuf.pixels
 		surfaceBounds = isoBounds
 		drawBounds = nodeTile
@@ -3936,19 +3620,16 @@ func (r *sceneRenderer) drawPrintColor(node *sceneNode, target []printNativeColo
 			}
 			spans = worker.regionSpans
 		}
-		var edgeCost uint64
-		for i, region := range regions {
-			var idx *rasterRegionYIndex
-			if i < len(indices) {
-				idx = indices[i]
-			}
-			c, sp := sceneRegionEdgeCostAndSpan(region, idx, minY, maxY)
-			edgeCost += c
-			if spans != nil {
-				spans[i] = sp
+		if spans != nil {
+			for i, region := range regions {
+				var idx *rasterRegionYIndex
+				if i < len(indices) {
+					idx = indices[i]
+				}
+				_, spans[i] = sceneRegionEdgeCostAndSpan(region, idx, minY, maxY)
 			}
 		}
-		if err := r.chargeWorker(worker, uint64(subBounds.Dx())*uint64(subBounds.Dy())+edgeCost); err != nil {
+		if err := r.chargeWorker(worker); err != nil {
 			return err
 		}
 		mask, err := r.coverageScratchIndexed(regions, indices, spans, paint.aliased, subBounds, &worker.mask, worker)
@@ -4335,7 +4016,7 @@ func (s *printWorkingSpace) encode(xyz [3]float64) ([iccMaxChannels]float64, err
 			}
 			s.initMu.Unlock()
 		}
-		if err := s.renderer.charge(iccTargetWork(reverse)); err != nil {
+		if err := s.renderer.charge(0); err != nil {
 			return [iccMaxChannels]float64{}, err
 		}
 		return reverse.fromXYZ(xyz)
@@ -4414,7 +4095,7 @@ func (c printNativeColor) over(background printNativeColor, r *sceneRenderer) (p
 // 返回: error 转换、预算或数值错误
 func (s *deviceRenderState) printPixel(x, y int, value printNativeColor, r *sceneRenderer) error {
 	if !finite1(value.alpha) || value.alpha < 0 || value.alpha > 1 {
-		return fmt.Errorf("%w: print output alpha", ErrLimit)
+		return fmt.Errorf("%w: print output alpha", ErrInvalid)
 	}
 	var channels [iccMaxChannels]float64
 	alpha := uint16(math.Floor(colorClamp(value.alpha)*65535 + .5))
@@ -4449,7 +4130,7 @@ func (s *deviceRenderState) printPixel(x, y int, value printNativeColor, r *scen
 				}
 				s.printTargetMu.Unlock()
 			}
-			if err := r.charge(iccTargetWork(target)); err != nil {
+			if err := r.charge(0); err != nil {
 				return err
 			}
 			channels, err = target.fromXYZ(xyz)
@@ -4464,7 +4145,7 @@ func (s *deviceRenderState) printPixel(x, y int, value printNativeColor, r *scen
 	at := (y-s.result.Rect.Min.Y)*s.result.Stride + (x-s.result.Rect.Min.X)*(s.result.Channels+1)
 	for i := range s.result.Channels {
 		if !finite1(channels[i]) {
-			return fmt.Errorf("%w: print output component", ErrLimit)
+			return fmt.Errorf("%w: print output component", ErrInvalid)
 		}
 		s.result.Pix[at+i] = uint16(math.Floor(colorClamp(channels[i])*65535 + 0.5))
 	}

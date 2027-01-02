@@ -51,14 +51,8 @@ import (
 	"time"
 )
 
-// signatureMaxCertificates 限制单个签名的候选证书数量，避免无界的解析和公钥验证
-const signatureMaxCertificates = 256
-
-// signatureMinDSABits 等常量限制数字签名非对称密钥位宽范围
-const (
-	signatureMinDSABits = 1024
-	signatureMaxKeyBits = 32768
-)
+// signatureMinDSABits 定义DSA签名密钥的最小安全位宽
+const signatureMinDSABits = 1024
 
 // SignatureUnknown 等常量表示数字签名验证结果状态枚举
 const (
@@ -132,16 +126,9 @@ type SignatureSpot struct {
 	Start   Point
 }
 
-// signatureVerifier 保存同一次签名读取及累计处理预算，读取与变换处理分别受包字节上限约束
+// signatureVerifier 保存同一次签名读取上下文
 type signatureVerifier struct {
-	graph  *signaturePartGraph
-	limits Limits
-	work   int64
-}
-
-// signatureWorkBudget 以原子计数器在并发摘要验签Worker间共享处理字节配额
-type signatureWorkBudget struct {
-	remaining atomic.Int64
+	graph *signaturePartGraph
 }
 
 // SignatureSigner 保存公钥签名及调用方证书链策略均已验证的签名者，不表示XPS签名覆盖合规
@@ -212,38 +199,30 @@ type PackageSignatureSummary struct {
 }
 
 // EncodeSignatureDefinitions 将签署请求编码为独立UTF-8部件，不创建数字签名或文档关联
-// 模型、字符及预算校验失败不写入输出；底层写入失败可能留下部分字节
+// 模型或字符校验失败不写入输出；底层写入失败可能留下部分字节
 // 入参: ctx 取消Context，nil采用Background, output 输出流, definitions 请求列表，不得为空, options 编码选项，nil采用默认值
-// 返回: int64 已写字节数, error 模型、资源、取消或输出错误
+// 返回: int64 已写字节数, error 模型、取消或输出错误
 func EncodeSignatureDefinitions(ctx context.Context, output io.Writer, definitions []SignatureDefinition, options *EncodeOptions) (int64, error) {
 	ctx = normalizeContext(ctx)
 	if output == nil || len(definitions) == 0 {
 		return 0, fmt.Errorf("%w: missing signature definitions or output", ErrInvalid)
 	}
-	configuration := EncodeOptions{Format: FormatOpenXPS, Limits: DefaultLimits()}
-	if options != nil {
-		if options.Format != FormatUnknown {
-			configuration.Format = options.Format
-		}
-		configuration.Limits = mergeLimits(configuration.Limits, options.Limits)
-	}
-	if err := validateLimits(configuration.Limits); err != nil {
-		return 0, err
+	configuration := EncodeOptions{Format: FormatOpenXPS}
+	if options != nil && options.Format != FormatUnknown {
+		configuration.Format = options.Format
 	}
 	namespace := formatNamespace(configuration.Format)
 	if namespace == "" {
 		return 0, fmt.Errorf("%w: signature definition format", ErrInvalid)
 	}
 	namespace += "/signature-definitions"
-	limits := configuration.Limits
-	limits.MaxPartBytes = min(limits.MaxPartBytes, limits.MaxMetadataBytes, limits.MaxPackageBytes)
-	p := pageEncoder{ns: namespace, limits: limits, ctx: ctx, scope: map[string]string{"": namespace, "xml": xmlNamespace}}
-	root, err := p.node("SignatureDefinitions", 1)
+	p := pageEncoder{ns: namespace, ctx: ctx, scope: map[string]string{"": namespace, "xml": xmlNamespace}}
+	root, err := p.node("SignatureDefinitions")
 	if err != nil {
 		return 0, err
 	}
 	for _, value := range definitions {
-		node, err := p.node("SignatureDefinition", 2)
+		node, err := p.node("SignatureDefinition")
 		if err != nil {
 			return 0, err
 		}
@@ -261,7 +240,7 @@ func EncodeSignatureDefinitions(ctx context.Context, output io.Writer, definitio
 			}
 		}
 		if value.Spot != nil {
-			spot, err := p.node("SpotLocation", 3)
+			spot, err := p.node("SpotLocation")
 			if err != nil {
 				return 0, err
 			}
@@ -281,7 +260,7 @@ func EncodeSignatureDefinitions(ctx context.Context, output io.Writer, definitio
 			if field.value == nil {
 				continue
 			}
-			child, err := p.node(field.name, 3)
+			child, err := p.node(field.name)
 			if err != nil {
 				return 0, err
 			}
@@ -289,33 +268,18 @@ func EncodeSignatureDefinitions(ctx context.Context, output io.Writer, definitio
 			if !xmlTextValid(child.Text) {
 				return 0, fmt.Errorf("%w: invalid signature definition text", ErrInvalid)
 			}
-			size := int64(len(child.Text))
-			for _, character := range child.Text {
-				if err := checkContext(p.ctx); err != nil {
-					return 0, err
-				}
-				switch character {
-				case '&', '\r', '\t', '\n', '\'', '"':
-					size += 4
-				case '<', '>':
-					size += 3
-				}
-			}
-			if err := p.reserve(size); err != nil {
-				return 0, err
-			}
 			node.Children = append(node.Children, child)
 		}
 		root.Children = append(root.Children, node)
 	}
-	data, err := createdMarkup(root, limits, p.ctx)
+	data, err := createdMarkup(root, p.ctx)
 	if err != nil {
 		return 0, err
 	}
-	if _, err := readSignatureDefinitions(data, namespace, limits, p.ctx); err != nil {
+	if _, err := readSignatureDefinitions(data, namespace, p.ctx); err != nil {
 		return 0, err
 	}
-	counted := packageOutput{writer: output, context: p.ctx, limit: limits.MaxPartBytes}
+	counted := packageOutput{writer: output, context: p.ctx}
 	if _, err := counted.Write(data); err != nil {
 		return counted.count, err
 	}
@@ -432,17 +396,13 @@ func signatureSigningMethod(public crypto.PublicKey, hash crypto.Hash, pss *rsa.
 }
 
 // signatureSigningCertificates 复制并校验调用方证书，确认存在与签名器匹配且可用于签署的证书
-// 入参: input 证书列表, public 签名器公钥, limits 资源上限, ctx 取消Context
-// 返回: [][]byte 独立DER列表, error 证书、用途、匹配、资源或取消错误
-func signatureSigningCertificates(input []*x509.Certificate, public crypto.PublicKey, limits Limits, ctx context.Context) ([][]byte, error) {
+// 入参: input 证书列表, public 签名器公钥, ctx 取消Context
+// 返回: [][]byte 独立DER列表, error 证书、用途、匹配或取消错误
+func signatureSigningCertificates(input []*x509.Certificate, public crypto.PublicKey, ctx context.Context) ([][]byte, error) {
 	if len(input) == 0 {
 		return nil, fmt.Errorf("%w: signing certificate count", ErrInvalid)
 	}
-	if len(input) > min(signatureMaxCertificates, limits.MaxPartCount) {
-		return nil, fmt.Errorf("%w: signing certificate count", ErrLimit)
-	}
 	var result [][]byte
-	var total int64
 	matched := false
 	for _, value := range input {
 		if err := ctx.Err(); err != nil {
@@ -450,9 +410,6 @@ func signatureSigningCertificates(input []*x509.Certificate, public crypto.Publi
 		}
 		if value == nil || len(value.Raw) == 0 {
 			return nil, fmt.Errorf("%w: missing signing certificate DER", ErrInvalid)
-		}
-		if int64(len(value.Raw)) > limits.MaxMetadataBytes-total {
-			return nil, fmt.Errorf("%w: signing certificate byte budget", ErrLimit)
 		}
 		der := slices.Clone(value.Raw)
 		certificate, err := x509.ParseCertificate(der)
@@ -473,7 +430,6 @@ func signatureSigningCertificates(input []*x509.Certificate, public crypto.Publi
 			}
 			matched = true
 		}
-		total += int64(len(der))
 		result = append(result, der)
 	}
 	if !matched {
@@ -526,10 +482,10 @@ func signatureSigningOrigin(reader *Reader, ctx context.Context) (string, error)
 }
 
 // encodeDocumentSignature 编码标准包专用对象，计算原始部件、关系筛选及对象摘要后调用签名器
-// 入参: options 签署选项, certificates 独立DER, references 包部件引用, graph 私有读取预算, method 签名URI, digest 摘要URI, pss 可选RSA-PSS参数, signerOpts 签名器选项, signer 外部签名器
-// 返回: []byte 完整UTF-8签名XML, error 结构、摘要、签名器、资源或取消错误
+// 入参: options 签署选项, certificates 独立DER, references 包部件引用, graph 签名读取图, method 签名URI, digest 摘要URI, pss 可选RSA-PSS参数, signerOpts 签名器选项, signer 外部签名器
+// 返回: []byte 完整UTF-8签名XML, error 结构、摘要、签名器或取消错误
 func encodeDocumentSignature(options SignatureSignOptions, certificates [][]byte, references []SignatureReference, graph *signaturePartGraph, method, digest string, pss *SignaturePSSParams, signerOpts crypto.SignerOpts, signer crypto.Signer) ([]byte, error) {
-	ctx, limits := graph.context, graph.pkg.limits
+	ctx := graph.context
 	root := createdNode(xmlSignatureNamespace, "Signature")
 	root.Attr = []xml.Attr{{Name: xml.Name{Local: "xmlns"}, Value: xmlSignatureNamespace}, {Name: xml.Name{Local: "Id"}, Value: options.ID}}
 	info := createdNode(xmlSignatureNamespace, "SignedInfo")
@@ -542,7 +498,7 @@ func encodeDocumentSignature(options SignatureSignOptions, certificates [][]byte
 	value := signatureSigningText("SignatureValue", "AA==")
 	object := signatureSigningNode("Object", "Id", "idPackageObject")
 	manifest := createdNode(xmlSignatureNamespace, "Manifest")
-	v := signatureVerifier{graph: graph, limits: limits, work: limits.MaxPackageBytes}
+	v := signatureVerifier{graph: graph}
 	for _, reference := range references {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -589,8 +545,6 @@ func encodeDocumentSignature(options SignatureSignOptions, certificates [][]byte
 	}
 	ancestors := []*xmlElement{root}
 	canonicalOpts := canonicalXMLOptions{
-		limits:    limits,
-		maxBytes:  limits.MaxMetadataBytes,
 		comments:  false,
 		exclusive: signatureCanonicalExclusive(options.Canonicalization),
 		version11: options.Canonicalization == signatureCanonical11 || options.Canonicalization == signatureComments11,
@@ -599,9 +553,6 @@ func encodeDocumentSignature(options SignatureSignOptions, certificates [][]byte
 	}
 	canonical, err := canonicalXMLElement(ancestors, object, canonicalOpts)
 	if err != nil {
-		return nil, err
-	}
-	if err := v.charge(int64(len(canonical))); err != nil {
 		return nil, err
 	}
 	hasher, _, err := signatureHash(digest)
@@ -615,9 +566,6 @@ func encodeDocumentSignature(options SignatureSignOptions, certificates [][]byte
 	canonicalOpts.comments = signatureCanonicalComments(options.Canonicalization)
 	canonical, err = canonicalXMLElement(ancestors, info, canonicalOpts)
 	if err != nil {
-		return nil, err
-	}
-	if err := v.charge(int64(len(canonical))); err != nil {
 		return nil, err
 	}
 	hasher.Reset()
@@ -648,14 +596,11 @@ func encodeDocumentSignature(options SignatureSignOptions, certificates [][]byte
 		pair.S.FillBytes(encoded[nBytes:])
 		signed = encoded
 	}
-	if len(signed) > signatureMaxKeyBits/8 || int64(len(signed)) > limits.MaxMetadataBytes {
-		return nil, fmt.Errorf("%w: signing provider value size", ErrLimit)
-	}
 	if err := verifySignatureValueParams(ctx, method, pss, signer.Public(), canonical, signed); err != nil {
 		return nil, err
 	}
 	value.Text = base64.StdEncoding.EncodeToString(signed)
-	return signatureSigningMarkup(root, limits, ctx)
+	return signatureSigningMarkup(root, ctx)
 }
 
 // signatureSigningCanonicalNode 创建规范化元素并在Exclusive C14N存在前缀列表时附加InclusiveNamespaces子元素
@@ -698,21 +643,15 @@ func signatureSigningMethodNode(method string, pss *SignaturePSSParams) *xmlElem
 }
 
 // signatureSigningMarkup 单遍紧凑编码自生成签名XML并直接闭合空元素，消除中间编码与词元回扫
-// 入参: root 生成节点, limits XML及输出上限, ctx 取消Context
-// 返回: []byte UTF-8签名XML, error 编码、资源或取消错误
-func signatureSigningMarkup(root *xmlElement, limits Limits, ctx context.Context) ([]byte, error) {
-	limit := min(limits.MaxPartBytes, limits.MaxMetadataBytes, limits.MaxPackageBytes)
+// 入参: root 生成节点, ctx 取消Context
+// 返回: []byte UTF-8签名XML, error 编码或取消错误
+func signatureSigningMarkup(root *xmlElement, ctx context.Context) ([]byte, error) {
 	var output bytes.Buffer
-	counted := packageOutput{writer: &output, context: ctx, limit: limit}
-	nodes := 0
-	var writeNode func(*xmlElement, int) error
-	writeNode = func(node *xmlElement, depth int) error {
+	counted := packageOutput{writer: &output, context: ctx}
+	var writeNode func(*xmlElement) error
+	writeNode = func(node *xmlElement) error {
 		if err := checkContext(ctx); err != nil {
 			return err
-		}
-		nodes++
-		if nodes > limits.MaxXMLNodes || depth > limits.MaxXMLDepth {
-			return fmt.Errorf("%w: generated XML complexity", ErrLimit)
 		}
 		if !xmlTextValid(node.Text) || len(node.Children) != 0 && !xmlWhitespace(node.Text) {
 			return fmt.Errorf("%w: invalid or ambiguous generated XML text", ErrInvalid)
@@ -747,14 +686,14 @@ func signatureSigningMarkup(root *xmlElement, limits Limits, ctx context.Context
 			}
 		}
 		for _, child := range node.Children {
-			if err := writeNode(child, depth+1); err != nil {
+			if err := writeNode(child); err != nil {
 				return err
 			}
 		}
 		_, err := io.WriteString(&counted, "</"+node.Name.Local+">")
 		return err
 	}
-	if err := writeNode(root, 1); err != nil {
+	if err := writeNode(root); err != nil {
 		return nil, err
 	}
 	if err := checkContext(ctx); err != nil {
@@ -805,20 +744,16 @@ func signatureSigningTransforms(transforms []SignatureTransform) *xmlElement {
 
 // signatureSigningReferences 生成单次签署的完整覆盖引用清单并校验可选额外部件
 // 入参: reader 候选快照, options 签署选项, ctx 取消Context
-// 返回: []SignatureReference 有序引用, *signaturePartGraph 私有累计读取预算, error 策略、目标、资源或取消错误
+// 返回: []SignatureReference 有序引用, *signaturePartGraph 签名读取图, error 策略、目标或取消错误
 func signatureSigningReferences(reader *Reader, options SignatureSignOptions, ctx context.Context) ([]SignatureReference, *signaturePartGraph, error) {
-	g := &signaturePartGraph{context: ctx, remaining: reader.limits.MaxPackageBytes}
-	pkg := *reader.pkg
-	pkg.beforeRead, g.pkg = g.readAllowance, &pkg
+	pkg := reader.pkg
+	g := &signaturePartGraph{context: ctx, pkg: pkg}
 	c := signatureCoverageGraph{
 		graph: g, format: reader.format, owners: make(map[string]string), parts: make(map[string]bool), required: make(map[string]bool),
 		relations: make(map[signatureCoverageKey]SignatureRelationship), modes: make(map[signatureCoverageKey]int), targets: make(map[signatureCoverageKey]string), bySource: make(map[string][]Relationship),
 	}
 	if err := c.collect(reader); err != nil {
 		return nil, nil, err
-	}
-	if len(options.Parts) > reader.limits.MaxPartCount {
-		return nil, nil, fmt.Errorf("%w: optional signed part count", ErrLimit)
 	}
 	signed := make(map[string]bool, len(c.required)+len(options.Parts))
 	for key := range c.required {
@@ -985,8 +920,8 @@ func signatureSigningTicket(graph signatureCoverageGraph, part string) bool {
 }
 
 // signatureSigningXML 检查XML编码及MCE存在性，需要扩展或票据理解时将独立字节交由校验器确认
-// 入参: graph 私有读取预算, part 部件URI, media 内容类型, ticket 是否为票据, validate 调用方完整理解校验器
-// 返回: error XML、理解策略、校验器、资源或取消错误
+// 入参: graph 签名读取图, part 部件URI, media 内容类型, ticket 是否为票据, validate 调用方完整理解校验器
+// 返回: error XML、理解策略、校验器或取消错误
 func signatureSigningXML(graph *signaturePartGraph, part, media string, ticket bool, validate func(context.Context, PartInfo, []byte) error) error {
 	typeName, _, err := mime.ParseMediaType(media)
 	if err != nil {
@@ -997,17 +932,13 @@ func signatureSigningXML(graph *signaturePartGraph, part, media string, ticket b
 		return graph.context.Err()
 	}
 	key := strings.ToLower(part)
-	limit := signaturePartByteLimit(part, typeName, graph.pkg.limits)
-	if ticket {
-		limit = min(limit, graph.pkg.limits.MaxMetadataBytes)
-	}
-	data, err := graph.pkg.readItemsContext(graph.context, key, limit)
+	data, err := graph.pkg.readItemsContext(graph.context, key)
 	if err != nil {
 		return &PartError{Part: part, Err: err}
 	}
 	compatibility := false
 	if xmlPart {
-		_, err = decodeXMLVisit(data, graph.pkg.limits, func(token xml.Token, node *xmlElement) error {
+		_, err = decodeXMLVisit(data, func(token xml.Token, node *xmlElement) error {
 			if err := graph.context.Err(); err != nil {
 				return err
 			}
@@ -1038,11 +969,10 @@ func signatureSigningXML(graph *signaturePartGraph, part, media string, ticket b
 
 // signatureSigningMutableXML 在修改签名源关联前检查原始MCE，避免重建关系后漏掉理解要求
 // 入参: reader 原始候选快照, origin 已有签名源URI，空值表示尚未创建, validate 原始内容校验器, ctx 取消Context
-// 返回: error 理解策略、校验器、资源或取消错误
+// 返回: error 理解策略、校验器或取消错误
 func signatureSigningMutableXML(reader *Reader, origin string, validate func(context.Context, PartInfo, []byte) error, ctx context.Context) error {
-	graph := &signaturePartGraph{context: ctx, remaining: reader.limits.MaxPackageBytes}
-	pkg := *reader.pkg
-	pkg.beforeRead, graph.pkg = graph.readAllowance, &pkg
+	pkg := reader.pkg
+	graph := &signaturePartGraph{context: ctx, pkg: pkg}
 	parts := []string{"/_rels/.rels"}
 	if origin != "" {
 		name := createdRelationshipPart(origin)
@@ -1059,13 +989,10 @@ func signatureSigningMutableXML(reader *Reader, origin string, validate func(con
 }
 
 // readSignatureDefinitions 检查两套正式模式共有的顺序、标识及字段规则，不截断签署意图
-// 入参: data XML字节, namespace 对应格式命名空间, limits XML上限, ctx 取消Context
-// 返回: []SignatureDefinition 独立请求, error XML、模式、资源或取消错误
-func readSignatureDefinitions(data []byte, namespace string, limits Limits, ctx context.Context) ([]SignatureDefinition, error) {
-	if int64(len(data)) > min(limits.MaxMetadataBytes, limits.MaxPartBytes, limits.MaxPackageBytes) {
-		return nil, fmt.Errorf("%w: signature definition bytes", ErrLimit)
-	}
-	root, content, err := decodeXMLContent(data, limits, ctx)
+// 入参: data XML字节, namespace 对应格式命名空间, ctx 取消Context
+// 返回: []SignatureDefinition 独立请求, error XML、模式或取消错误
+func readSignatureDefinitions(data []byte, namespace string, ctx context.Context) ([]SignatureDefinition, error) {
+	root, content, err := decodeXMLContent(data, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1257,10 +1184,10 @@ func signatureTransformsCacheKey(transforms []SignatureTransform) string {
 	return b.String()
 }
 
-// computePartDigestStateless 计算单个包部件引用在指定Context与共享配额扣减回调下的实际摘要，支持并发与跨签名共享缓存
-// 入参: ctx 取消Context, graph 共享签名图与缓存, limits 校验上限, charge 共享工作字节配额扣减回调, reference 已校验包部件引用
-// 返回: []byte 实际摘要字节, error 读取、算法、变换、预算或取消错误
-func computePartDigestStateless(ctx context.Context, graph *signaturePartGraph, limits Limits, charge func(context.Context, int64) error, reference SignatureReference) ([]byte, error) {
+// computePartDigestStateless 计算单个包部件引用在指定Context下的实际摘要，支持并发与跨签名共享缓存
+// 入参: ctx 取消Context, graph 共享签名图与缓存, reference 已校验包部件引用
+// 返回: []byte 实际摘要字节, error 读取、算法、变换或取消错误
+func computePartDigestStateless(ctx context.Context, graph *signaturePartGraph, reference SignatureReference) ([]byte, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
@@ -1276,58 +1203,40 @@ func computePartDigestStateless(ctx context.Context, graph *signaturePartGraph, 
 		cached, ok := graph.cache.digests[digestKey]
 		graph.cache.mu.Unlock()
 		if ok {
-			if err := charge(ctx, cached.work); err != nil {
-				return nil, err
-			}
-			return cached.digest, nil
+			return cached, nil
 		}
 	}
 	if len(reference.Transforms) == 0 {
-		size, err := graph.pkg.partSize(partKey)
-		if err != nil {
-			return nil, err
-		}
-		if size > uint64(math.MaxInt64) {
-			return nil, fmt.Errorf("%w: signature part digest work", ErrLimit)
-		}
-		work := int64(size)
-		if err := charge(ctx, work); err != nil {
+		if _, err := graph.pkg.partSize(partKey); err != nil {
 			return nil, err
 		}
 		media, _, _ := mime.ParseMediaType(reference.ContentType)
-		if err := signatureHashPartAndMCE(ctx, graph.pkg, reference.Part, media, h, graph.cache, limits); err != nil {
+		if err := signatureHashPartAndMCE(ctx, graph.pkg, reference.Part, media, h, graph.cache); err != nil {
 			return nil, err
 		}
 		digest := h.Sum(nil)
 		if graph.cache != nil {
 			graph.cache.mu.Lock()
-			graph.cache.digests[digestKey] = signatureDigestCacheEntry{digest: digest, work: work}
+			graph.cache.digests[digestKey] = digest
 			graph.cache.mu.Unlock()
 		}
 		return digest, nil
 	}
 	relsKey := signatureRelsKey{part: partKey, transformKey: trKey}
 	var transformed []byte
-	var work int64
 	relsHit := false
 	if graph.cache != nil {
 		graph.cache.mu.Lock()
 		if cached, ok := graph.cache.rels[relsKey]; ok {
-			transformed, work, relsHit = cached.data, cached.work, true
+			transformed, relsHit = cached, true
 		}
 		graph.cache.mu.Unlock()
 	}
-	if relsHit {
-		if err := charge(ctx, work); err != nil {
-			return nil, err
-		}
-	} else {
-		media, _, err := mime.ParseMediaType(reference.ContentType)
-		if err != nil {
+	if !relsHit {
+		if _, _, err := mime.ParseMediaType(reference.ContentType); err != nil {
 			return nil, fmt.Errorf("%w: signed part media: %w", ErrInvalid, err)
 		}
-		limit := signaturePartByteLimit(reference.Part, media, limits)
-		data, err := graph.pkg.readItemsContext(ctx, partKey, limit)
+		data, err := graph.pkg.readItemsContext(ctx, partKey)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) && signatureReferenceHasRelationshipTransform(reference) {
 				data = []byte(opcEmptyRelationshipsXML)
@@ -1336,23 +1245,13 @@ func computePartDigestStateless(ctx context.Context, graph *signaturePartGraph, 
 			}
 		}
 		for _, transform := range reference.Transforms {
-			step := int64(len(data))
-			if err := charge(ctx, step); err != nil {
-				return nil, err
-			}
-			if step > math.MaxInt64-work {
-				return nil, fmt.Errorf("%w: signature processing byte budget", ErrLimit)
-			}
-			work += step
 			if transform.Algorithm == signatureRelationships {
-				data, err = signatureRelationshipXML(data, transform, limits, ctx)
+				data, err = signatureRelationshipXML(data, transform, ctx)
 			} else {
 				if !signatureCanonicalMethod(transform.Algorithm) {
 					return nil, fmt.Errorf("%w: signature canonicalization algorithm", ErrUnsupported)
 				}
 				data, err = signatureCanonicalXML(data, signatureCanonicalOptions{
-					limits:    limits,
-					maxBytes:  limit,
 					algorithm: transform.Algorithm,
 					comments:  signatureCanonicalComments(transform.Algorithm),
 					inclusive: signatureInclusiveSet(transform.InclusiveNamespaces),
@@ -1366,25 +1265,17 @@ func computePartDigestStateless(ctx context.Context, graph *signaturePartGraph, 
 		transformed = data
 		if graph.cache != nil {
 			graph.cache.mu.Lock()
-			graph.cache.rels[relsKey] = signatureRelsCacheEntry{data: transformed, work: work}
+			graph.cache.rels[relsKey] = transformed
 			graph.cache.mu.Unlock()
 		}
 	}
-	finalStep := int64(len(transformed))
-	if err := charge(ctx, finalStep); err != nil {
-		return nil, err
-	}
-	if finalStep > math.MaxInt64-work {
-		return nil, fmt.Errorf("%w: signature processing byte budget", ErrLimit)
-	}
-	totalWork := work + finalStep
 	if err := signatureHashBytes(ctx, h, transformed); err != nil {
 		return nil, err
 	}
 	digest := h.Sum(nil)
 	if graph.cache != nil {
 		graph.cache.mu.Lock()
-		graph.cache.digests[digestKey] = signatureDigestCacheEntry{digest: digest, work: totalWork}
+		graph.cache.digests[digestKey] = digest
 		graph.cache.mu.Unlock()
 	}
 	return digest, nil
@@ -1422,15 +1313,15 @@ func signatureTrustOptions(options x509.VerifyOptions) x509.VerifyOptions {
 }
 
 // verifySignatureSignerWithRevocation 在完成摘要、包内证书匹配与显式证书链信任验证后执行可选证书撤销回调
-// 入参: info 同次读取的声明, data 原始签名XML, graph 私有读取预算, limits 处理上限, options 独立信任参数, checkRevocation 可选证书链撤销检查回调
-// 返回: *SignatureSigner 已信任签名者, *x509.Certificate 通过密码学验签的独立证书副本, bool 签名值是否曾由包内证书或公钥验证, error 数据、密码学、信任、能力、资源或取消错误
-func verifySignatureSignerWithRevocation(info *SignatureInfo, data []byte, graph *signaturePartGraph, limits Limits, options x509.VerifyOptions, checkRevocation func(context.Context, []*x509.Certificate) error) (*SignatureSigner, *x509.Certificate, bool, error) {
+// 入参: info 同次读取的声明, data 原始签名XML, graph 签名读取图, options 独立信任参数, checkRevocation 可选证书链撤销检查回调
+// 返回: *SignatureSigner 已信任签名者, *x509.Certificate 通过密码学验签的独立证书副本, bool 签名值是否曾由包内证书或公钥验证, error 数据、密码学、信任、能力或取消错误
+func verifySignatureSignerWithRevocation(info *SignatureInfo, data []byte, graph *signaturePartGraph, options x509.VerifyOptions, checkRevocation func(context.Context, []*x509.Certificate) error) (*SignatureSigner, *x509.Certificate, bool, error) {
 	ctx := graph.context
 	certificates, err := loadSignatureCertificates(info, graph)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	v := signatureVerifier{graph: graph, limits: limits, work: limits.MaxPackageBytes}
+	v := signatureVerifier{graph: graph}
 	canonical, err := v.prepare(info, data)
 	if err != nil {
 		return nil, nil, false, err
@@ -1477,7 +1368,7 @@ func verifySignatureSignerWithRevocation(info *SignatureInfo, data []byte, graph
 				signatureMismatch = true
 				continue
 			}
-			if errors.Is(err, ErrUnsupported) || errors.Is(err, ErrLimit) {
+			if errors.Is(err, ErrUnsupported) {
 				capabilityError = err
 				continue
 			}
@@ -1608,7 +1499,7 @@ func verifySignaturePublicKeys(ctx context.Context, info *SignatureInfo, canonic
 				signatureMismatch = true
 				continue
 			}
-			if errors.Is(err, ErrUnsupported) || errors.Is(err, ErrLimit) {
+			if errors.Is(err, ErrUnsupported) {
 				keyCapErr = err
 				continue
 			}
@@ -1620,24 +1511,17 @@ func verifySignaturePublicKeys(ctx context.Context, info *SignatureInfo, canonic
 }
 
 // loadSignatureCertificates 优先使用KeyInfo已指定的证书，合并重复DER，损坏证书不触发来源回退
-// 入参: info 本次签名声明, graph 本次关联读取及预算
-// 返回: []*x509.Certificate 独立证书, error 编码、读取、预算或取消错误
+// 入参: info 本次签名声明, graph 本次签名读取图
+// 返回: []*x509.Certificate 独立证书, error 编码、读取或取消错误
 func loadSignatureCertificates(info *SignatureInfo, graph *signaturePartGraph) ([]*x509.Certificate, error) {
-	limit := min(signatureMaxCertificates, graph.pkg.limits.MaxPartCount)
 	data := info.Certificates
-	if len(data) > limit {
-		return nil, fmt.Errorf("%w: KeyInfo signer certificate count", ErrLimit)
-	}
 	if len(data) == 0 {
 		parts, err := graph.certificates(info.Part.Name)
 		if err != nil {
 			return nil, err
 		}
-		if len(parts) > limit {
-			return nil, fmt.Errorf("%w: signer certificate part count", ErrLimit)
-		}
 		for _, part := range parts {
-			der, err := graph.pkg.readItemsContext(graph.context, strings.ToLower(part.Name), min(graph.pkg.limits.MaxMetadataBytes, graph.pkg.limits.MaxPartBytes))
+			der, err := graph.pkg.readItemsContext(graph.context, strings.ToLower(part.Name))
 			if err != nil {
 				return nil, &PartError{Part: part.Name, Err: err}
 			}
@@ -1833,9 +1717,6 @@ func signatureKey(method string, key crypto.PublicKey) error {
 		if public.P.BitLen() < signatureMinDSABits {
 			return fmt.Errorf("%w: DSA verification key size", ErrInvalid)
 		}
-		if public.P.BitLen() > signatureMaxKeyBits {
-			return fmt.Errorf("%w: DSA verification key size", ErrLimit)
-		}
 		if method == xmlSignatureNamespace+"dsa-sha1" && public.Q.BitLen() != 160 {
 			return fmt.Errorf("%w: DSA-SHA1 subgroup size", ErrUnsupported)
 		}
@@ -1860,9 +1741,6 @@ func signatureKey(method string, key crypto.PublicKey) error {
 	public, ok := key.(*rsa.PublicKey)
 	if !ok || public == nil || public.N == nil || public.N.Sign() <= 0 || public.N.Bit(0) == 0 || public.E < 3 || public.E&1 == 0 || uint64(public.E) > 1<<31-1 || public.N.Cmp(big.NewInt(int64(public.E))) <= 0 {
 		return fmt.Errorf("%w: RSA verification key", ErrInvalid)
-	}
-	if public.N.BitLen() > signatureMaxKeyBits {
-		return fmt.Errorf("%w: RSA verification key size", ErrLimit)
 	}
 	return nil
 }
@@ -2141,27 +2019,19 @@ func aggregatePackageSignatureStatus(signatures []*SignatureVerification, allDef
 }
 
 // validateSignatureVerifyOptions 校验验证配置中显式声明的扩展命名空间
-// 入参: ctx 非nil取消Context, configuration 验证配置, limits 阅读器上限
-// 返回: error 扩展声明、预算或取消错误
-func validateSignatureVerifyOptions(ctx context.Context, configuration SignatureVerifyOptions, limits Limits) error {
+// 入参: ctx 非nil取消Context, configuration 验证配置
+// 返回: error 扩展声明或取消错误
+func validateSignatureVerifyOptions(ctx context.Context, configuration SignatureVerifyOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if len(configuration.Namespaces) > limits.MaxXMLNodes {
-		return fmt.Errorf("%w: signature extension namespace count", ErrLimit)
-	}
-	var size int64
 	for _, namespace := range configuration.Namespaces {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if int64(len(namespace)) > limits.MaxMetadataBytes-size {
-			return fmt.Errorf("%w: signature extension namespace bytes", ErrLimit)
-		}
 		if namespace == "" || namespace == xmlnsNamespace || !uriReference(namespace) {
 			return fmt.Errorf("%w: signature extension namespace URI", ErrInvalid)
 		}
-		size += int64(len(namespace))
 	}
 	return nil
 }
@@ -2194,9 +2064,6 @@ func (p *Package) Sign(ctx context.Context, signer crypto.Signer, certificates [
 	}
 	spotID := strings.Trim(configuration.SpotID, " \t\r\n")
 	if configuration.SpotID != "" {
-		if int64(len(spotID)) > p.limits.MaxMetadataBytes {
-			return PartInfo{}, fmt.Errorf("%w: signing spot ID byte budget", ErrLimit)
-		}
 		if !xmlNCName(spotID) || spotID == "idPackageObject" || spotID == "idSignatureTime" {
 			return PartInfo{}, fmt.Errorf("%w: signing spot ID", ErrInvalid)
 		}
@@ -2229,7 +2096,7 @@ func (p *Package) Sign(ctx context.Context, signer crypto.Signer, certificates [
 	if err := signatureKey(method, public); err != nil {
 		return PartInfo{}, err
 	}
-	derCertificates, err := signatureSigningCertificates(certificates, public, p.limits, ctx)
+	derCertificates, err := signatureSigningCertificates(certificates, public, ctx)
 	if err != nil {
 		return PartInfo{}, err
 	}
@@ -2277,9 +2144,6 @@ func (p *Package) Sign(ctx context.Context, signer crypto.Signer, certificates [
 		configuration.ID = "Signature" + strings.TrimSuffix(strings.TrimPrefix(part, "/Signatures/"), ".xml")
 	}
 	configuration.ID = strings.Trim(configuration.ID, " \t\r\n")
-	if int64(len(configuration.ID)) > q.limits.MaxMetadataBytes {
-		return PartInfo{}, fmt.Errorf("%w: signing root ID byte budget", ErrLimit)
-	}
 	if !xmlNCName(configuration.ID) || configuration.ID == "idPackageObject" || configuration.ID == "idSignatureTime" {
 		return PartInfo{}, fmt.Errorf("%w: signing root ID", ErrInvalid)
 	}
@@ -2361,7 +2225,7 @@ func (p *Package) AddSignatureDefinitions(ctx context.Context, docIndex int, def
 		return PartInfo{}, fmt.Errorf("%w: signature definition document index or empty requests", ErrInvalid)
 	}
 	var encoded bytes.Buffer
-	if _, err := EncodeSignatureDefinitions(ctx, &encoded, definitions, &EncodeOptions{Format: p.format, Limits: p.limits}); err != nil {
+	if _, err := EncodeSignatureDefinitions(ctx, &encoded, definitions, &EncodeOptions{Format: p.format}); err != nil {
 		return PartInfo{}, err
 	}
 	q := p.signingCopy()
@@ -2400,17 +2264,15 @@ func (p *Package) AddSignatureDefinitions(ctx context.Context, docIndex int, def
 // SignatureDefinitions 读取固定文档关联的签署请求，合并同一部件的引用并检查请求标识全局唯一
 // 只读取固定布局关联，不把请求或相同标识视为已经验证的数字签名
 // 入参: ctx 取消Context，nil采用Background
-// 返回: []SignatureDefinitionPart 独立请求部件，未关联时为空, error 关联、模式、预算、关闭或取消错误
+// 返回: []SignatureDefinitionPart 独立请求部件，未关联时为空, error 关联、模式、关闭或取消错误
 func (r *Reader) SignatureDefinitions(ctx context.Context) ([]SignatureDefinitionPart, error) {
 	if err := r.readLock(); err != nil {
 		return nil, err
 	}
 	defer r.mu.RUnlock()
 	ctx = normalizeContext(ctx)
-	g := signaturePartGraph{context: ctx, remaining: r.limits.MaxPackageBytes}
-	pkg := *r.pkg
-	pkg.beforeRead, g.pkg = g.readAllowance, &pkg
-	return g.definitions(r.documents, r.format, r.limits)
+	g := signaturePartGraph{context: ctx, pkg: r.pkg}
+	return g.definitions(r.documents, r.format)
 }
 
 // String 返回数字签名状态的可读名称
@@ -2433,9 +2295,9 @@ func (s SignatureStatus) String() string {
 }
 
 // SignatureCertificates 读取并去重签名的X509证书，存在内嵌证书时优先使用，不建立信任或访问远程库
-// 证书读取共用包字节预算，数量上限为256且不超过MaxPartCount，失败时不返回部分证书
+// 失败时不返回部分证书
 // 入参: ctx 取消Context，nil采用Background, part 签名部件包根URI
-// 返回: []*x509.Certificate 独立证书，无证书时为空, error 关联、编码、预算、关闭或取消错误
+// 返回: []*x509.Certificate 独立证书，无证书时为空, error 关联、编码、关闭或取消错误
 func (r *Reader) SignatureCertificates(ctx context.Context, part string) ([]*x509.Certificate, error) {
 	if err := r.readLock(); err != nil {
 		return nil, err
@@ -2452,7 +2314,7 @@ func (r *Reader) SignatureCertificates(ctx context.Context, part string) ([]*x50
 // VerifySignatures 一次性遍历并验证包内全部关联数字签名及全部SignatureDefinitions签署请求槽位
 // 返回每份签名的独立验证结论、各签署请求槽位的有效签名满足明细及包级整体签名状态，失败时不返回部分结果
 // 入参: ctx 取消Context，nil采用Background, options 验证参数，nil不信任任何根
-// 返回: *PackageSignatureSummary 包级聚合签名验证摘要, error 结构、能力、资源、关闭或取消错误
+// 返回: *PackageSignatureSummary 包级聚合签名验证摘要, error 结构、能力、关闭或取消错误
 func (r *Reader) VerifySignatures(ctx context.Context, options *SignatureVerifyOptions) (*PackageSignatureSummary, error) {
 	if err := r.readLock(); err != nil {
 		return nil, err
@@ -2463,13 +2325,11 @@ func (r *Reader) VerifySignatures(ctx context.Context, options *SignatureVerifyO
 	if options != nil {
 		configuration = *options
 	}
-	if err := validateSignatureVerifyOptions(ctx, configuration, r.limits); err != nil {
+	if err := validateSignatureVerifyOptions(ctx, configuration); err != nil {
 		return nil, err
 	}
-	g := signaturePartGraph{context: ctx, remaining: r.limits.MaxPackageBytes, maximum: r.limits.MaxPartCount, cache: newSignatureVerifyCache()}
-	pkg := *r.pkg
-	pkg.beforeRead, g.pkg = g.readAllowance, &pkg
-	requests, err := g.definitions(r.documents, r.format, r.limits)
+	g := signaturePartGraph{context: ctx, pkg: r.pkg, cache: newSignatureVerifyCache()}
+	requests, err := g.definitions(r.documents, r.format)
 	if err != nil {
 		return nil, err
 	}
@@ -2547,7 +2407,7 @@ func (r *Reader) VerifySignature(ctx context.Context, part string, options *Sign
 	if options != nil {
 		configuration = *options
 	}
-	if err := validateSignatureVerifyOptions(ctx, configuration, r.limits); err != nil {
+	if err := validateSignatureVerifyOptions(ctx, configuration); err != nil {
 		return nil, err
 	}
 	info, data, graph, err := r.loadSignature(ctx, part)
@@ -2557,9 +2417,9 @@ func (r *Reader) VerifySignature(ctx context.Context, part string, options *Sign
 	return r.verifyLoadedDocumentSignature(info, data, graph, configuration)
 }
 
-// validateSigningResult 在已有已校验快照上校验新增签名后的内容类型表、部件数量及包字节预算，避免全包重复解析与重哈希
+// validateSigningResult 在已有已校验快照上更新新增签名后的内容类型表
 // 入参: pkg 已同步写入新签名及关系的私有包读取器, ctx 取消Context
-// 返回: error 部件数量、内容类型、资源上限或取消错误
+// 返回: error 内容类型或取消错误
 func (p *Package) validateSigningResult(pkg *packageReader, ctx context.Context) error {
 	if err := checkContext(ctx); err != nil {
 		return err
@@ -2573,29 +2433,11 @@ func (p *Package) validateSigningResult(pkg *packageReader, ctx context.Context)
 		child.Attr = []xml.Attr{{Name: xml.Name{Local: "PartName"}, Value: pkg.parts[key].name}, {Name: xml.Name{Local: "ContentType"}, Value: pkg.overrides[key]}}
 		types.Children = append(types.Children, child)
 	}
-	typesData, err := createdMarkup(types, p.limits, ctx)
+	typesData, err := createdMarkup(types, ctx)
 	if err != nil {
 		return err
 	}
 	createdPut(pkg, opcTypesName, "", typesData)
-	if len(pkg.parts) > p.limits.MaxPartCount {
-		return fmt.Errorf("%w: generated package part count", ErrLimit)
-	}
-	var total int64
-	for _, key := range slices.Sorted(maps.Keys(pkg.parts)) {
-		entry := pkg.parts[key]
-		if !entry.hasData {
-			continue
-		}
-		raw := entry.data
-		if int64(len(raw)) > p.limits.MaxPartBytes {
-			return fmt.Errorf("%w: generated package byte budget", ErrLimit)
-		}
-		if int64(len(raw)) > p.limits.MaxPackageBytes-total {
-			return fmt.Errorf("%w: generated package byte budget", ErrLimit)
-		}
-		total += int64(len(raw))
-	}
 	return checkContext(ctx)
 }
 
@@ -2633,17 +2475,17 @@ func (p *Package) signingParts(reader *Reader, origin, part string, certificates
 // 返回: *Package 独立候选状态
 func (p *Package) signingCopy() *Package {
 	return &Package{
-		format: p.format, limits: p.limits, warning: p.warning, sequence: p.sequence, documents: p.documents, pageCount: p.pageCount, maxImagePixels: p.maxImagePixels, compact: p.compact,
+		format: p.format, warning: p.warning, sequence: p.sequence, documents: p.documents, pageCount: p.pageCount, compact: p.compact,
 		parts: maps.Clone(p.parts), relations: maps.Clone(p.relations), relationSizes: maps.Clone(p.relationSizes), total: p.total,
 		names: maps.Clone(p.names), layout: p.layout, parents: maps.Clone(p.parents), allocated: maps.Clone(p.allocated),
 		original: p.original, originalRels: p.originalRels, comment: p.comment, dirty: maps.Clone(p.dirty), dirtyRels: maps.Clone(p.dirtyRels), deleted: maps.Clone(p.deleted),
 	}
 }
 
-// definitions 在单次操作的累计预算内读取固定文档的签署请求，不创建独立或重复的读取预算
-// 入参: documents 固定文档索引, format 文档格式, limits 请求解析上限
-// 返回: []SignatureDefinitionPart 独立请求部件, error 关联、模式、资源或取消错误
-func (g *signaturePartGraph) definitions(documents []Document, format Format, limits Limits) ([]SignatureDefinitionPart, error) {
+// definitions 读取固定文档的签署请求
+// 入参: documents 固定文档索引, format 文档格式
+// 返回: []SignatureDefinitionPart 独立请求部件, error 关联、模式或取消错误
+func (g *signaturePartGraph) definitions(documents []Document, format Format) ([]SignatureDefinitionPart, error) {
 	pkg, ctx := g.pkg, g.context
 	namespace := formatNamespace(format) + "/signature-definitions"
 	seen := make(map[string]int)
@@ -2675,18 +2517,15 @@ func (g *signaturePartGraph) definitions(documents []Document, format Format, li
 				}
 				continue
 			}
-			data, err := pkg.readItemsContext(ctx, key, min(limits.MaxPartBytes, limits.MaxMetadataBytes))
+			data, err := pkg.readItemsContext(ctx, key)
 			if err != nil {
 				return nil, &PartError{Part: part.Name, Err: err}
 			}
-			definitions, err := readSignatureDefinitions(data, namespace, limits, ctx)
+			definitions, err := readSignatureDefinitions(data, namespace, ctx)
 			if err != nil {
 				return nil, &PartError{Part: part.Name, Element: "SignatureDefinitions", Err: err}
 			}
 			for _, definition := range definitions {
-				if len(ids) >= limits.MaxXMLNodes {
-					return nil, fmt.Errorf("%w: global signature definition count", ErrLimit)
-				}
 				if ids[definition.ID] {
 					return nil, &PartError{Part: part.Name, Err: fmt.Errorf("%w: duplicate global signature spot ID %q", ErrInvalid, definition.ID)}
 				}
@@ -2704,14 +2543,13 @@ func (g *signaturePartGraph) definitions(documents []Document, format Format, li
 
 // validateSignatureDefinitionLinks 校验包内签名定义部件模式、当前方言文档关联及请求标识全局唯一性
 // 入参: ctx 非nil取消Context
-// 返回: error 来源、目标、模式、重复标识、资源或取消错误
+// 返回: error 来源、目标、模式、重复标识或取消错误
 func (r *Reader) validateSignatureDefinitionLinks(ctx context.Context) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	g := signaturePartGraph{context: ctx, remaining: r.limits.MaxPackageBytes}
-	pkg := *r.pkg
-	pkg.beforeRead, g.pkg = g.readAllowance, &pkg
+	pkg := r.pkg
+	g := signaturePartGraph{context: ctx, pkg: pkg}
 	namespace := formatNamespace(r.format) + "/signature-definitions"
 	ids := make(map[string]bool)
 	linked := make(map[string]bool)
@@ -2766,18 +2604,15 @@ func (r *Reader) validateSignatureDefinitionLinks(ctx context.Context) error {
 			continue
 		}
 		partName := pkg.parts[key].name
-		data, err := pkg.readItemsContext(ctx, key, min(r.limits.MaxPartBytes, r.limits.MaxMetadataBytes))
+		data, err := pkg.readItemsContext(ctx, key)
 		if err != nil {
 			return &PartError{Part: partName, Err: err}
 		}
-		definitions, err := readSignatureDefinitions(data, namespace, r.limits, ctx)
+		definitions, err := readSignatureDefinitions(data, namespace, ctx)
 		if err != nil {
 			return &PartError{Part: partName, Element: "SignatureDefinitions", Err: err}
 		}
 		for _, definition := range definitions {
-			if len(ids) >= r.limits.MaxXMLNodes {
-				return fmt.Errorf("%w: global signature definition count", ErrLimit)
-			}
 			if ids[definition.ID] {
 				return &PartError{Part: partName, Err: fmt.Errorf("%w: duplicate global signature spot ID %q", ErrInvalid, definition.ID)}
 			}
@@ -2826,33 +2661,9 @@ func (r *Reader) signatureDefinitionParts(ctx context.Context) (map[string]bool,
 	return result, checkContext(ctx)
 }
 
-// charge 原子检查取消并从并发共享配额中扣减工作字节，防止多部件并发校验放大处理预算
-// 入参: ctx 取消Context, size 待扣减工作字节数
-// 返回: error 取消或配额不足错误
-func (b *signatureWorkBudget) charge(ctx context.Context, size int64) error {
-	if err := checkContext(ctx); err != nil {
-		return err
-	}
-	if size < 0 {
-		return fmt.Errorf("%w: signature processing byte budget", ErrLimit)
-	}
-	if size == 0 {
-		return nil
-	}
-	for {
-		cur := b.remaining.Load()
-		if size > cur {
-			return fmt.Errorf("%w: signature processing byte budget", ErrLimit)
-		}
-		if b.remaining.CompareAndSwap(cur, cur-size) {
-			return nil
-		}
-	}
-}
-
-// prepare 验证所有引用摘要并生成同一次输入的SignedInfo，对独立包部件启用多核共享配额并发解压哈希与首错即取消
+// prepare 验证所有引用摘要并生成同一次输入的SignedInfo，对独立包部件启用多核并发解压哈希与首错即取消
 // 入参: info 已解析的声明, data 原始签名XML
-// 返回: []byte 规范化SignedInfo, error 引用、摘要、变换、预算或取消错误
+// 返回: []byte 规范化SignedInfo, error 引用、摘要、变换或取消错误
 func (v *signatureVerifier) prepare(info *SignatureInfo, data []byte) ([]byte, error) {
 	for _, reference := range info.References {
 		if err := v.elementDigest(data, reference); err != nil {
@@ -2861,8 +2672,6 @@ func (v *signatureVerifier) prepare(info *SignatureInfo, data []byte) ([]byte, e
 	}
 	workers := min(len(info.Parts), runtime.GOMAXPROCS(0))
 	if len(info.Parts) > 1 && workers > 1 && v.graph.pkg.open == nil {
-		var budget signatureWorkBudget
-		budget.remaining.Store(v.work)
 		runCtx, cancel := context.WithCancel(v.graph.context)
 		defer cancel()
 		outs := make([]error, len(info.Parts))
@@ -2878,7 +2687,7 @@ func (v *signatureVerifier) prepare(info *SignatureInfo, data []byte) ([]byte, e
 						return
 					}
 					reference := info.Parts[i]
-					digest, err := computePartDigestStateless(runCtx, v.graph, v.limits, budget.charge, reference)
+					digest, err := computePartDigestStateless(runCtx, v.graph, reference)
 					if err == nil {
 						err = signatureDigestMatch(digest, reference)
 					}
@@ -2891,7 +2700,6 @@ func (v *signatureVerifier) prepare(info *SignatureInfo, data []byte) ([]byte, e
 			}()
 		}
 		wg.Wait()
-		v.work = budget.remaining.Load()
 		var cancelErr error
 		cancelIdx := -1
 		for i, err := range outs {
@@ -2922,48 +2730,28 @@ func (v *signatureVerifier) prepare(info *SignatureInfo, data []byte) ([]byte, e
 			}
 		}
 	}
-	canonical, err := v.canonicalExclusive(data, info.Canonicalization, info.InclusiveNamespaces, signatureCanonicalComments(info.Canonicalization), v.limits.MaxMetadataBytes, func(node *xmlElement, path []xml.Name) bool {
+	canonical, err := v.canonicalExclusive(data, info.Canonicalization, info.InclusiveNamespaces, signatureCanonicalComments(info.Canonicalization), func(node *xmlElement, path []xml.Name) bool {
 		return len(path) == 2 && path[0] == (xml.Name{Space: xmlSignatureNamespace, Local: "Signature"}) && node.Name == (xml.Name{Space: xmlSignatureNamespace, Local: "SignedInfo"})
 	})
 	if err != nil {
 		return nil, err
 	}
-	if err := v.charge(int64(len(canonical))); err != nil {
-		return nil, err
-	}
 	return canonical, nil
 }
 
-// charge 检查取消并累计每次变换或摘要输入的工作字节，不重复使用共享阅读器的状态
-// 入参: size 待处理的字节数
-// 返回: error 取消或预算错误
-func (v *signatureVerifier) charge(size int64) error {
-	if err := checkContext(v.graph.context); err != nil {
-		return err
-	}
-	if size < 0 || size > v.work {
-		return fmt.Errorf("%w: signature processing byte budget", ErrLimit)
-	}
-	v.work -= size
-	return nil
-}
-
-// canonicalExclusive 按指定字节上限与可选InclusiveNamespaces前缀列表对XML执行规范化
-// 入参: data XML字节, algorithm 规范化算法, inclusive Exc-C14N前缀列表, comments 是否保留注释, maxBytes 允许输出字节上限, selectElement 可选子树选择
-// 返回: []byte 独立规范化输出, error 规范化、预算或取消错误
-func (v *signatureVerifier) canonicalExclusive(data []byte, algorithm string, inclusive []string, comments bool, maxBytes int64, selectElement func(*xmlElement, []xml.Name) bool) ([]byte, error) {
+// canonicalExclusive 按可选InclusiveNamespaces前缀列表对XML执行规范化
+// 入参: data XML字节, algorithm 规范化算法, inclusive Exc-C14N前缀列表, comments 是否保留注释, selectElement 可选子树选择
+// 返回: []byte 独立规范化输出, error 规范化或取消错误
+func (v *signatureVerifier) canonicalExclusive(data []byte, algorithm string, inclusive []string, comments bool, selectElement func(*xmlElement, []xml.Name) bool) ([]byte, error) {
 	if !signatureCanonicalMethod(algorithm) {
 		return nil, fmt.Errorf("%w: signature canonicalization algorithm", ErrUnsupported)
 	}
-	if err := v.charge(int64(len(data))); err != nil {
-		return nil, err
-	}
-	return signatureCanonicalXML(data, signatureCanonicalOptions{limits: v.limits, maxBytes: maxBytes, algorithm: algorithm, comments: comments, inclusive: signatureInclusiveSet(inclusive), context: v.graph.context, selectElement: selectElement})
+	return signatureCanonicalXML(data, signatureCanonicalOptions{algorithm: algorithm, comments: comments, inclusive: signatureInclusiveSet(inclusive), context: v.graph.context, selectElement: selectElement})
 }
 
 // elementDigest 验证同文档引用，首次节点集转换遵守裸ID移除注释及完整XPointer保留注释的区别
 // 入参: data 完整原始签名XML, reference 已解析引用
-// 返回: error 引用、变换、摘要、预算或取消错误
+// 返回: error 引用、变换、摘要或取消错误
 func (v *signatureVerifier) elementDigest(data []byte, reference SignatureReference) error {
 	id, retain, err := signatureFragment(reference.URI)
 	if err != nil {
@@ -2975,7 +2763,7 @@ func (v *signatureVerifier) elementDigest(data []byte, reference SignatureRefere
 		algorithm = reference.Transforms[0].Algorithm
 		inclusive = reference.Transforms[0].InclusiveNamespaces
 	}
-	converted, err := v.canonicalExclusive(data, algorithm, inclusive, retain && signatureCanonicalComments(algorithm), v.limits.MaxMetadataBytes, func(node *xmlElement, _ []xml.Name) bool {
+	converted, err := v.canonicalExclusive(data, algorithm, inclusive, retain && signatureCanonicalComments(algorithm), func(node *xmlElement, _ []xml.Name) bool {
 		for _, attr := range node.Attr {
 			if signatureIDAttribute(node, attr) && strings.Trim(attr.Value, " \t\r\n") == id {
 				return true
@@ -2987,7 +2775,7 @@ func (v *signatureVerifier) elementDigest(data []byte, reference SignatureRefere
 		return err
 	}
 	for _, transform := range reference.Transforms[min(1, len(reference.Transforms)):] {
-		converted, err = v.canonicalExclusive(converted, transform.Algorithm, transform.InclusiveNamespaces, signatureCanonicalComments(transform.Algorithm), v.limits.MaxMetadataBytes, nil)
+		converted, err = v.canonicalExclusive(converted, transform.Algorithm, transform.InclusiveNamespaces, signatureCanonicalComments(transform.Algorithm), nil)
 		if err != nil {
 			return err
 		}
@@ -2997,19 +2785,14 @@ func (v *signatureVerifier) elementDigest(data []byte, reference SignatureRefere
 
 // computePartDigest 计算原始部件或声明关系变换后的摘要，复用跨签名共享缓存并在单遍中同步完成无DOM的XML MCE快检
 // 入参: reference 已通过内容类型及引用校验的包部件声明
-// 返回: []byte 实际摘要字节, error 读取、算法、变换、预算或取消错误
+// 返回: []byte 实际摘要字节, error 读取、算法、变换或取消错误
 func (v *signatureVerifier) computePartDigest(reference SignatureReference) ([]byte, error) {
-	return computePartDigestStateless(v.graph.context, v.graph, v.limits, func(ctx context.Context, size int64) error {
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
-		return v.charge(size)
-	}, reference)
+	return computePartDigestStateless(v.graph.context, v.graph, reference)
 }
 
 // partDigest 验证包部件的摘要，原始字节引用采用分块读取，不把关系变换当作普通XML规范化
 // 入参: reference 已通过内容类型及引用校验的包部件声明
-// 返回: error 读取、变换、摘要、预算或取消错误
+// 返回: error 读取、变换、摘要或取消错误
 func (v *signatureVerifier) partDigest(reference SignatureReference) error {
 	digest, err := v.computePartDigest(reference)
 	if err != nil {
@@ -3018,13 +2801,10 @@ func (v *signatureVerifier) partDigest(reference SignatureReference) error {
 	return signatureDigestMatch(digest, reference)
 }
 
-// digestBytes 计算有界变换输出的摘要并与声明摘要比对
+// digestBytes 计算变换输出的摘要并与声明摘要比对
 // 入参: data 变换后的字节, reference 摘要声明
-// 返回: error 摘要算法、匹配、预算或取消错误
+// 返回: error 摘要算法、匹配或取消错误
 func (v *signatureVerifier) digestBytes(data []byte, reference SignatureReference) error {
-	if err := v.charge(int64(len(data))); err != nil {
-		return err
-	}
 	h, _, err := signatureHash(reference.DigestMethod)
 	if err != nil {
 		return err
@@ -3035,23 +2815,9 @@ func (v *signatureVerifier) digestBytes(data []byte, reference SignatureReferenc
 	return signatureDigestMatch(h.Sum(nil), reference)
 }
 
-// retrievalCharge 累计证书解码及检索变换的工作字节，不修改共享阅读器预算
-// 入参: size 本次处理字节数
-// 返回: error 取消或处理上限错误
-func (p *signatureXML) retrievalCharge(size int64) error {
-	if err := checkContext(p.context); err != nil {
-		return err
-	}
-	if size < 0 || size > p.work {
-		return fmt.Errorf("%w: certificate retrieval processing bytes", ErrLimit)
-	}
-	p.work -= size
-	return nil
-}
-
 // retrievalCertificates 读取KeyInfo的包内证书引用，按OPC规则仅接受C14N检索变换
 // 入参: uri 已校验的包内引用URI, typ 已规范化的Type属性, transforms 已校验的C14N检索变换列表
-// 返回: [][]byte 独立证书，非证书引用为空, bool 证书是否位于当前签名XML, error 引用、存储、变换、预算或取消错误
+// 返回: [][]byte 独立证书，非证书引用为空, bool 证书是否位于当前签名XML, error 引用、存储、变换或取消错误
 func (p *signatureXML) retrievalCertificates(uri, typ string, transforms []SignatureTransform) ([][]byte, bool, error) {
 	part, target, ordinal, retain, err := p.retrievalInput(uri)
 	if err != nil {
@@ -3059,7 +2825,7 @@ func (p *signatureXML) retrievalCertificates(uri, typ string, transforms []Signa
 	}
 	data := part.data
 	for _, transform := range transforms {
-		if err := p.retrievalCharge(int64(len(data))); err != nil {
+		if err := checkContext(p.context); err != nil {
 			return nil, false, err
 		}
 		var selectElement func(*xmlElement, []xml.Name) bool
@@ -3070,7 +2836,7 @@ func (p *signatureXML) retrievalCertificates(uri, typ string, transforms []Signa
 				return remaining == 0
 			}
 		}
-		data, err = signatureCanonicalXML(data, signatureCanonicalOptions{limits: p.limits, maxBytes: min(p.limits.MaxMetadataBytes, p.limits.MaxPartBytes), algorithm: transform.Algorithm, comments: (target == nil || retain) && signatureCanonicalComments(transform.Algorithm), inclusive: signatureInclusiveSet(transform.InclusiveNamespaces), context: p.context, selectElement: selectElement})
+		data, err = signatureCanonicalXML(data, signatureCanonicalOptions{algorithm: transform.Algorithm, comments: (target == nil || retain) && signatureCanonicalComments(transform.Algorithm), inclusive: signatureInclusiveSet(transform.InclusiveNamespaces), context: p.context, selectElement: selectElement})
 		if err != nil {
 			return nil, false, err
 		}
@@ -3080,7 +2846,7 @@ func (p *signatureXML) retrievalCertificates(uri, typ string, transforms []Signa
 		if typ == xmlSignatureNamespace+"X509Data" {
 			return nil, false, fmt.Errorf("%w: X509Data retrieval targets raw certificate bytes", ErrInvalid)
 		}
-		if err := p.retrievalCharge(int64(len(data))); err != nil {
+		if err := checkContext(p.context); err != nil {
 			return nil, false, err
 		}
 		if !part.certificate {
@@ -3102,10 +2868,10 @@ func (p *signatureXML) retrievalCertificates(uri, typ string, transforms []Signa
 		return nil, false, fmt.Errorf("%w: raw certificate retrieval has XML output", ErrInvalid)
 	}
 	if target == nil {
-		if err := p.retrievalCharge(int64(len(data))); err != nil {
+		if err := checkContext(p.context); err != nil {
 			return nil, false, err
 		}
-		target, err = decodeXMLVisit(data, p.limits, func(xml.Token, *xmlElement) error { return checkContext(p.context) })
+		target, err = decodeXMLVisit(data, func(xml.Token, *xmlElement) error { return checkContext(p.context) })
 		if err != nil {
 			return nil, false, err
 		}
@@ -3158,7 +2924,7 @@ func (p *signatureXML) retrievalInput(uri string) (*signatureRetrievalPart, *xml
 			} else {
 				media = opcSignatureType
 			}
-			data, err := p.graph.pkg.readItemsContext(p.graph.context, key, min(p.limits.MaxMetadataBytes, p.limits.MaxPartBytes))
+			data, err := p.graph.pkg.readItemsContext(p.graph.context, key)
 			if err != nil {
 				return nil, nil, 0, false, &PartError{Part: name, Err: err}
 			}
@@ -3176,10 +2942,10 @@ func (p *signatureXML) retrievalInput(uri string) (*signatureRetrievalPart, *xml
 		return part, nil, 0, false, nil
 	}
 	if part.root == nil {
-		if err := p.retrievalCharge(int64(len(part.data))); err != nil {
+		if err := checkContext(p.context); err != nil {
 			return nil, nil, 0, false, err
 		}
-		part.root, err = decodeXMLVisit(part.data, p.limits, func(xml.Token, *xmlElement) error { return checkContext(p.context) })
+		part.root, err = decodeXMLVisit(part.data, func(xml.Token, *xmlElement) error { return checkContext(p.context) })
 		if err != nil {
 			return nil, nil, 0, false, err
 		}
@@ -3205,7 +2971,7 @@ func (p *signatureXML) retrievalInput(uri string) (*signatureRetrievalPart, *xml
 	stack := []*xmlElement{part.root}
 	ordinal := 0
 	for len(stack) != 0 {
-		if err := p.retrievalCharge(1); err != nil {
+		if err := checkContext(p.context); err != nil {
 			return nil, nil, 0, false, err
 		}
 		node := stack[len(stack)-1]
@@ -3260,7 +3026,7 @@ func (r *Reader) verifyLoadedDocumentSignature(info *SignatureInfo, data []byte,
 	}
 	result := &SignatureVerification{Part: info.Part, Coverage: coverage}
 	if configuration.PublicKey != nil {
-		v := signatureVerifier{graph: graph, limits: r.limits, work: r.limits.MaxPackageBytes}
+		v := signatureVerifier{graph: graph}
 		canonical, err := v.prepare(info, data)
 		if err == nil {
 			err = verifySignatureValueParams(ctx, info.Method, info.PSS, configuration.PublicKey, canonical, info.Value)
@@ -3280,7 +3046,7 @@ func (r *Reader) verifyLoadedDocumentSignature(info *SignatureInfo, data []byte,
 			result.SignatureVerified = true
 		}
 	} else {
-		signer, matchedCert, verified, err := verifySignatureSignerWithRevocation(info, data, graph, r.limits, signatureTrustOptions(configuration.Trust), configuration.CheckRevocation)
+		signer, matchedCert, verified, err := verifySignatureSignerWithRevocation(info, data, graph, signatureTrustOptions(configuration.Trust), configuration.CheckRevocation)
 		result.SignatureVerified, result.MatchedCertificate = verified, matchedCert
 		if err != nil {
 			var failure *packageReadError

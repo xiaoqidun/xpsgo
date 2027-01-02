@@ -27,7 +27,6 @@ import (
 	"math/big"
 	"slices"
 	"strings"
-	"unicode/utf8"
 )
 
 // PrintSimplex 等常量表示打印作业的单双面翻页模式枚举
@@ -39,9 +38,6 @@ const (
 	// PrintDuplexShortEdge 表示双面短边翻页打印模式
 	PrintDuplexShortEdge
 )
-
-// printWatermarkTextLimit 为Print Schema公共字符串参数允许的最大字符数
-const printWatermarkTextLimit = 65535
 
 // PrintWatermarkLayerUnknown 等常量表示打印水印的叠放层级枚举
 const (
@@ -108,22 +104,6 @@ const (
 	PrintBindingJogOffset
 	// PrintBindingTrim 表示裁切整理方式
 	PrintBindingTrim
-)
-
-// printPlanDefaultMaxSheets 等常量定义打印作业计划与拼版纸面绘制的默认预算门槛
-const (
-	// printPlanDefaultMaxSheets 定义打印计划默认最大纸张数
-	printPlanDefaultMaxSheets = 1 << 16
-	// printPlanDefaultMaxPlacements 定义打印计划默认最大页面放置数
-	printPlanDefaultMaxPlacements = 1 << 18
-	// printPlanDefaultMaxWork 定义打印计划默认最大编排工作步数
-	printPlanDefaultMaxWork = uint64(1 << 28)
-	// printRenderDefaultMaxPages 定义单面拼版绘制默认最大页面放置数
-	printRenderDefaultMaxPages = 1 << 16
-	// printRenderDefaultMaxPageBytes 定义单面拼版绘制默认最大页面XML字节预算
-	printRenderDefaultMaxPageBytes = int64(64 << 20)
-	// printRenderDefaultMaxResourceBytes 定义单面拼版绘制默认最大远程资源字典字节预算
-	printRenderDefaultMaxResourceBytes = int64(64 << 20)
 )
 
 // ErrPrintSignature 表示打印签名策略拒绝输出
@@ -367,15 +347,11 @@ type PrintPlan struct {
 	Signatures        *PrintSignatureReport
 }
 
-// PrintPlanOptions 设置有效票据、介质与作业编排预算，零值预算采用默认上限，有符号字段负值表示不限制（仅保留平台切片可寻址防溢出检查）
-// MaxSheets和MaxPlacements限制纸张与页面放置数，MaxWork限制票据与编排步骤，忽略策略统一由Print.IgnoreUnsupportedFeatures配置
+// PrintPlanOptions 设置有效票据、介质与作业编排选项，忽略策略统一由Print.IgnoreUnsupportedFeatures配置
 // Signatures设置整包签名检查，需要错误报告时须提供包内报告页并在末尾追加独立单面纸
 type PrintPlanOptions struct {
-	Print         PrintLayoutOptions
-	MaxSheets     int
-	MaxPlacements int
-	MaxWork       uint64
-	Signatures    *PrintSignatureOptions
+	Print      PrintLayoutOptions
+	Signatures *PrintSignatureOptions
 }
 
 // printPlanPage 保存可重复编排的轻量页面描述，不保留已解析场景或票据树
@@ -411,20 +387,14 @@ type printPlanDocument struct {
 	documentFinishing PrintFinishing
 }
 
-// printPlanBuilder 保存本次计划的私有预算及票据缓存，所有可变结果在返回前独立复制
+// printPlanBuilder 保存本次计划的私有票据缓存与编排状态，所有可变结果在返回前独立复制
 type printPlanBuilder struct {
 	reader         *Reader
 	options        PrintPlanOptions
 	settings       printSettingsConfig
-	remaining      uint64
-	metadata       int64
 	tickets        map[string]*PrintTicket
-	validated      map[*PrintSettings]int64
-	placements     int
-	sheets         int
+	validated      map[*PrintSettings]bool
 	selected       int
-	templatePages  int
-	templateSheets int
 	diagnostics    []Diagnostic
 	diagnosticSeen map[Diagnostic]struct{}
 	jobFinishing   PrintFinishing
@@ -443,18 +413,15 @@ type printSheetPacker struct {
 	frontDone bool
 }
 
-// printSidePage 保存可只读复用的源场景及节点数量，不保留整页资源绑定图
+// printSidePage 保存可只读复用的源场景，不保留整页资源绑定图
 type printSidePage struct {
 	part     string
 	elements []Element
-	nodes    int
 }
 
-// printSideGeometryBudget 保存单次纸面加载的几何物化预算与只读轮廓缓存
+// printSideGeometryBudget 保存单次纸面加载的取消Context与只读轮廓缓存
 type printSideGeometryBudget struct {
 	context context.Context
-	edges   int
-	work    uint64
 	figures map[*xmlElement]*Geometry
 }
 
@@ -488,17 +455,12 @@ type PrintWatermarkOptions struct {
 // PrintSignaturePolicy 表示作业的签名处理方式，零值从有效作业票据读取
 type PrintSignaturePolicy uint8
 
-// PrintSignatureOptions 设置打印签名策略、验证选项、错误报告页及单次作业验证预算
+// PrintSignatureOptions 设置打印签名策略、验证选项与错误报告页
 // Policy非零时覆盖票据选择，缺省采用Ignore；ReportPage指定包内辅助错误报告页URI
-// MaxSignatures默认1000，MaxBytes默认阅读器MaxPackageBytes，MaxWork默认1<<28，MaxEvidence默认1<<20
 type PrintSignatureOptions struct {
-	Policy        PrintSignaturePolicy
-	Verify        SignatureVerifyOptions
-	ReportPage    string
-	MaxSignatures int
-	MaxBytes      int64
-	MaxWork       uint64
-	MaxEvidence   int
+	Policy     PrintSignaturePolicy
+	Verify     SignatureVerifyOptions
+	ReportPage string
 }
 
 // PrintSignatureResult 保存单份签名的验证结果，无法验证时保留原始错误
@@ -522,13 +484,6 @@ type PrintSignatureReport struct {
 // PrintSignatureError 表示因打印签名策略被拒绝输出并携带策略报告
 type PrintSignatureError struct {
 	Report *PrintSignatureReport
-}
-
-// printSignatureBudget 累计同次作业的验证工作及返回证据，不按签名重新建立总额度
-type printSignatureBudget struct {
-	context  context.Context
-	work     uint64
-	evidence int
 }
 
 // PrintResolution 保存打印票据声明的水平与垂直输出分辨率（每英寸点数）及可选质量后缀关键字
@@ -695,29 +650,16 @@ type PrintFinishing struct {
 // DefaultPrintPlanOptions 返回默认的打印作业计划参数
 // 返回: PrintPlanOptions 打印计划参数
 func DefaultPrintPlanOptions() PrintPlanOptions {
-	return PrintPlanOptions{Print: DefaultPrintLayoutOptions(), MaxSheets: printPlanDefaultMaxSheets, MaxPlacements: printPlanDefaultMaxPlacements, MaxWork: printPlanDefaultMaxWork}
+	return PrintPlanOptions{Print: DefaultPrintLayoutOptions()}
 }
 
-// normalizePrintPlanOptions 规范化打印作业计划预算，零值回退默认上限，负值放开为平台可寻址不限上限
+// normalizePrintPlanOptions 规范化打印作业计划参数
 // 入参: options 可选打印计划参数
 // 返回: PrintPlanOptions 规范化后的打印计划参数
 func normalizePrintPlanOptions(options *PrintPlanOptions) PrintPlanOptions {
 	configuration := DefaultPrintPlanOptions()
 	if options != nil {
 		configuration = *options
-		if configuration.MaxSheets == 0 {
-			configuration.MaxSheets = printPlanDefaultMaxSheets
-		} else if configuration.MaxSheets < 0 {
-			configuration.MaxSheets = renderUnlimitedInt
-		}
-		if configuration.MaxPlacements == 0 {
-			configuration.MaxPlacements = printPlanDefaultMaxPlacements
-		} else if configuration.MaxPlacements < 0 {
-			configuration.MaxPlacements = renderUnlimitedInt
-		}
-		if configuration.MaxWork == 0 {
-			configuration.MaxWork = printPlanDefaultMaxWork
-		}
 	}
 	return configuration
 }
@@ -758,7 +700,7 @@ func AnalyzePrintStreamCapability(ctx context.Context, settings *PrintSettings, 
 		return PrintStreamCapability{}, err
 	}
 	if jobCopies > maxInt/docCopies || jobCopies*docCopies > maxInt/pageCopies {
-		return PrintStreamCapability{}, fmt.Errorf("%w: print stream capability copy count", ErrLimit)
+		return PrintStreamCapability{}, fmt.Errorf("%w: print stream capability copy count", ErrInvalid)
 	}
 	jobCollate, err := control.choice("JobCollateAllDocuments", "Collated", "Collated", "Uncollated")
 	if err != nil {
@@ -867,7 +809,7 @@ func AnalyzePrintStreamCapability(ctx context.Context, settings *PrintSettings, 
 		sides = 2
 	}
 	if nup > maxInt/sides {
-		return PrintStreamCapability{}, fmt.Errorf("%w: print stream window size", ErrLimit)
+		return PrintStreamCapability{}, fmt.Errorf("%w: print stream window size", ErrInvalid)
 	}
 	window := nup * sides
 	if window > 1 {
@@ -947,13 +889,10 @@ func parsePrintPageRangeSpans(text string, options printSettingsConfig) ([]print
 }
 
 // printPageRanges 解析范围词法，按Print Schema规范忽略分隔空白，保留列表顺序、重复页和反向区间，先裁至文档范围再展开
-// 入参: text 原始范围文本，空表示全部, count 文档页数, maximum 输出选择上限, options 数值及取消参数
-// 返回: []int 零基页号, bool 是否含越界页, error 词法、数量、资源或取消错误
-func printPageRanges(text string, count, maximum int, options printSettingsConfig) ([]int, bool, error) {
+// 入参: text 原始范围文本，空表示全部, count 文档页数, options 取消与校验参数
+// 返回: []int 零基页号, bool 是否含越界页, error 词法、溢出或取消错误
+func printPageRanges(text string, count int, options printSettingsConfig) ([]int, bool, error) {
 	if text == "" {
-		if count > maximum {
-			return nil, false, fmt.Errorf("%w: print page selection count", ErrLimit)
-		}
 		result := make([]int, count)
 		for index := range result {
 			result[index] = index
@@ -986,8 +925,8 @@ func printPageRanges(text string, count, maximum int, options printSettingsConfi
 		}
 		if low.Cmp(high) <= 0 {
 			first, last := int(low.Int64()), int(high.Int64())
-			if last-first+1 > maximum-len(result) {
-				return nil, false, fmt.Errorf("%w: print page selection count", ErrLimit)
+			if last-first+1 > math.MaxInt-len(result) {
+				return nil, false, fmt.Errorf("%w: print page selection count", ErrInvalid)
 			}
 			for offset := 0; offset < last-first+1; offset++ {
 				page := first + offset
@@ -999,27 +938,6 @@ func printPageRanges(text string, count, maximum int, options printSettingsConfi
 		}
 	}
 	return result, outside, nil
-}
-
-// printSettingsApproxBytes 在纯内存中快速估算已校验设置树的工作计费字节规模，避免热路径模拟完整XML编码
-// 入参: settings 打印设置模型
-// 返回: int64 估算字节规模
-func printSettingsApproxBytes(settings *PrintSettings) int64 {
-	var walk func([]PrintSetting) int64
-	walk = func(items []PrintSetting) int64 {
-		var total int64
-		for _, item := range items {
-			total += int64(len(item.Name.Local)) + 16
-			if item.Value != nil {
-				total += int64(len(item.Value.Text)) + int64(len(item.Value.QName.Local)) + 8
-			}
-			if len(item.Children) > 0 {
-				total += walk(item.Children)
-			}
-		}
-		return total
-	}
-	return 32 + walk(settings.Elements)
 }
 
 // printParamValue 按Print Schema公共关键字命名空间优先级查找参数值
@@ -1164,30 +1082,6 @@ func printNUpCell(index, count int, area Rect, direction string) Rect {
 	return Rect{X: area.X + float64(x)*width, Y: area.Y + float64(y)*height, Width: width, Height: height}
 }
 
-// countPrintElements 在组合多个页面前约束场景节点数量，避免只在所有页面加载后才发现超限
-// 入参: elements 只读源元素, remaining 剩余节点数, depth 当前深度, maximumDepth 深度上限
-// 返回: int 节点数, error 节点或深度预算错误
-func countPrintElements(elements []Element, remaining, depth, maximumDepth int) (int, error) {
-	if remaining < 0 || depth > maximumDepth {
-		return 0, fmt.Errorf("%w: print side scene capacity", ErrLimit)
-	}
-	count := 0
-	for _, element := range elements {
-		if count >= remaining {
-			return 0, fmt.Errorf("%w: print side scene elements", ErrLimit)
-		}
-		count++
-		if canvas, ok := element.(*Canvas); ok {
-			children, err := countPrintElements(canvas.Elements, remaining-count, depth+1, maximumDepth)
-			if err != nil {
-				return 0, err
-			}
-			count += children
-		}
-	}
-	return count, nil
-}
-
 // printSideGutterClip 从纸面裁剪区域排除留白，以最多四个内部不相交的矩形构造独立几何
 // 入参: media 已校验的纸面物理裁剪区域, gutter 可选留白，须有限、尺寸非负且完整位于media内
 // 返回: *Geometry 非nil裁剪，全覆盖时为空几何，零面积留白无效果, error 非法留白错误
@@ -1240,7 +1134,7 @@ func renderNegativeColor(value renderColor, space renderColorSpace) (renderColor
 		result = renderColor{r: value.a - value.r, g: value.a - value.g, b: value.a - value.b, a: value.a}
 	}
 	if !finite3(result.r, result.g, result.b) {
-		return renderColor{}, fmt.Errorf("%w: negative color arithmetic", ErrLimit)
+		return renderColor{}, fmt.Errorf("%w: negative color arithmetic", ErrInvalid)
 	}
 	return result, nil
 }
@@ -1275,7 +1169,7 @@ func printSignaturePolicy(settings *PrintSettings, ctx context.Context) (PrintSi
 	}
 }
 
-// printSignatureUnverifiable 区分无法建立签名结论与必须终止的取消、资源额度及底层故障
+// printSignatureUnverifiable 区分无法建立签名结论与必须终止的取消及底层故障
 // 入参: err 验证过程中返回的错误
 // 返回: bool 是否应保留为无法验证的证据
 func printSignatureUnverifiable(err error) bool {
@@ -1283,24 +1177,10 @@ func printSignatureUnverifiable(err error) bool {
 	if errors.As(err, &failure) {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrLimit) || errors.Is(err, ErrClosed) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrClosed) {
 		return false
 	}
 	return errors.Is(err, ErrUnsupported) || errors.Is(err, ErrInvalid) || errors.Is(err, ErrNotFound) || errors.Is(err, fs.ErrNotExist)
-}
-
-// printSignatureEvidence 统计返回的签名及其覆盖和命名空间证据，不把未执行步骤计为有效结论
-// 入参: entry 单份签名结果
-// 返回: int 累计证据项数
-func printSignatureEvidence(entry PrintSignatureResult) int {
-	count := 1
-	if value := entry.Verification; value != nil {
-		count += len(value.UnknownNamespaces)
-		if coverage := value.Coverage; coverage != nil {
-			count += len(coverage.MissingParts) + len(coverage.MissingRelationships) + len(coverage.UnexpectedParts) + len(coverage.UnexpectedRelationships) + len(coverage.UngroupedSignatures)
-		}
-	}
-	return count
 }
 
 // printRotateBox180 将纸面坐标中的矩形绕纸张中心旋转180度并约束在物理纸面范围内
@@ -1919,13 +1799,7 @@ func (r *Reader) PrintPlan(ctx context.Context, options *PrintPlanOptions) (*Pri
 		return nil, err
 	}
 	settings.ignoreUnsupported = configuration.Print.IgnoreUnsupportedFeatures
-	if options != nil && (options.MaxSheets < 0 || options.MaxPlacements < 0) && options.Print.Settings.Limits.MaxPageCount == 0 && len(r.pages) > settings.Limits.MaxPageCount {
-		settings.Limits.MaxPageCount = len(r.pages)
-	}
-	if len(r.pages) > settings.Limits.MaxPageCount {
-		return nil, fmt.Errorf("%w: print plan input page count", ErrLimit)
-	}
-	builder := printPlanBuilder{reader: r, options: configuration, settings: settings, remaining: configuration.MaxWork, metadata: min(r.limits.MaxMetadataBytes, r.limits.MaxPackageBytes, settings.Limits.MaxMetadataBytes, settings.Limits.MaxPackageBytes), tickets: make(map[string]*PrintTicket), validated: make(map[*PrintSettings]int64)}
+	builder := printPlanBuilder{reader: r, options: configuration, settings: settings, tickets: make(map[string]*PrintTicket), validated: make(map[*PrintSettings]bool)}
 	plan, err := builder.build()
 	if err != nil {
 		return nil, err
@@ -1982,7 +1856,7 @@ func (r *Reader) PrintSettings(ctx context.Context, pageIndex int, defaults *Pri
 		return nil, err
 	}
 	defer r.mu.RUnlock()
-	return r.readPrintSettingsBudget(ctx, pageIndex, defaults, options, true)
+	return r.readPrintSettings(ctx, pageIndex, defaults, options)
 }
 
 // PrintLayout 加载页面并应用其有效票据，返回可用于矢量或栅格输出的物理布局
@@ -2002,46 +1876,19 @@ func (r *Reader) PrintLayout(ctx context.Context, pageIndex int, options *PrintL
 	return layout, err
 }
 
-// renderPrintSide 共用纸面场景、签名、水印及预算，设备转换只替代最终输出编码
-// 入参: ctx 取消Context, side 纸面布局, options 打印及加载参数, device 可选目标状态
+// renderPrintSide 共用纸面场景、签名与水印，设备转换只替代最终输出编码
+// 入参: ctx 取消Context, side 纸面布局, options 打印参数, device 可选目标状态
 // 返回: *image.NRGBA 预览，设备输出时为nil, error 布局、资源、绘制或取消错误
 func (r *Reader) renderPrintSide(ctx context.Context, side *PrintSide, options *PrintRenderOptions, device *deviceRenderState) (*image.NRGBA, error) {
 	if r.closed {
 		return nil, ErrClosed
 	}
-	configuration := PrintRenderOptions{MaxPages: printRenderDefaultMaxPages, MaxPageBytes: printRenderDefaultMaxPageBytes, MaxResourceBytes: printRenderDefaultMaxResourceBytes, MaxXMLNodes: r.limits.MaxXMLNodes}
-	unlimitedPageBytes, unlimitedResourceBytes, unlimitedXMLNodes := false, false, false
+	configuration := PrintRenderOptions{}
 	if options != nil {
 		configuration = *options
-		if configuration.MaxPages == 0 {
-			configuration.MaxPages = printRenderDefaultMaxPages
-		} else if configuration.MaxPages < 0 {
-			configuration.MaxPages = renderUnlimitedInt
-		}
-		if configuration.MaxPageBytes == 0 {
-			configuration.MaxPageBytes = printRenderDefaultMaxPageBytes
-		} else if configuration.MaxPageBytes < 0 {
-			configuration.MaxPageBytes = renderUnlimitedBytes
-			unlimitedPageBytes = true
-		}
-		if configuration.MaxResourceBytes == 0 {
-			configuration.MaxResourceBytes = printRenderDefaultMaxResourceBytes
-		} else if configuration.MaxResourceBytes < 0 {
-			configuration.MaxResourceBytes = renderUnlimitedBytes
-			unlimitedResourceBytes = true
-		}
-		if configuration.MaxXMLNodes == 0 {
-			configuration.MaxXMLNodes = r.limits.MaxXMLNodes
-		} else if configuration.MaxXMLNodes < 0 {
-			configuration.MaxXMLNodes = renderUnlimitedInt
-			unlimitedXMLNodes = true
-		}
 	}
 	if side == nil || configuration.Render.Transform != nil || !finite2(side.Width, side.Height) || side.Width <= 0 || side.Height <= 0 {
 		return nil, fmt.Errorf("%w: print side options or media", ErrInvalid)
-	}
-	if len(side.Pages) > configuration.MaxPages {
-		return nil, fmt.Errorf("%w: print side placement count", ErrLimit)
 	}
 	colorExecution := configuration.Color != nil
 	for _, placement := range side.Pages {
@@ -2074,7 +1921,7 @@ func (r *Reader) renderPrintSide(ctx context.Context, side *PrintSide, options *
 		}
 		transform = transform.Mul(*configuration.Transform)
 		if !geometryFillMatrixFinite(transform) {
-			return nil, fmt.Errorf("%w: print side transform range", ErrLimit)
+			return nil, fmt.Errorf("%w: print side transform range", ErrInvalid)
 		}
 	}
 	if device != nil {
@@ -2106,22 +1953,12 @@ func (r *Reader) renderPrintSide(ctx context.Context, side *PrintSide, options *
 	if _, err := validateSceneOutput(bounds, transform, settings); err != nil {
 		return nil, err
 	}
-	if configuration.Render.Limits.MaxWork == 0 {
-		settings.work = defaultScaledSceneWork(bounds, settings.samples, settings.work)
-	}
-	xmlNodes := min(configuration.MaxXMLNodes, r.limits.MaxXMLNodes)
-	if unlimitedXMLNodes {
-		xmlNodes = configuration.MaxXMLNodes
-	}
 	loader := printSideXMLLoader{
-		reader: r, context: settings.context,
-		pageBytes: configuration.MaxPageBytes, resourceBytes: configuration.MaxResourceBytes,
-		totalBytes: r.limits.MaxPackageBytes, nodes: xmlNodes,
-		unlimitedPageBytes: unlimitedPageBytes, unlimitedResourceBytes: unlimitedResourceBytes, unlimitedNodes: unlimitedXMLNodes,
+		reader:       r,
+		context:      settings.context,
 		dictionaries: make(map[string]*xmlElement),
 	}
-	remainingNodes := settings.elements - 1
-	geometryBudget := &printSideGeometryBudget{context: settings.context, edges: settings.edges, work: settings.work, figures: make(map[*xmlElement]*Geometry)}
+	geometryBudget := &printSideGeometryBudget{context: settings.context, figures: make(map[*xmlElement]*Geometry)}
 	cache := make(map[string]printSidePage)
 	watermarks := newPrintWatermarkRenderer(r, configuration.Watermark, settings)
 	elements := make([]Element, 0, len(side.Pages))
@@ -2147,28 +1984,13 @@ func (r *Reader) renderPrintSide(ctx context.Context, side *PrintSide, options *
 			if err != nil {
 				return nil, err
 			}
-			nodes, err := countPrintElements(page.Elements, remainingNodes-2, 0, r.limits.MaxXMLDepth)
-			if err != nil {
-				return nil, err
-			}
-			loaded = printSidePage{part: page.Part, elements: page.Elements, nodes: nodes}
+			loaded = printSidePage{part: page.Part, elements: page.Elements}
 			cache[key] = loaded
 		}
 		decorated, err := watermarks.elements(loaded.part, loaded.elements, placement.Watermark)
 		if err != nil {
 			return nil, err
 		}
-		nodes := loaded.nodes
-		if placement.Watermark != nil {
-			nodes, err = countPrintElements(decorated, remainingNodes-2, 0, r.limits.MaxXMLDepth)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if nodes > remainingNodes-2 {
-			return nil, fmt.Errorf("%w: print side elements", ErrLimit)
-		}
-		remainingNodes -= nodes + 2
 		mapping := placement.Transform
 		content := &Canvas{ElementProperties: ElementProperties{Part: loaded.part, Opacity: 1, Clip: renderBoxGeometry(placement.PageClip), RenderTransform: &mapping}, Elements: decorated}
 		if colorExecution {
@@ -2191,7 +2013,7 @@ func (r *Reader) renderPrintSide(ctx context.Context, side *PrintSide, options *
 	if colorExecution {
 		settings.printPlan[root] = nil
 	}
-	result, err := r.renderLoadedElementsFonts([]Element{root}, transform, bounds, watermarks.remainingSettings(settings), watermarks.fonts)
+	result, err := r.renderLoadedElementsFonts([]Element{root}, transform, bounds, settings, watermarks.fonts)
 	if err != nil {
 		return nil, err
 	}
@@ -2203,9 +2025,9 @@ func (r *Reader) renderPrintSide(ctx context.Context, side *PrintSide, options *
 
 // printSignatureJobSettings 在已持读锁时合并消费者基础设置与实际作业票据
 // 入参: ctx 已规范化取消Context, defaults 基础设置，nil为空
-// 返回: *PrintSettings 有效作业设置, error 票据、资源、预算或取消错误
+// 返回: *PrintSettings 有效作业设置, error 票据、资源或取消错误
 func (r *Reader) printSignatureJobSettings(ctx context.Context, defaults *PrintSettings) (*PrintSettings, error) {
-	configuration := PrintSettingsOptions{Limits: r.limits}
+	configuration := PrintSettingsOptions{}
 	empty := &PrintSettings{Version: 1}
 	if defaults == nil {
 		defaults = empty
@@ -2221,7 +2043,7 @@ func (r *Reader) printSignatureJobSettings(ctx context.Context, defaults *PrintS
 	if ticket == nil {
 		return base, nil
 	}
-	if err := r.readPrintTicketData(ticket, min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes), ctx); err != nil {
+	if err := r.readPrintTicketData(ticket, ctx); err != nil {
 		return nil, err
 	}
 	configuration.Scope = PrintScopeJob
@@ -2233,30 +2055,18 @@ func (r *Reader) printSignatureJobSettings(ctx context.Context, defaults *PrintS
 	return MergePrintSettings(ctx, base, delta, &configuration)
 }
 
-// readPrintSignatures 在已持读锁时检查整个作业，所有签名共用关联索引及累计读取预算
+// readPrintSignatures 在已持读锁时检查整个作业，所有签名共用关联索引
 // 入参: ctx 非nil取消Context, settings 已合并作业设置, options 验证选项
-// 返回: *PrintSignatureReport 完整报告，操作失败为空, error 参数、资源、预算或取消错误
+// 返回: *PrintSignatureReport 完整报告，操作失败为空, error 参数、资源或取消错误
 func (r *Reader) readPrintSignatures(ctx context.Context, settings *PrintSettings, options *PrintSignatureOptions) (*PrintSignatureReport, error) {
 	configuration := PrintSignatureOptions{}
 	if options != nil {
 		configuration = *options
 	}
-	if configuration.MaxSignatures == 0 {
-		configuration.MaxSignatures = 1000
-	}
-	if configuration.MaxBytes == 0 {
-		configuration.MaxBytes = r.limits.MaxPackageBytes
-	}
-	if configuration.MaxWork == 0 {
-		configuration.MaxWork = 1 << 28
-	}
-	if configuration.MaxEvidence == 0 {
-		configuration.MaxEvidence = 1 << 20
-	}
-	if configuration.Policy > PrintSignatureRequireValid || configuration.MaxSignatures < 1 || configuration.MaxBytes < 1 || configuration.MaxEvidence < 1 {
+	if configuration.Policy > PrintSignatureRequireValid {
 		return nil, fmt.Errorf("%w: print signature options", ErrInvalid)
 	}
-	if err := validateSignatureVerifyOptions(ctx, configuration.Verify, r.limits); err != nil {
+	if err := validateSignatureVerifyOptions(ctx, configuration.Verify); err != nil {
 		return nil, err
 	}
 	policy := configuration.Policy
@@ -2274,13 +2084,7 @@ func (r *Reader) readPrintSignatures(ctx context.Context, settings *PrintSetting
 		}
 		return report, nil
 	}
-	budget := printSignatureBudget{context: ctx, work: configuration.MaxWork, evidence: configuration.MaxEvidence}
-	if err := budget.step(uint64(len(r.pkg.parts))); err != nil {
-		return nil, err
-	}
-	graph := signaturePartGraph{context: ctx, remaining: configuration.MaxBytes, maximum: configuration.MaxSignatures, work: budget.step}
-	pkg := *r.pkg
-	pkg.beforeRead, graph.pkg = graph.readAllowance, &pkg
+	graph := signaturePartGraph{context: ctx, pkg: r.pkg}
 	parts, err := graph.read()
 	if err != nil {
 		if !printSignatureUnverifiable(err) {
@@ -2293,20 +2097,14 @@ func (r *Reader) readPrintSignatures(ctx context.Context, settings *PrintSetting
 		}
 		report.Signatures = []PrintSignatureResult{{Part: part, Err: err}}
 	} else {
-		if len(parts) > budget.evidence {
-			return nil, fmt.Errorf("%w: print signature evidence count", ErrLimit)
-		}
 		report.Signatures = make([]PrintSignatureResult, 0, len(parts))
 		for _, part := range parts {
-			if err := budget.step(uint64(len(r.pkg.parts)) + uint64(len(r.pages)) + uint64(len(r.documents))); err != nil {
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			entry := PrintSignatureResult{Part: part.Part}
 			info, data, err := r.loadSignaturePart(part.Part, &graph)
 			if err == nil {
-				if err := budget.step(uint64(len(info.Parts)) + uint64(len(info.References))); err != nil {
-					return nil, err
-				}
 				entry.Verification, err = r.verifyLoadedDocumentSignature(info, data, &graph, configuration.Verify)
 			}
 			if err != nil {
@@ -2315,11 +2113,6 @@ func (r *Reader) readPrintSignatures(ctx context.Context, settings *PrintSetting
 				}
 				entry.Err = err
 			}
-			count := printSignatureEvidence(entry)
-			if count > budget.evidence {
-				return nil, fmt.Errorf("%w: print signature evidence count", ErrLimit)
-			}
-			budget.evidence -= count
 			report.Signatures = append(report.Signatures, entry)
 		}
 	}
@@ -2387,16 +2180,9 @@ func (r *Reader) printPlacementPart(placement PrintPlacement) (string, error) {
 }
 
 // readPrintSettings 在调用方持有读锁时合并票据链，不重复获取阅读器锁或修改输入设置
-// 入参: ctx 取消Context, index 页面序号, defaults 基础设置, options 输出过滤及资源参数
+// 入参: ctx 取消Context, index 页面序号, defaults 基础设置, options 输出过滤参数
 // 返回: *PrintSettings 合并设置, error 状态、读取、合并或取消错误
 func (r *Reader) readPrintSettings(ctx context.Context, index int, defaults *PrintSettings, options *PrintSettingsOptions) (*PrintSettings, error) {
-	return r.readPrintSettingsBudget(ctx, index, defaults, options, false)
-}
-
-// readPrintSettingsBudget 在持有读锁时使用内部免重复校验合并路径按层级合并票据链，按需执行最终字节预算校验
-// 入参: ctx 取消Context, index 页面序号, defaults 基础设置, options 输出过滤及资源参数, checkBudget 是否校验最终XML输出字节预算
-// 返回: *PrintSettings 合并设置, error 状态、读取、合并、预算或取消错误
-func (r *Reader) readPrintSettingsBudget(ctx context.Context, index int, defaults *PrintSettings, options *PrintSettingsOptions, checkBudget bool) (*PrintSettings, error) {
 	if r.closed {
 		return nil, ErrClosed
 	}
@@ -2416,7 +2202,7 @@ func (r *Reader) readPrintSettingsBudget(ctx context.Context, index int, default
 			return nil, err
 		}
 	}
-	tickets, err := r.readPrintTicketHierarchyOptions(index, configuration.Limits, configuration.context)
+	tickets, err := r.readPrintTicketHierarchyOptions(index, configuration.context)
 	if err != nil {
 		return nil, err
 	}
@@ -2442,11 +2228,6 @@ func (r *Reader) readPrintSettingsBudget(ctx context.Context, index int, default
 			filtered = append(filtered, element)
 		}
 		result = &PrintSettings{Version: result.Version, Elements: filtered}
-	}
-	if checkBudget {
-		if err := validatePrintSettingsOutputBudget(result, configuration, printDocumentTicket); err != nil {
-			return nil, err
-		}
 	}
 	return result, checkContext(configuration.context)
 }
@@ -2686,14 +2467,8 @@ func (s *PrintSettings) Summary(ctx context.Context, opts *PrintLayoutOptions) (
 		model, err = MergePrintSettings(configuration.context, layoutOpts.Defaults, s, &configuration.PrintSettingsOptions)
 	} else if s != nil {
 		model, err = validatePrintSettingsModel(s, configuration, printDocumentTicket)
-		if err == nil {
-			err = validatePrintSettingsOutputBudget(model, configuration, printDocumentTicket)
-		}
 	} else if layoutOpts.Defaults != nil {
 		model, err = validatePrintSettingsModel(layoutOpts.Defaults, configuration, printDocumentTicket)
-		if err == nil {
-			err = validatePrintSettingsOutputBudget(model, configuration, printDocumentTicket)
-		}
 	} else {
 		model = &PrintSettings{Version: 1}
 	}
@@ -2850,7 +2625,7 @@ func (s *PrintSettings) Summary(ctx context.Context, opts *PrintLayoutOptions) (
 		return nil, err
 	}
 	if jobCopies > maxInt/docCopies || jobCopies*docCopies > maxInt/pageCopies {
-		return nil, fmt.Errorf("%w: print summary copy count", ErrLimit)
+		return nil, fmt.Errorf("%w: print summary copy count", ErrInvalid)
 	}
 	summary.JobCopies, summary.DocumentCopies, summary.PageCopies = jobCopies, docCopies, pageCopies
 	summary.Copies = jobCopies * docCopies * pageCopies
@@ -3136,22 +2911,15 @@ func (b *printPlanBuilder) addDiagnostic(item Diagnostic) {
 	b.diagnostics = append(b.diagnostics, item)
 }
 
-// step 在昂贵处理或编排步骤前执行累计预算和取消检查
-// 入参: work 本次计费量
-// 返回: error 预算或取消错误
-func (b *printPlanBuilder) step(work uint64) error {
-	if err := checkContext(b.settings.context); err != nil {
-		return err
-	}
-	if work > b.remaining {
-		return fmt.Errorf("%w: print plan work", ErrLimit)
-	}
-	b.remaining -= work
-	return nil
+// step 在编排步骤前检查取消状态
+// 入参: uint64 忽略的工作计费参数
+// 返回: error 取消错误
+func (b *printPlanBuilder) step(uint64) error {
+	return checkContext(b.settings.context)
 }
 
 // build 先生成文档描述，再按纸张级逐份和作业顺序展开，不逆转纸面中的页面
-// 返回: *PrintPlan 完整计划, error 读取、设置、预算或编排错误
+// 返回: *PrintPlan 完整计划, error 读取、设置或编排错误
 func (b *printPlanBuilder) build() (*PrintPlan, error) {
 	base := b.options.Print.Defaults
 	if base == nil {
@@ -3177,7 +2945,7 @@ func (b *printPlanBuilder) build() (*PrintPlan, error) {
 		return nil, err
 	}
 	b.jobFinishing = jobFinishing
-	copies, err := control.count("JobCopiesAllDocuments", 1, b.options.MaxPlacements)
+	copies, err := control.count("JobCopiesAllDocuments", 1, math.MaxInt)
 	if err != nil {
 		return nil, err
 	}
@@ -3189,7 +2957,7 @@ func (b *printPlanBuilder) build() (*PrintPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	nup, direction, err := control.nup("JobNUpAllDocumentsContiguously", b.options.MaxPlacements)
+	nup, direction, err := control.nup("JobNUpAllDocumentsContiguously", math.MaxInt)
 	if err != nil {
 		return nil, err
 	}
@@ -3248,24 +3016,18 @@ func (b *printPlanBuilder) assembleSheets(plan *PrintPlan, documents []printPlan
 							if err := b.step(1); err != nil {
 								return err
 							}
-							if len(jobPages) >= b.options.MaxPlacements {
-								return fmt.Errorf("%w: booklet page count", ErrLimit)
-							}
 							jobPages = append(jobPages, page)
 						}
 					}
 				}
 			} else {
 				for _, page := range document.pages {
-					if document.copies > b.options.MaxPlacements/page.copies {
-						return fmt.Errorf("%w: booklet page count", ErrLimit)
+					if document.copies > math.MaxInt/page.copies {
+						return fmt.Errorf("%w: booklet page count", ErrInvalid)
 					}
 					for range document.copies * page.copies {
 						if err := b.step(1); err != nil {
 							return err
-						}
-						if len(jobPages) >= b.options.MaxPlacements {
-							return fmt.Errorf("%w: booklet page count", ErrLimit)
 						}
 						jobPages = append(jobPages, page)
 					}
@@ -3313,8 +3075,8 @@ func (b *printPlanBuilder) assembleSheets(plan *PrintPlan, documents []printPlan
 				}
 				repeats := document.copies
 				if !collated {
-					if copies > b.options.MaxPlacements/repeats {
-						return fmt.Errorf("%w: print plan document copies", ErrLimit)
+					if copies > math.MaxInt/repeats {
+						return fmt.Errorf("%w: print plan document copies", ErrInvalid)
 					}
 					repeats *= copies
 				}
@@ -3383,8 +3145,8 @@ func (b *printPlanBuilder) assembleSheets(plan *PrintPlan, documents []printPlan
 		} else {
 			for _, index := range active {
 				document := documents[index]
-				if document.copies > b.options.MaxPlacements/copies {
-					return fmt.Errorf("%w: print document copy product", ErrLimit)
+				if document.copies > math.MaxInt/copies {
+					return fmt.Errorf("%w: print document copy product", ErrInvalid)
 				}
 				if err := b.copyDocument(plan, templates[index], document.copies*copies, document.collated); err != nil {
 					return err
@@ -3428,26 +3190,13 @@ func (b *printPlanBuilder) copyDocument(plan *PrintPlan, sheets []PrintSheet, co
 	return nil
 }
 
-// appendSheet 检查输出容量并独立复制纸面，不让重复副本共享可变页面列表
+// appendSheet 独立复制纸面并追加至计划，不让重复副本共享可变页面列表
 // 入参: plan 输出计划, sheet 待追加纸张, temporary 是否为文档模板
-// 返回: error 输出或工作预算错误
+// 返回: error 取消错误
 func (b *printPlanBuilder) appendSheet(plan *PrintPlan, sheet PrintSheet, temporary bool) error {
-	count := len(sheet.Front.Pages)
-	if sheet.Back != nil {
-		count += len(sheet.Back.Pages)
-	}
-	placements, sheets := &b.placements, &b.sheets
-	if temporary {
-		placements, sheets = &b.templatePages, &b.templateSheets
-	}
-	if *sheets >= b.options.MaxSheets || count > b.options.MaxPlacements-*placements {
-		return fmt.Errorf("%w: print plan output capacity", ErrLimit)
-	}
-	if err := b.step(uint64(count + 1)); err != nil {
+	if err := checkContext(b.settings.context); err != nil {
 		return err
 	}
-	*placements += count
-	*sheets++
 	sheet.Front.Pages = clonePrintPlacements(sheet.Front.Pages)
 	sheet.Front.Resolution = clonePrintResolution(sheet.Front.Resolution)
 	if b.signatures != nil {
@@ -3493,7 +3242,7 @@ func (b *printPlanBuilder) document(index int, source Document, first int, job *
 			result.separateCopies = true
 		}
 	}
-	result.copies, err = control.count("DocumentCopiesAllPages", 1, b.options.MaxPlacements)
+	result.copies, err = control.count("DocumentCopiesAllPages", 1, math.MaxInt)
 	if err != nil {
 		return result, err
 	}
@@ -3502,7 +3251,7 @@ func (b *printPlanBuilder) document(index int, source Document, first int, job *
 		return result, err
 	}
 	result.collated = collation == "Collated"
-	nup, order, err := control.nup("DocumentNUp", b.options.MaxPlacements)
+	nup, order, err := control.nup("DocumentNUp", math.MaxInt)
 	if err != nil {
 		return result, err
 	}
@@ -3542,7 +3291,7 @@ func (b *printPlanBuilder) document(index int, source Document, first int, job *
 		}
 		ranges = value.Text
 	}
-	pages, outside, err := printPageRanges(ranges, len(source.Pages), b.options.MaxPlacements-b.selected, b.settings)
+	pages, outside, err := printPageRanges(ranges, len(source.Pages), b.settings)
 	if err != nil {
 		return result, &PartError{Part: source.Part, Err: err}
 	}
@@ -3588,7 +3337,7 @@ func (b *printPlanBuilder) page(index int, source string, document *PrintSetting
 		return result, err
 	}
 	control := newPrintLayoutSettings(model, b.settings)
-	result.copies, err = control.count("PageCopies", 1, b.options.MaxPlacements)
+	result.copies, err = control.count("PageCopies", 1, math.MaxInt)
 	if err != nil {
 		return result, err
 	}
@@ -3597,7 +3346,7 @@ func (b *printPlanBuilder) page(index int, source string, document *PrintSetting
 		return result, err
 	}
 	result.force = front == "ForceFrontSide"
-	result.poster, err = control.poster(min(b.options.MaxSheets, b.options.MaxPlacements))
+	result.poster, err = control.poster(math.MaxInt)
 	if err != nil {
 		return result, err
 	}
@@ -3653,25 +3402,20 @@ func (b *printPlanBuilder) merge(source string, base *PrintSettings) (*PrintSett
 		return nil, err
 	}
 	if ticket == nil {
-		if _, ok := b.validated[base]; ok {
+		if b.validated[base] {
 			return base, nil
 		}
 		validated, err := validatePrintSettingsModel(base, b.settings, printDocumentTicket)
 		if err != nil {
 			return nil, err
 		}
-		size := printSettingsApproxBytes(validated)
-		if err := b.step(uint64(size) * 3); err != nil {
-			return nil, err
-		}
 		if b.settings.ignoreUnsupported {
 			validated = printStripPrivateExtensions(validated)
 		}
-		b.validated[validated] = size
+		b.validated[validated] = true
 		return validated, nil
 	}
-	size, ok := b.validated[base]
-	if !ok {
+	if !b.validated[base] {
 		validated, err := validatePrintSettingsModel(base, b.settings, printDocumentTicket)
 		if err != nil {
 			return nil, err
@@ -3680,24 +3424,16 @@ func (b *printPlanBuilder) merge(source string, base *PrintSettings) (*PrintSett
 			validated = printStripPrivateExtensions(validated)
 		}
 		base = validated
-		size = printSettingsApproxBytes(base)
-		b.validated[base] = size
-	}
-	if err := b.step(uint64(size) * 3); err != nil {
-		return nil, err
+		b.validated[base] = true
 	}
 	key := strings.ToLower(ticket.Part)
 	if cached := b.tickets[key]; cached != nil {
 		ticket.Data = cached.Data
 	} else {
-		if err := b.reader.readPrintTicketData(ticket, min(b.metadata, b.settings.Limits.MaxPartBytes), b.settings.context); err != nil {
+		if err := b.reader.readPrintTicketData(ticket, b.settings.context); err != nil {
 			return nil, err
 		}
-		b.metadata -= int64(len(ticket.Data))
 		b.tickets[key] = ticket
-	}
-	if err := b.step(uint64(len(ticket.Data)) * 3); err != nil {
-		return nil, err
 	}
 	configuration := b.settings.PrintSettingsOptions
 	configuration.Scope = ticket.Scope
@@ -3712,7 +3448,7 @@ func (b *printPlanBuilder) merge(source string, base *PrintSettings) (*PrintSett
 	if err != nil {
 		return nil, err
 	}
-	b.validated[merged] = printSettingsApproxBytes(merged)
+	b.validated[merged] = true
 	return merged, nil
 }
 
@@ -3800,7 +3536,7 @@ func (s *printLayoutSettings) integer(value *PrintValue, name string, maximum in
 		return 0, fmt.Errorf("%w: print plan positive integer %s", ErrInvalid, name)
 	}
 	if number.Num().Cmp(big.NewInt(int64(maximum))) > 0 {
-		return 0, fmt.Errorf("%w: print plan integer capacity %s", ErrLimit, name)
+		return 0, fmt.Errorf("%w: print plan integer range %s", ErrInvalid, name)
 	}
 	return int(number.Num().Int64()), nil
 }
@@ -4014,9 +3750,6 @@ func (s *printLayoutSettings) watermark() (*PrintWatermark, error) {
 	if err != nil {
 		return nil, err
 	}
-	if utf8.RuneCountInString(text) > printWatermarkTextLimit {
-		return nil, fmt.Errorf("%w: watermark text length", ErrInvalid)
-	}
 	result.Text = text
 	text, err = s.watermarkString(option, "FontColor")
 	if err != nil {
@@ -4034,7 +3767,7 @@ func (s *printLayoutSettings) watermark() (*PrintWatermark, error) {
 	result.Origin.Y *= printMicronUnit
 	result.FontSize *= 96.0 / 72
 	if !finite3(result.Origin.X, result.Origin.Y, result.FontSize) {
-		return nil, fmt.Errorf("%w: watermark coordinate range", ErrLimit)
+		return nil, fmt.Errorf("%w: watermark coordinate range", ErrInvalid)
 	}
 	return result, checkContext(s.options.context)
 }
@@ -4245,7 +3978,7 @@ func (s *printLayoutSettings) resolutionNumber(option *PrintSetting, name string
 	}
 	result, _ := number.Float64()
 	if !finite1(result) || result <= 0 {
-		return 0, true, fmt.Errorf("%w: print resolution range %s", ErrLimit, name)
+		return 0, true, fmt.Errorf("%w: print resolution range %s", ErrInvalid, name)
 	}
 	return result, true, nil
 }
@@ -4523,7 +4256,7 @@ func (s *printLayoutSettings) numberExact(option *PrintSetting, name string) (fl
 		}
 		result, _ := decimal.Float64()
 		if !finite1(result) {
-			return 0, 0, true, fmt.Errorf("%w: print layout numeric range", ErrLimit)
+			return 0, 0, true, fmt.Errorf("%w: print layout numeric range", ErrInvalid)
 		}
 		var exact int64
 		if decimal.IsInt() && decimal.Num().IsInt64() {
@@ -4654,12 +4387,12 @@ func (s *printLayoutSettings) layoutWithRotation(page *Page, media PrintMedia) (
 	if page.HasBleedBox {
 		box := printTransformBox(page.BleedBox, transform)
 		if !finite6(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) {
-			return nil, Matrix{}, fmt.Errorf("%w: print layout bleed box range", ErrLimit)
+			return nil, Matrix{}, fmt.Errorf("%w: print layout bleed box range", ErrInvalid)
 		}
 		mappedBleed = &box
 	}
 	if media.Width <= 0 || media.Height <= 0 || !geometryFillMatrixFinite(transform) || !(finite6(media.Width, media.Height, area.X+area.Width, area.Y+area.Height, outputBox.X, outputBox.Y) && finite6(outputBox.Width, outputBox.Height, outputBox.X+outputBox.Width, outputBox.Y+outputBox.Height, mappedContent.X, mappedContent.Y) && finite4(mappedContent.Width, mappedContent.Height, mappedContent.X+mappedContent.Width, mappedContent.Y+mappedContent.Height)) {
-		return nil, Matrix{}, fmt.Errorf("%w: print layout transform range", ErrLimit)
+		return nil, Matrix{}, fmt.Errorf("%w: print layout transform range", ErrInvalid)
 	}
 	widthMicrons, heightMicrons := placement.widthMicrons, placement.heightMicrons
 	if !placement.hasMicrons {
@@ -4928,9 +4661,6 @@ func (p *printSheetPacker) document(document printPlanDocument) error {
 				if err := p.builder.step(1); err != nil {
 					return err
 				}
-				if len(pages) >= p.builder.options.MaxPlacements {
-					return fmt.Errorf("%w: booklet page count", ErrLimit)
-				}
 				pages = append(pages, page)
 			}
 		}
@@ -5088,7 +4818,7 @@ func (p *printSheetPacker) bookletSide(pages []printPlanPage, slots [2]int, ref 
 			Resolution:    clonePrintResolution(page.resolution),
 		}
 		if factor <= 0 || !geometryFillMatrixFinite(placement.Transform) || !finite4(placement.MediaClip.X, placement.MediaClip.Y, placement.MediaClip.Width, placement.MediaClip.Height) {
-			return PrintSide{}, fmt.Errorf("%w: print booklet mapping", ErrLimit)
+			return PrintSide{}, fmt.Errorf("%w: print booklet mapping", ErrInvalid)
 		}
 		side.Resolution = printMergeSideResolution(side.Resolution, page.resolution)
 		side.Pages = append(side.Pages, placement)
@@ -5167,17 +4897,6 @@ func (p *printSheetPacker) add(page printPlanPage, document printPlanDocument) e
 		}
 		side = p.sheet.Back
 	}
-	pending := len(p.sheet.Front.Pages)
-	if p.sheet.Back != nil {
-		pending += len(p.sheet.Back.Pages)
-	}
-	used := p.builder.placements
-	if p.temporary {
-		used = p.builder.templatePages
-	}
-	if pending >= p.builder.options.MaxPlacements-used {
-		return fmt.Errorf("%w: pending print placements", ErrLimit)
-	}
 	placementLayout := layout
 	if p.nup == 1 && isBack && printBackRotates(document.duplex, layout.Width, layout.Height) && page.backLayout != nil {
 		placementLayout = *page.backLayout
@@ -5211,7 +4930,7 @@ func (p *printSheetPacker) add(page printPlanPage, document printPlanDocument) e
 		placement.Transform = mapping.Mul(layout.Transform)
 		placement.MediaClip = printClampBox(printTransformBox(layout.MediaClip, mapping), cell)
 		if factor <= 0 || !geometryFillMatrixFinite(placement.Transform) || !finite4(placement.MediaClip.X, placement.MediaClip.Y, placement.MediaClip.Width, placement.MediaClip.Height) {
-			return fmt.Errorf("%w: print NUp mapping", ErrLimit)
+			return fmt.Errorf("%w: print NUp mapping", ErrInvalid)
 		}
 	}
 	side.Resolution = printMergeSideResolution(side.Resolution, page.resolution)
@@ -5259,7 +4978,7 @@ func (p *printSheetPacker) poster(page printPlanPage, document printPlanDocument
 			placement := PrintPlacement{Page: page.index, DocumentIndex: page.document, Transform: mapping.Mul(page.layout.Transform), PageClip: page.layout.PageClip, MediaClip: area, Watermark: page.watermark, Negative: page.negative, Color: clonePrintColorPlan(page.colorPlan), Resolution: clonePrintResolution(page.resolution)}
 			box := printTransformBox(page.layout.PageClip, placement.Transform)
 			if !geometryFillMatrixFinite(placement.Transform) || !finite6(box.X, box.Y, box.Width, box.Height, box.X+box.Width, box.Y+box.Height) {
-				return fmt.Errorf("%w: print poster mapping", ErrLimit)
+				return fmt.Errorf("%w: print poster mapping", ErrInvalid)
 			}
 			sheet := PrintSheet{Front: PrintSide{Width: page.layout.Width, Height: page.layout.Height, MediaClip: area, Pages: []PrintPlacement{placement}, Color: page.color, Resolution: clonePrintResolution(page.resolution)}}
 			sheet.Front.Gutter = printBindingGutter(document.finishing, sheet.Front, PrintSimplex, false)
@@ -5350,22 +5069,14 @@ func (r *sceneRenderer) negative(surface *renderSurface) error {
 	return nil
 }
 
-// charge 在追加类型化数据前扣除容量，零增量也检查取消，nil预算保持普通页面行为
-// 入参: figures 新子路径或资源项数量, segments 新语义段数量
-// 返回: error 预算不足或取消错误
-func (b *printSideGeometryBudget) charge(figures, segments int) error {
+// charge 在追加类型化数据前检查取消状态，nil预算保持普通页面行为
+// 入参: int 忽略的子路径计数, int 忽略的语义段计数
+// 返回: error 取消错误
+func (b *printSideGeometryBudget) charge(int, int) error {
 	if b == nil {
 		return nil
 	}
-	if err := checkContext(b.context); err != nil {
-		return err
-	}
-	if segments > b.edges || uint64(figures) > b.work || uint64(segments) > b.work-uint64(figures) {
-		return fmt.Errorf("%w: print side geometry materialization", ErrLimit)
-	}
-	b.edges -= segments
-	b.work -= uint64(figures) + uint64(segments)
-	return nil
+	return checkContext(b.context)
 }
 
 // shared 取得同一原始节点已解析的轮廓，不共享Geometry外壳或变换
@@ -5386,41 +5097,12 @@ func (b *printSideGeometryBudget) remember(node *xmlElement, value *Geometry) {
 	}
 }
 
-// resource 在资源外壳及画刷色标物化前计费，不扫描或展开其他资源定义
+// resource 在资源外壳及画刷色标物化前检查取消状态
 // 入参: node 即将解析的资源或绘制节点
-// 返回: error 预算不足或取消错误
-func (b *printSideGeometryBudget) resource(node *xmlElement) error {
-	if err := b.charge(1, 0); err != nil {
-		return err
-	}
+// 返回: error 取消错误
+func (b *printSideGeometryBudget) resource(*xmlElement) error {
 	if b == nil {
 		return nil
 	}
-	for _, child := range node.Children {
-		if child.Name.Local == "GradientStop" {
-			if err := b.charge(1, 0); err != nil {
-				return err
-			}
-		}
-		if child.Name.Local == node.Name.Local+".GradientStops" {
-			if err := b.charge(len(child.Children), 0); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// step 在读取及验证工作开始前检查累计额度和取消状态
-// 入参: work 本次工作单元
-// 返回: error 额度或取消错误
-func (b *printSignatureBudget) step(work uint64) error {
-	if err := b.context.Err(); err != nil {
-		return err
-	}
-	if work > b.work {
-		return fmt.Errorf("%w: print signature work", ErrLimit)
-	}
-	b.work -= work
-	return nil
+	return checkContext(b.context)
 }

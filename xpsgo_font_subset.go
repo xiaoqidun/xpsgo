@@ -33,12 +33,9 @@ import (
 	"unicode/utf8"
 )
 
-// FontSubsetOptions 设置集合字体面索引、输入输出字节上限、字形解析工作上限、紧凑重映射与合成cmap配置
-// MaxWork累计TrueType轮廓展开、CFF程序执行及替换程序字节，零值采用1048576个工作单元
+// FontSubsetOptions 设置集合字体面索引、缺省cmap容忍、紧凑重映射与合成cmap配置
 type FontSubsetOptions struct {
 	CollectionIndex  uint32
-	MaxBytes         int64
-	MaxWork          int
 	AllowMissingCmap bool
 	CompactGIDs      bool
 	SynthesizeCmap   map[rune]uint16
@@ -121,8 +118,6 @@ type cffSubsetGlyphInfo struct {
 // cffSubsetInterpreter 在单遍Type2执行中同步完成语法校验、精确包围盒累计与可选子程序调用点追踪
 type cffSubsetInterpreter struct {
 	ctx          context.Context
-	remaining    int
-	work         *int
 	defaultWidth float64
 	nominalWidth float64
 	point        Point
@@ -162,7 +157,6 @@ type fontCollectionTableKey struct {
 type fontCollectionBuilder struct {
 	data    []byte
 	tables  map[fontCollectionTableKey][]uint32
-	maximum int64
 	count   uint32
 	context context.Context
 }
@@ -191,27 +185,27 @@ type subsetFontProfile struct {
 // DefaultFontSubsetOptions 返回默认字体裁剪选项
 // 返回: FontSubsetOptions 默认单字体裁剪配置
 func DefaultFontSubsetOptions() FontSubsetOptions {
-	return FontSubsetOptions{MaxBytes: DefaultLimits().MaxPartBytes, MaxWork: 1 << 20}
+	return FontSubsetOptions{}
 }
 
 // SubsetFont 裁剪已解混淆的TrueType或CFF1字体，保留.notdef、复合依赖与排版度量并返回独立SFNT
 // 集合输入仅输出指定字体面并移除失效的DSIG
-// 入参: ctx 取消Context，nil采用Background, data 原始字体数据，调用期间不得修改, glyphs 保留的原字形编号, options 资源上限参数
-// 返回: []byte 独立字体数据，失败为nil, error 封装、能力、字形、资源或取消错误
+// 入参: ctx 取消Context，nil采用Background, data 原始字体数据，调用期间不得修改, glyphs 保留的原字形编号, options 裁剪参数
+// 返回: []byte 独立字体数据，失败为nil, error 封装、能力、字形或取消错误
 func SubsetFont(ctx context.Context, data []byte, glyphs []uint16, options *FontSubsetOptions) ([]byte, error) {
-	return subsetFont(normalizeContext(ctx), data, glyphs, options, nil)
+	return subsetFont(normalizeContext(ctx), data, glyphs, options)
 }
 
 // SubsetFontMapped 裁剪已解混淆的TrueType或CFF1字体并返回旧GID到新GID的映射表
 // 启用CompactGIDs时将保留字形按升序紧凑重编号为0至N-1并重写轮廓、度量与cmap表，否则返回恒等映射
 // 入参: ctx 取消Context，nil采用Background, data 原始字体数据，调用期间不得修改, collectionIndex 集合字体面索引, glyphIDs 保留的原字形编号, options 裁剪选项
-// 返回: []byte 独立字体数据, map[uint16]uint16 旧GID到新GID映射表, error 封装、能力、字形、资源或取消错误
+// 返回: []byte 独立字体数据, map[uint16]uint16 旧GID到新GID映射表, error 封装、能力、字形或取消错误
 func SubsetFontMapped(ctx context.Context, data []byte, collectionIndex int, glyphIDs []uint16, options FontSubsetOptions) (encoded []byte, gidMap map[uint16]uint16, err error) {
 	if collectionIndex < 0 || uint64(collectionIndex) > math.MaxUint32 {
 		return nil, nil, fmt.Errorf("%w: negative or overflowing collection index", ErrInvalid)
 	}
 	options.CollectionIndex = uint32(collectionIndex)
-	return subsetFontMapped(normalizeContext(ctx), data, glyphIDs, &options, nil)
+	return subsetFontMapped(normalizeContext(ctx), data, glyphIDs, &options)
 }
 
 // newCFFSubrTraceState 初始化面向单字体紧凑规划的轻量化子程序追踪状态
@@ -233,10 +227,10 @@ func newCFFSubrTraceState(globalCount int) *cffSubrTraceState {
 	}
 }
 
-// subsetFontConfig 规范化字体裁剪预算参数并结合累计剩余工作上限约束单次上限
-// 入参: options 单字体选项, remaining 可选累计剩余工作量
-// 返回: FontSubsetOptions 规范化配置, error 参数或累计工作预算错误
-func subsetFontConfig(options *FontSubsetOptions, remaining *int) (FontSubsetOptions, error) {
+// subsetFontConfig 规范化字体裁剪配置
+// 入参: options 单字体选项
+// 返回: FontSubsetOptions 规范化配置
+func subsetFontConfig(options *FontSubsetOptions) FontSubsetOptions {
 	configuration := DefaultFontSubsetOptions()
 	if options != nil {
 		configuration.CollectionIndex = options.CollectionIndex
@@ -245,46 +239,25 @@ func subsetFontConfig(options *FontSubsetOptions, remaining *int) (FontSubsetOpt
 		configuration.SynthesizeCmap = options.SynthesizeCmap
 		configuration.warning = options.warning
 		configuration.part = options.part
-		if options.MaxBytes != 0 {
-			configuration.MaxBytes = options.MaxBytes
-		}
-		if options.MaxWork != 0 {
-			configuration.MaxWork = options.MaxWork
-		}
 	}
-	if configuration.MaxBytes < 1 || configuration.MaxWork < 1 {
-		return configuration, fmt.Errorf("%w: font subset limits", ErrInvalid)
-	}
-	if remaining != nil {
-		if *remaining < 1 {
-			return configuration, fmt.Errorf("%w: font subset cumulative work budget", ErrLimit)
-		}
-		configuration.MaxWork = min(configuration.MaxWork, *remaining)
-	}
-	return configuration, nil
+	return configuration
 }
 
-// subsetFont 共用单字体裁剪入口，可将执行工作计入包级累计预算
-// 入参: ctx 已规范化取消Context, data 字体数据, glyphs 保留编号, options 单字体选项, remaining 可选累计剩余工作量
-// 返回: []byte 独立字体数据, error 字体、资源或取消错误
-func subsetFont(ctx context.Context, data []byte, glyphs []uint16, options *FontSubsetOptions, remaining *int) ([]byte, error) {
-	encoded, _, err := subsetFontMapped(ctx, data, glyphs, options, remaining)
+// subsetFont 共用单字体裁剪入口
+// 入参: ctx 已规范化取消Context, data 字体数据, glyphs 保留编号, options 单字体选项
+// 返回: []byte 独立字体数据, error 字体或取消错误
+func subsetFont(ctx context.Context, data []byte, glyphs []uint16, options *FontSubsetOptions) ([]byte, error) {
+	encoded, _, err := subsetFontMapped(ctx, data, glyphs, options)
 	return encoded, err
 }
 
-// subsetFontMapped 共用单字体裁剪入口，可将执行工作计入包级累计预算并返回旧GID到新GID映射
-// 入参: ctx 已规范化取消Context, data 字体数据, glyphs 保留编号, options 单字体选项, remaining 可选累计剩余工作量
-// 返回: []byte 独立字体数据, map[uint16]uint16 旧GID到新GID映射表, error 字体、资源或取消错误
-func subsetFontMapped(ctx context.Context, data []byte, glyphs []uint16, options *FontSubsetOptions, remaining *int) ([]byte, map[uint16]uint16, error) {
-	configuration, err := subsetFontConfig(options, remaining)
-	if err != nil {
-		return nil, nil, err
-	}
+// subsetFontMapped 共用单字体裁剪入口并返回旧GID到新GID映射
+// 入参: ctx 已规范化取消Context, data 字体数据, glyphs 保留编号, options 单字体选项
+// 返回: []byte 独立字体数据, map[uint16]uint16 旧GID到新GID映射表, error 字体或取消错误
+func subsetFontMapped(ctx context.Context, data []byte, glyphs []uint16, options *FontSubsetOptions) ([]byte, map[uint16]uint16, error) {
+	configuration := subsetFontConfig(options)
 	if err := checkContext(ctx); err != nil {
 		return nil, nil, err
-	}
-	if int64(len(data)) > configuration.MaxBytes || len(glyphs) > configuration.MaxWork {
-		return nil, nil, fmt.Errorf("%w: font subset input budget", ErrLimit)
 	}
 	face, err := parseFontFace(data, configuration.CollectionIndex)
 	if err != nil {
@@ -293,13 +266,13 @@ func subsetFontMapped(ctx context.Context, data []byte, glyphs []uint16, options
 	if issues := face.validateDirectory(); len(issues) != 0 {
 		return nil, nil, fmt.Errorf("%w: font subset directory %s: %s", ErrInvalid, issues[0].table, issues[0].message)
 	}
-	return subsetFontFace(ctx, face, glyphs, nil, configuration, remaining)
+	return subsetFontFace(ctx, face, glyphs, nil, configuration)
 }
 
 // subsetFontFace 对已完成目录与校验和验证的字体面执行元数据校验与轮廓子集化
-// 入参: ctx 已规范化取消Context, face 已校验字体面, glyphs 保留编号, requiredRunes 可选页面隐式查表使用的码点到旧GID映射, configuration 已规范化选项, remaining 累计工作预算
-// 返回: []byte 独立字体数据, map[uint16]uint16 旧GID到新GID映射表, error 字体、预算或取消错误
-func subsetFontFace(ctx context.Context, face *fontFace, glyphs []uint16, requiredRunes map[rune]uint16, configuration FontSubsetOptions, remaining *int) ([]byte, map[uint16]uint16, error) {
+// 入参: ctx 已规范化取消Context, face 已校验字体面, glyphs 保留编号, requiredRunes 可选页面隐式查表使用的码点到旧GID映射, configuration 已规范化选项
+// 返回: []byte 独立字体数据, map[uint16]uint16 旧GID到新GID映射表, error 字体或取消错误
+func subsetFontFace(ctx context.Context, face *fontFace, glyphs []uint16, requiredRunes map[rune]uint16, configuration FontSubsetOptions) ([]byte, map[uint16]uint16, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, nil, err
 	}
@@ -324,7 +297,7 @@ func subsetFontFace(ctx context.Context, face *fontFace, glyphs []uint16, requir
 		return nil, nil, err
 	}
 	if face.cff {
-		return subsetCFFFont(ctx, face, fontMetrics, glyphs, requiredRunes, configuration, remaining)
+		return subsetCFFFont(ctx, face, fontMetrics, glyphs, requiredRunes, configuration)
 	}
 	if _, present := face.tables["gvar"]; present {
 		return nil, nil, fmt.Errorf("%w: variable TrueType font subsetting", ErrUnsupported)
@@ -346,10 +319,7 @@ func subsetFontFace(ctx context.Context, face *fontFace, glyphs []uint16, requir
 			queue = append(queue, gid)
 		}
 	}
-	budget := &trueTypeBudget{context: ctx, workLimit: configuration.MaxWork}
-	if remaining != nil {
-		defer func() { *remaining -= budget.work }()
-	}
+	state := &trueTypeLoadState{context: ctx}
 	profile := subsetFontProfile{}
 	for index := 0; index < len(queue); index++ {
 		if err := checkContext(ctx); err != nil {
@@ -358,28 +328,26 @@ func subsetFontFace(ctx context.Context, face *fontFace, glyphs []uint16, requir
 		gid := queue[index]
 		start, end := font.locations[gid], font.locations[int(gid)+1]
 		if start == end {
-			if err := budget.charge(1); err != nil {
+			if err := state.checkCancel(); err != nil {
 				return nil, nil, err
 			}
 			continue
 		}
 		raw := font.glyf[start:end]
 		if len(raw) >= 10 && int16(binary.BigEndian.Uint16(raw)) >= 0 {
-			box, points, contours, instrLen, err := inspectTrueTypeSimpleGlyphHeader(raw, gid, budget)
+			box, points, contours, instrLen, err := inspectTrueTypeSimpleGlyphHeader(raw, gid, state)
 			if err != nil {
 				return nil, nil, err
 			}
-			budget.points, budget.contours, budget.components = 0, 0, 0
 			if err := profile.addSimple(gid, box, points, contours, instrLen, fontMetrics); err != nil {
 				return nil, nil, err
 			}
 			continue
 		}
-		glyph, err := font.load(gid, budget)
+		glyph, err := font.load(gid, state)
 		if err != nil {
 			return nil, nil, err
 		}
-		budget.points, budget.contours, budget.components = 0, 0, 0
 		if err := profile.add(gid, glyph, fontMetrics, true); err != nil {
 			return nil, nil, err
 		}
@@ -405,8 +373,8 @@ func subsetFontFace(ctx context.Context, face *fontFace, glyphs []uint16, requir
 				continue
 			}
 			length := uint64(end-start) + uint64((int(end-start))&1)
-			if uint64(len(glyf))+length > uint64(configuration.MaxBytes) || uint64(len(glyf))+length > math.MaxUint32 {
-				return nil, nil, fmt.Errorf("%w: subset glyph byte budget", ErrLimit)
+			if uint64(len(glyf))+length > math.MaxUint32 {
+				return nil, nil, fmt.Errorf("%w: subset glyph table exceeds uint32", ErrInvalid)
 			}
 			raw := font.glyf[start:end]
 			pos := len(glyf)
@@ -433,8 +401,8 @@ func subsetFontFace(ctx context.Context, face *fontFace, glyphs []uint16, requir
 			}
 			start, end := font.locations[index], font.locations[index+1]
 			length := uint64(end-start) + uint64((int(end-start))&1)
-			if uint64(len(glyf))+length > uint64(configuration.MaxBytes) || uint64(len(glyf))+length > math.MaxUint32 {
-				return nil, nil, fmt.Errorf("%w: subset glyph byte budget", ErrLimit)
+			if uint64(len(glyf))+length > math.MaxUint32 {
+				return nil, nil, fmt.Errorf("%w: subset glyph table exceeds uint32", ErrInvalid)
 			}
 			glyf = append(glyf, font.glyf[start:end]...)
 			if len(glyf)&1 != 0 {
@@ -453,9 +421,6 @@ func subsetFontFace(ctx context.Context, face *fontFace, glyphs []uint16, requir
 	if short {
 		stride = 2
 	}
-	if uint64(len(offsets))*uint64(stride) > uint64(configuration.MaxBytes) {
-		return nil, nil, fmt.Errorf("%w: subset loca byte budget", ErrLimit)
-	}
 	loca := make([]byte, len(offsets)*stride)
 	for index, offset := range offsets {
 		if short {
@@ -465,9 +430,6 @@ func subsetFontFace(ctx context.Context, face *fontFace, glyphs []uint16, requir
 		}
 	}
 	if len(glyf) == 0 {
-		if configuration.MaxBytes < 2 {
-			return nil, nil, fmt.Errorf("%w: subset glyph byte budget", ErrLimit)
-		}
 		glyf = []byte{0, 0}
 	}
 	tables := map[string][]byte{"glyf": glyf, "loca": loca}
@@ -487,7 +449,7 @@ func subsetFontFace(ctx context.Context, face *fontFace, glyphs []uint16, requir
 	} else {
 		binary.BigEndian.PutUint16(tables["head"][50:], 1)
 	}
-	encoded, err := encodeSubsetFont(ctx, face, tables, slices.Contains(needed, false), configuration.CompactGIDs, configuration)
+	encoded, err := encodeSubsetFont(ctx, face, tables, slices.Contains(needed, false), configuration.CompactGIDs)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -495,9 +457,9 @@ func subsetFontFace(ctx context.Context, face *fontFace, glyphs []uint16, requir
 }
 
 // encodeSubsetFont 重建独立SFNT目录及四字节表填充，剔除失效签名及与被置空或重排字形不一致的衍生表
-// 入参: ctx 取消Context, face 原字体面, replacements 替换或新增的字体表, pruned 是否置空了未用轮廓字形, compact 是否启用紧凑GID重编号, options 字节上限
-// 返回: []byte 独立字体数据, error 表、字节、目录或取消错误
-func encodeSubsetFont(ctx context.Context, face *fontFace, replacements map[string][]byte, pruned, compact bool, options FontSubsetOptions) ([]byte, error) {
+// 入参: ctx 取消Context, face 原字体面, replacements 替换或新增的字体表, pruned 是否置空了未用轮廓字形, compact 是否启用紧凑GID重编号
+// 返回: []byte 独立字体数据, error 表、目录或取消错误
+func encodeSubsetFont(ctx context.Context, face *fontFace, replacements map[string][]byte, pruned, compact bool) ([]byte, error) {
 	tagSet := make(map[string]bool, len(face.tables)+len(replacements))
 	for tag := range face.tables {
 		tagSet[tag] = true
@@ -532,13 +494,13 @@ func encodeSubsetFont(ctx context.Context, face *fontFace, replacements map[stri
 		}
 		return false
 	})
-	return assembleSFNT(ctx, face, tags, replacements, options.MaxBytes, 54)
+	return assembleSFNT(ctx, face, tags, replacements, 54)
 }
 
 // subsetCFFFont 裁剪CFF1字体子集表，支持原GID保号或紧凑重编号与合成cmap
-// 入参: ctx 已规范化取消Context, face 原SFNT字体面, metrics 已校验字体度量, glyphs 保留字形编号, requiredRunes 可选页面隐式查表使用的码点到旧GID映射, options 资源上限与重映射配置, work 可选包级剩余工作量
-// 返回: []byte 独立SFNT, map[uint16]uint16 旧GID到新GID映射表, error 字形、结构、矩阵、预算或取消错误
-func subsetCFFFont(ctx context.Context, face *fontFace, metrics *fontMetrics, glyphs []uint16, requiredRunes map[rune]uint16, options FontSubsetOptions, work *int) ([]byte, map[uint16]uint16, error) {
+// 入参: ctx 已规范化取消Context, face 原SFNT字体面, metrics 已校验字体度量, glyphs 保留字形编号, requiredRunes 可选页面隐式查表使用的码点到旧GID映射, options 重映射配置
+// 返回: []byte 独立SFNT, map[uint16]uint16 旧GID到新GID映射表, error 字形、结构、矩阵或取消错误
+func subsetCFFFont(ctx context.Context, face *fontFace, metrics *fontMetrics, glyphs []uint16, requiredRunes map[rune]uint16, options FontSubsetOptions) ([]byte, map[uint16]uint16, error) {
 	data, err := face.table("CFF ")
 	if err != nil {
 		if _, exists := face.tables["CFF2"]; exists {
@@ -575,10 +537,6 @@ func subsetCFFFont(ctx context.Context, face *fontFace, metrics *fontMetrics, gl
 			queue = append(queue, gid)
 		}
 	}
-	remaining := options.MaxWork
-	if work != nil {
-		defer func() { *work -= options.MaxWork - remaining }()
-	}
 	var traceState *cffSubrTraceState
 	if options.CompactGIDs {
 		traceState = newCFFSubrTraceState(len(font.set.globalSubr))
@@ -586,7 +544,7 @@ func subsetCFFFont(ctx context.Context, face *fontFace, metrics *fontMetrics, gl
 	selected := make(map[uint16]cffSubsetGlyphInfo, len(queue))
 	for index := 0; index < len(queue); index++ {
 		gid := queue[index]
-		info, err := analyzeSubsetCFFGlyph(ctx, font, gid, metrics.unitsPerEm, &remaining, traceState)
+		info, err := analyzeSubsetCFFGlyph(ctx, font, gid, metrics.unitsPerEm, traceState)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -640,19 +598,12 @@ func subsetCFFFont(ctx context.Context, face *fontFace, metrics *fontMetrics, gl
 				programs[index] = original
 				continue
 			}
-			if remaining == 0 {
-				return nil, nil, fmt.Errorf("%w: CFF subset replacement work", ErrLimit)
-			}
 			width, _, err := metrics.horizontal(uint16(index))
 			if err != nil {
 				return nil, nil, err
 			}
 			charWidth, hasWidth := subsetCFFEmptyWidth(font, uint16(index), width, metrics.unitsPerEm)
 			programs[index] = subsetCFFEmptyGlyph(charWidth, hasWidth, subsetCFFGlyphPrivate(font, uint16(index)))
-			if len(programs[index]) > remaining {
-				return nil, nil, fmt.Errorf("%w: CFF subset replacement work", ErrLimit)
-			}
-			remaining -= len(programs[index])
 		}
 	}
 	profile := subsetFontProfile{}
@@ -711,7 +662,7 @@ func subsetCFFFont(ctx context.Context, face *fontFace, metrics *fontMetrics, gl
 			}
 			box := [4]float64{cb.X, cb.Y, cb.X + cb.Width, cb.Y + cb.Height}
 			if !finite4(box[0], box[1], box[2], box[3]) {
-				return nil, nil, fmt.Errorf("%w: subset CFF FontBBox range", ErrLimit)
+				return nil, nil, fmt.Errorf("%w: subset CFF FontBBox range", ErrInvalid)
 			}
 			if !hasCFFBounds {
 				cffBounds, hasCFFBounds = box, true
@@ -752,12 +703,12 @@ func subsetCFFFont(ctx context.Context, face *fontFace, metrics *fontMetrics, gl
 		if err != nil {
 			return nil, nil, err
 		}
-		encoded, err = encodeSubsetCFFTableWithPlan(ctx, font, plan, cffBounds[:], true, options)
+		encoded, err = encodeSubsetCFFTableWithPlan(ctx, font, plan, cffBounds[:], true)
 		if err != nil {
 			return nil, nil, err
 		}
 	} else {
-		encoded, err = encodeSubsetCFFTable(ctx, font, programs, charsetValues, fdSelect, cffBounds[:], false, options)
+		encoded, err = encodeSubsetCFFTable(ctx, font, programs, charsetValues, fdSelect, cffBounds[:], false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -774,7 +725,7 @@ func subsetCFFFont(ctx context.Context, face *fontFace, metrics *fontMetrics, gl
 	if err := applySubsetCmapAndOS2(face, uint32(len(font.charstrings)), oldToNew, newToOld, requiredRunes, options, tables); err != nil {
 		return nil, nil, err
 	}
-	out, err := encodeSubsetFont(ctx, face, tables, slices.Contains(needed, false), options.CompactGIDs, options)
+	out, err := encodeSubsetFont(ctx, face, tables, slices.Contains(needed, false), options.CompactGIDs)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -782,10 +733,10 @@ func subsetCFFFont(ctx context.Context, face *fontFace, metrics *fontMetrics, gl
 }
 
 // inspectTrueTypeSimpleGlyphHeader 直接解析TrueType简单字形10字节包围盒头、轮廓端点表、指令长度并单遍校验flags与X/Y坐标完整性，免解全部轮廓点坐标
-// 入参: raw 单个简单字形glyf切片, gid 字形编号, budget 预算控制器
-// 返回: Rect 字形设计单位包围盒, int 总点数, int 轮廓数, int 指令字节数, error 结构或预算错误
-func inspectTrueTypeSimpleGlyphHeader(raw []byte, gid uint16, budget *trueTypeBudget) (Rect, int, int, int, error) {
-	if err := budget.charge(1); err != nil {
+// 入参: raw 单个简单字形glyf切片, gid 字形编号, state 展开取消状态
+// 返回: Rect 字形设计单位包围盒, int 总点数, int 轮廓数, int 指令字节数, error 结构或取消错误
+func inspectTrueTypeSimpleGlyphHeader(raw []byte, gid uint16, state *trueTypeLoadState) (Rect, int, int, int, error) {
+	if err := state.checkCancel(); err != nil {
 		return Rect{}, 0, 0, 0, err
 	}
 	if len(raw) < 10 {
@@ -820,7 +771,7 @@ func inspectTrueTypeSimpleGlyphHeader(raw []byte, gid uint16, budget *trueTypeBu
 	if pos > len(raw) {
 		return Rect{}, 0, 0, 0, fmt.Errorf("TrueType glyph %d: %w: truncated TrueType glyph", gid, ErrInvalid)
 	}
-	if err := budget.reserve(points, contours); err != nil {
+	if err := state.checkCancel(); err != nil {
 		return Rect{}, 0, 0, 0, fmt.Errorf("TrueType glyph %d: %w", gid, err)
 	}
 	var xBytes, yBytes int64
@@ -860,9 +811,9 @@ func inspectTrueTypeSimpleGlyphHeader(raw []byte, gid uint16, budget *trueTypeBu
 }
 
 // analyzeSubsetCFFGlyph 在单遍轻量Type2解释器中同步完成字形校验、精确包围盒累计与可选子程序调用点追踪
-// 入参: ctx 取消Context, font 原CFF字体, gid 原GID, unitsPerEm 每em设计单位数, remaining 共享操作预算, trace 可选子程序追踪状态
-// 返回: cffSubsetGlyphInfo 精确包围盒与seac结果, error 程序、矩阵、预算或取消错误
-func analyzeSubsetCFFGlyph(ctx context.Context, font *cffFont, gid uint16, unitsPerEm uint16, remaining *int, trace *cffSubrTraceState) (cffSubsetGlyphInfo, error) {
+// 入参: ctx 取消Context, font 原CFF字体, gid 原GID, unitsPerEm 每em设计单位数, trace 可选子程序追踪状态
+// 返回: cffSubsetGlyphInfo 精确包围盒与seac结果, error 程序、矩阵或取消错误
+func analyzeSubsetCFFGlyph(ctx context.Context, font *cffFont, gid uint16, unitsPerEm uint16, trace *cffSubrTraceState) (cffSubsetGlyphInfo, error) {
 	fd := font.top
 	if font.cid {
 		fd = font.fontDict[font.fdSelect[gid]]
@@ -870,9 +821,6 @@ func analyzeSubsetCFFGlyph(ctx context.Context, font *cffFont, gid uint16, units
 	private := fd.private
 	if !finite2(private.defaultWidth, private.nominalWidth) {
 		return cffSubsetGlyphInfo{}, fmt.Errorf("%w: invalid Type2 context", ErrInvalid)
-	}
-	if len(font.set.globalSubr) > 65536 || len(private.localSubr) > 65536 {
-		return cffSubsetGlyphInfo{}, fmt.Errorf("%w: Type2 subroutine count", ErrLimit)
 	}
 	designMatrix, err := font.designMatrix(gid, unitsPerEm)
 	if err != nil {
@@ -886,7 +834,7 @@ func analyzeSubsetCFFGlyph(ctx context.Context, font *cffFont, gid uint16, units
 			fdMatrix = (Matrix{A: 1000, D: 1000}).Mul(fdMatrix)
 		}
 		if !finite6(fdMatrix.A, fdMatrix.B, fdMatrix.C, fdMatrix.D, fdMatrix.E, fdMatrix.F) {
-			return cffSubsetGlyphInfo{}, fmt.Errorf("%w: subset CFF FontBBox matrix", ErrLimit)
+			return cffSubsetGlyphInfo{}, fmt.Errorf("%w: subset CFF FontBBox matrix", ErrInvalid)
 		}
 		hasFDMatrix = true
 	}
@@ -910,8 +858,6 @@ func analyzeSubsetCFFGlyph(ctx context.Context, font *cffFont, gid uint16, units
 	}
 	interp := cffSubsetInterpreter{
 		ctx:          ctx,
-		remaining:    1 << 20,
-		work:         remaining,
 		defaultWidth: private.defaultWidth,
 		nominalWidth: private.nominalWidth,
 		trackFD:      hasFDMatrix && (fdMatrix.B != 0 || fdMatrix.C != 0),
@@ -1032,23 +978,20 @@ func subsetType2Integer(value int) []byte {
 }
 
 // encodeSubsetCFFIndex 编码CFF1索引，按最大偏移选择宽度，不改写对象内容或编号
-// 入参: objects 对象字节, maximum 输出字节上限
-// 返回: []byte 索引数据, error 数量、偏移或字节预算错误
-func encodeSubsetCFFIndex(objects [][]byte, maximum int64) ([]byte, error) {
+// 入参: objects 对象字节
+// 返回: []byte 索引数据, error 数量或偏移溢出错误
+func encodeSubsetCFFIndex(objects [][]byte) ([]byte, error) {
 	if len(objects) > 65535 {
-		return nil, fmt.Errorf("%w: subset CFF INDEX count", ErrLimit)
+		return nil, fmt.Errorf("%w: subset CFF INDEX count", ErrInvalid)
 	}
 	if len(objects) == 0 {
-		if maximum < 2 {
-			return nil, fmt.Errorf("%w: subset CFF INDEX budget", ErrLimit)
-		}
 		return []byte{0, 0}, nil
 	}
 	length := uint64(1)
 	for _, object := range objects {
 		length += uint64(len(object))
 		if length > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: subset CFF INDEX offset", ErrLimit)
+			return nil, fmt.Errorf("%w: subset CFF INDEX offset", ErrInvalid)
 		}
 	}
 	width := 1
@@ -1056,8 +999,8 @@ func encodeSubsetCFFIndex(objects [][]byte, maximum int64) ([]byte, error) {
 		width++
 	}
 	total := uint64(3+(len(objects)+1)*width) + length - 1
-	if maximum < 0 || total > uint64(maximum) || total > uint64(int(^uint(0)>>1)) {
-		return nil, fmt.Errorf("%w: subset CFF INDEX byte budget", ErrLimit)
+	if total > uint64(int(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: subset CFF INDEX size", ErrInvalid)
 	}
 	data := make([]byte, int(total))
 	binary.BigEndian.PutUint16(data, uint16(len(objects)))
@@ -1077,9 +1020,9 @@ func encodeSubsetCFFIndex(objects [][]byte, maximum int64) ([]byte, error) {
 }
 
 // patchSubsetCFFDictReal 按固定宽度整数及浮点数替换指定CFF字典条目并保持其余条目原字节不变
-// 入参: original 原字典, values 替换或补入的固定宽度整数条目, reals 替换或补入的浮点或紧凑整数条目, maximum 输出字节上限
-// 返回: []byte 字典数据, error 原字典、数值范围或字节预算错误
-func patchSubsetCFFDictReal(original []byte, values map[uint16][]int64, reals map[uint16][]float64, maximum int64) ([]byte, error) {
+// 入参: original 原字典, values 替换或补入的固定宽度整数条目, reals 替换或补入的浮点或紧凑整数条目
+// 返回: []byte 字典数据, error 原字典或数值范围错误
+func patchSubsetCFFDictReal(original []byte, values map[uint16][]int64, reals map[uint16][]float64) ([]byte, error) {
 	if _, err := parseCFFDict(original); err != nil {
 		return nil, err
 	}
@@ -1122,9 +1065,6 @@ func patchSubsetCFFDictReal(original []byte, values map[uint16][]int64, reals ma
 			}
 			seen[operator] = true
 		}
-		if int64(len(entry)) > maximum-int64(len(output)) {
-			return nil, fmt.Errorf("%w: subset CFF DICT budget", ErrLimit)
-		}
 		output = append(output, entry...)
 		start = position
 	}
@@ -1151,9 +1091,6 @@ func patchSubsetCFFDictReal(original []byte, values map[uint16][]int64, reals ma
 		if err != nil {
 			return nil, err
 		}
-		if int64(len(entry)) > maximum-int64(len(output)) {
-			return nil, fmt.Errorf("%w: subset CFF DICT budget", ErrLimit)
-		}
 		output = append(output, entry...)
 	}
 	return output, nil
@@ -1166,7 +1103,7 @@ func subsetCFFEntry(operator uint16, values []int64) ([]byte, error) {
 	var data []byte
 	for _, value := range values {
 		if value < math.MinInt32 || value > math.MaxInt32 {
-			return nil, fmt.Errorf("%w: subset CFF DICT integer range", ErrLimit)
+			return nil, fmt.Errorf("%w: subset CFF DICT integer range", ErrInvalid)
 		}
 		data = append(data, 29)
 		data = binary.BigEndian.AppendUint32(data, uint32(int32(value)))
@@ -1250,9 +1187,6 @@ func subsetCFFNumberOperand(value float64) ([]byte, error) {
 	if len(nibbles)%2 != 0 {
 		nibbles = append(nibbles, 15)
 	}
-	if len(nibbles)/2 >= cffMaxRealBytes {
-		return nil, fmt.Errorf("%w: subset CFF DICT real length", ErrLimit)
-	}
 	data := make([]byte, 1+len(nibbles)/2)
 	data[0] = 30
 	for i := 0; i < len(nibbles); i += 2 {
@@ -1262,9 +1196,9 @@ func subsetCFFNumberOperand(value float64) ([]byte, error) {
 }
 
 // encodeSubsetCFFTable 重建CFF1表，支持自定义字符集、FDSelect、FontBBox更新与紧凑模式标准编码重置
-// 入参: ctx 取消Context, font 原CFF字体, programs 新字形程序, charsetValues GID到SID或CID映射, fdSelect CID字体字典选择数组, fontBBox 可选四元组FontBBox, resetEncoding 紧凑模式下是否重置自定义编码, options 字节上限
+// 入参: ctx 取消Context, font 原CFF字体, programs 新字形程序, charsetValues GID到SID或CID映射, fdSelect CID字体字典选择数组, fontBBox 可选四元组FontBBox, resetEncoding 紧凑模式下是否重置自定义编码
 // 返回: []byte 独立CFF表, error 字典、布局、范围或取消错误
-func encodeSubsetCFFTable(ctx context.Context, font *cffFont, programs [][]byte, charsetValues []uint16, fdSelect []uint8, fontBBox []float64, resetEncoding bool, options FontSubsetOptions) ([]byte, error) {
+func encodeSubsetCFFTable(ctx context.Context, font *cffFont, programs [][]byte, charsetValues []uint16, fdSelect []uint8, fontBBox []float64, resetEncoding bool) ([]byte, error) {
 	plan := cffCompactPlan{
 		programs:      programs,
 		charsetValues: charsetValues,
@@ -1278,14 +1212,13 @@ func encodeSubsetCFFTable(ctx context.Context, font *cffFont, programs [][]byte,
 			plan.usedFDs[i] = i
 		}
 	}
-	return encodeSubsetCFFTableWithPlan(ctx, font, plan, fontBBox, resetEncoding, options)
+	return encodeSubsetCFFTableWithPlan(ctx, font, plan, fontBBox, resetEncoding)
 }
 
 // encodeSubsetCFFTableWithPlan 按裁剪规划重建CFF1表，支持子程序、FDArray与Strings表同步重定位
-// 入参: ctx 取消Context, font 原CFF字体, plan 裁剪与重映射规划, fontBBox 可选四元组FontBBox, resetEncoding 紧凑模式下是否重置自定义编码, options 字节上限
+// 入参: ctx 取消Context, font 原CFF字体, plan 裁剪与重映射规划, fontBBox 可选四元组FontBBox, resetEncoding 紧凑模式下是否重置自定义编码
 // 返回: []byte 独立CFF表, error 字典、布局、范围或取消错误
-func encodeSubsetCFFTableWithPlan(ctx context.Context, font *cffFont, plan cffCompactPlan, fontBBox []float64, resetEncoding bool, options FontSubsetOptions) ([]byte, error) {
-	maximum := min(options.MaxBytes, int64(math.MaxInt32))
+func encodeSubsetCFFTableWithPlan(ctx context.Context, font *cffFont, plan cffCompactPlan, fontBBox []float64, resetEncoding bool) ([]byte, error) {
 	set := font.set
 	_, afterName, err := parseCFFIndex(set.data, uint32(set.data[2]))
 	if err != nil {
@@ -1319,7 +1252,6 @@ func encodeSubsetCFFTableWithPlan(ctx context.Context, font *cffFont, plan cffCo
 	privates := make([]subsetCFFPrivate, len(privateFonts))
 	privateKeys := make([][2]uint32, len(privateFonts))
 	privateCache := make(map[[2]uint32]subsetCFFPrivate)
-	privateBytes := int64(0)
 	for index, fd := range privateFonts {
 		if err := checkContext(ctx); err != nil {
 			return nil, err
@@ -1339,11 +1271,10 @@ func encodeSubsetCFFTableWithPlan(ctx context.Context, font *cffFont, plan cffCo
 				localSubr = pruned
 			}
 		}
-		privates[index], err = buildSubsetCFFPrivate(set.data, fd, localSubr, plan.pruneEmptySubrs, maximum-privateBytes)
+		privates[index], err = buildSubsetCFFPrivate(set.data, fd, localSubr, plan.pruneEmptySubrs)
 		if err != nil {
 			return nil, err
 		}
-		privateBytes += int64(len(privates[index].data))
 		privateCache[key] = privates[index]
 	}
 	encoding, customEncoding, err := subsetCFFEncoding(font)
@@ -1371,7 +1302,7 @@ func encodeSubsetCFFTableWithPlan(ctx context.Context, font *cffFont, plan cffCo
 			values[16] = []int64{0}
 		}
 	}
-	top, err := patchSubsetCFFDictReal(topObjects[0], values, reals, maximum)
+	top, err := patchSubsetCFFDictReal(topObjects[0], values, reals)
 	if err != nil {
 		return nil, err
 	}
@@ -1382,8 +1313,8 @@ func encodeSubsetCFFTableWithPlan(ctx context.Context, font *cffFont, plan cffCo
 		if err := checkContext(ctx); err != nil {
 			return 0, err
 		}
-		if int64(len(data)) > maximum-int64(len(output)) {
-			return 0, fmt.Errorf("%w: subset CFF table byte budget", ErrLimit)
+		if int64(len(data)) > int64(math.MaxInt32)-int64(len(output)) {
+			return 0, fmt.Errorf("%w: subset CFF table exceeds int32", ErrInvalid)
 		}
 		position := int64(len(output))
 		output = append(output, data...)
@@ -1391,7 +1322,7 @@ func encodeSubsetCFFTableWithPlan(ctx context.Context, font *cffFont, plan cffCo
 	}
 	var topPosition, topLength int
 	for index, objects := range coreObjects {
-		data, err := encodeSubsetCFFIndex(objects, maximum)
+		data, err := encodeSubsetCFFIndex(objects)
 		if err != nil {
 			return nil, err
 		}
@@ -1424,7 +1355,7 @@ func encodeSubsetCFFTableWithPlan(ctx context.Context, font *cffFont, plan cffCo
 		}
 		values[16][0] = position
 	}
-	chars, err := encodeSubsetCFFIndex(plan.programs, maximum)
+	chars, err := encodeSubsetCFFIndex(plan.programs)
 	if err != nil {
 		return nil, err
 	}
@@ -1447,12 +1378,12 @@ func encodeSubsetCFFTableWithPlan(ctx context.Context, font *cffFont, plan cffCo
 					fdValues[op] = operands
 				}
 			}
-			dictionaries[index], err = patchSubsetCFFDictReal(dictionary, fdValues, nil, maximum)
+			dictionaries[index], err = patchSubsetCFFDictReal(dictionary, fdValues, nil)
 			if err != nil {
 				return nil, err
 			}
 		}
-		data, err := encodeSubsetCFFIndex(dictionaries, maximum)
+		data, err := encodeSubsetCFFIndex(dictionaries)
 		if err != nil {
 			return nil, err
 		}
@@ -1475,7 +1406,7 @@ func encodeSubsetCFFTableWithPlan(ctx context.Context, font *cffFont, plan cffCo
 			privatePositions[privateKeys[index]] = position
 		}
 		if font.cid {
-			dictionaries[index], err = patchSubsetCFFDictReal(dictionaries[index], map[uint16][]int64{18: {int64(private.size), position}}, nil, maximum)
+			dictionaries[index], err = patchSubsetCFFDictReal(dictionaries[index], map[uint16][]int64{18: {int64(private.size), position}}, nil)
 			if err != nil {
 				return nil, err
 			}
@@ -1484,7 +1415,7 @@ func encodeSubsetCFFTableWithPlan(ctx context.Context, font *cffFont, plan cffCo
 		}
 	}
 	if font.cid {
-		data, err := encodeSubsetCFFIndex(dictionaries, maximum)
+		data, err := encodeSubsetCFFIndex(dictionaries)
 		if err != nil {
 			return nil, err
 		}
@@ -1493,11 +1424,11 @@ func encodeSubsetCFFTableWithPlan(ctx context.Context, font *cffFont, plan cffCo
 		}
 		copy(output[fdPosition:fdPosition+fdLength], data)
 	}
-	top, err = patchSubsetCFFDictReal(topObjects[0], values, reals, maximum)
+	top, err = patchSubsetCFFDictReal(topObjects[0], values, reals)
 	if err != nil {
 		return nil, err
 	}
-	data, err := encodeSubsetCFFIndex([][]byte{top}, maximum)
+	data, err := encodeSubsetCFFIndex([][]byte{top})
 	if err != nil {
 		return nil, err
 	}
@@ -1915,9 +1846,9 @@ func encodeSubsetCFFFDSelectFormat3(fdSelect []uint8) []byte {
 }
 
 // buildSubsetCFFPrivate 重建局部Subrs相对偏移，支持裁剪后的子程序列表及空子程序操作符移除
-// 入参: source 原CFF表, fd 原字体字典, localSubr 目标局部子程序列表, pruneEmptySubrs 无局部子程序时是否移除Subrs操作符, maximum 字节上限
-// 返回: subsetCFFPrivate 私有字典及子程序, error 范围或字节预算错误
-func buildSubsetCFFPrivate(source []byte, fd cffFontDict, localSubr [][]byte, pruneEmptySubrs bool, maximum int64) (subsetCFFPrivate, error) {
+// 入参: source 原CFF表, fd 原字体字典, localSubr 目标局部子程序列表, pruneEmptySubrs 无局部子程序时是否移除Subrs操作符
+// 返回: subsetCFFPrivate 私有字典及子程序, error 范围错误
+func buildSubsetCFFPrivate(source []byte, fd cffFontDict, localSubr [][]byte, pruneEmptySubrs bool) (subsetCFFPrivate, error) {
 	values, present := fd.dict.value(18)
 	if !present || len(values) != 2 {
 		return subsetCFFPrivate{}, fmt.Errorf("%w: subset CFF Private range", ErrInvalid)
@@ -1931,15 +1862,12 @@ func buildSubsetCFFPrivate(source []byte, fd cffFontDict, localSubr [][]byte, pr
 		return subsetCFFPrivate{}, fmt.Errorf("%w: subset CFF Private bounds", ErrInvalid)
 	}
 	original := source[offset : offset+size]
-	if int64(len(original)) > maximum {
-		return subsetCFFPrivate{}, fmt.Errorf("%w: subset CFF Private byte budget", ErrLimit)
-	}
 	_, hasSubrsOp := fd.private.dict.value(19)
 	if pruneEmptySubrs && len(localSubr) == 0 {
 		if !hasSubrsOp {
 			return subsetCFFPrivate{size: len(original), data: original}, nil
 		}
-		dict, err := patchSubsetCFFDictReal(original, map[uint16][]int64{19: nil}, nil, maximum)
+		dict, err := patchSubsetCFFDictReal(original, map[uint16][]int64{19: nil}, nil)
 		if err != nil {
 			return subsetCFFPrivate{}, err
 		}
@@ -1948,15 +1876,15 @@ func buildSubsetCFFPrivate(source []byte, fd cffFontDict, localSubr [][]byte, pr
 	if !hasSubrsOp && len(localSubr) == 0 {
 		return subsetCFFPrivate{size: len(original), data: original}, nil
 	}
-	dict, err := patchSubsetCFFDictReal(original, map[uint16][]int64{19: {0}}, nil, maximum)
+	dict, err := patchSubsetCFFDictReal(original, map[uint16][]int64{19: {0}}, nil)
 	if err != nil {
 		return subsetCFFPrivate{}, err
 	}
-	dict, err = patchSubsetCFFDictReal(original, map[uint16][]int64{19: {int64(len(dict))}}, nil, maximum)
+	dict, err = patchSubsetCFFDictReal(original, map[uint16][]int64{19: {int64(len(dict))}}, nil)
 	if err != nil {
 		return subsetCFFPrivate{}, err
 	}
-	subrs, err := encodeSubsetCFFIndex(localSubr, maximum-int64(len(dict)))
+	subrs, err := encodeSubsetCFFIndex(localSubr)
 	if err != nil {
 		return subsetCFFPrivate{}, err
 	}
@@ -1979,39 +1907,30 @@ func subsetCFFEncoding(font *cffFont) ([]byte, bool, error) {
 }
 
 // subsetFontResourceFaceWithRunes 复用已解析首字体面裁剪单字体或集合资源，并强制保留页面隐式查表使用的码点映射
-// 入参: ctx 已规范化取消Context, firstFace 已解析的零号字体面, usage 各字体面使用编号, implicitRunes 各字体面隐式查表使用的码点到旧GID映射, options 字节上限与紧凑重映射参数, work 包级剩余工作预算
-// 返回: []byte 独立字体资源, map[uint32]map[uint16]uint16 各字体面的旧GID到新GID映射, error 字体、集合、预算或取消错误
-func subsetFontResourceFaceWithRunes(ctx context.Context, firstFace *fontFace, usage map[uint32][]uint16, implicitRunes map[uint32]map[rune]uint16, options FontSubsetOptions, work *int) ([]byte, map[uint32]map[uint16]uint16, error) {
+// 入参: ctx 已规范化取消Context, firstFace 已解析的零号字体面, usage 各字体面使用编号, implicitRunes 各字体面隐式查表使用的码点到旧GID映射, options 紧凑重映射参数
+// 返回: []byte 独立字体资源, map[uint32]map[uint16]uint16 各字体面的旧GID到新GID映射, error 字体、集合或取消错误
+func subsetFontResourceFaceWithRunes(ctx context.Context, firstFace *fontFace, usage map[uint32][]uint16, implicitRunes map[uint32]map[rune]uint16, options FontSubsetOptions) ([]byte, map[uint32]map[uint16]uint16, error) {
 	data := firstFace.data
 	if !firstFace.collection {
-		configuration, err := subsetFontConfig(&options, work)
-		if err != nil {
-			return nil, nil, err
-		}
+		configuration := subsetFontConfig(&options)
 		if err := checkContext(ctx); err != nil {
 			return nil, nil, err
 		}
 		glyphs := usage[0]
-		if int64(len(data)) > configuration.MaxBytes || len(glyphs) > configuration.MaxWork {
-			return nil, nil, fmt.Errorf("%w: font subset input budget", ErrLimit)
-		}
 		if issues := firstFace.validateDirectory(); len(issues) != 0 {
 			return nil, nil, fmt.Errorf("%w: font subset directory %s: %s", ErrInvalid, issues[0].table, issues[0].message)
 		}
-		encoded, gidMap, err := subsetFontFace(ctx, firstFace, glyphs, implicitRunes[0], configuration, work)
+		encoded, gidMap, err := subsetFontFace(ctx, firstFace, glyphs, implicitRunes[0], configuration)
 		if err != nil {
 			return nil, nil, err
 		}
 		return encoded, map[uint32]map[uint16]uint16{0: gidMap}, nil
 	}
-	if int64(len(data)) > options.MaxBytes {
-		return nil, nil, fmt.Errorf("%w: collection subset input byte budget", ErrLimit)
-	}
 	if err := checkContext(ctx); err != nil {
 		return nil, nil, err
 	}
 	count := binary.BigEndian.Uint32(data[8:])
-	builder, err := newFontCollectionBuilder(count, options.MaxBytes, ctx)
+	builder, err := newFontCollectionBuilder(count, ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2022,10 +1941,6 @@ func subsetFontResourceFaceWithRunes(ctx context.Context, firstFace *fontFace, u
 	}
 	cached := make(map[fontSubsetFaceKey]cachedCollectionFace)
 	gidMaps := make(map[uint32]map[uint16]uint16, count)
-	remaining := options.MaxWork
-	if work == nil {
-		work = &remaining
-	}
 	for index := uint32(0); index < count; index++ {
 		if err := checkContext(ctx); err != nil {
 			return nil, nil, err
@@ -2041,11 +1956,6 @@ func subsetFontResourceFaceWithRunes(ctx context.Context, firstFace *fontFace, u
 			return nil, nil, fmt.Errorf("%w: collection source face %d %s: %s", ErrInvalid, index, issues[0].table, issues[0].message)
 		}
 		glyphs := usage[index]
-		charge := 1 + len(face.tables) + len(glyphs)
-		if charge > *work {
-			return nil, nil, fmt.Errorf("%w: collection subset directory budget", ErrLimit)
-		}
-		*work -= charge
 		glyphs = slices.Clone(glyphs)
 		slices.Sort(glyphs)
 		glyphs = slices.Compact(glyphs)
@@ -2075,14 +1985,8 @@ func subsetFontResourceFaceWithRunes(ctx context.Context, firstFace *fontFace, u
 			continue
 		}
 		options.CollectionIndex = index
-		configuration, err := subsetFontConfig(&options, work)
-		if err != nil {
-			return nil, nil, err
-		}
-		if int64(len(data)) > configuration.MaxBytes || len(glyphs) > configuration.MaxWork {
-			return nil, nil, fmt.Errorf("%w: font subset input budget", ErrLimit)
-		}
-		font, gidMap, err := subsetFontFace(ctx, face, glyphs, faceRunes, configuration, work)
+		configuration := subsetFontConfig(&options)
+		font, gidMap, err := subsetFontFace(ctx, face, glyphs, faceRunes, configuration)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -2099,22 +2003,21 @@ func subsetFontResourceFaceWithRunes(ctx context.Context, firstFace *fontFace, u
 	return builder.data, gidMaps, nil
 }
 
-// newFontCollectionBuilder 在字节和地址上限内建立集合头，不复制字体数据
-// 入参: count 字体面数量, maximum 字节上限, ctx 取消Context
-// 返回: *fontCollectionBuilder 集合构造器, error 数量、预算或取消错误
-func newFontCollectionBuilder(count uint32, maximum int64, ctx context.Context) (*fontCollectionBuilder, error) {
+// newFontCollectionBuilder 建立TTC集合头，不复制字体数据
+// 入参: count 字体面数量, ctx 取消Context
+// 返回: *fontCollectionBuilder 集合构造器, error 数量或取消错误
+func newFontCollectionBuilder(count uint32, ctx context.Context) (*fontCollectionBuilder, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
 	}
 	if count == 0 {
 		return nil, fmt.Errorf("%w: empty font collection", ErrInvalid)
 	}
-	maximum = min(maximum, int64(math.MaxUint32), int64(int(^uint(0)>>1)))
 	header := uint64(12) + uint64(count)*4
-	if maximum < 0 || header > uint64(maximum) {
-		return nil, fmt.Errorf("%w: collection header byte budget", ErrLimit)
+	if header > math.MaxUint32 || header > uint64(int(^uint(0)>>1)) {
+		return nil, fmt.Errorf("%w: collection header exceeds uint32", ErrInvalid)
 	}
-	b := &fontCollectionBuilder{data: make([]byte, int(header)), tables: make(map[fontCollectionTableKey][]uint32), maximum: maximum, count: count, context: ctx}
+	b := &fontCollectionBuilder{data: make([]byte, int(header)), tables: make(map[fontCollectionTableKey][]uint32), count: count, context: ctx}
 	copy(b.data, "ttcf")
 	binary.BigEndian.PutUint32(b.data[4:], 0x10000)
 	binary.BigEndian.PutUint32(b.data[8:], count)
@@ -2136,9 +2039,9 @@ func fontSubsetHasNonIdentityRemap(gidMaps map[uint32]map[uint16]uint16) bool {
 }
 
 // rewriteSubsetFontGlyphIndices 重写FixedPage或ResourceDictionary中引用紧凑重映射字体的Glyphs.Indices属性
-// 入参: partName 当前标记部件URI, original 原始XML字节, format 文档方言, limits 资源上限, remaps 字体部件及面索引对应的旧新GID映射, relaxStructure 是否容忍跨方言结构命名空间, ctx 取消Context
+// 入参: partName 当前标记部件URI, original 原始XML字节, format 文档方言, remaps 字体部件及面索引对应的旧新GID映射, relaxStructure 是否容忍跨方言结构命名空间, ctx 取消Context
 // 返回: []byte 重写后XML字节, bool 是否发生修改, error XML、解析或映射缺失错误
-func rewriteSubsetFontGlyphIndices(partName string, original []byte, format Format, limits Limits, remaps map[string]map[uint32]map[uint16]uint16, relaxStructure bool, ctx context.Context) ([]byte, bool, error) {
+func rewriteSubsetFontGlyphIndices(partName string, original []byte, format Format, remaps map[string]map[uint32]map[uint16]uint16, relaxStructure bool, ctx context.Context) ([]byte, bool, error) {
 	namespace := formatNamespace(format)
 	tracker := newResourceMarkupIgnoreTracker(format, format == FormatOpenXPS, ctx).withRelaxStructure(relaxStructure)
 	filter := func(token xml.Token, node *xmlElement) (bool, error) {
@@ -2149,7 +2052,7 @@ func rewriteSubsetFontGlyphIndices(partName string, original []byte, format Form
 	var clustersBuf []GlyphCluster
 	var glyphsBuf []GlyphIndex
 	var outBuf []byte
-	return rewriteXMLAttributes(original, limits, ctx, nil, filter, func(node *xmlElement, attr xml.Attr) (string, bool, error) {
+	return rewriteXMLAttributes(original, ctx, nil, filter, func(node *xmlElement, attr xml.Attr) (string, bool, error) {
 		if node.Name != (xml.Name{Space: namespace, Local: "Glyphs"}) || attr.Name != (xml.Name{Local: "Indices"}) {
 			return attr.Value, false, nil
 		}
@@ -2199,12 +2102,11 @@ func rewriteSubsetFontGlyphIndices(partName string, original []byte, format Form
 		if !modified {
 			return attr.Value, false, nil
 		}
-		work := 0
 		needCap := len(attr.Value) + 16
 		if cap(outBuf) < needCap {
 			outBuf = make([]byte, 0, max(needCap, cap(outBuf)*2))
 		}
-		outBuf, err = appendGlyphIndices(outBuf[:0], clusters, ctx, hasCancel, &work, limits.MaxXMLNodes, 1, limits.MaxXMLDepth, limits.MaxPartBytes)
+		outBuf, err = appendGlyphIndices(outBuf[:0], clusters, ctx, hasCancel)
 		if err != nil {
 			return "", false, err
 		}
@@ -2279,7 +2181,7 @@ func rewriteCompositeGlyphIDs(raw []byte, oldToNew map[uint16]uint16) error {
 func applyCompactSubsetTables(face *fontFace, metrics *fontMetrics, newToOld []uint16, oldToNew map[uint16]uint16, tables map[string][]byte) error {
 	count := len(newToOld)
 	if count == 0 || count > 65535 {
-		return fmt.Errorf("%w: compact subset glyph count", ErrLimit)
+		return fmt.Errorf("%w: compact subset glyph count", ErrInvalid)
 	}
 	hmtx := make([]byte, count*4)
 	var maxHAdv uint16
@@ -2461,7 +2363,7 @@ func buildSubsetCmapTable(face *fontFace, numGlyphs uint32, oldToNew map[uint16]
 			if oldGID == 0 || newGID == 0 {
 				continue
 			}
-			for _, r := range parsed.runesForGlyph(oldGID, fontGlyphRunesLimit) {
+			for _, r := range parsed.runesForGlyph(oldGID) {
 				if _, exists := mapping[r]; !exists {
 					mapping[r] = uint16(newGID)
 				}
@@ -2616,7 +2518,7 @@ func encodeOpenTypeCmap(mapping map[rune]uint16) ([]byte, error) {
 	}
 	sub12Len := uint64(16) + 12*uint64(len(groups))
 	if sub12Len > math.MaxUint32 {
-		return nil, fmt.Errorf("%w: encoded cmap format 12 exceeds uint32 range", ErrLimit)
+		return nil, fmt.Errorf("%w: encoded cmap format 12 exceeds uint32 range", ErrInvalid)
 	}
 	sub12 := make([]byte, int(sub12Len))
 	binary.BigEndian.PutUint16(sub12[0:], 12)
@@ -2631,7 +2533,7 @@ func encodeOpenTypeCmap(mapping map[rune]uint16) ([]byte, error) {
 	if sub4 == nil {
 		headerLen := uint32(4 + 2*8)
 		if uint64(headerLen)+sub12Len > math.MaxUint32 {
-			return nil, fmt.Errorf("%w: encoded cmap exceeds uint32 range", ErrLimit)
+			return nil, fmt.Errorf("%w: encoded cmap exceeds uint32 range", ErrInvalid)
 		}
 		out := make([]byte, int(headerLen)+len(sub12))
 		binary.BigEndian.PutUint16(out[2:], 2)
@@ -2649,7 +2551,7 @@ func encodeOpenTypeCmap(mapping map[rune]uint16) ([]byte, error) {
 	off4 := headerLen
 	off12 := uint64(off4) + uint64((len(sub4)+3)&^3)
 	if off12+sub12Len > math.MaxUint32 {
-		return nil, fmt.Errorf("%w: encoded cmap exceeds uint32 range", ErrLimit)
+		return nil, fmt.Errorf("%w: encoded cmap exceeds uint32 range", ErrInvalid)
 	}
 	out := make([]byte, int(off12)+len(sub12))
 	binary.BigEndian.PutUint16(out[2:], 4)
@@ -2667,45 +2569,33 @@ func encodeOpenTypeCmap(mapping map[rune]uint16) ([]byte, error) {
 
 // SubsetFonts 汇总包内字体使用并裁剪资源，默认保持GID不变；启用CompactGIDs时按升序紧凑重编号并同步重写所有引用页面与资源字典的Glyphs.Indices
 // 不自动重签且失败不修改包；不支持或X3D关联字体原样保留并以ErrUnsupported记入结果
-// 入参: ctx 取消Context，nil采用Background, options 字节、累计工作及CompactGIDs参数，nil采用默认值
-// 返回: []ResourceOptimization 按部件名排列的资源结果，失败为nil, error 使用汇总、字体、预算或取消错误
+// 入参: ctx 取消Context，nil采用Background, options 裁剪配置，nil采用默认值
+// 返回: []ResourceOptimization 按部件名排列的资源结果，失败为nil, error 使用汇总、字体或取消错误
 func (p *Package) SubsetFonts(ctx context.Context, options *OptimizationOptions) ([]ResourceOptimization, error) {
 	ctx = normalizeContext(ctx)
 	if err := p.lock(); err != nil {
 		return nil, err
 	}
 	defer p.mu.Unlock()
-	configuration := OptimizationOptions{MaxBytes: p.limits.MaxPartBytes, MaxWork: 1 << 20}
+	var compact bool
 	if options != nil {
-		if options.MaxBytes != 0 {
-			configuration.MaxBytes = options.MaxBytes
-		}
-		if options.MaxWork != 0 {
-			configuration.MaxWork = options.MaxWork
-		}
-		configuration.CompactGIDs = options.CompactGIDs
+		compact = options.CompactGIDs
 	}
-	return p.subsetFontsLocked(ctx, FontSubsetOptions{MaxBytes: configuration.MaxBytes, MaxWork: configuration.MaxWork, CompactGIDs: configuration.CompactGIDs})
+	return p.subsetFontsLocked(ctx, FontSubsetOptions{CompactGIDs: compact})
 }
 
 // SubsetFontsWithOptions 按FontSubsetOptions裁剪包内字体资源，支持CompactGIDs紧凑重编号并同步重写引用页面与字典中的Glyphs.Indices
 // 入参: ctx 取消Context，nil采用Background, options 字体子集化选项，nil采用默认值
-// 返回: []ResourceOptimization 按部件名排列的资源结果，失败为nil, error 使用汇总、字体、预算或取消错误
+// 返回: []ResourceOptimization 按部件名排列的资源结果，失败为nil, error 使用汇总、字体或取消错误
 func (p *Package) SubsetFontsWithOptions(ctx context.Context, options *FontSubsetOptions) ([]ResourceOptimization, error) {
 	ctx = normalizeContext(ctx)
 	if err := p.lock(); err != nil {
 		return nil, err
 	}
 	defer p.mu.Unlock()
-	cfg := FontSubsetOptions{MaxBytes: p.limits.MaxPartBytes, MaxWork: 1 << 20}
+	var cfg FontSubsetOptions
 	if options != nil {
 		cfg = *options
-		if cfg.MaxBytes == 0 {
-			cfg.MaxBytes = p.limits.MaxPartBytes
-		}
-		if cfg.MaxWork == 0 {
-			cfg.MaxWork = 1 << 20
-		}
 	}
 	return p.subsetFontsLocked(ctx, cfg)
 }
@@ -2715,7 +2605,7 @@ func (p *Package) SubsetFontsWithOptions(ctx context.Context, options *FontSubse
 // 返回: error 非有限坐标错误
 func (b *cffBoundsAcc) addPoint(p Point) error {
 	if !finite2(p.X, p.Y) {
-		return fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrLimit)
+		return fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrInvalid)
 	}
 	if !b.have {
 		b.minX, b.minY, b.maxX, b.maxY, b.have = p.X, p.Y, p.X, p.Y, true
@@ -2739,7 +2629,7 @@ func (b *cffBoundsAcc) addPoint(p Point) error {
 // 返回: error 非有限坐标错误
 func (b *cffBoundsAcc) addCubic(p0, c1, c2, p1 Point) error {
 	if !finite4(c1.X, c1.Y, c2.X, c2.Y) {
-		return fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrLimit)
+		return fmt.Errorf("%w: computed coordinate exceeds finite float64 range", ErrInvalid)
 	}
 	if err := b.addPoint(p0); err != nil {
 		return err
@@ -2823,29 +2713,16 @@ func (b cffBoundsAcc) rect() (Rect, error) {
 		r.Height = math.Nextafter(r.Height, math.Inf(1))
 	}
 	if !finite2(r.Width, r.Height) {
-		return Rect{}, fmt.Errorf("%w: bounds exceed finite float64 range", ErrLimit)
+		return Rect{}, fmt.Errorf("%w: bounds exceed finite float64 range", ErrInvalid)
 	}
 	return r, nil
 }
 
-// spend 扣减单字形与跨字形共享操作预算并检查Context取消信号
+// spend 检查Context取消信号
 // 入参: count 操作数
-// 返回: error 取消或预算错误
+// 返回: error 取消错误
 func (p *cffSubsetInterpreter) spend(count int) error {
-	if err := checkContext(p.ctx); err != nil {
-		return err
-	}
-	if count > p.remaining {
-		return fmt.Errorf("%w: Type2 operation budget", ErrLimit)
-	}
-	if p.work != nil {
-		if count > *p.work {
-			return fmt.Errorf("%w: Type2 cumulative operation budget", ErrLimit)
-		}
-		*p.work -= count
-	}
-	p.remaining -= count
-	return nil
+	return checkContext(p.ctx)
 }
 
 // setWidth 校验Type2宽度有限性
@@ -3171,16 +3048,16 @@ func (p *cffSubsetInterpreter) flex(op byte, a []float64) error {
 	return p.curve(d[6], d[7], d[8], d[9], d[10], d[11])
 }
 
-// put 写入一个四字节对齐的数据块，预算不足时不扩张缓冲
+// put 写入一个四字节对齐的数据块
 // 入参: data 数据块
-// 返回: uint32 集合内地址, error 字节预算或取消错误
+// 返回: uint32 集合内地址, error 地址溢出或取消错误
 func (b *fontCollectionBuilder) put(data []byte) (uint32, error) {
 	if err := checkContext(b.context); err != nil {
 		return 0, err
 	}
 	size := (uint64(len(data)) + 3) &^ uint64(3)
-	if size > uint64(b.maximum-int64(len(b.data))) {
-		return 0, fmt.Errorf("%w: collection table byte budget", ErrLimit)
+	if uint64(len(b.data))+size > math.MaxUint32 || uint64(len(b.data))+size > uint64(int(^uint(0)>>1)) {
+		return 0, fmt.Errorf("%w: collection table offset overflow", ErrInvalid)
 	}
 	position := uint32(len(b.data))
 	b.data = append(b.data, data...)
@@ -3192,13 +3069,13 @@ func (b *fontCollectionBuilder) put(data []byte) (uint32, error) {
 
 // table 写入或复用内容完全相同的表，head的校验调整值按集合规则归零
 // 入参: tag 表标识, data 原表数据
-// 返回: uint32 表地址, uint32 表校验和, error 结构、预算或取消错误
+// 返回: uint32 表地址, uint32 表校验和, error 结构或取消错误
 func (b *fontCollectionBuilder) table(tag string, data []byte) (uint32, uint32, error) {
 	if err := checkContext(b.context); err != nil {
 		return 0, 0, err
 	}
-	if uint64(len(data)) > math.MaxUint32 || int64(len(data)) > b.maximum {
-		return 0, 0, fmt.Errorf("%w: collection table size", ErrLimit)
+	if uint64(len(data)) > math.MaxUint32 {
+		return 0, 0, fmt.Errorf("%w: collection table size", ErrInvalid)
 	}
 	if tag == "head" {
 		if len(data) < 54 {
@@ -3413,7 +3290,7 @@ func (p *subsetFontProfile) apply(face *fontFace, metrics *fontMetrics, tables m
 			break
 		}
 		if field.value > 65535 {
-			return fmt.Errorf("%w: subset maxp field", ErrLimit)
+			return fmt.Errorf("%w: subset maxp field", ErrInvalid)
 		}
 		binary.BigEndian.PutUint16(tables["maxp"][field.offset:], uint16(field.value))
 	}
@@ -3452,9 +3329,6 @@ func (p *Package) subsetFontsLocked(ctx context.Context, options FontSubsetOptio
 // 入参: ctx 已规范化取消Context, reader 可选已校验只读快照，nil时内部按需构造, options 字体裁剪配置, keepReader 是否返回裁剪后可直接用于写出的只读快照
 // 返回: []ResourceOptimization 优化结果列表, *Reader 裁剪后可直接复用的只读快照，仅keepReader为true时返回, error 裁剪、重写或校验错误
 func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, options FontSubsetOptions, keepReader bool) ([]ResourceOptimization, *Reader, error) {
-	if options.MaxBytes < 1 || options.MaxWork < 1 {
-		return nil, nil, fmt.Errorf("%w: package font optimization limits", ErrInvalid)
-	}
 	if options.warning == nil {
 		options.warning = p.warning
 	}
@@ -3483,24 +3357,20 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 			}
 		}
 	}
-	budget := resourceMergeBudget{bytes: reader.limits.MaxPackageBytes, work: reader.limits.MaxXMLNodes, seen: make(map[string]bool), context: ctx}
-	models, err := reader.hasResourceModels(&budget)
+	opCtx := resourceOpContext{context: ctx}
+	models, err := reader.hasResourceModels(&opCtx)
 	if err != nil {
 		closeOwned()
 		return nil, nil, err
 	}
 	if models {
-		if _, err := reader.resourceReferenceGraph(&budget); err != nil {
-			closeOwned()
-			return nil, nil, err
-		}
-		if err := budget.charge(len(p.parts)); err != nil {
+		if _, err := reader.resourceReferenceGraph(&opCtx); err != nil {
 			closeOwned()
 			return nil, nil, err
 		}
 		var result []ResourceOptimization
 		for _, key := range slices.Sorted(maps.Keys(p.parts)) {
-			if err := budget.charge(1); err != nil {
+			if err := checkContext(ctx); err != nil {
 				closeOwned()
 				return nil, nil, err
 			}
@@ -3525,11 +3395,10 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 		flush()
 		return result, nil, nil
 	}
-	usageOpts := OptimizationOptions{MaxBytes: min(options.MaxBytes, reader.limits.MaxPackageBytes), MaxWork: min(options.MaxWork, reader.limits.MaxXMLNodes)}
 	usagePkg := *reader.pkg
 	usagePkg.warning = collect
-	usageReader := &Reader{pkg: &usagePkg, format: reader.format, limits: reader.limits, warning: collect, sequence: reader.sequence, documents: reader.documents, pages: reader.pages, fixedXML: reader.fixedXML}
-	usage, implicitRunes, err := collectFontUsage(ctx, usageReader, &usageOpts, options.CompactGIDs)
+	usageReader := &Reader{pkg: &usagePkg, format: reader.format, warning: collect, sequence: reader.sequence, documents: reader.documents, pages: reader.pages, fixedXML: reader.fixedXML}
+	usage, implicitRunes, err := collectFontUsage(ctx, usageReader, options.CompactGIDs)
 	if err != nil {
 		closeOwned()
 		return nil, nil, err
@@ -3557,7 +3426,6 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 	type fontSubsetOut struct {
 		encoded []byte
 		gidMaps map[uint32]map[uint16]uint16
-		spent   int
 		flush   func()
 		err     error
 	}
@@ -3569,7 +3437,7 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 		}
 		part := p.parts[key]
 		result[i] = ResourceOptimization{Part: part.name, OriginalBytes: int64(len(part.data)), Bytes: int64(len(part.data))}
-		face, err := reader.pkg.readFontFaceLimitContext(ctx, part.name, 0, options.MaxBytes)
+		face, err := reader.pkg.readFontFaceContext(ctx, part.name, 0)
 		if err != nil {
 			closeOwned()
 			return nil, nil, err
@@ -3578,7 +3446,7 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 	}
 	outs := make([]fontSubsetOut, len(jobs))
 	workers := min(len(jobs), runtime.GOMAXPROCS(0))
-	if len(jobs) > 1 && workers > 1 && options.MaxWork >= DefaultFontSubsetOptions().MaxWork {
+	if len(jobs) > 1 && workers > 1 {
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		jobCh := make(chan int, len(jobs))
@@ -3594,10 +3462,9 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 				for ji := range jobCh {
 					job := jobs[ji]
 					partCollect, partFlush := newWarningBuffer(collect)
-					localRem := options.MaxWork
-					faceOpts := FontSubsetOptions{MaxBytes: options.MaxBytes, MaxWork: options.MaxWork, AllowMissingCmap: options.AllowMissingCmap, CompactGIDs: options.CompactGIDs, warning: partCollect, part: job.part.name}
-					encoded, gidMaps, err := subsetFontResourceFaceWithRunes(runCtx, job.face, job.usage, job.runes, faceOpts, &localRem)
-					outs[ji] = fontSubsetOut{encoded: encoded, gidMaps: gidMaps, spent: options.MaxWork - localRem, flush: partFlush, err: err}
+					faceOpts := FontSubsetOptions{AllowMissingCmap: options.AllowMissingCmap, CompactGIDs: options.CompactGIDs, warning: partCollect, part: job.part.name}
+					encoded, gidMaps, err := subsetFontResourceFaceWithRunes(runCtx, job.face, job.usage, job.runes, faceOpts)
+					outs[ji] = fontSubsetOut{encoded: encoded, gidMaps: gidMaps, flush: partFlush, err: err}
 					if err != nil && !errors.Is(err, ErrUnsupported) {
 						cancel()
 					}
@@ -3630,24 +3497,21 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 			return nil, nil, firstFatal
 		}
 	} else {
-		remaining := options.MaxWork
 		for ji, job := range jobs {
 			if err := checkContext(ctx); err != nil {
 				closeOwned()
 				return nil, nil, err
 			}
 			partCollect, partFlush := newWarningBuffer(collect)
-			before := remaining
-			faceOpts := FontSubsetOptions{MaxBytes: options.MaxBytes, MaxWork: options.MaxWork, AllowMissingCmap: options.AllowMissingCmap, CompactGIDs: options.CompactGIDs, warning: partCollect, part: job.part.name}
-			encoded, gidMaps, err := subsetFontResourceFaceWithRunes(ctx, job.face, job.usage, job.runes, faceOpts, &remaining)
-			outs[ji] = fontSubsetOut{encoded: encoded, gidMaps: gidMaps, spent: before - remaining, flush: partFlush, err: err}
+			faceOpts := FontSubsetOptions{AllowMissingCmap: options.AllowMissingCmap, CompactGIDs: options.CompactGIDs, warning: partCollect, part: job.part.name}
+			encoded, gidMaps, err := subsetFontResourceFaceWithRunes(ctx, job.face, job.usage, job.runes, faceOpts)
+			outs[ji] = fontSubsetOut{encoded: encoded, gidMaps: gidMaps, flush: partFlush, err: err}
 			if err != nil && !errors.Is(err, ErrUnsupported) {
 				closeOwned()
 				return nil, nil, &PartError{Part: job.part.name, Err: err}
 			}
 		}
 	}
-	totalRemaining := options.MaxWork
 	for ji, job := range jobs {
 		out := outs[ji]
 		entry := &result[job.idx]
@@ -3658,11 +3522,6 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 			}
 			entry.Err = out.err
 			continue
-		}
-		totalRemaining -= out.spent
-		if totalRemaining < 0 {
-			closeOwned()
-			return nil, nil, &PartError{Part: job.part.name, Err: fmt.Errorf("%w: cumulative font subsetting work", ErrLimit)}
 		}
 		encoded := out.encoded
 		if int64(len(encoded)) < entry.OriginalBytes {
@@ -3735,21 +3594,14 @@ func (p *Package) subsetFontsWithReader(ctx context.Context, reader *Reader, opt
 		if !matchStandardContentType(q.format, part.media, fixedContentType("fixedpage")) && !matchStandardContentType(q.format, part.media, resourceDictionaryContentType) {
 			continue
 		}
-		rewritten, changed, err := rewriteSubsetFontGlyphIndices(part.name, part.data, q.format, q.limits, remaps, q.warning != nil, ctx)
+		rewritten, changed, err := rewriteSubsetFontGlyphIndices(part.name, part.data, q.format, remaps, q.warning != nil, ctx)
 		if err != nil {
 			return nil, nil, &PartError{Part: part.name, Err: err}
 		}
 		if !changed {
 			continue
 		}
-		if int64(len(rewritten)) > q.limits.MaxPartBytes {
-			return nil, nil, &PartError{Part: part.name, Err: fmt.Errorf("%w: rewritten glyph indices exceed part budget", ErrLimit)}
-		}
-		nextTotal := q.total - int64(len(part.data)) + int64(len(rewritten))
-		if nextTotal > q.limits.MaxPackageBytes {
-			return nil, nil, fmt.Errorf("%w: rewritten glyph indices exceed package budget", ErrLimit)
-		}
-		q.total = nextTotal
+		q.total = q.total - int64(len(part.data)) + int64(len(rewritten))
 		q.parts[key] = packagePart{name: part.name, media: part.media, data: rewritten}
 		q.dirty[key] = true
 	}

@@ -241,21 +241,17 @@ func NewDirectPageBuilder(format Format, part string, width, height float64, lan
 
 // newDirectPageBuilder 初始化池化直写编码器并立即写出FixedPage起始标签与可选根资源字典
 // 入参: writer 可选关联StreamWriter, format 文档方言, part 目标页面部件URI, width/height 页面尺寸, lang 语言标签, options 页面元数据, encodeOpts 编码选项
-// 返回: *DirectPageBuilder 构建器实例, error 参数或预算错误
+// 返回: *DirectPageBuilder 构建器实例, error 参数错误
 func newDirectPageBuilder(writer *StreamWriter, format Format, part string, width, height float64, lang string, options *DirectPageOptions, encodeOpts *EncodeOptions) (*DirectPageBuilder, error) {
-	cfg := EncodeOptions{Format: format, Limits: DefaultLimits()}
+	cfg := EncodeOptions{Format: format}
 	if encodeOpts != nil {
 		if encodeOpts.Format != FormatUnknown {
 			cfg.Format = encodeOpts.Format
 		}
-		cfg.Limits = mergeLimits(cfg.Limits, encodeOpts.Limits)
 		cfg.Compact = encodeOpts.Compact
 	}
 	if cfg.Format == FormatUnknown {
 		cfg.Format = FormatOpenXPS
-	}
-	if err := validateLimits(cfg.Limits); err != nil {
-		return nil, err
 	}
 	ns := formatNamespace(cfg.Format)
 	if ns == "" {
@@ -273,18 +269,15 @@ func newDirectPageBuilder(writer *StreamWriter, format Format, part string, widt
 	d.format = cfg.Format
 	d.ns = ns
 	d.part = canonicalPart
-	d.limits = cfg.Limits
 	d.compact = cfg.Compact
 	d.ctx = context.Background()
 	d.buf = buf
 	d.collectMeta = true
-	d.remoteCount = 0
 	d.inVisualBrush = 0
 	d.inResourceDict = 0
 	d.dictOnlyNameCount = 0
 	d.vbNamedCount = 0
 	d.inRemoteDict = false
-	d.work = 0
 	d.removedBytes = 0
 	d.rootNSInsertPos = 0
 	d.rootWroteKeyNS = false
@@ -341,7 +334,7 @@ func newDirectPageBuilder(writer *StreamWriter, format Format, part string, widt
 // 返回: error 词法、长度或尾位填充错误
 func validateCaretStopsByUTF16Units(text string, utf16Units int) error {
 	if utf16Units == int(^uint(0)>>1) {
-		return fmt.Errorf("%w: caret position count exceeds int range", ErrLimit)
+		return fmt.Errorf("%w: caret position count exceeds int range", ErrInvalid)
 	}
 	count := utf16Units + 1
 	trimmed := strings.Trim(text, " \t\r\n")
@@ -405,9 +398,9 @@ func mergeDirectDeferredGIDLists(primary, extra []preparedFontFaceGIDs) []prepar
 	return out
 }
 
-// NewDirectPageBuilder 创建绑定当前StreamWriter方言、资源上限、压缩策略与延迟字体视图的流式直写页面构建器
+// NewDirectPageBuilder 创建绑定当前StreamWriter方言、压缩策略与延迟字体视图的流式直写页面构建器
 // 入参: part 目标固定页面部件URI（须为非空合法OPC部件名，如/Documents/1/Pages/1.fpage）, width 页面96DPI宽度, height 页面96DPI高度, lang 页面xml:lang语言标签, options 可选页面级元数据，nil采用默认值
-// 返回: *DirectPageBuilder 流式直写页面构建器, error 参数、部件名、方言或预算错误
+// 返回: *DirectPageBuilder 流式直写页面构建器, error 参数、部件名或方言错误
 func (w *StreamWriter) NewDirectPageBuilder(part string, width, height float64, lang string, options *DirectPageOptions) (*DirectPageBuilder, error) {
 	if w == nil || w.archive == nil {
 		return nil, fmt.Errorf("%w: nil stream writer", ErrInvalid)
@@ -417,7 +410,6 @@ func (w *StreamWriter) NewDirectPageBuilder(part string, width, height float64, 
 	}
 	return newDirectPageBuilder(w, w.format, part, width, height, lang, options, &EncodeOptions{
 		Format:  w.format,
-		Limits:  w.limits,
 		Compact: w.compact,
 	})
 }
@@ -478,25 +470,16 @@ func (b *DirectPageBuilder) writePageHeader(options *DirectPageOptions) error {
 		}
 	}
 	d.buf.WriteByte('>')
-	if err := d.checkBudget(); err != nil {
-		return err
-	}
 	if options != nil && options.Resources != nil {
 		if err := d.step(2); err != nil {
 			return err
 		}
 		d.buf.WriteString("<FixedPage.Resources>")
-		if err := d.checkBudget(); err != nil {
-			return err
-		}
 		scope, err := d.writeResourceDictionary(options.Resources, 3, nil)
 		if err != nil {
 			return err
 		}
 		d.buf.WriteString("</FixedPage.Resources>")
-		if err := d.checkBudget(); err != nil {
-			return err
-		}
 		b.scopes[0] = scope
 	}
 	return nil
@@ -564,26 +547,17 @@ func (b *DirectPageBuilder) PushCanvas(opts *DirectCanvasOptions) error {
 		}
 	}
 	d.buf.WriteByte('>')
-	if err := d.checkBudget(); err != nil {
-		return b.fail(err)
-	}
 	childScope := scope
 	if o.Resources != nil {
 		if err := d.step(depth + 1); err != nil {
 			return b.fail(err)
 		}
 		d.buf.WriteString("<Canvas.Resources>")
-		if err := d.checkBudget(); err != nil {
-			return b.fail(err)
-		}
 		childScope, err = d.writeResourceDictionary(o.Resources, depth+2, scope)
 		if err != nil {
 			return b.fail(err)
 		}
 		d.buf.WriteString("</Canvas.Resources>")
-		if err := d.checkBudget(); err != nil {
-			return b.fail(err)
-		}
 	}
 	if clipElem {
 		if err := d.writeGeometryPropElement("Canvas.Clip", o.Clip, depth+1, clipAllowAbbrev, childScope); err != nil {
@@ -610,9 +584,6 @@ func (b *DirectPageBuilder) PopCanvas() error {
 	}
 	b.scopes = b.scopes[:len(b.scopes)-1]
 	b.enc.buf.WriteString("</Canvas>")
-	if err := b.enc.checkBudget(); err != nil {
-		return b.fail(err)
-	}
 	return nil
 }
 
@@ -727,9 +698,6 @@ func (b *DirectPageBuilder) WritePathDirect(data *Geometry, opts *DirectPathOpti
 		if len(o.StrokeDashArray) < 2 || len(o.StrokeDashArray)%2 != 0 {
 			return b.fail(fmt.Errorf("%w: StrokeDashArray requires a nonempty even number of values", ErrInvalid))
 		}
-		if len(o.StrokeDashArray) > d.limits.MaxXMLNodes-d.work {
-			return b.fail(fmt.Errorf("%w: dash encoding complexity", ErrLimit))
-		}
 		d.scratch = d.scratch[:0]
 		for i, item := range o.StrokeDashArray {
 			if err := d.step(depth); err != nil {
@@ -742,9 +710,6 @@ func (b *DirectPageBuilder) WritePathDirect(data *Geometry, opts *DirectPathOpti
 				d.scratch = append(d.scratch, ' ')
 			}
 			d.scratch = appendNumber(d.scratch, item)
-			if int64(len(d.scratch)) > d.limits.MaxPartBytes-int64(d.buf.Len()) {
-				return b.fail(fmt.Errorf("%w: page encoding byte budget", ErrLimit))
-			}
 		}
 		if err := d.writeAttrRawBytes("StrokeDashArray", d.scratch); err != nil {
 			return b.fail(err)
@@ -763,9 +728,6 @@ func (b *DirectPageBuilder) WritePathDirect(data *Geometry, opts *DirectPathOpti
 		return b.fail(err)
 	}
 	d.buf.WriteByte('>')
-	if err := d.checkBudget(); err != nil {
-		return b.fail(err)
-	}
 	if clipElem {
 		if err := d.writeGeometryPropElement("Path.Clip", o.Clip, depth+1, clipAllowAbbrev, scope); err != nil {
 			return b.fail(err)
@@ -792,9 +754,6 @@ func (b *DirectPageBuilder) WritePathDirect(data *Geometry, opts *DirectPathOpti
 		}
 	}
 	d.buf.WriteString("</Path>")
-	if err := d.checkBudget(); err != nil {
-		return b.fail(err)
-	}
 	return nil
 }
 
@@ -921,9 +880,6 @@ func (b *DirectPageBuilder) WriteGlyphsDirect(fontURI string, font *FontResource
 		d.buf.WriteString(` FontUri="`)
 		writeXMLEscapedBytes(d.buf, d.scratch, true)
 		d.buf.WriteByte('"')
-		if err := d.checkBudget(); err != nil {
-			return b.fail(err)
-		}
 	} else if err := d.writeAttrString("FontUri", fontRef.relFont); err != nil {
 		return b.fail(err)
 	}
@@ -971,9 +927,6 @@ func (b *DirectPageBuilder) WriteGlyphsDirect(fontURI string, font *FontResource
 			}
 		}
 		d.buf.WriteByte('"')
-		if err := d.checkBudget(); err != nil {
-			return b.fail(err)
-		}
 	}
 	if o.DeviceFontName != "" {
 		if err := d.writeAttrGlyphString("DeviceFontName", o.DeviceFontName, deviceFontNeedsEscape); err != nil {
@@ -993,7 +946,6 @@ func (b *DirectPageBuilder) WriteGlyphsDirect(fontURI string, font *FontResource
 	if b.writer != nil {
 		gidTarget, deferredCmap, deferredNumGlyphs, deferredKnown = b.acquireDeferredGIDTarget(fontRef)
 	}
-	maxLen := d.limits.MaxPartBytes - int64(d.buf.Len())
 	d.scratch = d.scratch[:0]
 	entries := 0
 	hasNonSemicolon := false
@@ -1158,9 +1110,6 @@ func (b *DirectPageBuilder) WriteGlyphsDirect(fontURI string, font *FontResource
 					d.scratch = appendNumber(d.scratch, item.VOffset)
 				}
 			}
-			if int64(len(d.scratch)) > maxLen {
-				return b.fail(fmt.Errorf("%w: glyph encoding bytes", ErrLimit))
-			}
 		}
 	}
 	if len(unresolvedGlyphs) != 0 {
@@ -1184,9 +1133,6 @@ func (b *DirectPageBuilder) WriteGlyphsDirect(fontURI string, font *FontResource
 		return b.fail(err)
 	}
 	d.buf.WriteByte('>')
-	if err := d.checkBudget(); err != nil {
-		return b.fail(err)
-	}
 	if clipElem {
 		if err := d.writeGeometryPropElement("Glyphs.Clip", o.Clip, depth+1, clipAllowAbbrev, scope); err != nil {
 			return b.fail(err)
@@ -1203,9 +1149,6 @@ func (b *DirectPageBuilder) WriteGlyphsDirect(fontURI string, font *FontResource
 		}
 	}
 	d.buf.WriteString("</Glyphs>")
-	if err := d.checkBudget(); err != nil {
-		return b.fail(err)
-	}
 	return nil
 }
 
@@ -1244,10 +1187,6 @@ func (b *DirectPageBuilder) FinishPreparedPage(ctx context.Context) (*PreparedPa
 	}
 	d := b.enc
 	rawLen := d.buf.Len()
-	if int64(rawLen) > d.limits.MaxPartBytes {
-		b.Close()
-		return nil, fmt.Errorf("%w: stream part exceeds MaxPartBytes", ErrLimit)
-	}
 	var data []byte
 	var rawBufHolder *bytes.Buffer
 	var precompressed []byte
@@ -1505,7 +1444,7 @@ func (b *DirectPageBuilder) writeDirectBrushAttr(attrName, elemName string, brus
 			d.buf.WriteByte(hexUpperDigits[brush.Solid.B>>4])
 			d.buf.WriteByte(hexUpperDigits[brush.Solid.B&15])
 			d.buf.WriteByte('"')
-			return false, d.checkBudget()
+			return false, nil
 		}
 		return true, nil
 	case DirectBrushColor:
@@ -1526,7 +1465,7 @@ func (b *DirectPageBuilder) writeDirectBrushAttr(attrName, elemName string, brus
 			d.buf.WriteString(`="`)
 			writeXMLEscapedBytes(d.buf, d.scratch, true)
 			d.buf.WriteByte('"')
-			return false, d.checkBudget()
+			return false, nil
 		}
 		return true, nil
 	case DirectBrushModel:
@@ -1551,9 +1490,6 @@ func (b *DirectPageBuilder) writeDirectBrushPropElement(propTag string, brush *D
 		d.buf.WriteByte('<')
 		d.buf.WriteString(propTag)
 		d.buf.WriteByte('>')
-		if err := d.checkBudget(); err != nil {
-			return err
-		}
 		if err := d.step(propDepth + 1); err != nil {
 			return err
 		}
@@ -1578,7 +1514,7 @@ func (b *DirectPageBuilder) writeDirectBrushPropElement(propTag string, brush *D
 		d.buf.WriteString(`"></SolidColorBrush></`)
 		d.buf.WriteString(propTag)
 		d.buf.WriteByte('>')
-		return d.checkBudget()
+		return nil
 	case DirectBrushColor:
 		model := Brush{Kind: BrushSolidColor, Opacity: brush.Opacity, Transform: brush.Transform, Color: brush.Color}
 		return d.writeBrushPropElement(propTag, &model, propDepth, scope)

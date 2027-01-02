@@ -26,15 +26,8 @@ import (
 	"unicode/utf8"
 )
 
-// defaultWalkMaxBrushDepth 等常量定义场景遍历器默认深度、分辨率与预算上限
-const (
-	defaultWalkMaxBrushDepth = 8
-	defaultWalkFallbackDPI   = 96.0
-	defaultWalkMaxElements   = 1 << 20
-	defaultWalkMaxGlyphs     = 1 << 20
-	defaultWalkMaxFonts      = 256
-	defaultWalkMaxFontBytes  = 64 << 20
-)
+// defaultWalkFallbackDPI 定义场景遍历器默认回退渲染分辨率
+const defaultWalkFallbackDPI = 96.0
 
 // WalkGroupCanvas 等常量表示场景遍历器进入或离开的隔离组类别
 const (
@@ -83,11 +76,10 @@ type WalkGroupKind uint8
 // FallbackReason 表示场景遍历事件触发光栅化回退或特殊矢量合成的位掩码原因
 type FallbackReason uint32
 
-// WalkOptions 设置场景遍历器的画刷展开深度、平铺瓦片展开、字形轮廓解析、不可见元数据保留、根变换、水印、签名验证、回退分辨率及资源上限
-// MaxBrushDepth默认8、RenderFallbackDPI默认96（负值返回ErrInvalid），Limits零值字段沿用阅读器上限
+// WalkOptions 设置场景遍历器的画刷展开、平铺瓦片展开、字形轮廓解析、不可见元数据保留、根变换、水印、签名验证及回退分辨率
+// RenderFallbackDPI默认96（负值返回ErrInvalid）
 // Transform可左乘PrintSheet.BackFlipTransform()用于背面遍历；Watermark省略时含水印放置标记FallbackMissingWatermarkFont与NeedsRasterFallback
 type WalkOptions struct {
-	MaxBrushDepth          int
 	ExpandVisualBrush      bool
 	ExpandTiledVisualBrush bool
 	ResolveGlyphOutlines   bool
@@ -96,7 +88,6 @@ type WalkOptions struct {
 	Transform              *Matrix
 	Watermark              *PrintWatermarkOptions
 	Signatures             *PrintSignatureOptions
-	Limits                 Limits
 }
 
 // WalkClip 保存单层裁切路径几何、生效时的累计仿射变换矩阵及定义时的锯齿边缘模式
@@ -260,7 +251,6 @@ type SceneVisitor struct {
 
 // walkConfiguration 保存归一化后的场景遍历参数
 type walkConfiguration struct {
-	maxBrushDepth          int
 	expandVisualBrush      bool
 	expandTiledVisualBrush bool
 	resolveGlyphOutlines   bool
@@ -269,7 +259,6 @@ type walkConfiguration struct {
 	rootTransform          Matrix
 	watermark              *PrintWatermarkOptions
 	signatures             *PrintSignatureOptions
-	limits                 Limits
 }
 
 // walkImageExtent 缓存源图像在96DPI物理坐标系下的完整宽高，用于识别局部Viewbox裁剪
@@ -289,24 +278,15 @@ type walkClipNode struct {
 	slabEnd int
 }
 
-// sceneWalker 保存单次场景遍历的私有缓存、递归保护状态及资源预算
+// sceneWalker 保存单次场景遍历的私有缓存与循环引用保护状态
 type sceneWalker struct {
 	reader              *Reader
 	visitor             *SceneVisitor
 	config              walkConfiguration
 	forceRasterFallback bool
 	inheritedReasons    FallbackReason
-	remainingElements   int
-	remainingGlyphs     int
-	remainingFontBytes  int64
-	remainingBoldEdges  int
-	remainingBoldWork   uint64
-	remainingBoldExact  int
-	maxFonts            int
-	maxDepth            int
 	activeElements      map[Element]bool
 	activeBrushes       map[*Brush]bool
-	fontData            map[string][]byte
 	fontFaces           map[fontCacheKey]*fontSource
 	rawFontFaces        map[fontCacheKey]*fontSource
 	fontURIs            map[fontCacheKey]string
@@ -321,37 +301,12 @@ type sceneWalker struct {
 	ownedPage           bool
 }
 
-// DefaultWalkOptions 返回场景遍历器的默认配置，采用八层画刷上限、九十六DPI回退分辨率及默认资源上限
+// DefaultWalkOptions 返回场景遍历器的默认配置，采用九十六DPI回退分辨率
 // 返回: WalkOptions 场景遍历选项
 func DefaultWalkOptions() WalkOptions {
 	return WalkOptions{
-		MaxBrushDepth:     defaultWalkMaxBrushDepth,
 		RenderFallbackDPI: defaultWalkFallbackDPI,
-		Limits:            DefaultLimits(),
 	}
-}
-
-// walkResourceBudgets 依据调用方Limits派生遍历与水印物化预算，零值回退默认且不压低调用方显式配置的更高上限
-// 入参: limits 归一化资源上限
-// 返回: int 元素上限, int 字形上限, int 最大字体面数, int64 字体总字节上限
-func walkResourceBudgets(limits Limits) (int, int, int, int64) {
-	elements := defaultWalkMaxElements
-	if limits.MaxXMLNodes > 0 {
-		elements = limits.MaxXMLNodes
-	}
-	glyphs := defaultWalkMaxGlyphs
-	if limits.MaxXMLNodes > glyphs {
-		glyphs = limits.MaxXMLNodes
-	}
-	fonts := defaultWalkMaxFonts
-	if limits.MaxPartCount > 0 {
-		fonts = limits.MaxPartCount
-	}
-	fontBytes := int64(defaultWalkMaxFontBytes)
-	if limits.MaxPackageBytes > 0 {
-		fontBytes = limits.MaxPackageBytes
-	}
-	return elements, glyphs, fonts, fontBytes
 }
 
 // newSceneWalker 创建单次遍历独占的场景遍历器状态
@@ -361,32 +316,17 @@ func newSceneWalker(r *Reader, visitor *SceneVisitor, config walkConfiguration) 
 	if visitor == nil {
 		visitor = &SceneVisitor{}
 	}
-	elements, glyphs, maxFonts, fontBudget := walkResourceBudgets(config.limits)
-	boldDefaults := defaultSceneRenderOptions()
-	boldEdges := max(boldDefaults.edges, elements)
-	maxDepth := config.limits.MaxXMLDepth
-	if maxDepth <= 0 {
-		maxDepth = DefaultLimits().MaxXMLDepth
-	}
 	var warn func(Diagnostic)
 	if r != nil {
 		warn = r.warning
 	}
 	warnCollect, warnFlush := newWarningBuffer(warn)
 	return &sceneWalker{
-		reader:             r,
-		visitor:            visitor,
-		config:             config,
-		remainingElements:  elements,
-		remainingGlyphs:    glyphs,
-		remainingFontBytes: fontBudget,
-		remainingBoldEdges: boldEdges,
-		remainingBoldWork:  boldDefaults.work,
-		remainingBoldExact: rasterMaxExact,
-		maxFonts:           maxFonts,
-		maxDepth:           maxDepth,
-		warnCollect:        warnCollect,
-		warnFlush:          warnFlush,
+		reader:      r,
+		visitor:     visitor,
+		config:      config,
+		warnCollect: warnCollect,
+		warnFlush:   warnFlush,
 	}
 }
 
@@ -534,7 +474,7 @@ func walkPlaceOneGlyph(source *fontSource, metrics *fontMetrics, yMax func(uint1
 		Transform:       strokePathCompose(transform, m),
 	}
 	if !(finite6(pos.Nominal.X, pos.Nominal.Y, pos.Origin.X, pos.Origin.Y, pos.LocalOrigin.X, pos.LocalOrigin.Y) && finite3(pos.VerticalOrigin, pos.Advance.X, pos.Advance.Y)) || !geometryFillMatrixFinite(pos.Transform) {
-		return GlyphPosition{}, 0, 0, nil, fmt.Errorf("%w: content glyph position range", ErrLimit)
+		return GlyphPosition{}, 0, 0, nil, fmt.Errorf("%w: content glyph position range", ErrInvalid)
 	}
 	return pos, nextTotal, nextComp, nil, nil
 }
@@ -804,7 +744,7 @@ func (e WalkGlyphsEvent) Bounds() Rect {
 // 调用回调期间不持有阅读器读锁，允许回调安全调用Font、Image或ResolveLink等只读方法
 // 回调交付的所有事件指针、切片及底层数据仅在当前回调返回前只读有效，不得修改且不得在回调返回后保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 // 入参: ctx 取消Context，nil采用Background, pageIndex 从零开始的全局页号, visitor 事件回调集合, options 遍历选项，nil采用默认值
-// 返回: error 页面读取、参数、资源上限、取消或回调返回的错误
+// 返回: error 页面读取、参数、取消或回调返回的错误
 func (r *Reader) Walk(ctx context.Context, pageIndex int, visitor *SceneVisitor, options *WalkOptions) error {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -816,7 +756,7 @@ func (r *Reader) Walk(ctx context.Context, pageIndex int, visitor *SceneVisitor,
 	}
 	arena := acquireSceneArena()
 	defer releaseSceneArena(arena)
-	page, docIndex, localIndex, err := r.loadScenePageByIndex(ctx, pageIndex, config.limits, arena)
+	page, docIndex, localIndex, err := r.loadScenePageByIndex(ctx, pageIndex, arena)
 	if err != nil {
 		return err
 	}
@@ -826,7 +766,7 @@ func (r *Reader) Walk(ctx context.Context, pageIndex int, visitor *SceneVisitor,
 // WalkPart 按页面部件URI遍历固定页面场景，支持未列入主索引的辅助页面
 // 回调交付的所有事件指针、切片及底层数据仅在当前回调返回前只读有效，不得修改且不得在回调返回后保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 // 入参: ctx 取消Context，nil采用Background, part 页面部件包根URI, visitor 事件回调集合, options 遍历选项，nil采用默认值
-// 返回: error 页面读取、参数、资源上限、取消或回调返回的错误
+// 返回: error 页面读取、参数、取消或回调返回的错误
 func (r *Reader) WalkPart(ctx context.Context, part string, visitor *SceneVisitor, options *WalkOptions) error {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -838,7 +778,7 @@ func (r *Reader) WalkPart(ctx context.Context, part string, visitor *SceneVisito
 	}
 	arena := acquireSceneArena()
 	defer releaseSceneArena(arena)
-	page, globalIndex, docIndex, localIndex, err := r.loadScenePageByPart(ctx, part, config.limits, arena)
+	page, globalIndex, docIndex, localIndex, err := r.loadScenePageByPart(ctx, part, arena)
 	if err != nil {
 		return err
 	}
@@ -847,7 +787,7 @@ func (r *Reader) WalkPart(ctx context.Context, part string, visitor *SceneVisito
 
 // ResolveGlyphsOutlines 按需解析单行字形事件的矢量轮廓列表，与WalkOptions.ResolveGlyphOutlines返回顺序和变换完全一致，并共享Reader字体与轮廓缓存
 // 入参: ctx 取消Context，nil采用Background, event Walk回调交付的字形绘制事件
-// 返回: []*Geometry 按event.Glyphs顺序排列的只读轮廓视图切片（含对应Transform）, error 参数、字体、纯位图无矢量轮廓、限额、关闭或取消错误
+// 返回: []*Geometry 按event.Glyphs顺序排列的只读轮廓视图切片（含对应Transform）, error 参数、字体、纯位图无矢量轮廓、关闭或取消错误
 func (r *Reader) ResolveGlyphsOutlines(ctx context.Context, event WalkGlyphsEvent) ([]*Geometry, error) {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -858,7 +798,6 @@ func (r *Reader) ResolveGlyphsOutlines(ctx context.Context, event WalkGlyphsEven
 		return nil, err
 	}
 	release()
-	maxPartBytes := r.limits.MaxPartBytes
 	if len(event.Glyphs) == 0 {
 		return nil, nil
 	}
@@ -885,7 +824,7 @@ func (r *Reader) ResolveGlyphsOutlines(ctx context.Context, event WalkGlyphsEven
 			collectionIndex = idx
 		}
 	}
-	source, _, err := r.loadCachedFontSource(ctx, fontPart, collectionIndex, maxPartBytes)
+	source, _, err := r.loadCachedFontSource(ctx, fontPart, collectionIndex)
 	if err != nil {
 		if cerr := walkContextError(ctx, err); cerr != nil {
 			return nil, cerr
@@ -898,10 +837,6 @@ func (r *Reader) ResolveGlyphsOutlines(ctx context.Context, event WalkGlyphsEven
 	bold := event.StyleSimulations == StyleSimulationBold || event.StyleSimulations == StyleSimulationBoldItalic
 	boldRadius := float64(source.metrics.unitsPerEm) / 100
 	boldTolerance := max(0.25, float64(source.metrics.unitsPerEm)/256)
-	boldDefaults := defaultSceneRenderOptions()
-	edges := boldDefaults.edges
-	work := boldDefaults.work
-	exact := rasterMaxExact
 	outlines := make([]*Geometry, len(event.Glyphs))
 	for i, pos := range event.Glyphs {
 		if err := checkContext(ctx); err != nil {
@@ -912,7 +847,7 @@ func (r *Reader) ResolveGlyphsOutlines(ctx context.Context, event WalkGlyphsEven
 			return nil, wrapPartError(fontPart, "Glyphs", outlineErr)
 		}
 		if bold && len(cachedOutline.Figures) > 0 {
-			expanded, boldErr := source.glyphBoldOutlineCached(ctx, pos.Index, boldRadius, boldTolerance, &edges, &work, &exact, false)
+			expanded, boldErr := source.glyphBoldOutlineCached(ctx, pos.Index, boldRadius, boldTolerance, false)
 			if boldErr != nil {
 				if cerr := walkContextError(ctx, boldErr); cerr != nil {
 					return nil, cerr
@@ -933,7 +868,7 @@ func (r *Reader) ResolveGlyphsOutlines(ctx context.Context, event WalkGlyphsEven
 // 回调期间不持有阅读器读锁，可通过WalkOptions.Transform左乘PrintSheet.BackFlipTransform()完成背面翻转遍历
 // 回调交付的所有事件指针、切片及底层数据仅在当前回调返回前只读有效，不得修改且不得在回调返回后保留任何指针或切片引用（如需跨回调保留请自行深拷贝）
 // 入参: ctx 取消Context，nil采用Background, side 拼版纸面模型, visitor 事件回调集合, options 遍历选项，nil采用默认值
-// 返回: error 纸面布局、页面读取、资源上限、取消或回调返回的错误
+// 返回: error 纸面布局、页面读取、取消或回调返回的错误
 func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *SceneVisitor, options *WalkOptions) error {
 	ctx = normalizeContext(ctx)
 	if err := checkContext(ctx); err != nil {
@@ -955,7 +890,7 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 	if err := validatePrintColor(side.Color); err != nil {
 		return err
 	}
-	if err := r.checkWalkPrintSideSignatures(ctx, config.limits, side.SignaturePolicy, config.signatures); err != nil {
+	if err := r.checkWalkPrintSideSignatures(ctx, side.SignaturePolicy, config.signatures); err != nil {
 		return err
 	}
 	sideClip, err := printSideGutterClip(side.MediaClip, side.Gutter)
@@ -989,7 +924,7 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 		}
 		effectiveMatrix := strokePathCompose(config.rootTransform, placement.Transform)
 		if !geometryFillMatrixFinite(effectiveMatrix) {
-			return fmt.Errorf("%w: print placement transform range", ErrLimit)
+			return fmt.Errorf("%w: print placement transform range", ErrInvalid)
 		}
 		part, globalIndex, docIndex, localIndex, err := r.resolveWalkPlacement(placement)
 		if err != nil {
@@ -999,7 +934,7 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 		page, cached := pageCache[key]
 		if !cached {
 			arena := acquireSceneArena()
-			page, _, _, _, err = r.loadScenePageByPart(ctx, part, config.limits, arena)
+			page, _, _, _, err = r.loadScenePageByPart(ctx, part, arena)
 			if err != nil {
 				releaseSceneArena(arena)
 				return err
@@ -1013,12 +948,12 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 		var watermarkLayer PrintWatermarkLayer
 		if placement.Watermark != nil {
 			if config.watermark != nil && (config.watermark.FontURI != "" || len(config.watermark.FontData) > 0) {
-				watermarkCanvas, watermarkLayer, err = r.materializeWalkWatermarkCanvas(ctx, page.Part, placement.Watermark, config.watermark, config.limits, walker.warnCollect)
+				watermarkCanvas, watermarkLayer, err = r.materializeWalkWatermarkCanvas(ctx, page.Part, placement.Watermark, config.watermark, walker.warnCollect)
 				if err != nil {
 					if cerr := walkContextError(ctx, err); cerr != nil {
 						return cerr
 					}
-					if errors.Is(err, ErrClosed) || errors.Is(err, ErrLimit) {
+					if errors.Is(err, ErrClosed) {
 						return err
 					}
 					walker.reportDiagnostic(Diagnostic{Part: page.Part, Element: "PrintWatermark", Message: err.Error()})
@@ -1070,15 +1005,15 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 		if watermarkCanvas != nil && watermarkLayer == PrintWatermarkUnderlay {
 			wmState := initial
 			wmState.IsWatermark = true
-			err = walker.walkElements(ctx, []Element{watermarkCanvas}, wmState, 0, 0)
+			err = walker.walkElements(ctx, []Element{watermarkCanvas}, wmState)
 		}
 		if err == nil {
-			err = walker.walkElements(ctx, page.Elements, initial, 0, 0)
+			err = walker.walkElements(ctx, page.Elements, initial)
 		}
 		if err == nil && watermarkCanvas != nil && watermarkLayer == PrintWatermarkOverlay {
 			wmState := initial
 			wmState.IsWatermark = true
-			err = walker.walkElements(ctx, []Element{watermarkCanvas}, wmState, 0, 0)
+			err = walker.walkElements(ctx, []Element{watermarkCanvas}, wmState)
 		}
 		walker.inheritedReasons = FallbackNone
 		walker.forceRasterFallback = false
@@ -1098,14 +1033,14 @@ func (r *Reader) WalkPrintSide(ctx context.Context, side *PrintSide, visitor *Sc
 
 // walkPageModel 在不持有阅读器读锁的条件下遍历已加载的只读页面场景树，供随机及流式页面视图共用
 // 入参: ctx 取消Context, page 已加载只读页面, globalIndex 全局零基页号, docIndex 文档序号, localIndex 文档内局部页号, visitor 事件回调集合, config 归一化遍历配置
-// 返回: error 遍历、资源上限、取消或回调错误
+// 返回: error 遍历、取消或回调错误
 func (r *Reader) walkPageModel(ctx context.Context, page *Page, globalIndex, docIndex, localIndex int, visitor *SceneVisitor, config walkConfiguration) error {
 	return r.walkPageModelWithOwnership(ctx, page, globalIndex, docIndex, localIndex, visitor, config, false)
 }
 
 // walkPageModelWithOwnership 按页面所有权模式遍历页面场景树，独占页面省去字形簇切片深拷贝
 // 入参: ctx 取消Context, page 已加载页面, globalIndex 全局零基页号, docIndex 文档序号, localIndex 文档内局部页号, visitor 事件回调集合, config 归一化遍历配置, ownedPage 页面是否为本次遍历独占且不暴露给外部修改
-// 返回: error 遍历、资源上限、取消或回调错误
+// 返回: error 遍历、取消或回调错误
 func (r *Reader) walkPageModelWithOwnership(ctx context.Context, page *Page, globalIndex, docIndex, localIndex int, visitor *SceneVisitor, config walkConfiguration, ownedPage bool) error {
 	walker := newSceneWalker(r, visitor, config)
 	walker.ownedPage = ownedPage
@@ -1132,18 +1067,18 @@ func (r *Reader) walkPageModelWithOwnership(ctx context.Context, page *Page, glo
 }
 
 // checkWalkPrintSideSignatures 在无锁只读视图或短暂读锁保护下按纸面最低签名策略验证文档签名，回调阶段不持锁
-// 入参: ctx 取消Context, limits 本次遍历的资源上限, minimum 纸面要求的最低签名策略, options 可选签名验证参数
+// 入参: ctx 取消Context, minimum 纸面要求的最低签名策略, options 可选签名验证参数
 // 返回: error 策略非法、签名拒绝、读取或取消错误
-func (r *Reader) checkWalkPrintSideSignatures(ctx context.Context, limits Limits, minimum PrintSignaturePolicy, options *PrintSignatureOptions) error {
+func (r *Reader) checkWalkPrintSideSignatures(ctx context.Context, minimum PrintSignaturePolicy, options *PrintSignatureOptions) error {
 	pkg, release, err := r.readAcquire()
 	if err != nil {
 		return err
 	}
 	defer release()
-	return r.scopedWalkReaderWithPkg(pkg, limits).printSideSignatures(ctx, minimum, options)
+	return r.scopedWalkReaderWithPkg(pkg).printSideSignatures(ctx, minimum, options)
 }
 
-// walkConfig 合并并校验遍历选项与阅读器默认资源上限
+// walkConfig 归一化并校验遍历选项
 // 入参: options 可选遍历参数
 // 返回: walkConfiguration 归一化配置, error 非法参数错误
 func (r *Reader) walkConfig(options *WalkOptions) (walkConfiguration, error) {
@@ -1152,20 +1087,11 @@ func (r *Reader) walkConfig(options *WalkOptions) (walkConfiguration, error) {
 		return walkConfiguration{}, err
 	}
 	release()
-	baseLimits := r.limits
 	config := walkConfiguration{
-		maxBrushDepth: defaultWalkMaxBrushDepth,
 		fallbackDPI:   defaultWalkFallbackDPI,
 		rootTransform: IdentityMatrix(),
-		limits:        baseLimits,
 	}
 	if options != nil {
-		if options.MaxBrushDepth < 0 {
-			return walkConfiguration{}, fmt.Errorf("%w: invalid max brush depth", ErrInvalid)
-		}
-		if options.MaxBrushDepth > 0 {
-			config.maxBrushDepth = options.MaxBrushDepth
-		}
 		config.expandVisualBrush = options.ExpandVisualBrush
 		config.expandTiledVisualBrush = options.ExpandTiledVisualBrush
 		config.resolveGlyphOutlines = options.ResolveGlyphOutlines
@@ -1193,26 +1119,20 @@ func (r *Reader) walkConfig(options *WalkOptions) (walkConfiguration, error) {
 			copied := *options.Signatures
 			config.signatures = &copied
 		}
-		if options.Limits != (Limits{}) {
-			config.limits = mergeLimits(baseLimits, options.Limits)
-		}
-	}
-	if err := validateLimits(config.limits); err != nil {
-		return walkConfiguration{}, err
 	}
 	return config, nil
 }
 
 // loadScenePageByIndex 在无锁只读视图或读锁保护下按全局页号加载独立页面及其所属文档与文档内页序号
-// 入参: ctx 取消Context, index 全局零基页号, limits 有效资源上限, arena 可选页级池化场景Arena
+// 入参: ctx 取消Context, index 全局零基页号, arena 可选页级池化场景Arena
 // 返回: *Page 独立页面, int 文档序号, int 文档内局部页号, error 读取或状态错误
-func (r *Reader) loadScenePageByIndex(ctx context.Context, index int, limits Limits, arena *sceneArena) (*Page, int, int, error) {
+func (r *Reader) loadScenePageByIndex(ctx context.Context, index int, arena *sceneArena) (*Page, int, int, error) {
 	pkg, release, err := r.readAcquire()
 	if err != nil {
 		return nil, -1, -1, err
 	}
 	defer release()
-	scoped := r.scopedWalkReaderWithPkg(pkg, limits)
+	scoped := r.scopedWalkReaderWithPkg(pkg)
 	page, err := scoped.readPageForWalkArena(ctx, index, "", arena)
 	if err != nil {
 		return nil, -1, -1, err
@@ -1222,15 +1142,15 @@ func (r *Reader) loadScenePageByIndex(ctx context.Context, index int, limits Lim
 }
 
 // loadScenePageByPart 在无锁只读视图或读锁保护下按部件URI加载独立页面及其主索引位置
-// 入参: ctx 取消Context, part 页面部件URI, limits 有效资源上限, arena 可选页级池化场景Arena
+// 入参: ctx 取消Context, part 页面部件URI, arena 可选页级池化场景Arena
 // 返回: *Page 独立页面, int 全局页号, int 文档序号, int 文档内局部页号, error 读取或状态错误
-func (r *Reader) loadScenePageByPart(ctx context.Context, part string, limits Limits, arena *sceneArena) (*Page, int, int, int, error) {
+func (r *Reader) loadScenePageByPart(ctx context.Context, part string, arena *sceneArena) (*Page, int, int, int, error) {
 	pkg, release, err := r.readAcquire()
 	if err != nil {
 		return nil, -1, -1, -1, err
 	}
 	defer release()
-	scoped := r.scopedWalkReaderWithPkg(pkg, limits)
+	scoped := r.scopedWalkReaderWithPkg(pkg)
 	page, err := scoped.readPageForWalkArena(ctx, -1, part, arena)
 	if err != nil {
 		return nil, -1, -1, -1, err
@@ -1240,23 +1160,17 @@ func (r *Reader) loadScenePageByPart(ctx context.Context, part string, limits Li
 }
 
 // materializeWalkWatermarkCanvas 在无锁只读视图或短暂读锁下将拼版放置水印物化为独立Canvas后立即释放锁
-// 入参: ctx 取消Context, part 页面部件URI, watermark 水印描述, options 水印字体配置, limits 资源上限, warning 非标准恢复警告回调
-// 返回: *Canvas 独立水印画布, PrintWatermarkLayer 叠放层级, error 水印、字体、预算、关闭或取消错误
-func (r *Reader) materializeWalkWatermarkCanvas(ctx context.Context, part string, watermark *PrintWatermark, options *PrintWatermarkOptions, limits Limits, warning func(Diagnostic)) (*Canvas, PrintWatermarkLayer, error) {
+// 入参: ctx 取消Context, part 页面部件URI, watermark 水印描述, options 水印字体配置, warning 非标准恢复警告回调
+// 返回: *Canvas 独立水印画布, PrintWatermarkLayer 叠放层级, error 水印、字体、关闭或取消错误
+func (r *Reader) materializeWalkWatermarkCanvas(ctx context.Context, part string, watermark *PrintWatermark, options *PrintWatermarkOptions, warning func(Diagnostic)) (*Canvas, PrintWatermarkLayer, error) {
 	pkg, release, err := r.readAcquire()
 	if err != nil {
 		return nil, PrintWatermarkLayerUnknown, err
 	}
 	defer release()
-	elements, glyphs, fonts, fontBytes := walkResourceBudgets(limits)
 	settings := defaultSceneRenderOptions()
 	settings.context = ctx
-	settings.elements = elements
-	settings.glyphs = glyphs
-	settings.fonts = fonts
-	settings.fontBytes = fontBytes
-	settings.edges = max(settings.edges, elements)
-	scoped := r.scopedWalkReaderWithPkg(pkg, limits)
+	scoped := r.scopedWalkReaderWithPkg(pkg)
 	scoped.warning = warning
 	view, flush := scoped.bufferedWarningView()
 	renderer := newPrintWatermarkRenderer(view, options, settings)
@@ -1301,16 +1215,14 @@ func (r *Reader) resolveWalkPlacement(placement PrintPlacement) (string, int, in
 	return part, placement.Page, docIndex, localIndex, nil
 }
 
-// scopedWalkReaderWithPkg 基于指定有效包视图构造使用独立资源上限的私有阅读器视图，避免访问可变r.pkg字段
-// 入参: basePkg 已验证有效包视图, limits 本次遍历的资源上限
+// scopedWalkReaderWithPkg 基于指定有效包视图构造私有阅读器视图，避免访问可变r.pkg字段
+// 入参: basePkg 已验证有效包视图
 // 返回: *Reader 临时只读阅读器视图
-func (r *Reader) scopedWalkReaderWithPkg(basePkg *packageReader, limits Limits) *Reader {
+func (r *Reader) scopedWalkReaderWithPkg(basePkg *packageReader) *Reader {
 	pkg := *basePkg
-	pkg.limits = limits
 	view := &Reader{
 		pkg:              &pkg,
 		format:           r.format,
-		limits:           limits,
 		warning:          r.warning,
 		sequence:         r.sequence,
 		documents:        r.documents,
@@ -1355,55 +1267,48 @@ func (r *Reader) walkLocationForPart(part string) (int, int, int) {
 }
 
 // readWalkImageInfo 在无锁只读视图或短暂读锁下读取图像头信息，随后立即释放锁
-// 入参: ctx 取消Context, part 规范化图像部件URI, limits 本次遍历的资源上限, warning 非标准恢复警告回调
-// 返回: *ImageInfo 图像头信息, error 读取、关闭、预算或取消错误
-func (r *Reader) readWalkImageInfo(ctx context.Context, part string, limits Limits, warning func(Diagnostic)) (*ImageInfo, error) {
+// 入参: ctx 取消Context, part 规范化图像部件URI, warning 非标准恢复警告回调
+// 返回: *ImageInfo 图像头信息, error 读取、关闭或取消错误
+func (r *Reader) readWalkImageInfo(ctx context.Context, part string, warning func(Diagnostic)) (*ImageInfo, error) {
 	pkg, release, err := r.readAcquire()
 	if err != nil {
 		return nil, err
 	}
 	defer release()
-	scoped := r.scopedWalkReaderWithPkg(pkg, limits)
+	scoped := r.scopedWalkReaderWithPkg(pkg)
 	scoped.warning = warning
 	return scoped.ImageInfo(ctx, part)
 }
 
 // walkPageElements 转发页面诊断并按声明顺序遍历给定根元素切片
 // 入参: ctx 取消Context, diagnostics 页面诊断列表, elements 根元素列表, initial 页面根状态
-// 返回: error 遍历、资源、取消或回调错误
+// 返回: error 遍历、取消或回调错误
 func (w *sceneWalker) walkPageElements(ctx context.Context, diagnostics []Diagnostic, elements []Element, initial WalkState) error {
 	for _, diag := range diagnostics {
 		w.reportDiagnostic(diag)
 	}
-	return w.walkElements(ctx, elements, initial, 0, 0)
+	return w.walkElements(ctx, elements, initial)
 }
 
 // walkElements 按Z-order依次遍历同级元素列表
-// 入参: ctx 取消Context, elements 元素列表, state 父级累计状态, depth 元素嵌套深度, brushDepth 视觉画刷递归深度
-// 返回: error 遍历、资源、取消或回调错误
-func (w *sceneWalker) walkElements(ctx context.Context, elements []Element, state WalkState, depth, brushDepth int) error {
+// 入参: ctx 取消Context, elements 元素列表, state 父级累计状态
+// 返回: error 遍历、取消或回调错误
+func (w *sceneWalker) walkElements(ctx context.Context, elements []Element, state WalkState) error {
 	for _, element := range elements {
-		if err := w.walkElement(ctx, element, state, depth, brushDepth); err != nil {
+		if err := w.walkElement(ctx, element, state); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// walkElement 维护节点递归保护、更新局部图形状态并按元素类型分发事件
-// 入参: ctx 取消Context, element 当前元素, parent 父级累计状态, depth 元素深度, brushDepth 视觉画刷深度
-// 返回: error 遍历、资源、取消或回调错误
-func (w *sceneWalker) walkElement(ctx context.Context, element Element, parent WalkState, depth, brushDepth int) error {
+// walkElement 维护节点循环引用保护、更新局部图形状态并按元素类型分发事件
+// 入参: ctx 取消Context, element 当前元素, parent 父级累计状态
+// 返回: error 遍历、取消或回调错误
+func (w *sceneWalker) walkElement(ctx context.Context, element Element, parent WalkState) error {
 	if err := checkContext(ctx); err != nil {
 		return err
 	}
-	if depth >= w.maxDepth {
-		return fmt.Errorf("%w: scene walk depth exceeded", ErrLimit)
-	}
-	if w.remainingElements <= 0 {
-		return fmt.Errorf("%w: scene walk element budget exceeded", ErrLimit)
-	}
-	w.remainingElements--
 	props := contentProperties(element)
 	if props == nil {
 		return fmt.Errorf("%w: nil or unknown scene element", ErrInvalid)
@@ -1445,7 +1350,7 @@ func (w *sceneWalker) walkElement(ctx context.Context, element Element, parent W
 		return nil
 	}
 	if props.Opacity == 0 || state.Opacity == 0 {
-		if !w.config.includeInvisible || !w.elementHasInvisibleMetadata(element, state.NavigateURI, depth) {
+		if !w.config.includeInvisible || !w.elementHasInvisibleMetadata(element, state.NavigateURI) {
 			if trackCycle {
 				delete(w.activeElements, element)
 			}
@@ -1454,9 +1359,9 @@ func (w *sceneWalker) walkElement(ctx context.Context, element Element, parent W
 	}
 	switch node := element.(type) {
 	case *Canvas:
-		err = w.walkCanvas(ctx, node, state, depth, brushDepth)
+		err = w.walkCanvas(ctx, node, state)
 	case *Path:
-		err = w.walkPath(ctx, node, state, depth, brushDepth)
+		err = w.walkPath(ctx, node, state)
 	case *Glyphs:
 		err = w.walkGlyphs(ctx, node, state)
 	default:
@@ -1469,16 +1374,16 @@ func (w *sceneWalker) walkElement(ctx context.Context, element Element, parent W
 }
 
 // elementHasInvisibleMetadata 判断透明元素及其子树是否携带超链接、命名锚点、无障碍属性或隐藏文本元数据
-// 入参: element 待检元素, inheritedURI 继承的超链接URI, depth 当前嵌套深度
+// 入参: element 待检元素, inheritedURI 继承的超链接URI
 // 返回: bool 是否需要保留遍历以供调用方提取热区、无障碍节点或OCR隐藏文字层
-func (w *sceneWalker) elementHasInvisibleMetadata(element Element, inheritedURI string, depth int) bool {
+func (w *sceneWalker) elementHasInvisibleMetadata(element Element, inheritedURI string) bool {
 	if inheritedURI != "" {
 		return true
 	}
 	visited := make(map[Element]bool)
-	var scan func(el Element, d int) bool
-	scan = func(el Element, d int) bool {
-		if el == nil || d >= w.maxDepth || visited[el] {
+	var scan func(el Element) bool
+	scan = func(el Element) bool {
+		if el == nil || visited[el] {
 			return false
 		}
 		visited[el] = true
@@ -1495,7 +1400,7 @@ func (w *sceneWalker) elementHasInvisibleMetadata(element Element, inheritedURI 
 				return true
 			}
 			for _, child := range typed.Elements {
-				if scan(child, d+1) {
+				if scan(child) {
 					return true
 				}
 			}
@@ -1510,13 +1415,13 @@ func (w *sceneWalker) elementHasInvisibleMetadata(element Element, inheritedURI 
 		}
 		return false
 	}
-	return scan(element, depth)
+	return scan(element)
 }
 
 // walkCanvas 发出Canvas进入与离开组事件并按声明顺序遍历子元素
-// 入参: ctx 取消Context, canvas 画布元素, state 当前有效状态, depth 当前深度, brushDepth 画刷深度
+// 入参: ctx 取消Context, canvas 画布元素, state 当前有效状态
 // 返回: error 遍历或回调错误
-func (w *sceneWalker) walkCanvas(ctx context.Context, canvas *Canvas, state WalkState, depth, brushDepth int) error {
+func (w *sceneWalker) walkCanvas(ctx context.Context, canvas *Canvas, state WalkState) error {
 	reasons := w.inheritedReasons
 	needsRaster := w.forceRasterFallback
 	if state.OpacityMask != nil {
@@ -1555,7 +1460,7 @@ func (w *sceneWalker) walkCanvas(ctx context.Context, canvas *Canvas, state Walk
 	childState := state
 	childState.OpacityMask = nil
 	childState.Name = ""
-	err := w.walkElements(ctx, canvas.Elements, childState, depth+1, brushDepth)
+	err := w.walkElements(ctx, canvas.Elements, childState)
 	w.inheritedReasons, w.forceRasterFallback = prevReasons, prevForce
 	if err != nil {
 		return err
@@ -1633,9 +1538,9 @@ func (w *sceneWalker) pathFallbackReasonsWithImage(ctx context.Context, path *Pa
 }
 
 // walkPath 分发Path关联的图像、可展开VisualBrush、平铺VisualBrush单瓦片以及常规矢量路径事件
-// 入参: ctx 取消Context, path 路径元素, state 当前有效状态, depth 元素深度, brushDepth 画刷深度
+// 入参: ctx 取消Context, path 路径元素, state 当前有效状态
 // 返回: error 遍历或回调错误
-func (w *sceneWalker) walkPath(ctx context.Context, path *Path, state WalkState, depth, brushDepth int) error {
+func (w *sceneWalker) walkPath(ctx context.Context, path *Path, state WalkState) error {
 	invisibleMeta := w.config.includeInvisible && pathHasInvisibleMetadata(path, state.NavigateURI)
 	if path.Fill == nil && path.Stroke == nil {
 		if !invisibleMeta {
@@ -1688,7 +1593,7 @@ func (w *sceneWalker) walkPath(ctx context.Context, path *Path, state WalkState,
 		return w.emitPathEvent(ctx, path, state, nil, path.Stroke, strokeNeeds, strokeReasons)
 	}
 	if path.Fill != nil && path.Fill.Kind == BrushVisual && path.Fill.TileMode == TileNone && w.config.expandVisualBrush {
-		expanded, extraReasons, err := w.expandVisualBrush(ctx, path, path.Fill, state, depth, brushDepth, false)
+		expanded, extraReasons, err := w.expandVisualBrush(ctx, path, path.Fill, state, false)
 		if err != nil {
 			return err
 		}
@@ -1710,7 +1615,7 @@ func (w *sceneWalker) walkPath(ctx context.Context, path *Path, state WalkState,
 		return w.emitPathEvent(ctx, path, state, path.Fill, path.Stroke, true, reasons|extraReasons)
 	}
 	if path.Fill != nil && path.Fill.Kind == BrushVisual && path.Fill.TileMode != TileNone && w.config.expandTiledVisualBrush {
-		expanded, extraReasons, err := w.expandVisualBrush(ctx, path, path.Fill, state, depth, brushDepth, true)
+		expanded, extraReasons, err := w.expandVisualBrush(ctx, path, path.Fill, state, true)
 		if err != nil {
 			return err
 		}
@@ -1925,19 +1830,19 @@ func (w *sceneWalker) imagePhysicalExtent(ctx context.Context, imagePart string)
 		w.rawImageExtents[imagePart] = cached
 		return cached, nil
 	}
-	useShared := w.reader.imageExtentCache != nil && w.reader.warning == nil && w.config.limits.MaxPartBytes >= w.reader.limits.MaxPartBytes
+	useShared := w.reader.imageExtentCache != nil && w.reader.warning == nil
 	if useShared {
 		if cached, ok := w.reader.imageExtentCache.get(key); ok {
 			w.storeImageExtent(imagePart, key, cached)
 			return cached, nil
 		}
 	}
-	info, err := w.reader.readWalkImageInfo(ctx, imagePart, w.config.limits, w.warnCollect)
+	info, err := w.reader.readWalkImageInfo(ctx, imagePart, w.warnCollect)
 	if err != nil {
 		if cerr := walkContextError(ctx, err); cerr != nil {
 			return walkImageExtent{}, cerr
 		}
-		if errors.Is(err, ErrClosed) || errors.Is(err, ErrLimit) {
+		if errors.Is(err, ErrClosed) {
 			return walkImageExtent{}, err
 		}
 		w.storeImageExtent(imagePart, key, walkImageExtent{})
@@ -2015,9 +1920,9 @@ func (w *sceneWalker) emitPathEvent(ctx context.Context, path *Path, state WalkS
 }
 
 // expandVisualBrush 统一校验非平铺与平铺VisualBrush约束、剪枝零透明度并展开内部矢量子树
-// 入参: ctx 取消Context, path 宿主路径, brush 视觉画刷, state 宿主状态, depth 元素深度, brushDepth 画刷深度, tiled 是否按平铺单瓦片模式展开
-// 返回: bool 是否成功完成矢量展开或剪枝, FallbackReason 失败时的附加回退原因, error 取消、资源上限或回调错误
-func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *Brush, state WalkState, depth, brushDepth int, tiled bool) (bool, FallbackReason, error) {
+// 入参: ctx 取消Context, path 宿主路径, brush 视觉画刷, state 宿主状态, tiled 是否按平铺单瓦片模式展开
+// 返回: bool 是否成功完成矢量展开或剪枝, FallbackReason 失败时的附加回退原因, error 取消或回调错误
+func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *Brush, state WalkState, tiled bool) (bool, FallbackReason, error) {
 	baseReason := FallbackVisualBrush
 	if tiled {
 		baseReason = FallbackVisualBrushTile
@@ -2037,10 +1942,6 @@ func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *
 	if path.Stroke != nil && path.Opacity < 1 {
 		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "VisualBrush", Attribute: "Opacity", Message: "translucent stroked visual brush host requires raster fallback"})
 		return false, FallbackTranslucentFillStroke | baseReason, nil
-	}
-	if brushDepth >= w.config.maxBrushDepth {
-		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "VisualBrush", Message: fmt.Sprintf("visual brush recursion depth exceeds limit %d", w.config.maxBrushDepth)})
-		return false, FallbackVisualBrush | baseReason, nil
 	}
 	if w.activeBrushes[brush] || w.activeElements[brush.Visual] {
 		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "VisualBrush", Message: "cyclic visual brush reference detected"})
@@ -2156,7 +2057,7 @@ func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *
 			return false, FallbackNone, err
 		}
 	}
-	if err := w.walkElement(ctx, brush.Visual, walkState, depth+1, brushDepth+1); err != nil {
+	if err := w.walkElement(ctx, brush.Visual, walkState); err != nil {
 		return false, FallbackNone, err
 	}
 	if w.visitor.LeaveGroup != nil {
@@ -2171,7 +2072,7 @@ func (w *sceneWalker) expandVisualBrush(ctx context.Context, path *Path, brush *
 
 // walkGlyphs 解析规范化字体URI、字形定位与按需轮廓几何并触发Glyphs回调
 // 入参: ctx 取消Context, glyphs 字形元素, state 当前有效状态
-// 返回: error 资源上限、取消或回调错误
+// 返回: error 取消或回调错误
 func (w *sceneWalker) walkGlyphs(ctx context.Context, glyphs *Glyphs, state WalkState) error {
 	if w.visitor.Glyphs == nil {
 		return nil
@@ -2302,13 +2203,10 @@ func (w *sceneWalker) allocGlyphPositions(n int) ([]GlyphPosition, int) {
 
 // populateGlyphPositions 单遍无闭包计算字形定位与按需矢量轮廓，非致命字体问题通过诊断上报并标记回退
 // 入参: ctx 取消Context, glyphs 字形元素, fontPart 规范化字体部件URI, collectionIndex 字体集合索引, state 当前有效状态, event 待填充事件
-// 返回: error 取消、关闭或资源上限错误
+// 返回: error 取消或关闭错误
 func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs, fontPart string, collectionIndex uint32, state WalkState, event *WalkGlyphsEvent) error {
-	count, err := glyphRunCountFast(glyphs, w.remainingGlyphs, w.ownedPage)
+	count, err := glyphRunCountFast(glyphs, w.ownedPage)
 	if err != nil {
-		if errors.Is(err, ErrLimit) {
-			return wrapPartError(state.PagePart, "Glyphs", err)
-		}
 		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: err.Error()})
 		event.NeedsRasterFallback = true
 		return nil
@@ -2318,7 +2216,7 @@ func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs
 		if cerr := walkContextError(ctx, err); cerr != nil {
 			return cerr
 		}
-		if errors.Is(err, ErrClosed) || errors.Is(err, ErrLimit) {
+		if errors.Is(err, ErrClosed) {
 			return err
 		}
 		w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Attribute: "FontUri", Message: err.Error()})
@@ -2343,9 +2241,6 @@ func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs
 			if bitmapErr != nil {
 				if cerr := walkContextError(ctx, bitmapErr); cerr != nil {
 					return cerr
-				}
-				if errors.Is(bitmapErr, ErrLimit) {
-					return wrapPartError(state.PagePart, "Glyphs", bitmapErr)
 				}
 				w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: bitmapErr.Error()})
 				return nil
@@ -2447,9 +2342,6 @@ func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs
 				if cerr := walkContextError(ctx, posErr); cerr != nil {
 					return cerr
 				}
-				if errors.Is(posErr, ErrLimit) {
-					return posErr
-				}
 				w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: posErr.Error()})
 				event.NeedsRasterFallback = true
 				return nil
@@ -2486,9 +2378,6 @@ func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs
 			if cerr := walkContextError(ctx, posErr); cerr != nil {
 				return cerr
 			}
-			if errors.Is(posErr, ErrLimit) {
-				return posErr
-			}
 			w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: posErr.Error()})
 			event.NeedsRasterFallback = true
 			return nil
@@ -2506,7 +2395,6 @@ func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs
 	if usedCmap {
 		source.replayCmapWarnings(w.warnCollect)
 	}
-	w.remainingGlyphs -= posIdx
 	if w.config.resolveGlyphOutlines {
 		outlines := make([]*Geometry, posIdx)
 		if bitmapOnly {
@@ -2532,9 +2420,6 @@ func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs
 						if cerr := walkContextError(ctx, boldErr); cerr != nil {
 							return cerr
 						}
-						if errors.Is(boldErr, ErrLimit) {
-							return wrapPartError(state.PagePart, "Glyphs", boldErr)
-						}
 						w.reportDiagnostic(Diagnostic{Part: state.PagePart, Element: "Glyphs", Message: boldErr.Error()})
 						event.NeedsRasterFallback = true
 						event.FallbackReasons |= FallbackGlyphOutline
@@ -2556,19 +2441,12 @@ func (w *sceneWalker) populateGlyphPositions(ctx context.Context, glyphs *Glyphs
 
 // bitmapGlyphYMax 为竖排纯位图字体提供基于EBLC/EBDT位图度量的顶部高度查询回调
 // 入参: ctx 取消Context, source 已加载纯位图字体, glyphs 字形元素, transform 当前有效变换
-// 返回: func(uint16) (float64, error) 字形顶部高度回调, error 取消、预算或位图索引错误
+// 返回: func(uint16) (float64, error) 字形顶部高度回调, error 取消或位图索引错误
 func (w *sceneWalker) bitmapGlyphYMax(ctx context.Context, source *fontSource, glyphs *Glyphs, transform Matrix) (func(uint16) (float64, error), error) {
-	charge := func(amount uint64) error {
-		if err := checkContext(ctx); err != nil {
-			return err
-		}
-		if amount > w.remainingBoldWork {
-			return fmt.Errorf("%w: scene walk bitmap work budget", ErrLimit)
-		}
-		w.remainingBoldWork -= amount
-		return nil
+	charge := func(uint64) error {
+		return checkContext(ctx)
 	}
-	if err := charge(uint64(source.face.tables["EBLC"].length) + uint64(source.face.tables["EBSC"].length) + 1); err != nil {
+	if err := charge(0); err != nil {
 		return nil, err
 	}
 	x, y := fastHypot(transform.A, transform.B), fastHypot(transform.C, transform.D)
@@ -2656,9 +2534,9 @@ func (w *sceneWalker) bitmapGlyphYMax(ctx context.Context, source *fontSource, g
 	}, nil
 }
 
-// loadFont 优先命中Reader跨页共享只读字体缓存，再维护本次遍历的独立预算计数
+// loadFont 优先命中Reader跨页共享只读字体缓存
 // 入参: ctx 取消Context, fontPart 字体部件URI, collectionIndex 字体集合索引
-// 返回: *fontSource 只读字体源, error 读取、解析、预算、取消或关闭错误
+// 返回: *fontSource 只读字体源, error 读取、解析、取消或关闭错误
 func (w *sceneWalker) loadFont(ctx context.Context, fontPart string, collectionIndex uint32) (*fontSource, error) {
 	if err := checkContext(ctx); err != nil {
 		return nil, err
@@ -2679,24 +2557,9 @@ func (w *sceneWalker) loadFont(ctx context.Context, fontPart string, collectionI
 		w.rawFontFaces[rawKey] = source
 		return source, nil
 	}
-	if len(w.fontFaces) >= w.maxFonts {
-		return nil, fmt.Errorf("%w: font face budget", ErrLimit)
-	}
-	_, charged := w.fontData[key.part]
-	limit := int64(-1)
-	if !charged {
-		limit = min(w.remainingFontBytes, w.config.limits.MaxPartBytes)
-	}
-	source, _, err := w.reader.loadCachedFontSource(ctx, part, key.index, limit)
+	source, _, err := w.reader.loadCachedFontSource(ctx, part, key.index)
 	if err != nil {
 		return nil, err
-	}
-	if !charged {
-		w.remainingFontBytes -= int64(len(source.face.data))
-		if w.fontData == nil {
-			w.fontData = make(map[string][]byte, 4)
-		}
-		w.fontData[key.part] = source.face.data
 	}
 	if w.fontFaces == nil {
 		w.fontFaces = make(map[fontCacheKey]*fontSource, 4)
@@ -2718,12 +2581,12 @@ func (w *sceneWalker) reportDiagnostic(diag Diagnostic) {
 	}
 }
 
-// walkBoldOutlineCached 复用fontSource有界粗体轮廓缓存在设计单位空间生成加粗矢量轮廓，未命中时扣减单次遍历预算
+// walkBoldOutlineCached 复用fontSource有界粗体轮廓缓存在设计单位空间生成加粗矢量轮廓
 // 入参: ctx 取消Context, source 只读字体源, gid 字形编号, radius 设计单位扩张半径
-// 返回: *Geometry 只读非零填充加粗轮廓, error 几何、数值、预算或取消错误
+// 返回: *Geometry 只读非零填充加粗轮廓, error 几何、数值或取消错误
 func (w *sceneWalker) walkBoldOutlineCached(ctx context.Context, source *fontSource, gid uint16, radius float64) (*Geometry, error) {
 	tolerance := max(0.25, float64(source.metrics.unitsPerEm)/256)
-	return source.glyphBoldOutlineCached(ctx, gid, radius, tolerance, &w.remainingBoldEdges, &w.remainingBoldWork, &w.remainingBoldExact, false)
+	return source.glyphBoldOutlineCached(ctx, gid, radius, tolerance, false)
 }
 
 // clone 返回共享只读裁切切片的状态快照，若尚存持久化链表则物化为容量截断切片
@@ -2848,7 +2711,7 @@ func (w *sceneWalker) applyElementState(parent WalkState, props *ElementProperti
 		}
 		state.Matrix = strokePathCompose(parent.Matrix, *props.RenderTransform)
 		if !geometryFillMatrixFinite(state.Matrix) {
-			return WalkState{}, fmt.Errorf("%w: element transform range", ErrLimit)
+			return WalkState{}, fmt.Errorf("%w: element transform range", ErrInvalid)
 		}
 	}
 	if props.Clip != nil {

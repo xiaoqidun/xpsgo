@@ -407,9 +407,9 @@ func DefaultCorePropertiesOptions() CorePropertiesOptions {
 }
 
 // EncodeDiscardControl 输出独立UTF-8释放提示，按包根规范化两项URI，允许空提示列表
-// 模型及预算错误不写入输出，底层写入错误可能留下部分字节，不关闭调用方输出流
-// 入参: ctx 取消Context，nil采用Background, output 输出流, hints 提示顺序, options 方言及预算，nil采用默认值
-// 返回: int64 已写字节数, error 模型、资源、取消或写入错误
+// 模型错误不写入输出，底层写入错误可能留下部分字节，不关闭调用方输出流
+// 入参: ctx 取消Context，nil采用Background, output 输出流, hints 提示顺序, options 方言选项，nil采用默认值
+// 返回: int64 已写字节数, error 模型、取消或写入错误
 func EncodeDiscardControl(ctx context.Context, output io.Writer, hints []DiscardHint, options *EncodeOptions) (int64, error) {
 	ctx = normalizeContext(ctx)
 	if output == nil {
@@ -421,10 +421,6 @@ func EncodeDiscardControl(ctx context.Context, output io.Writer, hints []Discard
 		if configuration.Format == FormatUnknown {
 			configuration.Format = FormatOpenXPS
 		}
-		configuration.Limits = mergeLimits(DefaultLimits(), configuration.Limits)
-	}
-	if err := validateLimits(configuration.Limits); err != nil {
-		return 0, err
 	}
 	namespace := formatNamespace(configuration.Format)
 	if namespace == "" {
@@ -437,10 +433,8 @@ func EncodeDiscardControl(ctx context.Context, output io.Writer, hints []Discard
 		}
 		configuration.Part = part
 	}
-	limits := configuration.Limits
-	limits.MaxPartBytes = min(limits.MaxPartBytes, limits.MaxMetadataBytes, limits.MaxPackageBytes)
-	p := pageEncoder{ns: namespace + "/discard-control", limits: limits, ctx: ctx, scope: map[string]string{"": namespace + "/discard-control", "xml": xmlNamespace}}
-	root, err := p.node("DiscardControl", 1)
+	p := pageEncoder{ns: namespace + "/discard-control", ctx: ctx, scope: map[string]string{"": namespace + "/discard-control", "xml": xmlNamespace}}
+	root, err := p.node("DiscardControl")
 	if err != nil {
 		return 0, err
 	}
@@ -459,7 +453,7 @@ func EncodeDiscardControl(ctx context.Context, output io.Writer, hints []Discard
 		if configuration.Part != "" && (strings.EqualFold(configuration.Part, target) || strings.EqualFold(configuration.Part, sentinel)) {
 			return 0, fmt.Errorf("%w: discard control references itself", ErrInvalid)
 		}
-		node, err := p.node("Discard", 2)
+		node, err := p.node("Discard")
 		if err != nil {
 			return 0, err
 		}
@@ -471,11 +465,11 @@ func EncodeDiscardControl(ctx context.Context, output io.Writer, hints []Discard
 		}
 		root.Children = append(root.Children, node)
 	}
-	data, err := createdMarkup(root, limits, p.ctx)
+	data, err := createdMarkup(root, p.ctx)
 	if err != nil {
 		return 0, err
 	}
-	counted := packageOutput{writer: output, context: p.ctx, limit: limits.MaxPartBytes}
+	counted := packageOutput{writer: output, context: p.ctx}
 	if _, err := counted.Write(data); err != nil {
 		return counted.count, err
 	}
@@ -1370,9 +1364,9 @@ func structureName(value string) bool {
 }
 
 // parseStoryFragments 读取至少一个片段，并按XML部件范围校验列表标记的ID唯一性
-// 入参: root 片段根节点, namespace 结构命名空间, maxDepth 结构深度上限
+// 入参: root 片段根节点, namespace 结构命名空间
 // 返回: *StoryFragments 完整片段集合, error 模式或标识错误
-func parseStoryFragments(root *xmlElement, namespace string, maxDepth int) (*StoryFragments, error) {
+func parseStoryFragments(root *xmlElement, namespace string) (*StoryFragments, error) {
 	if _, err := structureAttributes(root, namespace); err != nil {
 		return nil, err
 	}
@@ -1385,7 +1379,7 @@ func parseStoryFragments(root *xmlElement, namespace string, maxDepth int) (*Sto
 		if child.Name.Local != "StoryFragment" {
 			return nil, fmt.Errorf("%w: story fragments child %s", ErrInvalid, child.Name.Local)
 		}
-		fragment, err := parseStoryFragment(child, namespace, identifiers, maxDepth)
+		fragment, err := parseStoryFragment(child, namespace, identifiers)
 		if err != nil {
 			return nil, err
 		}
@@ -1395,9 +1389,9 @@ func parseStoryFragments(root *xmlElement, namespace string, maxDepth int) (*Sto
 }
 
 // parseStoryFragment 保留首尾断点，不将中间StoryBreak当作有效内容或补入缺少的FragmentType
-// 入参: root 片段节点, namespace 结构命名空间, identifiers 当前部件的XML标识集合, maxDepth 结构深度上限
+// 入参: root 片段节点, namespace 结构命名空间, identifiers 当前部件的XML标识集合
 // 返回: StoryFragment 片段, error 模式或标识错误
-func parseStoryFragment(root *xmlElement, namespace string, identifiers map[string]bool, maxDepth int) (StoryFragment, error) {
+func parseStoryFragment(root *xmlElement, namespace string, identifiers map[string]bool) (StoryFragment, error) {
 	attrs, err := structureAttributes(root, namespace, "StoryName", "FragmentName", "FragmentType")
 	if err != nil {
 		return StoryFragment{}, err
@@ -1430,7 +1424,7 @@ func parseStoryFragment(root *xmlElement, namespace string, identifiers map[stri
 			}
 			continue
 		}
-		node, err := parseContentStructure(child, namespace, identifiers, 0, maxDepth)
+		node, err := parseContentStructure(child, namespace, identifiers)
 		if err != nil {
 			return StoryFragment{}, err
 		}
@@ -1446,12 +1440,9 @@ func parseStoryFragment(root *xmlElement, namespace string, identifiers map[stri
 }
 
 // parseContentStructure 按文档结构模式读取语义树，空段落、图形、列表项目及单元格保持为空
-// 入参: root 语义节点, namespace 结构命名空间, identifiers 当前部件ID集合, depth 当前结构深度, maxDepth 深度上限
-// 返回: ContentStructure 独立语义节点, error 模式、标识或深度错误
-func parseContentStructure(root *xmlElement, namespace string, identifiers map[string]bool, depth, maxDepth int) (ContentStructure, error) {
-	if depth >= maxDepth {
-		return ContentStructure{}, fmt.Errorf("%w: content structure depth", ErrLimit)
-	}
+// 入参: root 语义节点, namespace 结构命名空间, identifiers 当前部件ID集合
+// 返回: ContentStructure 独立语义节点, error 模式或标识错误
+func parseContentStructure(root *xmlElement, namespace string, identifiers map[string]bool) (ContentStructure, error) {
 	result := ContentStructure{}
 	minimum := 1
 	var allowed []string
@@ -1510,7 +1501,7 @@ func parseContentStructure(root *xmlElement, namespace string, identifiers map[s
 		result.Marker = &marker
 	}
 	for _, child := range root.Children {
-		node, err := parseContentStructure(child, namespace, identifiers, depth+1, maxDepth)
+		node, err := parseContentStructure(child, namespace, identifiers)
 		if err != nil {
 			return ContentStructure{}, err
 		}
@@ -1614,12 +1605,9 @@ func cloneLinkElement(elem Element) Element {
 }
 
 // indexNamedLinkAnchors 按标记顺序单遍收集页面中已声明的命名元素及其累计页面变换矩阵，集齐即早停
-// 入参: elements 绘制元素列表, parent 祖先变换矩阵, depth 当前深度, maxDepth 深度上限, wanted 待匹配名称集合, anchors 输出锚点映射
-// 返回: error 深度、元素类型或变换范围错误
-func indexNamedLinkAnchors(elements []Element, parent Matrix, depth, maxDepth int, wanted map[string]struct{}, anchors map[string]*namedLinkAnchor) error {
-	if depth >= maxDepth {
-		return fmt.Errorf("%w: link target depth", ErrLimit)
-	}
+// 入参: elements 绘制元素列表, parent 祖先变换矩阵, wanted 待匹配名称集合, anchors 输出锚点映射
+// 返回: error 元素类型或变换范围错误
+func indexNamedLinkAnchors(elements []Element, parent Matrix, wanted map[string]struct{}, anchors map[string]*namedLinkAnchor) error {
 	for _, element := range elements {
 		properties := contentProperties(element)
 		if properties == nil {
@@ -1629,7 +1617,7 @@ func indexNamedLinkAnchors(elements []Element, parent Matrix, depth, maxDepth in
 		if properties.RenderTransform != nil {
 			transform = strokePathCompose(parent, *properties.RenderTransform)
 			if !geometryFillMatrixFinite(transform) {
-				return fmt.Errorf("%w: link target transform range", ErrLimit)
+				return fmt.Errorf("%w: link target transform range", ErrInvalid)
 			}
 		}
 		if properties.Name != "" {
@@ -1643,7 +1631,7 @@ func indexNamedLinkAnchors(elements []Element, parent Matrix, depth, maxDepth in
 			}
 		}
 		if canvas, ok := element.(*Canvas); ok && len(canvas.Elements) != 0 {
-			if err := indexNamedLinkAnchors(canvas.Elements, transform, depth+1, maxDepth, wanted, anchors); err != nil {
+			if err := indexNamedLinkAnchors(canvas.Elements, transform, wanted, anchors); err != nil {
 				return err
 			}
 			if len(anchors) == len(wanted) {
@@ -1655,12 +1643,9 @@ func indexNamedLinkAnchors(elements []Element, parent Matrix, depth, maxDepth in
 }
 
 // linkElement 按标记顺序查找直接页面元素，不进入视觉画刷或资源定义
-// 入参: elements 绘制元素, name 名称, parent 祖先变换, depth 当前深度, maxDepth 深度上限
-// 返回: Element 独立元素，未找到返回nil, Matrix 有效页面变换, error 深度或变换错误
-func linkElement(elements []Element, name string, parent Matrix, depth, maxDepth int) (Element, Matrix, error) {
-	if depth >= maxDepth {
-		return nil, Matrix{}, fmt.Errorf("%w: link target depth", ErrLimit)
-	}
+// 入参: elements 绘制元素, name 名称, parent 祖先变换
+// 返回: Element 独立元素，未找到返回nil, Matrix 有效页面变换, error 变换错误
+func linkElement(elements []Element, name string, parent Matrix) (Element, Matrix, error) {
 	for _, element := range elements {
 		properties := contentProperties(element)
 		if properties == nil {
@@ -1670,14 +1655,14 @@ func linkElement(elements []Element, name string, parent Matrix, depth, maxDepth
 		if properties.RenderTransform != nil {
 			transform = strokePathCompose(parent, *properties.RenderTransform)
 			if !geometryFillMatrixFinite(transform) {
-				return nil, Matrix{}, fmt.Errorf("%w: link target transform range", ErrLimit)
+				return nil, Matrix{}, fmt.Errorf("%w: link target transform range", ErrInvalid)
 			}
 		}
 		if properties.Name == name {
 			return element, transform, nil
 		}
 		if canvas, ok := element.(*Canvas); ok && len(canvas.Elements) != 0 {
-			value, matrix, err := linkElement(canvas.Elements, name, transform, depth+1, maxDepth)
+			value, matrix, err := linkElement(canvas.Elements, name, transform)
 			if err != nil || value != nil {
 				return value, matrix, err
 			}
@@ -1726,12 +1711,9 @@ func fixedNamePattern(value string) bool {
 }
 
 // indexNamedElements 按标记顺序收集页面直接视觉元素树中全部带Name属性的元素及其累积页面变换矩阵
-// 入参: elements 待遍历绘制元素切片, parent 祖先变换矩阵, depth 当前递归深度, maxDepth 最大允许深度, named 名称到目标映射表
-// 返回: error 深度、元素类型或矩阵溢出错误
-func indexNamedElements(elements []Element, parent Matrix, depth, maxDepth int, named map[string]storyNamedTarget) error {
-	if depth >= maxDepth {
-		return fmt.Errorf("%w: story bounds element depth", ErrLimit)
-	}
+// 入参: elements 待遍历绘制元素切片, parent 祖先变换矩阵, named 名称到目标映射表
+// 返回: error 元素类型或矩阵溢出错误
+func indexNamedElements(elements []Element, parent Matrix, named map[string]storyNamedTarget) error {
 	for _, element := range elements {
 		properties := contentProperties(element)
 		if properties == nil {
@@ -1741,7 +1723,7 @@ func indexNamedElements(elements []Element, parent Matrix, depth, maxDepth int, 
 		if properties.RenderTransform != nil {
 			transform = strokePathCompose(parent, *properties.RenderTransform)
 			if !geometryFillMatrixFinite(transform) {
-				return fmt.Errorf("%w: story bounds transform range", ErrLimit)
+				return fmt.Errorf("%w: story bounds transform range", ErrInvalid)
 			}
 		}
 		if properties.Name != "" {
@@ -1750,7 +1732,7 @@ func indexNamedElements(elements []Element, parent Matrix, depth, maxDepth int, 
 			}
 		}
 		if canvas, ok := element.(*Canvas); ok {
-			if err := indexNamedElements(canvas.Elements, transform, depth+1, maxDepth, named); err != nil {
+			if err := indexNamedElements(canvas.Elements, transform, named); err != nil {
 				return err
 			}
 		}
@@ -1769,7 +1751,7 @@ func transformedGeometryBounds(g *Geometry, m Matrix) (Rect, bool, error) {
 	have := false
 	addPoint := func(p Point) error {
 		if !finite2(p.X, p.Y) {
-			return fmt.Errorf("%w: transformed geometry bounds overflow", ErrLimit)
+			return fmt.Errorf("%w: transformed geometry bounds overflow", ErrInvalid)
 		}
 		if !have {
 			minX, minY, maxX, maxY, have = p.X, p.Y, p.X, p.Y, true
@@ -1810,7 +1792,7 @@ func transformedGeometryBounds(g *Geometry, m Matrix) (Rect, bool, error) {
 				}
 				for _, pt := range controls {
 					if !finite2(pt.X, pt.Y) {
-						return Rect{}, false, fmt.Errorf("%w: transformed geometry bounds overflow", ErrLimit)
+						return Rect{}, false, fmt.Errorf("%w: transformed geometry bounds overflow", ErrInvalid)
 					}
 				}
 				for _, axis := range []bool{false, true} {
@@ -1850,7 +1832,7 @@ func transformedGeometryBounds(g *Geometry, m Matrix) (Rect, bool, error) {
 		r.Height = math.Nextafter(r.Height, math.Inf(1))
 	}
 	if !finite2(r.Width, r.Height) {
-		return Rect{}, false, fmt.Errorf("%w: transformed geometry bounds overflow", ErrLimit)
+		return Rect{}, false, fmt.Errorf("%w: transformed geometry bounds overflow", ErrInvalid)
 	}
 	return r, true, nil
 }
@@ -1872,12 +1854,12 @@ func geometryArcCenter(start Point, seg GeometrySegment) (geometryArcParam, bool
 	x1p := cosPhi*dx + sinPhi*dy
 	y1p := -sinPhi*dx + cosPhi*dy
 	if !finite4(x1p, y1p, mx, my) {
-		return geometryArcParam{}, false, fmt.Errorf("%w: rotated arc chord exceeds finite float64 range", ErrLimit)
+		return geometryArcParam{}, false, fmt.Errorf("%w: rotated arc chord exceeds finite float64 range", ErrInvalid)
 	}
 	ux, uy := x1p/rx, y1p/ry
 	r := fastHypot(ux, uy)
 	if !finite1(r) {
-		return geometryArcParam{}, false, fmt.Errorf("%w: arc normalization exceeds float64 range", ErrLimit)
+		return geometryArcParam{}, false, fmt.Errorf("%w: arc normalization exceeds float64 range", ErrInvalid)
 	}
 	if r == 0 {
 		return geometryArcParam{}, false, nil
@@ -1886,7 +1868,7 @@ func geometryArcCenter(start Point, seg GeometrySegment) (geometryArcParam, bool
 		rx *= r
 		ry *= r
 		if !finite2(rx, ry) || rx == 0 || ry == 0 {
-			return geometryArcParam{}, false, fmt.Errorf("%w: arc normalization exceeds float64 range", ErrLimit)
+			return geometryArcParam{}, false, fmt.Errorf("%w: arc normalization exceeds float64 range", ErrInvalid)
 		}
 		ux, uy = x1p/rx, y1p/ry
 		r = fastHypot(ux, uy)
@@ -1920,7 +1902,7 @@ func geometryArcCenter(start Point, seg GeometrySegment) (geometryArcParam, bool
 		dtheta = -dtheta
 	}
 	if !(finite6(center.X, center.Y, u.X, u.Y, v.X, v.Y) && finite3(theta1, theta2, dtheta)) {
-		return geometryArcParam{}, false, fmt.Errorf("%w: arc center parameterization overflow", ErrLimit)
+		return geometryArcParam{}, false, fmt.Errorf("%w: arc center parameterization overflow", ErrInvalid)
 	}
 	return geometryArcParam{
 		u:      u,
@@ -1948,7 +1930,7 @@ func transformedArcExtrema(start Point, s GeometrySegment, m Matrix) ([]Point, e
 	tu := Point{X: m.A*arc.u.X + m.C*arc.u.Y, Y: m.B*arc.u.X + m.D*arc.u.Y}
 	tv := Point{X: m.A*arc.v.X + m.C*arc.v.Y, Y: m.B*arc.v.X + m.D*arc.v.Y}
 	if !(finite6(tStart.X, tStart.Y, tEnd.X, tEnd.Y, tu.X, tu.Y) && finite2(tv.X, tv.Y)) {
-		return nil, fmt.Errorf("%w: transformed arc bounds overflow", ErrLimit)
+		return nil, fmt.Errorf("%w: transformed arc bounds overflow", ErrInvalid)
 	}
 	var candidates [4]float64
 	nCand := 0
@@ -1998,7 +1980,7 @@ func transformedArcExtrema(start Point, s GeometrySegment, m Matrix) ([]Point, e
 			dSin := k * cosM
 			pt := Point{X: base.X + tu.X*dCos + tv.X*dSin, Y: base.Y + tu.Y*dCos + tv.Y*dSin}
 			if !finite2(pt.X, pt.Y) {
-				return nil, fmt.Errorf("%w: transformed arc bounds overflow", ErrLimit)
+				return nil, fmt.Errorf("%w: transformed arc bounds overflow", ErrInvalid)
 			}
 			out = append(out, pt)
 		}
@@ -2059,7 +2041,7 @@ func pathElementBounds(path *Path, local Matrix) (Rect, bool, error) {
 		dataMat = *data.Transform
 		geomMatrix = strokePathCompose(local, dataMat)
 		if !geometryFillMatrixFinite(geomMatrix) {
-			return Rect{}, false, fmt.Errorf("%w: path data transform overflow", ErrLimit)
+			return Rect{}, false, fmt.Errorf("%w: path data transform overflow", ErrInvalid)
 		}
 	}
 	if path.Stroke != nil && (!finite1(path.StrokeThickness) || path.StrokeThickness < 0) {
@@ -2098,14 +2080,14 @@ func pathElementBounds(path *Path, local Matrix) (Rect, bool, error) {
 	padX := baseScale * half * fastHypot(local.A, local.C)
 	padY := baseScale * half * fastHypot(local.B, local.D)
 	if !finite2(padX, padY) {
-		return Rect{}, false, fmt.Errorf("%w: path stroke padding overflow", ErrLimit)
+		return Rect{}, false, fmt.Errorf("%w: path stroke padding overflow", ErrInvalid)
 	}
 	minX, minY := box.X-padX, box.Y-padY
 	maxX, maxY := box.X+box.Width+padX, box.Y+box.Height+padY
 	includeLocal := func(pt Point) error {
 		t := local.Transform(pt)
 		if !finite2(t.X, t.Y) {
-			return fmt.Errorf("%w: path stroke bounds overflow", ErrLimit)
+			return fmt.Errorf("%w: path stroke bounds overflow", ErrInvalid)
 		}
 		minX, minY = math.Min(minX, t.X), math.Min(minY, t.Y)
 		maxX, maxY = math.Max(maxX, t.X), math.Max(maxY, t.Y)
@@ -2249,7 +2231,7 @@ func pathElementBounds(path *Path, local Matrix) (Rect, bool, error) {
 		out = rectUnion(fillBox, out)
 	}
 	if !finite6(out.X, out.Y, out.Width, out.Height, out.X+out.Width, out.Y+out.Height) {
-		return Rect{}, false, fmt.Errorf("%w: path stroke bounds overflow", ErrLimit)
+		return Rect{}, false, fmt.Errorf("%w: path stroke bounds overflow", ErrInvalid)
 	}
 	return out, true, nil
 }
@@ -2762,16 +2744,13 @@ func discardControlTarget(relations []Relationship, format Format) (string, erro
 }
 
 // readDiscardControl 校验释放提示结构，以包根解析引用，保留顺序、重复提示及空列表
-// 入参: data 原始XML, part 提示部件名，用于自引用检查, format 格式, limits 包上限, ctx 取消Context
+// 入参: data 原始XML, part 提示部件名，用于自引用检查, format 格式, ctx 取消Context
 // 返回: *DiscardControl 独立结果, error XML、结构、自引用或取消错误
-func readDiscardControl(data []byte, part string, format Format, limits Limits, ctx context.Context) (*DiscardControl, error) {
+func readDiscardControl(data []byte, part string, format Format, ctx context.Context) (*DiscardControl, error) {
 	if formatNamespace(format) == "" {
 		return nil, fmt.Errorf("%w: discard control format", ErrInvalid)
 	}
-	if int64(len(data)) > min(limits.MaxMetadataBytes, limits.MaxPartBytes, limits.MaxPackageBytes) {
-		return nil, fmt.Errorf("%w: discard control byte budget", ErrLimit)
-	}
-	root, err := decodeXMLVisit(data, limits, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
+	root, err := decodeXMLVisit(data, func(_ xml.Token, _ *xmlElement) error { return checkContext(ctx) })
 	if err != nil {
 		return nil, err
 	}
@@ -3019,7 +2998,7 @@ func (r *Reader) StoryBounds(ctx context.Context, pageIndex int) ([]StoryElement
 		return nil, err
 	}
 	named := make(map[string]storyNamedTarget)
-	if err := indexNamedElements(page.Elements, IdentityMatrix(), 0, r.limits.MaxXMLDepth, named); err != nil {
+	if err := indexNamedElements(page.Elements, IdentityMatrix(), named); err != nil {
 		return nil, err
 	}
 	collect, flush := newWarningBuffer(r.warning)
@@ -3029,14 +3008,12 @@ func (r *Reader) StoryBounds(ctx context.Context, pageIndex int) ([]StoryElement
 	pkg := *r.pkg
 	pkg.warning = collect
 	fonts := &fontCache{
-		pkg:       &pkg,
-		reader:    r,
-		ctx:       ctx,
-		locked:    true,
-		data:      make(map[string][]byte),
-		faces:     make(map[fontCacheKey]*fontSource),
-		remaining: r.limits.MaxPackageBytes,
-		maxFaces:  r.limits.MaxPartCount,
+		pkg:    &pkg,
+		reader: r,
+		ctx:    ctx,
+		locked: true,
+		data:   make(map[string][]byte),
+		faces:  make(map[fontCacheKey]*fontSource),
 	}
 	var out []StoryElementBounds
 	var walkNodes func(fragIdx int, frag StoryFragment, nodes []ContentStructure, path []StructureKind) error
@@ -3055,7 +3032,7 @@ func (r *Reader) StoryBounds(ctx context.Context, pageIndex int) ([]StoryElement
 					NameReference: node.NameReference,
 				}
 				if target, ok := named[node.NameReference]; ok {
-					box, hasBox, bErr := r.elementBoundsRecursive(ctx, page.Part, target.element, target.transform, false, 0, fonts)
+					box, hasBox, bErr := r.elementBoundsRecursive(ctx, page.Part, target.element, target.transform, false, nil, fonts)
 					if bErr != nil {
 						return bErr
 					}
@@ -3248,11 +3225,11 @@ func (r *Reader) CorePropertiesWithOptions(ctx context.Context, options *CorePro
 	if !strings.EqualFold(media, opcCoreType) {
 		return nil, &PartError{Part: part, Err: fmt.Errorf("%w: core properties content type %q", ErrInvalid, media)}
 	}
-	data, err := r.pkg.readItemsContext(ctx, strings.ToLower(part), min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes))
+	data, err := r.pkg.readItemsContext(ctx, strings.ToLower(part))
 	if err != nil {
 		return nil, &PartError{Part: part, Err: err}
 	}
-	root, content, err := decodeXMLContent(data, r.limits, ctx)
+	root, content, err := decodeXMLContent(data, ctx)
 	if err == nil {
 		var result *CoreProperties
 		result, err = parseCorePropertiesWithOptions(root, content, part, relaxDates)
@@ -3295,11 +3272,11 @@ func (r *Reader) DiscardControl(ctx context.Context) (*DiscardControl, error) {
 	if !matchStandardContentType(r.format, media, fixedContentType("discard-control")) {
 		return nil, &PartError{Part: part, Err: fmt.Errorf("%w: discard control content type", ErrInvalid)}
 	}
-	data, err := r.pkg.readItemsContext(ctx, strings.ToLower(part), min(r.limits.MaxMetadataBytes, r.limits.MaxPartBytes, r.limits.MaxPackageBytes))
+	data, err := r.pkg.readItemsContext(ctx, strings.ToLower(part))
 	if err != nil {
 		return nil, err
 	}
-	result, err := readDiscardControl(data, part, r.format, r.limits, ctx)
+	result, err := readDiscardControl(data, part, r.format, ctx)
 	if err != nil {
 		return nil, &PartError{Part: part, Err: err}
 	}
@@ -3320,11 +3297,11 @@ func (r *Reader) ThumbnailParts(ctx context.Context, source string) ([]PartInfo,
 	return r.thumbnailParts(source, ctx)
 }
 
-// Thumbnail 读取单一缩略图并保留原图数据，沿用Image的解码与资源上限
+// Thumbnail 读取单一缩略图并保留原图数据，沿用Image的解码行为
 // 包根存在多个不同缩略图时返回ErrUnsupported，调用方可先枚举目标再使用Image明确选择
-// 入参: ctx 取消Context，nil采用Background, source 包根、页面或MS-XPS 1.0固定文档, options 图像参数，nil采用默认值
-// 返回: *ImageResource 独立图像，未关联为nil, error 关联、选择、解码、资源或关闭错误
-func (r *Reader) Thumbnail(ctx context.Context, source string, options *ImageOptions) (*ImageResource, error) {
+// 入参: ctx 取消Context，nil采用Background, source 包根、页面或MS-XPS 1.0固定文档
+// 返回: *ImageResource 独立图像，未关联为nil, error 关联、选择、解码或关闭错误
+func (r *Reader) Thumbnail(ctx context.Context, source string) (*ImageResource, error) {
 	ctx = normalizeContext(ctx)
 	if err := r.readLock(); err != nil {
 		return nil, err
@@ -3337,7 +3314,7 @@ func (r *Reader) Thumbnail(ctx context.Context, source string, options *ImageOpt
 	if len(parts) > 1 {
 		return nil, fmt.Errorf("%w: multiple package thumbnails require explicit selection", ErrUnsupported)
 	}
-	return r.readImage(ctx, parts[0].Name, options)
+	return r.readImage(ctx, parts[0].Name)
 }
 
 // readSequence 读取包级关系、文档序列及页面索引
@@ -3507,7 +3484,7 @@ func (r *Reader) readDocumentReferencesContext(ctx context.Context) ([]string, e
 		if !matchStandardContentType(r.format, typeName, fixedContentType("fixeddocumentsequence")) {
 			return nil, &PartError{Part: r.sequence, Err: fmt.Errorf("%w: unexpected content type %q", ErrInvalid, typeName)}
 		}
-		doc, root, err := r.pkg.readXMLPartFlat(r.sequence, ctx, r.limits)
+		doc, root, err := r.pkg.readXMLPartFlat(r.sequence, ctx)
 		if err != nil {
 			return nil, &PartError{Part: r.sequence, Err: err}
 		}
@@ -3562,7 +3539,7 @@ func (r *Reader) readDocumentContext(ctx context.Context, part string, seenPages
 		if !matchStandardContentType(r.format, typeName, fixedContentType("fixeddocument")) {
 			return Document{}, &PartError{Part: part, Err: fmt.Errorf("%w: unexpected content type %q", ErrInvalid, typeName)}
 		}
-		docXML, root, err := r.pkg.readXMLPartFlat(part, ctx, r.limits)
+		docXML, root, err := r.pkg.readXMLPartFlat(part, ctx)
 		if err != nil {
 			return Document{}, &PartError{Part: part, Err: err}
 		}
@@ -3649,13 +3626,10 @@ func (r *Reader) validateFixedRoot(part, rootName string, root *xmlElement, ctx 
 	return root, nil
 }
 
-// appendDocumentPage 将已校验引用加入文档及全局索引，限制总页数并排除跨文档重复页面
+// appendDocumentPage 将已校验引用加入文档及全局索引并排除跨文档重复页面
 // 入参: document 所属文档, page 页面引用, seenPages 已引用页面
-// 返回: error 页数预算或引用重复错误
+// 返回: error 引用重复错误
 func (r *Reader) appendDocumentPage(document *Document, page PageReference, seenPages map[string]bool) error {
-	if len(r.pages) >= r.limits.MaxPageCount {
-		return fmt.Errorf("%w: page count", ErrLimit)
-	}
 	key := strings.ToLower(page.Part)
 	if seenPages[key] {
 		return &PartError{Part: document.Part, Element: "PageContent", Err: fmt.Errorf("%w: duplicate page reference %s", ErrInvalid, page.Part)}
@@ -3807,7 +3781,7 @@ func (r *Reader) readPageHeaderFlatOrXML(ctx context.Context, index int, part st
 	if !matchStandardContentType(r.format, typeName, fixedContentType("fixedpage")) {
 		return nil, nil, &PartError{Part: canonical, Err: fmt.Errorf("%w: unexpected content type %q", ErrInvalid, typeName)}
 	}
-	doc, root, err := r.pkg.readXMLPartFlat(canonical, ctx, r.limits)
+	doc, root, err := r.pkg.readXMLPartFlat(canonical, ctx)
 	if err != nil {
 		return nil, nil, &PartError{Part: canonical, Err: err}
 	}
@@ -3854,23 +3828,19 @@ func (r *Reader) completeFlatPageScene(ctx context.Context, page *Page, doc *fla
 	parser.skipSourceLink = skipSourceLink
 	parser.fastCollectDeps = true
 	parser.checkNames = doc.hasNames
-	parser.flatLimits = r.limits
-	parser.flatNodes = len(doc.nodes)
 	parser.flatLoadDict = func(part string) (*readerDictEntry, error) {
-		if r.dictCache != nil && r.fixedXML == nil && r.pkg != nil && r.pkg.beforeRead == nil && r.pkg.open == nil && r.pkg.cache == nil {
+		if r.dictCache != nil && r.fixedXML == nil && r.pkg != nil && r.pkg.open == nil && r.pkg.cache == nil {
 			return r.dictCache.load(ctx, r, part)
 		}
 		root, err := r.readResourceDictionaryLoader(part, nil, ctx)
 		if err != nil {
 			return nil, err
 		}
-		nodeCount, maxDepth, est := estimateXMLElementTreeStats(root)
+		est := estimateXMLElementTreeBytes(root)
 		return &readerDictEntry{
-			part:      part,
-			root:      root,
-			nodeCount: nodeCount,
-			maxDepth:  maxDepth,
-			estBytes:  est,
+			part:     part,
+			root:     root,
+			estBytes: est,
 		}, nil
 	}
 	if parser.checkNames {
@@ -3972,7 +3942,7 @@ func (r *Reader) readPageSceneContentModeWithArena(page *Page, retainVisuals, re
 			return r.readResourceDictionaryLoader(part, nil, ctx)
 		}
 	}
-	resources, err := parseResourceGraphContext(page.Part, page.root, r.format, r.limits, dictionaries, ctx)
+	resources, err := parseResourceGraphContext(page.Part, page.root, r.format, dictionaries, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -4138,12 +4108,12 @@ func (r *Reader) readStructurePartContext(ctx context.Context, source, kind, roo
 	if !matchStandardContentType(r.format, media, fixedContentType(kind)) {
 		return "", nil, nil, &PartError{Part: part, Err: fmt.Errorf("%w: %s content type %q", ErrInvalid, rootName, media)}
 	}
-	data, err := r.pkg.readItemsContext(ctx, strings.ToLower(part), r.limits.MaxPartBytes)
+	data, err := r.pkg.readItemsContext(ctx, strings.ToLower(part))
 	if err != nil {
 		return "", nil, nil, &PartError{Part: part, Err: err}
 	}
 	relax := r.warning != nil
-	root, err := decodeXMLContext(data, r.limits, ctx)
+	root, err := decodeXMLContext(data, ctx)
 	if err == nil {
 		root, err = preprocessXMLContext(root, structureNamespaces(r.format, relax), ctx)
 	}
@@ -4198,7 +4168,7 @@ func (r *Reader) readStoryFragmentsWithDiagnostic(ctx context.Context, index int
 	if err != nil || root == nil {
 		return nil, nil, err
 	}
-	result, err := parseStoryFragments(root, root.Name.Space, r.limits.MaxXMLDepth)
+	result, err := parseStoryFragments(root, root.Name.Space)
 	if err != nil {
 		return nil, nil, &PartError{Part: part, Element: root.Name.Local, Err: err}
 	}
@@ -4364,7 +4334,7 @@ func (r *Reader) resolveNamedLinkCached(ctx context.Context, result LinkTarget, 
 		if page.Name == name {
 			return result, nil, nil, nil
 		}
-		element, transform, err := linkElement(page.Elements, name, IdentityMatrix(), 0, r.limits.MaxXMLDepth)
+		element, transform, err := linkElement(page.Elements, name, IdentityMatrix())
 		if err != nil {
 			return LinkTarget{}, nil, nil, err
 		}
@@ -4390,7 +4360,7 @@ func (r *Reader) resolveNamedLinkCached(ctx context.Context, result LinkTarget, 
 		if err != nil {
 			return LinkTarget{}, nil, nil, err
 		}
-		element, transform, err := linkElement(page.Elements, name, IdentityMatrix(), 0, r.limits.MaxXMLDepth)
+		element, transform, err := linkElement(page.Elements, name, IdentityMatrix())
 		if err != nil {
 			return LinkTarget{}, nil, nil, err
 		}
@@ -4506,7 +4476,7 @@ func (r *Reader) loadNamedLinkPage(ctx context.Context, pageIndex int) (*namedLi
 			anchors := make(map[string]*namedLinkAnchor, len(wanted))
 			var walkErr error
 			if len(wanted) > 0 {
-				walkErr = indexNamedLinkAnchors(page.Elements, IdentityMatrix(), 0, r.limits.MaxXMLDepth, wanted, anchors)
+				walkErr = indexNamedLinkAnchors(page.Elements, IdentityMatrix(), wanted, anchors)
 			}
 			loaded = &namedLinkPageEntry{
 				part:       page.Part,
@@ -4544,7 +4514,7 @@ func (r *Reader) resolveAuxiliaryLink(ctx context.Context, source string, result
 	if !document && !sequence {
 		return result, nil
 	}
-	view := &Reader{pkg: r.pkg, format: r.format, limits: r.limits, warning: r.warning, fixedXML: r.fixedXML, fontCache: r.fontCache, linkCache: &readerLinkCache{}}
+	view := &Reader{pkg: r.pkg, format: r.format, warning: r.warning, fixedXML: r.fixedXML, fontCache: r.fontCache, linkCache: &readerLinkCache{}}
 	parts := []string{result.Part}
 	if sequence {
 		view.sequence = result.Part
@@ -4607,7 +4577,7 @@ func (r *Reader) readPageHeaderStream(ctx context.Context, part string) (*PageHe
 	if !matchStandardContentType(r.format, media, fixedContentType("fixedpage")) {
 		return nil, &PartError{Part: canonical, Err: fmt.Errorf("%w: unexpected content type %q", ErrInvalid, media)}
 	}
-	stream, err := r.pkg.openPartStream(ctx, strings.ToLower(canonical), PartReadOptions{MaxBytes: r.limits.MaxPartBytes})
+	stream, err := r.pkg.openPartStream(ctx, strings.ToLower(canonical))
 	if err != nil {
 		return nil, &PartError{Part: canonical, Err: err}
 	}
@@ -4615,7 +4585,7 @@ func (r *Reader) readPageHeaderStream(ctx context.Context, part string) (*PageHe
 	namespace := formatNamespace(r.format)
 	var root *xmlElement
 	fallbackFull := false
-	scanErr := scanXMLReader(stream, r.limits, ctx, func(token xml.Token, node *xmlElement, _, _ int64) error {
+	scanErr := scanXMLReader(stream, ctx, func(token xml.Token, node *xmlElement, _, _ int64) error {
 		if _, ok := token.(xml.StartElement); ok {
 			if node.Name.Space == namespace && node.Name.Local == "FixedPage" {
 				root = node
@@ -4680,17 +4650,15 @@ func (r *Reader) elementBoundsInPart(ctx context.Context, pagePart string, elem 
 		pkg := *r.pkg
 		pkg.warning = collect
 		fonts = &fontCache{
-			pkg:       &pkg,
-			reader:    r,
-			ctx:       ctx,
-			locked:    true,
-			data:      make(map[string][]byte),
-			faces:     make(map[fontCacheKey]*fontSource),
-			remaining: r.limits.MaxPackageBytes,
-			maxFaces:  r.limits.MaxPartCount,
+			pkg:    &pkg,
+			reader: r,
+			ctx:    ctx,
+			locked: true,
+			data:   make(map[string][]byte),
+			faces:  make(map[fontCacheKey]*fontSource),
 		}
 	}
-	box, ok, err := r.elementBoundsRecursive(ctx, pagePart, elem, transform, applySelfTransform, 0, fonts)
+	box, ok, err := r.elementBoundsRecursive(ctx, pagePart, elem, transform, applySelfTransform, nil, fonts)
 	if err != nil {
 		return Rect{}, false, err
 	}
@@ -4700,14 +4668,11 @@ func (r *Reader) elementBoundsInPart(ctx context.Context, pagePart string, elem 
 }
 
 // elementBoundsRecursive 递归计算Path、Glyphs与Canvas的变换后包围盒并应用Clip交集
-// 入参: ctx 已规范化取消Context, pagePart 页面部件URI, elem 绘制元素, parent 变换矩阵, applySelf 是否叠加元素自身RenderTransform, depth 当前嵌套深度, fonts 字体缓存
-// 返回: Rect 轴对齐包围盒, bool 是否非空, error 深度、字体、变换或取消错误
-func (r *Reader) elementBoundsRecursive(ctx context.Context, pagePart string, elem Element, parent Matrix, applySelf bool, depth int, fonts *fontCache) (Rect, bool, error) {
+// 入参: ctx 已规范化取消Context, pagePart 页面部件URI, elem 绘制元素, parent 变换矩阵, applySelf 是否叠加元素自身RenderTransform, active 循环检测集合, fonts 字体缓存
+// 返回: Rect 轴对齐包围盒, bool 是否非空, error 字体、变换或取消错误
+func (r *Reader) elementBoundsRecursive(ctx context.Context, pagePart string, elem Element, parent Matrix, applySelf bool, active map[Element]bool, fonts *fontCache) (Rect, bool, error) {
 	if err := checkContext(ctx); err != nil {
 		return Rect{}, false, err
-	}
-	if depth >= r.limits.MaxXMLDepth {
-		return Rect{}, false, fmt.Errorf("%w: element bounds depth", ErrLimit)
 	}
 	props := contentProperties(elem)
 	if props == nil {
@@ -4720,7 +4685,7 @@ func (r *Reader) elementBoundsRecursive(ctx context.Context, pagePart string, el
 		}
 		local = strokePathCompose(parent, *props.RenderTransform)
 		if !geometryFillMatrixFinite(local) {
-			return Rect{}, false, fmt.Errorf("%w: element bounds transform overflow", ErrLimit)
+			return Rect{}, false, fmt.Errorf("%w: element bounds transform overflow", ErrInvalid)
 		}
 	}
 	var box Rect
@@ -4741,9 +4706,17 @@ func (r *Reader) elementBoundsRecursive(ctx context.Context, pagePart string, el
 			return Rect{}, false, err
 		}
 	case *Canvas:
+		if active[elem] {
+			return Rect{}, false, fmt.Errorf("%w: cyclic visual tree", ErrInvalid)
+		}
+		if active == nil {
+			active = make(map[Element]bool, 8)
+		}
+		active[elem] = true
 		for _, child := range typed.Elements {
-			childBox, childOK, err := r.elementBoundsRecursive(ctx, pagePart, child, local, true, depth+1, fonts)
+			childBox, childOK, err := r.elementBoundsRecursive(ctx, pagePart, child, local, true, active, fonts)
 			if err != nil {
+				delete(active, elem)
 				return Rect{}, false, err
 			}
 			if !childOK {
@@ -4755,6 +4728,7 @@ func (r *Reader) elementBoundsRecursive(ctx context.Context, pagePart string, el
 				box = rectUnion(box, childBox)
 			}
 		}
+		delete(active, elem)
 	}
 	if hasBox && props.Clip != nil {
 		clipMatrix := local
@@ -4764,7 +4738,7 @@ func (r *Reader) elementBoundsRecursive(ctx context.Context, pagePart string, el
 			}
 			clipMatrix = strokePathCompose(local, *props.Clip.Transform)
 			if !geometryFillMatrixFinite(clipMatrix) {
-				return Rect{}, false, fmt.Errorf("%w: clip transform overflow", ErrLimit)
+				return Rect{}, false, fmt.Errorf("%w: clip transform overflow", ErrInvalid)
 			}
 		}
 		clipBox, clipOK, err := transformedGeometryBounds(props.Clip, clipMatrix)
@@ -4803,7 +4777,7 @@ func (r *Reader) glyphsElementBounds(ctx context.Context, pagePart string, glyph
 	if fonts != nil {
 		source, err = fonts.load(&resolved)
 	} else if resolved.FontPart != "" {
-		source, _, err = r.loadCachedFontSourceMode(ctx, resolved.FontPart, resolved.CollectionIndex, -1, true)
+		source, _, err = r.loadCachedFontSourceMode(ctx, resolved.FontPart, resolved.CollectionIndex, true)
 	} else {
 		err = fmt.Errorf("%w: missing glyph font part", ErrInvalid)
 	}
@@ -4913,10 +4887,10 @@ func (r *Reader) glyphsElementBounds(ctx context.Context, pagePart string, glyph
 }
 
 // discardResourceLifetimes 计算包内页面索引、各资源最晚使用页号以及不可追踪X3D模型的最晚活跃页号
-// 入参: budget 共享资源遍历预算
-// 返回: *resourceReachability 资源引用图, map[string]int 页面小写URI到页号映射, map[string]int 资源小写URI到最晚使用页号映射, int 不确定X3D最晚页号, error 解析、预算或取消错误
-func (r *Reader) discardResourceLifetimes(budget *resourceMergeBudget) (*resourceReachability, map[string]int, map[string]int, int, error) {
-	graph, err := r.resourceReferenceGraphMode(budget, false, true)
+// 入参: opCtx 资源遍历取消上下文
+// 返回: *resourceReachability 资源引用图, map[string]int 页面小写URI到页号映射, map[string]int 资源小写URI到最晚使用页号映射, int 不确定X3D最晚页号, error 解析或取消错误
+func (r *Reader) discardResourceLifetimes(opCtx *resourceOpContext) (*resourceReachability, map[string]int, map[string]int, int, error) {
+	graph, err := r.resourceReferenceGraphMode(opCtx, false, true)
 	if err != nil {
 		return nil, nil, nil, -1, err
 	}
@@ -4924,7 +4898,7 @@ func (r *Reader) discardResourceLifetimes(budget *resourceMergeBudget) (*resourc
 	uncertain := -1
 	pages := make(map[string]int, len(r.pages))
 	for index, page := range r.pages {
-		if err := checkContext(budget.context); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, nil, nil, -1, err
 		}
 		pageKey := strings.ToLower(page.Part)
@@ -4948,7 +4922,7 @@ func (r *Reader) discardResourceLifetimes(budget *resourceMergeBudget) (*resourc
 		if prev, exists := last[sourceKey]; !exists || scopeLast > prev {
 			last[sourceKey] = scopeLast
 		}
-		relations, err := r.pkg.relationshipsContext(budget.context, source)
+		relations, err := r.pkg.relationshipsContext(opCtx.context, source)
 		if err != nil {
 			return err
 		}
@@ -4982,7 +4956,7 @@ func (r *Reader) discardResourceLifetimes(budget *resourceMergeBudget) (*resourc
 		return nil
 	}
 	for _, doc := range r.documents {
-		if err := checkContext(budget.context); err != nil {
+		if err := opCtx.check(); err != nil {
 			return nil, nil, nil, -1, err
 		}
 		if len(doc.Pages) == 0 {
@@ -5008,15 +4982,15 @@ func (r *Reader) discardResourceLifetimes(budget *resourceMergeBudget) (*resourc
 
 // validateDiscardLifetime 校验图形及页面与文档关联部件在哨兵页及后续页面不再被引用，无法证明安全时返回ErrUnsupported
 // 入参: control 已解析提示, ctx 取消Context
-// 返回: error 过早释放、未知引用语义、预算或取消错误
+// 返回: error 过早释放、未知引用语义或取消错误
 func (r *Reader) validateDiscardLifetime(control *DiscardControl, ctx context.Context) error {
-	budget := resourceMergeBudget{bytes: r.limits.MaxPackageBytes, work: r.limits.MaxXMLNodes, seen: make(map[string]bool), context: ctx}
-	graph, pages, last, uncertain, err := r.discardResourceLifetimes(&budget)
+	opCtx := resourceOpContext{context: ctx}
+	graph, pages, last, uncertain, err := r.discardResourceLifetimes(&opCtx)
 	if err != nil {
 		return err
 	}
 	for _, hint := range control.Hints {
-		if err := budget.charge(1); err != nil {
+		if err := opCtx.check(); err != nil {
 			return err
 		}
 		media, err := r.pkg.contentType(hint.Target)
@@ -5201,9 +5175,6 @@ func (p *Package) SetCoreProperties(props CoreProperties) error {
 	if err != nil {
 		return err
 	}
-	if int64(len(data)) > min(p.limits.MaxPartBytes, p.limits.MaxMetadataBytes) {
-		return fmt.Errorf("%w: core properties byte budget", ErrLimit)
-	}
 	relations := slices.Clone(p.relations["/"])
 	part, id, pattern := "", "", ""
 	retained := make([]Relationship, 0, len(relations)+1)
@@ -5255,7 +5226,7 @@ func (p *Package) SetCoreProperties(props CoreProperties) error {
 
 // validateThumbnailLinks 校验包快照的缩略图关联并对新增或修改的缩略图图像执行解码检查
 // 入参: r 当前快照, ctx 取消Context
-// 返回: error 关联、图像、资源或取消错误
+// 返回: error 关联、图像或取消错误
 func (p *Package) validateThumbnailLinks(r *Reader, ctx context.Context) error {
 	sources := []string{"/"}
 	if r.format == FormatXPS {
@@ -5267,8 +5238,6 @@ func (p *Package) validateThumbnailLinks(r *Reader, ctx context.Context) error {
 		sources = append(sources, page.Part)
 	}
 	checked := make(map[string]bool)
-	remaining := p.limits.MaxPackageBytes
-	pixels := p.maxImagePixels
 	for _, source := range sources {
 		parts, err := r.thumbnailParts(source, ctx)
 		if err != nil {
@@ -5283,20 +5252,13 @@ func (p *Package) validateThumbnailLinks(r *Reader, ctx context.Context) error {
 			if checked[key] || !changed {
 				continue
 			}
-			data, err := r.pkg.readItemsContext(ctx, key, min(remaining, p.limits.MaxPartBytes))
+			data, err := r.pkg.readItemsContext(ctx, key)
 			if err != nil {
 				return err
 			}
-			image, err := decodeRasterImageWithWarning(ctx, data, part.ContentType, pixels, 0, part.Name, r.warning)
-			if err != nil {
+			if _, err := decodeRasterImageWithWarning(ctx, data, part.ContentType, part.Name, r.warning); err != nil {
 				return &PartError{Part: part.Name, Err: err}
 			}
-			units := image.pixelUnits()
-			if units > pixels {
-				return fmt.Errorf("%w: thumbnail decode capacity", ErrLimit)
-			}
-			pixels -= units
-			remaining -= int64(len(data))
 			checked[key] = true
 		}
 	}
